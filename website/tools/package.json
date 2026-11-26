@@ -1,12 +1,14 @@
 {
-  "name": "psychoscript-site-tools",
+  "name": "effscript-site-tools",
   "private": true,
   "type": "module",
   "scripts": {
-    "art": "bun art.mjs"
+    "build-vm": "bun run build-vm.mjs",
+    "dev": "bun run dev.mjs",
+    "check": "bun run check.mjs"
   },
   "devDependencies": {
-    "opentype.js": "^1.3.4",
-    "playwright-core": "^1.65.1"
+    "playwright-core": "^1.65.1",
+    "sucrase": "^3.35.0"
   }
 }
