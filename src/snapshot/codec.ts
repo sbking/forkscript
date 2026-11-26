@@ -340,7 +340,18 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
     ctor: Interpreter,
     anchor: "ctx",
     fields: ["logs", "globalScope", "modules", "namespaces", "protector", "consoleState"],
-    skip: ["builtins", "vm", "intrinsics", "hosts", "hostNamespaces", "hostEffects", "moduleGlobals", "sources", "prelude"],
+    skip: [
+      "builtins",
+      "vm",
+      "intrinsics",
+      "hosts",
+      "hostNamespaces",
+      "hostEffects",
+      "hostEffectHandlers",
+      "moduleGlobals",
+      "sources",
+      "prelude",
+    ],
   },
 ]
 

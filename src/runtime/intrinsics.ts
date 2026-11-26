@@ -52,6 +52,8 @@ const builtins = [
   "EffectOp",
   "Continuation",
   "SharedCell",
+  "ResourceGuard",
+  "DelimitedScheduler",
 ] as const
 
 /**
@@ -145,6 +147,8 @@ export const createBuiltins = (): Builtins => {
     EffectOp: plain(),
     Continuation: plain(),
     SharedCell: plain(),
+    ResourceGuard: plain(),
+    DelimitedScheduler: plain(),
     Error: error,
     TypeError: derived("TypeError"),
     RangeError: derived("RangeError"),

@@ -1,19 +1,28 @@
 import { parse, type Program } from "acorn"
 import { fromJson, type Json } from "../data.js"
-import { type Call, DurableFn, Fn as HostFn, HostWork, Interrupted } from "./contract.js"
+import {
+  type Call,
+  DurableFn,
+  EffectHandler,
+  Fn as HostFn,
+  type HostContinuation,
+  HostWork,
+  Interrupted,
+} from "./contract.js"
 import { fromBytes, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
 import { normalizeError } from "./errors.js"
 import { hostGlobals } from "./extensions.js"
 import { createBuiltins } from "./intrinsics.js"
 import { Interpreter } from "./interpreter.js"
 import type { Value } from "./objects.js"
-import { type Diagnostic, formatLocation, sourceLocation } from "./model.js"
+import { type Diagnostic, formatLocation, sourceLocation, Throw } from "./model.js"
 import { CANCELLED, Driver, SUSPENDED } from "./driver.js"
-import { Interruption } from "./signals.js"
+import { abrupt, type Completion, Interruption, normal } from "./signals.js"
 import { Source } from "./source.js"
 import { compileCodes, type Vm } from "../vm.js"
 import type { Code } from "../code.js"
 import type { Translate } from "../runtime.js"
+import { stripTypeScript } from "../typescript.js"
 
 /**
  * A suspend that failed, leaving the run running: `running` names each host call that blocked it by its key and its
@@ -118,6 +127,8 @@ export type Setup<R> = {
   readonly translate?: Required<Translate> | undefined
   /** Turns what a plain host function (one inside a result, or among the globals) returned into a value, a Promise or `HostWork`. */
   readonly adapt?: ((value: unknown, call: Call) => unknown) | undefined
+  /** Optional wrapper turning a Promise-based HostContinuation into an Effect-based one (keeps core free of `effect`). */
+  readonly wrapContinuation?: ((k: HostContinuation<Promise<Result>>) => HostContinuation<any>) | undefined
   /** Each run's host globals (see `Host`): made when it starts, and again for a restored run. */
   readonly globals?: ((run: Run) => Readonly<Record<string, unknown>>) | undefined
   /** Each run's host effect comodels, invoked for unhandled guest `Effect.perform(...)` calls. */
@@ -126,6 +137,8 @@ export type Setup<R> = {
   readonly modules?: Readonly<Record<string, string>> | undefined
   /** Globals made as program values (a test harness), made again the same way for a restored run. */
   readonly programGlobals?: Globals<R> | undefined
+  /** Strip TypeScript type annotations before parsing guest code. */
+  readonly typescript?: boolean | undefined
 }
 
 /** Turns a suspended outcome into a failure, for callers that only run programs to their end. */
@@ -161,11 +174,26 @@ export class Compiled {
  */
 export const compileProgram = (
   code: string,
+  options?: { readonly typescript?: boolean | undefined },
 ): { readonly ok: true; readonly compiled: Compiled } | { readonly ok: false; readonly error: Diagnostic } => {
   if (code.trim().length === 0) return { ok: false, error: { kind: "ParseError", message: "Code cannot be empty." } }
-  const parsed = parseProgram(code)
+  let jsCode = code
+  if (options?.typescript) {
+    try {
+      jsCode = stripTypeScript(code)
+    } catch (error) {
+      return {
+        ok: false,
+        error: {
+          kind: "ParseError",
+          message: error instanceof Error ? error.message : String(error),
+        },
+      }
+    }
+  }
+  const parsed = parseProgram(jsCode)
   if (!parsed.ok) return parsed
-  return { ok: true, compiled: new Compiled(code, parsed.source, compileCodes(parsed.source)) }
+  return { ok: true, compiled: new Compiled(jsCode, parsed.source, compileCodes(parsed.source)) }
 }
 
 /** A program ready to run on the VM: nothing runs until `run`. */
@@ -176,7 +204,10 @@ export const startProgram = <R>(
   runId: string = crypto.randomUUID(),
 ): Running<R> =>
   new Running(setup, 0, () => {
-    const compiled = typeof code === "string" ? compileProgram(code) : { ok: true as const, compiled: code }
+    const compiled =
+      typeof code === "string"
+        ? compileProgram(code, { typescript: setup.typescript })
+        : { ok: true as const, compiled: code }
     if (!compiled.ok) return { ok: false, error: compiled.error, metadata: null }
     const run: Run = { id: runId, metadata: null }
     const runtime = instantiate(setup, run, bindings)
@@ -224,7 +255,7 @@ export const resumeProgram = <R>(
 // Sources restored recently, by text: the AST is never changed, so runs restored from the same program share it.
 const restoredSources = new Map<string, Source>()
 
-const restoreInto = (saved: unknown, vm: Vm): Snapshot =>
+const restoreInto = (saved: unknown, vm: Vm, allowHostSwap = false): Snapshot =>
   vm.restore(saved, {
     parse: (code) => {
       const known = restoredSources.get(code)
@@ -236,7 +267,113 @@ const restoreInto = (saved: unknown, vm: Vm): Snapshot =>
       return parsed.source
     },
     interruption: () => new Interruption(),
+    allowHostSwap,
   })
+
+const HOST_CONTINUATION_FORMAT = "effscript-host-continuation-v1"
+
+type HostContinuationEnvelope = {
+  readonly format: typeof HOST_CONTINUATION_FORMAT
+  readonly op: string
+  readonly snapshot: Snapshot
+}
+
+const encodeHostContinuation = (op: string, snapshot: Snapshot): Uint8Array =>
+  new TextEncoder().encode(JSON.stringify({ format: HOST_CONTINUATION_FORMAT, op, snapshot }))
+
+const decodeHostContinuation = (bytes: Uint8Array): HostContinuationEnvelope => {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))
+  } catch (err) {
+    throw new SnapshotError(`Invalid host continuation bytes: ${String(err)}`)
+  }
+  if (
+    typeof parsed !== "object" ||
+    parsed === null ||
+    (parsed as HostContinuationEnvelope).format !== HOST_CONTINUATION_FORMAT
+  ) {
+    throw new SnapshotError("Invalid host continuation payload format.")
+  }
+  return parsed as HostContinuationEnvelope
+}
+
+const runRestoredHostContinuation = async <R>(
+  setup: Setup<R>,
+  snapshot: Snapshot,
+  action: { readonly kind: "resume"; readonly value: unknown } | { readonly kind: "throw"; readonly error: unknown } | { readonly kind: "abort"; readonly reason: unknown },
+  options?: RunOptions,
+): Promise<Result> => {
+  const saw = header(snapshot)
+  const resumed: Setup<R> = {
+    ...setup,
+    limits: {
+      timeoutMs: setup.limits.timeoutMs ?? saw.limits.timeoutMs ?? undefined,
+      maxOutputBytes: setup.limits.maxOutputBytes ?? saw.limits.maxOutputBytes ?? undefined,
+    },
+  }
+  const run: Run = { id: saw.runId, metadata: saw.metadata }
+  const fresh = instantiate(resumed, run)
+  restoreInto(snapshot, fresh.vm, true)
+  if (action.kind === "resume") {
+    const val =
+      fresh.hosts !== undefined
+        ? fresh.hosts.fromHost(action.value, "continuation.resume", undefined)
+        : fromJson(fresh, (action.value as Json) ?? null)
+    fresh.vm.resumeFromHostEffect(val)
+  } else if (action.kind === "throw") {
+    const errVal =
+      action.error instanceof Error
+        ? action.error
+        : new Throw(
+            fresh.hosts !== undefined
+              ? fresh.hosts.fromHost(action.error, "continuation.throw", undefined)
+              : fromJson(fresh, (action.error as Json) ?? null),
+          )
+    fresh.vm.throwFromHostEffect(errVal)
+  } else {
+    const reasonVal =
+      fresh.hosts !== undefined
+        ? fresh.hosts.fromHost(action.reason, "continuation.abort", undefined)
+        : fromJson(fresh, (action.reason as Json) ?? null)
+    fresh.vm.abortFromHostEffect(reasonVal)
+  }
+  const running = new Running(resumed, saw.budget.activeMs, () => [fresh, run] as const, true)
+  return finishExecution(running.run(options))
+}
+
+/** Resumes a serialized host continuation (`k.toBytes()`) with `value` inside `setup` (allowing hot-swapped handlers). */
+export const resumeHostContinuation = <R>(
+  setup: Setup<R>,
+  bytes: Uint8Array,
+  value?: unknown,
+  options?: RunOptions,
+): Promise<Result> => {
+  const env = decodeHostContinuation(bytes)
+  return runRestoredHostContinuation(setup, env.snapshot, { kind: "resume", value }, options)
+}
+
+/** Resumes a serialized host continuation (`k.toBytes()`) by throwing `error` at the paused `Effect.perform` site. */
+export const throwHostContinuation = <R>(
+  setup: Setup<R>,
+  bytes: Uint8Array,
+  error: unknown,
+  options?: RunOptions,
+): Promise<Result> => {
+  const env = decodeHostContinuation(bytes)
+  return runRestoredHostContinuation(setup, env.snapshot, { kind: "throw", error }, options)
+}
+
+/** Aborts a serialized host continuation (`k.toBytes()`), running its pending `finally` blocks and resource guards. */
+export const abortHostContinuation = async <R>(
+  setup: Setup<R>,
+  bytes: Uint8Array,
+  reason?: unknown,
+  options?: RunOptions,
+): Promise<void> => {
+  const env = decodeHostContinuation(bytes)
+  await runRestoredHostContinuation(setup, env.snapshot, { kind: "abort", reason }, options)
+}
 
 // Wraps a Promise returned by a host effect comodel into a blocking HostWork so `Effect.perform` stays colorless.
 const promiseToHostWork = (promise: Promise<unknown>): HostWork =>
@@ -280,7 +417,8 @@ const EFFECT_BRIDGE_KEY = "\0__effscript_effects__"
 
 // A new runtime for a run: intrinsics, the host globals, host effects, the program's bindings, and its VM.
 const instantiate = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<string, Json>>): Interpreter<R> => {
-  let effectValues: Array<readonly [string, Value]> = []
+  const effectValues: Array<readonly [string, Value]> = []
+  const effectHandlers: Array<readonly [string, EffectHandler<unknown>]> = []
   const ctx = new Interpreter<R>({
     builtins: createBuiltins(),
     logs: [],
@@ -294,10 +432,16 @@ const instantiate = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<st
       const merged: Record<string, unknown> = userGlobals === undefined ? {} : { ...userGlobals }
       if (userEffects !== undefined) {
         const wrappedEffects: Record<string, unknown> = {}
+        let hasTailEffects = false
         for (const [name, handler] of Object.entries(userEffects)) {
-          wrappedEffects[name] = wrapHostEffect(handler, setup.adapt)
+          if (handler instanceof EffectHandler) {
+            effectHandlers.push([name, handler])
+          } else {
+            wrappedEffects[name] = wrapHostEffect(handler, setup.adapt)
+            hasTailEffects = true
+          }
         }
-        merged[EFFECT_BRIDGE_KEY] = wrappedEffects
+        if (hasTailEffects) merged[EFFECT_BRIDGE_KEY] = wrappedEffects
       }
       const converted = hostGlobals(ctx, merged, setup.translate, setup.adapt)
       const publicGlobals: Array<readonly [string, Value]> = [...(setup.programGlobals?.(ctx) ?? [])]
@@ -315,6 +459,7 @@ const instantiate = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<st
       return publicGlobals
     },
     effects: () => effectValues,
+    effectHandlers,
     bindings:
       bindings === undefined
         ? undefined
@@ -384,9 +529,81 @@ export class Running<R> {
     this.ctx = ctx
     this.run_ = run
     this.driver = new Driver(ctx.vm, options?.context)
+    this.driver.onHostEffect = (stop) => this.runHostEffect(stop, options)
     if (roundTrip) this.driver.checkpoint = () => this.trip()
     this.startedAt = Date.now()
     return this.execute(options?.signal)
+  }
+
+  private async runHostEffect(
+    stop: { readonly opName: string; readonly arg: unknown; readonly handler: EffectHandler<unknown> },
+    options: RunOptions | undefined,
+  ): Promise<Completion> {
+    const captured = this.ctx.vm.capture({
+      limits: {
+        timeoutMs: this.setup.limits.timeoutMs ?? null,
+        maxOutputBytes: this.setup.limits.maxOutputBytes ?? null,
+      },
+      activeMs: this.activeBefore + (Date.now() - this.startedAt),
+      metadata: this.run_.metadata,
+      strict: false,
+    })
+    const snapshot = captured.snapshot
+    let used = 0
+    let aborted = false
+    const rawCont: HostContinuation<Promise<Result>> = {
+      op: stop.opName,
+      get used() {
+        return used
+      },
+      get aborted() {
+        return aborted
+      },
+      toBytes: () => encodeHostContinuation(stop.opName, snapshot),
+      resume: (value?: unknown) => {
+        if (aborted) return Promise.reject(new TypeError(`Host continuation '${stop.opName}' has been aborted.`))
+        used++
+        return runRestoredHostContinuation(this.setup, snapshot, { kind: "resume", value }, options)
+      },
+      throw: (error: unknown) => {
+        if (aborted) return Promise.reject(new TypeError(`Host continuation '${stop.opName}' has been aborted.`))
+        used++
+        return runRestoredHostContinuation(this.setup, snapshot, { kind: "throw", error }, options)
+      },
+      abort: async (reason?: unknown) => {
+        if (aborted) return
+        aborted = true
+        await runRestoredHostContinuation(this.setup, snapshot, { kind: "abort", reason }, options)
+      },
+    }
+    const k =
+      stop.handler.effectApi && this.setup.wrapContinuation !== undefined
+        ? this.setup.wrapContinuation(rawCont)
+        : rawCont
+    const controller = new AbortController()
+    const call: Call = {
+      key: `${this.run_.id}:effect:${stop.opName}`,
+      suspending: () => false,
+      signal: options?.signal ?? controller.signal,
+      context: options?.context,
+    }
+    try {
+      let result = stop.handler.handle(stop.arg, k, call)
+      if (result instanceof HostWork) {
+        result = await new Promise<unknown>((resolve, reject) => {
+          result instanceof HostWork &&
+            result.start(options?.context, (settled) => {
+              if (settled.ok) resolve(settled.value)
+              else reject(settled.error)
+            })
+        })
+      } else if (result instanceof Promise) {
+        result = await result
+      }
+      return normal(result)
+    } catch (error) {
+      return abrupt(error)
+    }
   }
 
   /**

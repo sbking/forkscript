@@ -39,6 +39,8 @@ export type RestoreOptions = {
   /** Parses a saved program source (cached by text). */
   readonly parse: (code: string) => Source
   readonly interruption: () => Interruption
+  /** When true (portable host continuations), allow hot-swapped host globals/effects on resume. */
+  readonly allowHostSwap?: boolean | undefined
 }
 
 let specs: ReadonlyArray<ClassSpec> | undefined
@@ -62,15 +64,27 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
         "activeWorld",
         "worldParents",
         "effectOpCounter",
+        "worldGuards",
       ],
-      skip: ["ctx", "pool", "sourceCodes", "codeByHash", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo"],
+      skip: [
+        "ctx",
+        "pool",
+        "sourceCodes",
+        "codeByHash",
+        "intrinsics",
+        "fuel",
+        "sliceStart",
+        "tripEvery",
+        "redo",
+        "pendingHostEffect",
+      ],
       reset: restoreStack,
     },
     {
       name: "VmScheduler",
       ctor: VmScheduler,
       anchor: "scheduler",
-      fields: ["intrinsicThen", "parked", "queue", "head", "pending", "nextID", "unhandled"],
+      fields: ["intrinsicThen", "parked", "queue", "head", "pending", "nextID", "unhandled", "activeDelimited"],
       skip: ["vm"],
     },
     {
@@ -235,7 +249,7 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
       `This state was saved by another psychoscript build (${header.build}); this runtime is ${expected}, so it can't resume it.`,
     )
   }
-  if (header.hosts !== hostsId(ctx)) {
+  if (!options.allowHostSwap && header.hosts !== hostsId(ctx)) {
     throw new SnapshotError("This state was saved by a runtime with other host globals; resume it with the same ones.")
   }
   for (const source of header.sources) {

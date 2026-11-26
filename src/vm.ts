@@ -94,7 +94,17 @@ import { constructRegExp } from "./stdlib/regexp.js"
 import { enumerableSource } from "./stdlib/object.js"
 import { registerAsyncIntrinsics, type SettlingTarget, VmScheduler } from "./async.js"
 import type { Code } from "./code.js"
-import { handleEffectPush, handleEffectReturn, handleEffectUnwind } from "./effects.js"
+import {
+  ContinuationAbort,
+  handleAbortBarrierUnwind,
+  handleEffectPush,
+  handleEffectReturn,
+  handleEffectUnwind,
+  isFinallyHandler,
+  registerEffectIntrinsics,
+  type ResourceGuardObj,
+} from "./effects.js"
+import type { EffectHandler } from "./runtime/contract.js"
 import { setActiveWorld } from "./world.js"
 import { type CaptureOptions, captureVm, type RestoreOptions, restoreVm } from "./snapshot.js"
 import { compileSource } from "./compiler/compile.js"
@@ -172,6 +182,8 @@ export const Mode = {
   CONSTRUCT: 8,
   /** Delimited algebraic effect handler marker frame (`$vmHandleMarker`). */
   HANDLE: 9,
+  /** Barrier frame that stops `ContinuationAbort` after unwinding all `finally` blocks on `k.abort()`. */
+  ABORT_BARRIER: 10,
 } as const
 
 export type FrameMode = (typeof Mode)[keyof typeof Mode]
@@ -276,6 +288,17 @@ export class Vm {
   readonly worldParents = new Map<number, number>()
   /** Monotonic id for lexical `Effect.op(...)` descriptors. */
   effectOpCounter = 0
+  /** Active linear/affine resource guards indexed by allocation world id. */
+  readonly worldGuards = new Map<number, Array<ResourceGuardObj>>()
+  /** Pending full host-side algebraic effect stop (`Host.effect((arg, k, call) => ...)`). */
+  pendingHostEffect:
+    | {
+        readonly opName: string
+        readonly arg: unknown
+        readonly handler: EffectHandler<unknown>
+        readonly site: AstNode | undefined
+      }
+    | undefined = undefined
 
   depth = 0
   fuel = INITIAL_FUEL
@@ -314,6 +337,7 @@ export class Vm {
     registerVmIntrinsics(this.intrinsics, this)
     registerAsyncIntrinsics(this.intrinsics, this)
     registerGeneratorIntrinsics(this.intrinsics, this)
+    registerEffectIntrinsics(this.intrinsics, this)
   }
 
   private getIntrinsic(name: string): unknown {
@@ -379,6 +403,28 @@ export class Vm {
     return this.invokeCallable(callerFrame, hostEffect, undefined, args, site, callerFrame.pc)
   }
 
+  /** Resumes a VM paused at a `hostEffect` stop by delivering `value` as the return value of `Effect.perform(...)`. */
+  resumeFromHostEffect(value: Value): void {
+    this.pendingHostEffect = undefined
+    const frame = this.frames[this.frames.length - 1]
+    if (frame !== undefined) {
+      frame.regs[frame.sp++] = value
+      frame.pc++
+    }
+  }
+
+  /** Resumes a VM paused at a `hostEffect` stop by throwing `error` at the `Effect.perform(...)` call site. */
+  throwFromHostEffect(error: unknown): void {
+    this.pendingHostEffect = undefined
+    this.unwind(error)
+  }
+
+  /** Aborts a VM paused at a `hostEffect` stop by unwinding all pending `finally` blocks (skipping `catch`). */
+  abortFromHostEffect(reason: Value): void {
+    this.pendingHostEffect = undefined
+    this.unwind(new ContinuationAbort(reason))
+  }
+
   run(): Stop {
     const prevWorld = setActiveWorld(this.activeWorld)
     try {
@@ -394,6 +440,11 @@ export class Vm {
     const sched = this.scheduler
     const hosts = this.hosts
     while (true) {
+      if (this.pendingHostEffect !== undefined) {
+        const eff = this.pendingHostEffect
+        this.pendingHostEffect = undefined
+        return { kind: "hostEffect", opName: eff.opName, arg: eff.arg, handler: eff.handler, site: eff.site }
+      }
       if (hosts.queued.length > 0) return { kind: "host", calls: hosts.handOver() }
       if (this.sliced) {
         this.sliced = false
@@ -2051,7 +2102,9 @@ export class Vm {
     if (tag === 1) {
       frame.pc = pc
       frame.sp = sp
-      throw new Throw(frame.regs[fin[offset + 1]!] as Value)
+      const pending = frame.regs[fin[offset + 1]!]
+      if (pending instanceof ContinuationAbort) throw pending
+      throw new Throw(pending as Value)
     }
     return fin[offset + 4 + tag]!
   }
@@ -2367,12 +2420,15 @@ export class Vm {
   unwind(rawError: unknown): boolean {
     // An interruption skips every handler, but still completes each frame by its mode: a frame that settles a
     // promise rejects it, so whatever awaits that promise is interrupted in turn.
+    // A `ContinuationAbort` skips user `catch` handlers while executing every pending `finally` handler until it
+    // reaches `Mode.ABORT_BARRIER`.
     const interrupted = rawError instanceof Interruption
-    const error = interrupted ? rawError : locate(rawError, this.currentSite())
+    const aborting = rawError instanceof ContinuationAbort
+    const error = interrupted || aborting ? rawError : locate(rawError, this.currentSite())
     this.redo = undefined
 
     if (this.frames.length === 0) {
-      this.outcome = abrupt(error)
+      this.outcome = aborting ? normal(undefined) : abrupt(error)
       return false
     }
 
@@ -2386,13 +2442,16 @@ export class Vm {
         const end = handlers[i + 1]!
         if (faultPc >= start && faultPc < end) {
           const target = handlers[i + 2]!
+          if (aborting && !isFinallyHandler(fcode, target)) continue
           const depth = handlers[i + 3]!
           const sp = fcode.locals + depth
-          frame.regs[sp] = materialize(
-            this.ctx,
-            error,
-            (fcode.flags & CodeFlags.INTERNAL) === 0 ? fcode.siteAt(faultPc) : undefined,
-          )
+          frame.regs[sp] = aborting
+            ? error
+            : materialize(
+                this.ctx,
+                error,
+                (fcode.flags & CodeFlags.INTERNAL) === 0 ? fcode.siteAt(faultPc) : undefined,
+              )
           frame.sp = sp + 1
           frame.pc = target
           return true
@@ -2403,6 +2462,12 @@ export class Vm {
       const mode = frame.mode
       if (mode === Mode.CALLER || mode === Mode.REDO || mode === Mode.CONSTRUCT) {
         this.release(frame)
+        continue
+      }
+      if (mode === Mode.ABORT_BARRIER) {
+        if (handleAbortBarrierUnwind(this, frame, error)) {
+          return this.frames.length > 0
+        }
         continue
       }
       if (mode === Mode.GENERATOR) {
@@ -2419,14 +2484,14 @@ export class Vm {
         return this.frames.length > 0
       }
       if (mode === Mode.HANDLE) {
-        if (handleEffectUnwind(this, frame, error, interrupted)) {
+        if (handleEffectUnwind(this, frame, error, interrupted || aborting)) {
           return this.frames.length > 0
         }
         continue
       }
       this.release(frame)
       if (mode === Mode.PROGRAM || mode === Mode.BOUNDARY_OUT) {
-        this.outcome = abrupt(error)
+        this.outcome = aborting ? normal(undefined) : abrupt(error)
         return false
       }
     }

@@ -1,5 +1,14 @@
 import type { Json } from "../data.js"
-import { DurableFn, type Fn, HostDefect, HostWork, Interrupted, promiseControllers, type Settled } from "./contract.js"
+import {
+  DurableFn,
+  type EffectHandler,
+  type Fn,
+  HostDefect,
+  HostWork,
+  Interrupted,
+  promiseControllers,
+  type Settled,
+} from "./contract.js"
 import type { HostCall } from "../scheduler.js"
 import { locate } from "./errors.js"
 import { HostFailure, PendingThrow } from "./model.js"
@@ -39,6 +48,14 @@ export class Driver {
   private interrupted = false
   /** Called at every slice and host stop, before queued calls start: the round-trip test mode swaps the VM. */
   checkpoint: (() => void) | undefined
+  /** Called when an unhandled guest `Effect.perform` hits a full `Host.effect((arg, k, call) => ...)` handler. */
+  onHostEffect:
+    | ((stop: {
+        readonly opName: string
+        readonly arg: unknown
+        readonly handler: EffectHandler<unknown>
+      }) => Promise<Completion>)
+    | undefined
 
   constructor(
     public vm: Vm,
@@ -74,6 +91,12 @@ export class Driver {
         if (this.suspending) continue
         for (const handed of stop.calls) this.launch(this.vm.call(handed.id) ?? handed)
         continue
+      }
+      if (stop.kind === "hostEffect") {
+        if (this.onHostEffect === undefined) {
+          return abrupt(new HostFailure("ExecutionFailure", `No host effect runner registered for '${stop.opName}'.`))
+        }
+        return await this.onHostEffect(stop)
       }
       if (stop.kind === "stuck") {
         return abrupt(

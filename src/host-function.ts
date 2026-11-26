@@ -1,7 +1,17 @@
 export * as Host from "./host-function.js"
 
 import type { Json } from "./data.js"
-import { type Call as RunCall, DurableFn, Fn, Namespace, type Snapshot, type Type } from "./runtime/contract.js"
+import {
+  type Call as RunCall,
+  DurableFn,
+  EffectHandler,
+  Fn,
+  type HostContinuation as BaseHostContinuation,
+  Namespace,
+  type Snapshot,
+  type Type,
+} from "./runtime/contract.js"
+import type { Result } from "./runtime/execute.js"
 import { HostFailure } from "./runtime/model.js"
 
 // Host functions a program calls as globals. Arguments cross into the host as copies (`Date`, `Map`, `Set`,
@@ -14,8 +24,12 @@ export type Call = Omit<RunCall, "context">
 /** What every call of a durable function gets: also the arguments it was called with, as they crossed. */
 export type DurableCall = Call & { readonly args: ReadonlyArray<unknown> }
 
+export type HostContinuation = BaseHostContinuation<Promise<Result>> & {
+  readonly abort: (reason?: unknown) => Promise<void>
+}
+
 export type { Snapshot, Type }
-export { DurableFn, Fn, Namespace }
+export { DurableFn, EffectHandler, Fn, Namespace }
 
 export type Options =
   | {
@@ -84,6 +98,11 @@ export const namespace = (options: {
   readonly keys: (path: ReadonlyArray<string>) => ReadonlyArray<string>
   readonly resolve: (path: ReadonlyArray<string>) => Fn | DurableFn | HostFailure
 }): Namespace => new Namespace(options.keys, options.resolve)
+
+/** A full host algebraic effect handler receiving `(arg, k, call)` with durable/multi-shot continuation `k`. */
+export const effect = <A = any>(
+  handler: (arg: A, k: HostContinuation, call: Call) => unknown,
+): EffectHandler<never> => new EffectHandler(handler as (arg: unknown, k: BaseHostContinuation<any>, call: RunCall) => unknown, false)
 
 /** A failure with its own diagnostic `kind` and `suggestions`, to throw from a host function. */
 export const fail = (kind: string, message: string, suggestions?: ReadonlyArray<string>): HostFailure =>

@@ -148,6 +148,42 @@ function $vmHandleCall2(fn, a, b) {
   return $Call(fn, undefined, a, b)
 }
 
+// Runs resource guard callbacks (e.g. onFork / onSuspend / onAbort) in guest bytecode with zero host re-entrancy.
+function $vmRunGuards(hooks, arg) {
+  let i = 0
+  while (i < hooks.length) {
+    $Call(hooks[i], undefined, arg)
+    i++
+  }
+}
+
+function $vmForkResume(hooks, info, k, val, shallow) {
+  $vmRunGuards(hooks, info)
+  return $ResumeDirect(k, val, shallow)
+}
+
+function $vmSuspendSerialize(hooks, info, k) {
+  $vmRunGuards(hooks, info)
+  return $SerializeDirect(k)
+}
+
+// Delimited sub-scheduler driver: owns all microtasks spawned inside asyncFn so Effect.Schedule can
+// deterministically control or multi-shot explore every Promise/await interleaving.
+function $vmRunDelimited(asyncFn) {
+  const sched = $DelimitedStart()
+  try {
+    const promise = $Call(asyncFn)
+    while ($DelimitedCount(sched) > 0) {
+      const count = $DelimitedCount(sched)
+      const pick = count > 1 ? Effect.perform(Effect.Schedule, count) : 0
+      $DelimitedStep(sched, pick)
+    }
+    return $DelimitedFinish(sched, promise)
+  } finally {
+    $DelimitedClose(sched)
+  }
+}
+
 // A promise resolved with an object whose then is a program getter: the getter runs in this job.
 function $vmThenableGet(thenable, resolve, reject) {
   const then = thenable.then

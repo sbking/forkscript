@@ -1,0 +1,266 @@
+/**
+ * EffScript 100% Valid-TypeScript 3-Level Progressive Algebraic Effects SDK.
+ *
+ * Designed for dual use:
+ * - Import types/helpers in `.ts` guest code (or ambiently via `effscript/sdk`) for full VS Code autocomplete,
+ *   full generic method preservation (`<T>(options: T[]) => returns<T>()`), return-type transformation tracking,
+ *   and compile-time `tsc` capability checking.
+ * - Use `EffScript.make(...)` on the host to run `.ts` guest programs directly with type-stripping enabled.
+ */
+
+import { Runtime, type Options, type Globals } from "./runtime.js"
+import { Runtime as EffectRuntime, type Services } from "./effect/runtime.js"
+
+// --- Operation Spec Types ---
+
+/**
+ * Declares the return type of an effect operation inside `defineEffect`.
+ * Returning `T` directly preserves arbitrary generic operation signatures like `<T>(options: T[]) => returns<T>()`!
+ */
+export const returns = <T>(): T => undefined as unknown as T
+
+export type EffectReturn<T> = T
+
+export type EffectSpec = Record<string, (...args: any[]) => any>
+
+/** First-class operation token inside `EffectDef.$ops`. */
+export type EffectOp<Name extends string = string> = {
+  readonly name: Name
+  readonly key: string
+  readonly named: boolean
+  toString(): string
+}
+
+/** Structural base for any `EffectDef` without triggering `[x: string]` index signature conflicts. */
+export type AnyEffectDef = {
+  readonly $name: string
+  readonly $ops: Record<string, EffectOp>
+  readonly $arity: Record<string, number>
+}
+
+/** A typed, callable effect capability namespace created by `defineEffect`. */
+export type EffectDef<Name extends string, Spec extends EffectSpec> = {
+  readonly $name: Name
+  readonly $ops: { readonly [K in keyof Spec & string]: EffectOp<`${Name}.${K}`> }
+  readonly $arity: { readonly [K in keyof Spec]: number }
+} & {
+  readonly [K in keyof Spec]: Spec[K]
+}
+
+/** Extracts the capability interface of an `EffectDef` for capability-injected function parameters (`cap: { llm: Cap<typeof LLM> }`). */
+export type Cap<E> = E extends EffectDef<any, infer Spec> ? { readonly [K in keyof Spec]: Spec[K] } : never
+
+/** Explicit shared mutable cell excluded from multi-shot transactional world cloning. */
+export type SharedCell<T> = {
+  value: T
+}
+
+/** Linear / affine resource lifecycle guard (`Effect.guard`). */
+export type ResourceGuard = {
+  readonly name: string
+  readonly released: boolean
+  release(): void
+}
+
+export type ResourceGuardOptions = {
+  readonly name?: string
+  readonly oneShotOnly?: boolean
+  readonly allowSerialize?: boolean
+  readonly onFork?: (info: { readonly op: string; readonly shot: number }) => void
+  readonly onSuspend?: (info: { readonly op: string }) => void
+  readonly onAbort?: (reason: unknown) => void
+}
+
+/** First-class, multi-shot, serializable delimited continuation. */
+export type Continuation<Arg = any, Out = any> = {
+  readonly op: string
+  readonly used: number
+  readonly aborted: boolean
+  readonly oneShot: boolean
+  resume(value: Arg): Out
+  resumeShallow(value: Arg): Out
+  throw(error: unknown): Out
+  abort(reason?: unknown): void
+  clone(): Continuation<Arg, Out>
+  toBytes(): Uint8Array
+}
+
+// --- Level 1 (Intercept) & Level 2 (Control Flow) Handler Types ---
+
+/** Level 1 middleware implementation: receives `(...args, next)` — no `k` needed! */
+export type InterceptImpl<Spec extends EffectSpec> = {
+  readonly [K in keyof Spec]?: Spec[K] extends (...args: infer Args) => infer R
+    ? (...args: [...Args, next: (...nextArgs: Args) => R]) => R
+    : never
+}
+
+/** Level 2 full control-flow implementation: receives `(...args, k)` plus optional `return` / `throw` clauses. */
+export type HandlerImpl<Spec extends EffectSpec, In = any, Out = In> = {
+  readonly return?: (value: In) => Out
+  readonly throw?: (error: unknown) => Out
+} & {
+  readonly [K in keyof Spec]?: Spec[K] extends (...args: infer Args) => infer R
+    ? (...args: [...Args, k: Continuation<R, Out>]) => Out
+    : never
+}
+
+export type HandleOptions = {
+  readonly shallow?: boolean
+  readonly oneShot?: boolean
+  readonly isolate?: boolean
+}
+
+/** Sentinel marking a handler that preserves the wrapped computation's return type `A -> A`. */
+export declare const IdentityReturnBrand: unique symbol
+export type IdentityReturn = { readonly [IdentityReturnBrand]: true }
+
+/** Sentinel marking a handler that collects branch results into an array `A -> A[]`. */
+export declare const CollectArrayBrand: unique symbol
+export type CollectArray = { readonly [CollectArrayBrand]: true }
+
+/**
+ * A reusable handler layer carrying:
+ * - `E`: the `EffectDef` it handles
+ * - `Out`: whether it preserves the body's return type (`IdentityReturn`), collects to `A[]` (`CollectArray`), or maps to `Out`
+ */
+export type HandlerLayer<E extends AnyEffectDef = AnyEffectDef, Out = IdentityReturn> = {
+  readonly $effHandler: true
+  readonly effect: E
+  apply<A>(body: () => A): ApplyReturn<A, Out>
+}
+
+type ApplyReturn<A, Out> = Out extends IdentityReturn ? A : Out extends CollectArray ? A[] : Out
+
+type MergeReturn<OuterOut, InnerOut> = InnerOut extends IdentityReturn
+  ? OuterOut
+  : OuterOut extends IdentityReturn
+    ? InnerOut
+    : OuterOut extends CollectArray
+      ? ApplyReturn<InnerOut, CollectArray>
+      : OuterOut
+
+/**
+ * Flat, composable handler pipeline tracking BOTH:
+ * - `Caps`: the exact record of provided capabilities (checked at compile time by `runWith`!)
+ * - `Out`: the composed return-type transformation (e.g., `IdentityReturn`, `CollectArray`, or custom `Out`)
+ */
+export type HandlerPipeline<Caps extends Record<string, any> = {}, Out = IdentityReturn> = {
+  readonly $effPipeline: true
+  use<Name extends string, Spec extends EffectSpec, NextOut>(
+    handler: HandlerLayer<EffectDef<Name, Spec>, NextOut>,
+  ): HandlerPipeline<Caps & Record<Name, Cap<EffectDef<Name, Spec>>>, MergeReturn<Out, NextOut>>
+  use<OtherCaps extends Record<string, any>, NextOut>(
+    pipeline: HandlerPipeline<OtherCaps, NextOut>,
+  ): HandlerPipeline<Caps & OtherCaps, MergeReturn<Out, NextOut>>
+  provide<Key extends string, E extends AnyEffectDef, NextOut>(
+    key: Key,
+    handler: HandlerLayer<E, NextOut>,
+  ): HandlerPipeline<Caps & Record<Key, Cap<E>>, MergeReturn<Out, NextOut>>
+  concat<OtherCaps extends Record<string, any>, NextOut>(
+    other: HandlerPipeline<OtherCaps, NextOut>,
+  ): HandlerPipeline<Caps & OtherCaps, MergeReturn<Out, NextOut>>
+  /** Runs an ambient-effect function `(...args) => A` through this handler stack. */
+  run<Args extends any[], A>(fn: (...args: Args) => A, ...args: Args): ApplyReturn<A, Out>
+  /**
+   * Runs a capability-injected function `(cap: RequiredCaps, ...args) => A` through this handler stack.
+   * Fails to typecheck in vanilla `tsc` if `Caps` is missing any capability required by `fn`!
+   */
+  runWith<RequiredCaps extends Record<string, any>, Args extends any[], A>(
+    fn: (cap: RequiredCaps, ...args: Args) => A,
+    ...args: Caps extends RequiredCaps ? Args : [missingCapabilities: Exclude<keyof RequiredCaps, keyof Caps>]
+  ): ApplyReturn<A, Out>
+}
+
+export type PromiseInterleaving<T> = {
+  readonly value: T
+  readonly schedule: ReadonlyArray<number>
+}
+
+// --- Guest Global Declarations (for `.ts` files authoring guest programs) ---
+
+export type EffectGlobal = {
+  readonly wildcard: "*"
+  readonly Schedule: EffectOp<"Effect.Schedule">
+  op<Name extends string>(name: Name, options?: { readonly named?: boolean }): EffectOp<Name>
+  named<Name extends string>(name: Name): EffectOp<Name>
+  perform<R = any>(op: EffectOp | string, arg?: any): R
+  handle<A, Out = A>(
+    fn: () => A,
+    handlers: Record<string, any> | Map<any, any>,
+    options?: HandleOptions,
+  ): Out
+  shallow<A, Out = A>(
+    fn: () => A,
+    handlers: Record<string, any> | Map<any, any>,
+    options?: HandleOptions,
+  ): Out
+  intercept<Name extends string, Spec extends EffectSpec>(
+    effectDef: EffectDef<Name, Spec>,
+    impl: InterceptImpl<Spec> | (() => InterceptImpl<Spec>),
+    options?: HandleOptions,
+  ): HandlerLayer<EffectDef<Name, Spec>, IdentityReturn>
+  handler<Name extends string, Spec extends EffectSpec, Out = IdentityReturn>(
+    effectDef: EffectDef<Name, Spec>,
+    impl: HandlerImpl<Spec, any, Out> | (() => HandlerImpl<Spec, any, Out>),
+    options?: HandleOptions,
+  ): HandlerLayer<EffectDef<Name, Spec>, Out>
+  /** Typed helper for branching/search handlers that collect branch results into `A[]`. */
+  collector<Name extends string, Spec extends EffectSpec>(
+    effectDef: EffectDef<Name, Spec>,
+    impl: HandlerImpl<Spec, any, any[]> | (() => HandlerImpl<Spec, any, any[]>),
+    options?: HandleOptions,
+  ): HandlerLayer<EffectDef<Name, Spec>, CollectArray>
+  shared<T>(initialValue: T): SharedCell<T>
+  guard(options?: ResourceGuardOptions): ResourceGuard
+  runDelimited<T>(asyncFn: () => Promise<T>): T
+  explorePromises<T>(
+    asyncFn: () => Promise<T>,
+    options?: { readonly maxBranches?: number },
+  ): Array<PromiseInterleaving<T>>
+  serialize(k: Continuation<any, any>): Uint8Array
+  deserialize<Arg = any, Out = any>(bytes: Uint8Array): Continuation<Arg, Out>
+}
+
+export type HandlersGlobal = {
+  use<Name extends string, Spec extends EffectSpec, Out>(
+    handler: HandlerLayer<EffectDef<Name, Spec>, Out>,
+  ): HandlerPipeline<Record<Name, Cap<EffectDef<Name, Spec>>>, Out>
+  use<Caps extends Record<string, any>, Out>(
+    pipeline: HandlerPipeline<Caps, Out>,
+  ): HandlerPipeline<Caps, Out>
+  provide<Key extends string, E extends AnyEffectDef, Out>(
+    key: Key,
+    handler: HandlerLayer<E, Out>,
+  ): HandlerPipeline<Record<Key, Cap<E>>, Out>
+  stack(...handlers: ReadonlyArray<HandlerLayer<any, any> | HandlerPipeline<any, any>>): HandlerPipeline<any, any>
+  run<Args extends any[], A>(fn: (...args: Args) => A, ...args: Args): A
+  runWith<Args extends any[], A>(fn: (cap: {}, ...args: Args) => A, ...args: Args): A
+}
+
+export type ContinuationGlobal = {
+  fromBytes<Arg = any, Out = any>(bytes: Uint8Array): Continuation<Arg, Out>
+}
+
+/**
+ * Declares a typed, callable algebraic effect namespace (100% valid TypeScript).
+ * Inside the EffScript VM, `defineEffect` is a built-in global backed by pure VM bytecode.
+ */
+export const defineEffect = <Name extends string, Spec extends EffectSpec>(
+  _namespace: Name,
+  _spec: Spec,
+  _options?: { readonly lexical?: boolean },
+): EffectDef<Name, Spec> => {
+  throw new Error("defineEffect() is a guest EffScript built-in; execute this code inside EffScript.make().")
+}
+
+// --- Convenience Host Presets (TypeScript stripping enabled by default!) ---
+
+export const EffScript = {
+  /** Creates a Promise-based EffScript runtime with TypeScript guest stripping enabled by default. */
+  make: <const G extends Globals = {}, const E extends Globals = {}>(options: Options<G, E> = {}) =>
+    Runtime.make({ typescript: true, ...options }),
+  /** Creates an Effect TS EffScript runtime with TypeScript guest stripping enabled by default. */
+  makeEffect: <const G extends Globals = {}, const E extends Globals = {}>(
+    options: Options<G, E> = {},
+  ): EffectRuntime.Runtime<Services<G> | Services<E>> => EffectRuntime.make({ typescript: true, ...options }),
+}

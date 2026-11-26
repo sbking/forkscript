@@ -731,4 +731,188 @@ function replaceWith(matches, rest, callback) {
   }
   return result + rest
 }
+
+// --- EffScript 3-Level Progressive Algebraic Effects SDK (compiled to pure VM bytecode!) ---
+
+function effReturns() {
+  return undefined
+}
+
+function effDefineEffect(namespace, spec, options) {
+  if (typeof namespace !== "string" || namespace.length === 0) {
+    throw new TypeError("defineEffect expects a non-empty string namespace.")
+  }
+  if (spec === null || typeof spec !== "object") {
+    throw new TypeError("defineEffect expects an operations object.")
+  }
+  const lexical = Boolean(options && options.lexical)
+  const ops = {}
+  const arity = {}
+  const def = { $name: namespace, $ops: ops, $arity: arity }
+  const names = Object.keys(spec)
+  for (let i = 0; i < names.length; i++) {
+    const methodName = names[i]
+    const fullName = namespace + "." + methodName
+    const op = lexical ? Effect.op(fullName) : Effect.named(fullName)
+    ops[methodName] = op
+    const fnSpec = spec[methodName]
+    const count = typeof fnSpec === "function" ? fnSpec.length : 1
+    arity[methodName] = count
+    def[methodName] = (...args) => Effect.perform(op, count <= 1 ? args[0] : args)
+  }
+  return def
+}
+
+function effBuildClauses(effectDef, impl, isIntercept) {
+  const clauses = {}
+  const names = Object.keys(impl)
+  for (let i = 0; i < names.length; i++) {
+    const methodName = names[i]
+    const userFn = impl[methodName]
+    if (userFn === undefined) continue
+    if (methodName === "return" || methodName === "throw") {
+      clauses[methodName] = userFn
+      continue
+    }
+    const op = effectDef && effectDef.$ops && methodName in effectDef.$ops ? effectDef.$ops[methodName] : methodName
+    const count = effectDef && effectDef.$arity && methodName in effectDef.$arity ? effectDef.$arity[methodName] : 1
+    if (isIntercept) {
+      clauses[op] = (rawArg, k) => {
+        const next = (...nextArgs) => Effect.perform(op, count <= 1 ? nextArgs[0] : nextArgs)
+        const out = count <= 1 ? userFn(rawArg, next) : userFn(...rawArg, next)
+        return k.resume(out)
+      }
+    } else {
+      clauses[op] = (rawArg, k) => (count <= 1 ? userFn(rawArg, k) : userFn(...rawArg, k))
+    }
+  }
+  return clauses
+}
+
+function Effect$intercept(effectDef, implOrFactory, options) {
+  return {
+    $effHandler: true,
+    effect: effectDef,
+    apply(bodyFn) {
+      const impl = typeof implOrFactory === "function" ? implOrFactory() : implOrFactory
+      return Effect.handle(bodyFn, effBuildClauses(effectDef, impl, true), options)
+    },
+  }
+}
+
+function Effect$handler(effectDef, implOrFactory, options) {
+  return {
+    $effHandler: true,
+    effect: effectDef,
+    apply(bodyFn) {
+      const impl = typeof implOrFactory === "function" ? implOrFactory() : implOrFactory
+      return Effect.handle(bodyFn, effBuildClauses(effectDef, impl, false), options)
+    },
+  }
+}
+
+function Effect$collector(effectDef, implOrFactory, options) {
+  return Effect$handler(effectDef, implOrFactory, options)
+}
+
+function Effect$explorePromises(asyncFn, options) {
+  const maxBranches = options && typeof options.maxBranches === "number" ? options.maxBranches : 1024
+  const seen = Effect.shared(0)
+  return Effect.handle(
+    () => Effect.runDelimited(asyncFn),
+    {
+      return(value) {
+        return [{ value, schedule: [] }]
+      },
+      [Effect.Schedule](readyCount, k) {
+        const out = []
+        for (let i = 0; i < readyCount; i++) {
+          if (seen.value >= maxBranches) break
+          if (i > 0) seen.value++
+          const branchResults = k.resume(i)
+          for (let j = 0; j < branchResults.length; j++) {
+            const item = branchResults[j]
+            out.push({ value: item.value, schedule: [i, ...item.schedule] })
+          }
+        }
+        return out
+      },
+    },
+  )
+}
+
+function effMakePipeline(entries) {
+  function runThunk(thunk) {
+    let wrapped = thunk
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const handler = entries[i].handler
+      const inner = wrapped
+      wrapped = () => handler.apply(inner)
+    }
+    return wrapped()
+  }
+
+  function buildCaps() {
+    const caps = {}
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]
+      if (entry.capKey !== undefined && entry.handler.effect !== undefined) {
+        caps[entry.capKey] = entry.handler.effect
+      }
+      if (entry.handler.effect && entry.handler.effect.$name) {
+        caps[entry.handler.effect.$name] = entry.handler.effect
+      }
+    }
+    return caps
+  }
+
+  return {
+    $effPipeline: true,
+    $entries: entries,
+    use(handlerOrPipeline) {
+      if (handlerOrPipeline && handlerOrPipeline.$effPipeline) {
+        return effMakePipeline([...entries, ...handlerOrPipeline.$entries])
+      }
+      return effMakePipeline([...entries, { handler: handlerOrPipeline, capKey: undefined }])
+    },
+    provide(capKey, handler) {
+      return effMakePipeline([...entries, { handler, capKey }])
+    },
+    concat(other) {
+      if (other && other.$effPipeline) {
+        return effMakePipeline([...entries, ...other.$entries])
+      }
+      return effMakePipeline([...entries, { handler: other, capKey: undefined }])
+    },
+    run(fn, ...args) {
+      return runThunk(() => fn(...args))
+    },
+    runWith(fn, ...args) {
+      const caps = buildCaps()
+      return runThunk(() => fn(caps, ...args))
+    },
+  }
+}
+
+function Handlers$use(handlerOrPipeline) {
+  return effMakePipeline([]).use(handlerOrPipeline)
+}
+
+function Handlers$provide(capKey, handler) {
+  return effMakePipeline([]).provide(capKey, handler)
+}
+
+function Handlers$stack(...items) {
+  let pipe = effMakePipeline([])
+  for (let i = 0; i < items.length; i++) pipe = pipe.use(items[i])
+  return pipe
+}
+
+function Handlers$run(fn, ...args) {
+  return fn(...args)
+}
+
+function Handlers$runWith(fn, ...args) {
+  return fn({}, ...args)
+}
 `

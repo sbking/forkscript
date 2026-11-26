@@ -26,7 +26,7 @@ import { stringGlobal } from "../stdlib/string.js"
 import { uriGlobal, urlGlobal, urlSearchParamsGlobal } from "../stdlib/url.js"
 import { headersGlobal } from "../stdlib/headers.js"
 import { iteratorGlobals } from "../stdlib/iterator.js"
-import { effectGlobal } from "../effects.js"
+import { continuationGlobal, effectGlobal } from "../effects.js"
 import { coercion } from "../stdlib/value.js"
 import { base64Global, cryptoGlobal, structuredCloneGlobal } from "../stdlib/web.js"
 import { arrayBufferGlobal } from "../stdlib/typed-array.js"
@@ -161,6 +161,20 @@ const table: Record<string, Factory> = {
   console: (ctx) => consoleGlobal(ctx),
   Promise: (ctx) => promiseGlobal(ctx),
   Effect: (ctx) => effectGlobal(ctx),
+  Continuation: (ctx) => continuationGlobal(ctx),
+  Handlers: (ctx) => new Obj(ctx.builtins.Object),
+  defineEffect: (ctx) =>
+    native(ctx.builtins, {
+      name: "defineEffect",
+      length: 2,
+      call: (_, args, site) => new Invoke(ctx.prelude.fn("effDefineEffect"), undefined, args, site),
+    }),
+  returns: (ctx) =>
+    native(ctx.builtins, {
+      name: "returns",
+      length: 0,
+      call: (_, args, site) => new Invoke(ctx.prelude.fn("effReturns"), undefined, args, site),
+    }),
   Symbol: (ctx) => symbolGlobal(ctx),
   Iterator: (ctx) => iteratorGlobals(ctx),
   Number: (ctx) => numberGlobal(ctx),

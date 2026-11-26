@@ -6,11 +6,14 @@ import {
   type Call,
   DurableFn,
   type DurableCall,
+  EffectHandler,
   Fn,
+  type HostContinuation as BaseHostContinuation,
   Namespace,
   type Snapshot,
   type Type,
 } from "../runtime/contract.js"
+import type { Result } from "../runtime/execute.js"
 import { HostFailure } from "../runtime/model.js"
 import { adapt, work } from "./work.js"
 
@@ -19,8 +22,12 @@ import { adapt, work } from "./work.js"
 // result is callable too. A host function may return a value, a Promise, or an Effect, and an Effect's requirements
 // join the runtime's environment. An Effect runs as `HostWork` with the services the run was started with.
 
+export type EffectHostContinuation<R = never> = BaseHostContinuation<Effect.Effect<Result, never, R>> & {
+  readonly abort: (reason?: unknown) => Effect.Effect<void, never, R>
+}
+
 export type { Call, DurableCall, Snapshot, Type }
-export { DurableFn, Fn, Namespace }
+export { DurableFn, EffectHandler, Fn, Namespace }
 
 export type Options =
   | {
@@ -97,6 +104,15 @@ export const namespace = <R = never>(options: {
   readonly keys: (path: ReadonlyArray<string>) => ReadonlyArray<string>
   readonly resolve: (path: ReadonlyArray<string>) => Fn<R> | DurableFn<R> | HostFailure
 }): Namespace<R> => new Namespace(options.keys, options.resolve)
+
+/** A full host algebraic effect handler receiving `(arg, k, call)` that may return an Effect requiring services `R`. */
+export const effect = <A = any, F extends (arg: A, k: EffectHostContinuation<any>, call: Call) => unknown = (arg: A, k: EffectHostContinuation<any>, call: Call) => unknown>(
+  handler: F,
+): EffectHandler<Requirements<ReturnType<F>>> =>
+  new EffectHandler<Requirements<ReturnType<F>>>(
+    (arg, k, call) => adapt(handler(arg as A, k as EffectHostContinuation<any>, call)),
+    true,
+  )
 
 /** A failure with its own diagnostic `kind` and `suggestions`, to throw or fail with from a host function. */
 export const fail = (kind: string, message: string, suggestions?: ReadonlyArray<string>): HostFailure =>

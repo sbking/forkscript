@@ -50,6 +50,8 @@ export type Options<G extends Globals = Globals, E extends Globals = Globals> = 
   readonly limits?: Limits | undefined
   /** How host calls receive program functions and promises inside arguments; both fail the call by default. */
   readonly translate?: Translate | undefined
+  /** When true, strip TypeScript type annotations from guest source code before compiling to bytecode. */
+  readonly typescript?: boolean | undefined
 }
 
 /** Options for `Runtime.program`. */
@@ -79,6 +81,7 @@ export const makeSetup = <R>(options: Options<Globals, Globals>): Setup<R> => ({
     functions: options.translate?.functions ?? "error",
     promises: options.translate?.promises ?? "error",
   },
+  typescript: options.typescript === true,
 })
 
 const validateLimit = (name: string, value: number | undefined, minimum: number): number | undefined => {

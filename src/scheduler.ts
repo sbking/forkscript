@@ -1,5 +1,5 @@
 import type { Json } from "./data.js"
-import type { DurableFn, Fn } from "./runtime/contract.js"
+import type { DurableFn, EffectHandler, Fn } from "./runtime/contract.js"
 import type { HostTarget } from "./host.js"
 import { locate } from "./runtime/errors.js"
 import type { AstNode } from "./runtime/model.js"
@@ -162,5 +162,12 @@ type Settles = {
 export type Stop =
   | { readonly kind: "done"; readonly completion: Completion }
   | { readonly kind: "host"; readonly calls: ReadonlyArray<HostCall> }
+  | {
+      readonly kind: "hostEffect"
+      readonly opName: string
+      readonly arg: unknown
+      readonly handler: EffectHandler<unknown>
+      readonly site: AstNode | undefined
+    }
   | { readonly kind: "slice" }
   | { readonly kind: "stuck"; readonly node: AstNode | undefined }

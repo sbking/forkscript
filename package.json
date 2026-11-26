@@ -43,6 +43,10 @@
       "types": "./dist/effect/index.d.ts",
       "default": "./dist/effect/index.js"
     },
+    "./sdk": {
+      "types": "./dist/sdk.d.ts",
+      "default": "./dist/sdk.js"
+    },
     "./package.json": "./package.json"
   },
   "scripts": {

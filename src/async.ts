@@ -26,7 +26,7 @@ import { abrupt, type Completion, Interruption, Invoke, MAX_CALL_DEPTH, normal }
 import { type Combination, type Job, type Reaction, Resolving } from "./scheduler.js"
 import { internalCode, VmIntrinsic } from "./prelude/internal.js"
 import { CodeFlags } from "./opcodes.js"
-import { type HandlerEnv, restoreHandlerEnvOnWake } from "./effects.js"
+import { type DelimitedSchedulerObj, type HandlerEnv, restoreHandlerEnvOnWake } from "./effects.js"
 import { type Frame, type FrameMode, Mode, type Vm } from "./vm.js"
 
 export type SettlingTarget = {
@@ -95,6 +95,8 @@ export class VmScheduler {
   pending = 0
   nextID = 0
   readonly unhandled = new Map<PromiseObj, Diagnostic>()
+  /** Active delimited sub-scheduler when running inside `Effect.runDelimited(...)`. */
+  activeDelimited: DelimitedSchedulerObj | undefined = undefined
 
   constructor(readonly vm: Vm) {}
 
@@ -186,6 +188,10 @@ export class VmScheduler {
   }
 
   enqueue(job: Job): void {
+    if (this.activeDelimited !== undefined && this.activeDelimited.active) {
+      this.activeDelimited.queue.push(job)
+      return
+    }
     this.queue.push(job)
   }
 

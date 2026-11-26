@@ -107,7 +107,7 @@ export class IntrinsicNames {
 export const unchanged = (value: Obj): boolean => {
   if (value.intrinsic <= 0) return false
   const ctor = value.constructor
-  return ctor === Obj || ctor === Arr || ctor === Native || ctor === Fn
+  return ctor === Obj || ctor === Arr || ctor === Native || ctor === Fn || value.tag === "EffectOp"
 }
 
 /** The static names, in walk order, once a runtime has been made in this process. */

@@ -3,6 +3,7 @@ export * as Runtime from "./runtime.js"
 import { Interrupted } from "./runtime/contract.js"
 import type { Diagnostic } from "./runtime/model.js"
 import {
+  abortHostContinuation,
   checkMaxBytes,
   Compiled,
   compileProgram,
@@ -10,12 +11,15 @@ import {
   makeProgram,
   type Outcome,
   type Result,
+  resumeHostContinuation,
   resumeProgram,
   type Run,
   startProgram,
   SuspendError,
   type Suspended,
+  throwHostContinuation,
 } from "./runtime/execute.js"
+import type { Json } from "./data.js"
 import { type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "./runtime/options.js"
 
 export { Compiled, SuspendError }
@@ -52,6 +56,15 @@ export type Runtime = {
    * when it can't be resumed here.
    */
   readonly resume: (state: Suspended["state"] | Uint8Array) => Program
+  /**
+   * Resumes a serialized host continuation (`k.toBytes()` from `Host.effect`), delivering `value` as the result of
+   * the paused `Effect.perform(...)`. Allows hot-swapped host `effects` and `globals` in this runtime.
+   */
+  readonly resumeContinuation: (bytes: Uint8Array, value?: Json, options?: RunOptions) => Promise<Result>
+  /** Resumes a serialized host continuation by throwing `error` at the paused `Effect.perform(...)` call site. */
+  readonly throwContinuation: (bytes: Uint8Array, error: Json | Error, options?: RunOptions) => Promise<Result>
+  /** Aborts a serialized host continuation, unwinding its pending `finally` blocks and resource `onAbort` hooks. */
+  readonly abortContinuation: (bytes: Uint8Array, reason?: Json, options?: RunOptions) => Promise<void>
 }
 
 /**
@@ -84,8 +97,14 @@ export const make = <const G extends Globals = {}, const E extends Globals = {}>
     execute: (code, executeOptions) =>
       aborting(finishExecution(start(code, executeOptions).run({ signal: executeOptions?.signal })), executeOptions?.signal),
     program: (code, programOptions) => wrap(start(code, programOptions)),
-    compile: compileProgram,
+    compile: (code) => compileProgram(code, { typescript: setup.typescript }),
     resume: (state) => wrap(makeProgram(() => resumeProgram(setup, state))),
+    resumeContinuation: (bytes, value, runOptions) =>
+      aborting(resumeHostContinuation(setup, bytes, value, { signal: runOptions?.signal }), runOptions?.signal),
+    throwContinuation: (bytes, error, runOptions) =>
+      aborting(throwHostContinuation(setup, bytes, error, { signal: runOptions?.signal }), runOptions?.signal),
+    abortContinuation: (bytes, reason, runOptions) =>
+      aborting(abortHostContinuation(setup, bytes, reason, { signal: runOptions?.signal }), runOptions?.signal),
   }
 }
 

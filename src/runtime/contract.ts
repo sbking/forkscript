@@ -102,3 +102,26 @@ export class Namespace<R = never> {
     readonly resolve: (path: ReadonlyArray<string>) => Fn<R> | DurableFn<R> | HostFailure,
   ) {}
 }
+
+/**
+ * First-class host-side delimited continuation handle passed to `Host.effect((arg, k, call) => ...)`.
+ * Supports multi-shot `resume`, `throw`, `abort` (running guest `finally` blocks), and durable `toBytes()`.
+ */
+export type HostContinuation<Res = unknown> = {
+  readonly op: string
+  readonly used: number
+  readonly aborted: boolean
+  readonly toBytes: () => Uint8Array
+  readonly resume: (value?: unknown) => Res
+  readonly throw: (error: unknown) => Res
+  readonly abort: (reason?: unknown) => unknown
+}
+
+/** A full algebraic host effect handler receiving `(arg, k, call)`; see `Host.effect`. */
+export class EffectHandler<R = never> {
+  declare readonly requirements?: (_: never) => R
+  constructor(
+    readonly handle: (arg: unknown, k: HostContinuation<any>, call: Call) => unknown,
+    readonly effectApi = false,
+  ) {}
+}

@@ -1,4 +1,5 @@
 import type { HostBridge } from "../snapshot/codec.js"
+import type { EffectHandler } from "./contract.js"
 import { Vm } from "../vm.js"
 import { globals } from "./globals.js"
 import type { Builtins } from "./intrinsics.js"
@@ -35,6 +36,8 @@ export class Interpreter<R> {
   readonly hostNamespaces = new Map<string, NamespaceHandler>()
   /** Host effect comodels registered via `Runtime.make({ effects })`, keyed by effect op name. */
   readonly hostEffects = new Map<string, Value>()
+  /** Full host algebraic effect handlers (`Host.effect((arg, k, call) => ...)`), keyed by effect op name. */
+  readonly hostEffectHandlers = new Map<string, EffectHandler<unknown>>()
   /** The parsed sources this execution runs, by id, so a `NodeId` resolves to its node. */
   readonly sources = new Map<string, Source>()
   /** The global bindings: the intrinsics, the host's globals, and the program's bindings. */
@@ -56,6 +59,8 @@ export class Interpreter<R> {
     readonly globals?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
     /** Host effect comodels (keyed by effect op name) invoked when guest code performs an unhandled named op. */
     readonly effects?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
+    /** Full host algebraic effect handlers (`Host.effect((arg, k, call) => ...)`) keyed by effect op name. */
+    readonly effectHandlers?: ReadonlyArray<readonly [string, EffectHandler<unknown>]>
     /** Data bound for this program, part of its saved state; host globals of the same name win. */
     readonly bindings?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
   }) {
@@ -76,6 +81,9 @@ export class Interpreter<R> {
     const effectEntries = options.effects?.(this) ?? []
     for (const [name, value] of effectEntries) {
       this.hostEffects.set(name, value)
+    }
+    for (const [name, handler] of options.effectHandlers ?? []) {
+      this.hostEffectHandlers.set(name, handler)
     }
     this.intrinsics = new IntrinsicNames(
       made,

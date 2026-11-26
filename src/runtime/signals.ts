@@ -33,9 +33,16 @@ export type PushKind =
   | "Effect.perform"
   | "Effect.resume"
   | "Effect.throw"
+  | "Effect.abort"
   | "Effect.clone"
+  | "Effect.guard"
   | "Effect.serialize"
   | "Effect.deserialize"
+  | "Effect.delimitedRun"
+  | "Effect.delimitedStart"
+  | "Effect.delimitedStep"
+  | "Effect.delimitedFinish"
+  | "Effect.delimitedClose"
 
 /** Continue a suspended generator's frame with `request`: what `next`/`return`/`throw` return once it can run. */
 export class Resume {

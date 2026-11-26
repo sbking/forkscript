@@ -2,9 +2,11 @@ export * as Runtime from "./runtime.js"
 
 import { type Context, Effect } from "effect"
 import { adapt } from "./work.js"
-import { type DurableFn, type Fn, Interrupted, type Namespace } from "../runtime/contract.js"
+import { type DurableFn, type EffectHandler, type Fn, Interrupted, type Namespace } from "../runtime/contract.js"
+import type { Json } from "../data.js"
 import type { Diagnostic } from "../runtime/model.js"
 import {
+  abortHostContinuation,
   checkMaxBytes,
   Compiled,
   compileProgram,
@@ -12,11 +14,13 @@ import {
   makeProgram,
   type Outcome,
   type Result,
+  resumeHostContinuation,
   resumeProgram,
   type Run,
   startProgram,
   SuspendError,
   type Suspended,
+  throwHostContinuation,
 } from "../runtime/execute.js"
 import { type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "../runtime/options.js"
 import { SnapshotError } from "../snapshot/snapshot.js"
@@ -44,6 +48,12 @@ export type Runtime<R = never> = {
    * when it can't be resumed here.
    */
   readonly resume: (state: Suspended["state"] | Uint8Array) => Program<R, SnapshotError>
+  /** Resumes a serialized host continuation (`k.toBytes()`) with `value`, running against this runtime's services `R`. */
+  readonly resumeContinuation: (bytes: Uint8Array, value?: Json) => Effect.Effect<Result, SnapshotError, R>
+  /** Resumes a serialized host continuation by throwing `error` at the paused `Effect.perform(...)` call site. */
+  readonly throwContinuation: (bytes: Uint8Array, error: Json | Error) => Effect.Effect<Result, SnapshotError, R>
+  /** Aborts a serialized host continuation, unwinding its pending `finally` blocks and resource `onAbort` hooks. */
+  readonly abortContinuation: (bytes: Uint8Array, reason?: Json) => Effect.Effect<void, SnapshotError, R>
 }
 
 /**
@@ -67,7 +77,7 @@ export type Services<G> = ServicesOf<G, []>
 
 type ServicesOf<T, Depth extends ReadonlyArray<unknown>> = Depth["length"] extends 8
   ? never
-  : T extends Fn<infer R> | DurableFn<infer R> | Namespace<infer R>
+  : T extends Fn<infer R> | DurableFn<infer R> | Namespace<infer R> | EffectHandler<infer R>
     ? R
     : T extends object
       ? ServicesOf<T[keyof T], [...Depth, unknown]>
@@ -81,7 +91,23 @@ export const make = <const G extends Globals = {}, const E extends Globals = {}>
   options: Options<G, E> = {},
 ): Runtime<Services<G> | Services<E>> => {
   type R = Services<G> | Services<E>
-  const setup = { ...makeSetup<R>(options), adapt }
+  const setup = {
+    ...makeSetup<R>(options),
+    adapt,
+    wrapContinuation: (raw: import("../runtime/contract.js").HostContinuation<Promise<Result>>) => ({
+      op: raw.op,
+      get used() {
+        return raw.used
+      },
+      get aborted() {
+        return raw.aborted
+      },
+      toBytes: () => raw.toBytes(),
+      resume: (value?: unknown) => fromPromise(() => raw.resume(value)),
+      throw: (error: unknown) => fromPromise(() => raw.throw(error)),
+      abort: (reason?: unknown) => fromPromise(() => raw.abort(reason) as Promise<void>),
+    }),
+  }
   const program = (code: string | Compiled, programOptions?: ProgramOptions): Program<R> =>
     wrap(makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId)))
   return {
@@ -97,8 +123,20 @@ export const make = <const G extends Globals = {}, const E extends Globals = {}>
         ),
       ) as Effect.Effect<Result, never, R>,
     program,
-    compile: compileProgram,
+    compile: (code) => compileProgram(code, { typescript: setup.typescript }),
     resume: (state) => wrap(makeProgram(() => resumeProgram(setup, state))) as Program<R, SnapshotError>,
+    resumeContinuation: (bytes, value) =>
+      Effect.flatMap(Effect.context<R>(), (services) =>
+        fromPromise((signal) => resumeHostContinuation(setup, bytes, value, { signal, context: services })),
+      ) as Effect.Effect<Result, SnapshotError, R>,
+    throwContinuation: (bytes, error) =>
+      Effect.flatMap(Effect.context<R>(), (services) =>
+        fromPromise((signal) => throwHostContinuation(setup, bytes, error, { signal, context: services })),
+      ) as Effect.Effect<Result, SnapshotError, R>,
+    abortContinuation: (bytes, reason) =>
+      Effect.flatMap(Effect.context<R>(), (services) =>
+        fromPromise((signal) => abortHostContinuation(setup, bytes, reason, { signal, context: services })),
+      ) as Effect.Effect<void, SnapshotError, R>,
   }
 }
 

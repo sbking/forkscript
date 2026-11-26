@@ -1,7 +1,7 @@
 import { Code, codeFromJson, codeToJson, type CodeJson } from "./code.js"
 import { setActiveWorld } from "./world.js"
-import { Cell, CodeFlags, EMPTY_CELLS, HOLE, Op } from "./opcodes.js"
-import { getInternalPrelude, internalCode } from "./prelude/internal.js"
+import { Cell, CodeFlags, EMPTY_CELLS, HOLE, Op, PutKind } from "./opcodes.js"
+import { getInternalPrelude, internalCode, VmIntrinsic } from "./prelude/internal.js"
 import { compiledPrelude } from "./prelude/prelude.js"
 import { type AstNode, PendingThrow, rangeError, Throw, typeError } from "./runtime/model.js"
 import type { Interpreter } from "./runtime/interpreter.js"
@@ -43,13 +43,106 @@ import {
 import { capability } from "./runtime/promises.js"
 import { Interruption, MAX_CALL_DEPTH, Push } from "./runtime/signals.js"
 import { deleted, OrderedTable } from "./runtime/table.js"
-import { Resolving, type Reaction } from "./scheduler.js"
+import { type Combination, type Job, Resolving, type Reaction } from "./scheduler.js"
 import { type ClassSpec, decode, encode, type Encoded, type Json, type Record as CodecRecord, SnapshotError } from "./snapshot/codec.js"
 import { CustomIter, Frame, Mode, type Vm } from "./vm.js"
 import type { SettlingTarget } from "./async.js"
 
 /** Wildcard key in a handler object: catches any effect not matched by a specific clause. */
 export const WILDCARD_KEY = "*"
+
+/** Built-in named operation emitted by delimited sub-schedulers whenever > 1 microtask is ready. */
+export const SCHEDULE_OP_NAME = "Effect.Schedule"
+
+/**
+ * Uncatchable unwind sentinel raised by `k.abort(reason?)`: skips user `catch` blocks while executing
+ * every pending `finally` block along the aborted continuation's stack until it hits `Mode.ABORT_BARRIER`.
+ */
+export class ContinuationAbort {
+  constructor(readonly reason: Value) {}
+}
+
+/** Target stored on a `Mode.ABORT_BARRIER` marker frame while `k.abort()` unwinds `finally` blocks. */
+export class AbortBarrierTarget {
+  constructor(
+    readonly parentWorldId: number,
+    readonly onAbortHooks: Array<Callable>,
+    readonly reason: Value,
+  ) {}
+}
+
+/**
+ * Linear / affine resource lifecycle guard (`Effect.guard({ name, oneShotOnly, allowSerialize, onFork, onSuspend, onAbort })`).
+ * Protects external or linear resources from silent duplication on multi-shot fork or inconsistent serialization.
+ */
+export class ResourceGuardObj extends Opaque {
+  override readonly tag = "ResourceGuard"
+  released = false
+  constructor(
+    proto: Obj,
+    readonly name: string,
+    readonly oneShotOnly: boolean,
+    readonly allowSerialize: boolean,
+    readonly onFork: Callable | undefined,
+    readonly onSuspend: Callable | undefined,
+    readonly onAbort: Callable | undefined,
+  ) {
+    super(proto)
+  }
+
+  override get describe(): string {
+    return `a resource guard (${this.name})`
+  }
+
+  override inspect(): string {
+    return `ResourceGuard(${JSON.stringify(this.name)}, released=${this.released})`
+  }
+}
+
+/**
+ * First-class delimited microtask sub-scheduler allocated inside a handler world (`Effect.runDelimited`).
+ * Because its queue lives inside the handler's allocation world, multi-shot `k.resume` automatically forks
+ * every pending microtask and `PromiseObj` inside the delimited region.
+ */
+export class DelimitedSchedulerObj extends Opaque {
+  override readonly tag = "DelimitedScheduler"
+  readonly queue: Array<Job> = []
+  active = true
+  constructor(
+    proto: Obj,
+    readonly prevDelimited: DelimitedSchedulerObj | undefined,
+  ) {
+    super(proto)
+  }
+
+  override get describe(): string {
+    return "a delimited scheduler"
+  }
+
+  override inspect(): string {
+    return `DelimitedScheduler(pending=${this.queue.length}, active=${this.active})`
+  }
+}
+
+/**
+ * Returns true if the exception-handler entry targeting `targetPc` in `fcode` is a `finally` throw-capture
+ * trampoline (vs a user `catch` block), so `ContinuationAbort` runs `finally` while skipping `catch`.
+ */
+export const isFinallyHandler = (fcode: Code, targetPc: number): boolean => {
+  if (fcode.finallyOffsets.length === 0) return false
+  const w = fcode.code[targetPc]
+  if (w === undefined) return false
+  const op = w & 0xff
+  const a = (w >>> 8) & 0xff
+  const bx = w >>> 16
+  if (op !== Op.PUT_LOCAL || a !== PutKind.INIT) return false
+  const fin = fcode.finallies
+  for (let level = 0; level < fcode.finallyOffsets.length; level++) {
+    const offset = fcode.finallyOffsets[level]!
+    if (fin[offset + 1] === bx) return true
+  }
+  return false
+}
 
 /**
  * First-class algebraic effect operation descriptor.
@@ -181,6 +274,7 @@ export class AsyncOpClauseTarget implements SettlingTarget {
 export class ContinuationObj extends Opaque {
   override readonly tag = "Continuation"
   used = 0
+  aborted = false
   constructor(
     proto: Obj,
     readonly frames: Array<Frame>,
@@ -193,6 +287,7 @@ export class ContinuationObj extends Opaque {
     readonly opName: string,
     readonly asyncSettling: Resolving | undefined = undefined,
     readonly asyncInner: PromiseObj | undefined = undefined,
+    readonly guards: Array<ResourceGuardObj> = [],
   ) {
     super(proto)
   }
@@ -202,7 +297,7 @@ export class ContinuationObj extends Opaque {
   }
 
   override inspect(): string {
-    return `Continuation(${this.opName}, used=${this.used})`
+    return `Continuation(${this.opName}, used=${this.used}, aborted=${this.aborted})`
   }
 }
 
@@ -547,6 +642,31 @@ export const cloneWorldGraph = (
         copyObjProps(obj, copy)
         return copy
       }
+      if (obj instanceof DelimitedSchedulerObj) {
+        const copy = new DelimitedSchedulerObj(baseProto, obj.prevDelimited)
+        copy.active = obj.active
+        memo.set(obj, copy)
+        for (const job of obj.queue) {
+          copy.queue.push(cloneJob(job))
+        }
+        copyObjProps(obj, copy)
+        return copy
+      }
+      if (obj instanceof ResourceGuardObj) {
+        const copy = new ResourceGuardObj(
+          baseProto,
+          obj.name,
+          obj.oneShotOnly,
+          obj.allowSerialize,
+          cloneValue(obj.onFork),
+          cloneValue(obj.onSuspend),
+          cloneValue(obj.onAbort),
+        )
+        copy.released = obj.released
+        memo.set(obj, copy)
+        copyObjProps(obj, copy)
+        return copy
+      }
       if (obj instanceof ContinuationObj) {
         const copy = new ContinuationObj(
           baseProto,
@@ -560,8 +680,10 @@ export const cloneWorldGraph = (
           obj.opName,
           cloneValue(obj.asyncSettling),
           cloneValue(obj.asyncInner),
+          obj.guards.map((g) => cloneValue(g)),
         )
         copy.used = obj.used
+        copy.aborted = obj.aborted
         memo.set(obj, copy)
         copyObjProps(obj, copy)
         return copy
@@ -573,25 +695,106 @@ export const cloneWorldGraph = (
       return copy
     }
 
+    const cloneCombination = (c: Combination): Combination => {
+      const existing = memo.get(c)
+      if (existing !== undefined) return existing as Combination
+      const copy: Combination = {
+        name: c.name,
+        made: cloneValue(c.made),
+        values: c.values.map((v) => cloneValue(v)),
+        reasons: c.reasons.map((r) => cloneValue(r)),
+        remaining: c.remaining,
+        attached: [],
+      }
+      memo.set(c, copy)
+      for (const [p, r] of c.attached) {
+        copy.attached.push([cloneValue(p), cloneReaction(r)])
+      }
+      return copy
+    }
+
     const cloneReaction = (r: Reaction): Reaction => {
+      const existing = memo.get(r)
+      if (existing !== undefined) return existing as Reaction
+      let copy: Reaction
       switch (r.kind) {
         case "await":
-          return {
+          copy = {
             kind: "await",
             frames: r.frames.map((f) => cloneValue(f)),
             ...(r.handlerEnv !== undefined ? { handlerEnv: r.handlerEnv } : {}),
           }
+          break
         case "settle":
-          return { kind: "settle", target: cloneValue(r.target) }
+          copy = { kind: "settle", target: cloneValue(r.target) }
+          break
         case "handler":
-          return {
+          copy = {
             kind: "handler",
             onFulfilled: cloneValue(r.onFulfilled),
             onRejected: cloneValue(r.onRejected),
             derived: cloneValue(r.derived),
           }
+          break
+        case "combinator":
+          copy = {
+            kind: "combinator",
+            combination: cloneCombination(r.combination),
+            index: r.index,
+            called: r.called,
+          }
+          break
+        case "finally":
+          copy = {
+            kind: "finally",
+            cleanup: cloneValue(r.cleanup),
+            target: cloneValue(r.target),
+            site: r.site,
+          }
+          break
+        case "finallyCleaned":
+          copy = { kind: "finallyCleaned", target: cloneValue(r.target) }
+          break
+        case "finallyOutcome":
+          copy = {
+            kind: "finallyOutcome",
+            target: cloneValue(r.target),
+            outcome: r.outcome.ok
+              ? { ok: true, value: cloneValue(r.outcome.value) }
+              : { ok: false, error: cloneValue(r.outcome.error) },
+          }
+          break
         default:
-          return r
+          copy = r
+          break
+      }
+      memo.set(r, copy)
+      return copy
+    }
+
+    const cloneJob = (job: Job): Job => {
+      switch (job.kind) {
+        case "reaction":
+          return {
+            kind: "reaction",
+            reaction: cloneReaction(job.reaction),
+            settled: job.settled.ok
+              ? { ok: true, value: cloneValue(job.settled.value) }
+              : { ok: false, error: cloneValue(job.settled.error) },
+          }
+        case "thenable":
+          return {
+            kind: "thenable",
+            promise: cloneValue(job.promise),
+            thenable: cloneValue(job.thenable),
+            then: cloneValue(job.then),
+          }
+        case "thenable-get":
+          return {
+            kind: "thenable-get",
+            promise: cloneValue(job.promise),
+            thenable: cloneValue(job.thenable),
+          }
       }
     }
 
@@ -787,15 +990,50 @@ export const handleEffectPush = (
       const k = slots[0] as ContinuationObj
       const val = slots[1] as Value
       const shallowOverride = slots[2] as boolean
-      return execResumeContinuation(vm, callerFrame, k, val, shallowOverride, false, site)
+      const skipHooks = Boolean(slots[3])
+      return execResumeContinuation(vm, callerFrame, k, val, shallowOverride, false, skipHooks, site)
     }
     case "Effect.throw": {
       const k = slots[0] as ContinuationObj
       const errVal = slots[1] as Value
-      return execResumeContinuation(vm, callerFrame, k, errVal, false, true, site)
+      return execResumeContinuation(vm, callerFrame, k, errVal, false, true, false, site)
+    }
+    case "Effect.abort": {
+      const k = slots[0] as ContinuationObj
+      const reason = slots[1] as Value
+      return execAbortContinuation(vm, callerFrame, k, reason, site)
+    }
+    case "Effect.guard": {
+      const opts = slots[0] as Value
+      const name = opts instanceof Obj && typeof get(opts, "name") === "string" ? (get(opts, "name") as string) : "resource"
+      const oneShotOnly = opts instanceof Obj ? Boolean(get(opts, "oneShotOnly")) : false
+      const allowSerializeRaw = opts instanceof Obj ? get(opts, "allowSerialize") : undefined
+      const allowSerialize = allowSerializeRaw === undefined ? !oneShotOnly : Boolean(allowSerializeRaw)
+      const getHook = (key: string): Callable | undefined => {
+        if (!(opts instanceof Obj)) return undefined
+        const v = get(opts, key)
+        if (v === undefined || v === null) return undefined
+        if (!(v instanceof Callable)) throw typeError(`Effect.guard '${key}' hook must be a function.`, site)
+        return v
+      }
+      const guard = new ResourceGuardObj(
+        vm.ctx.builtins.ResourceGuard,
+        name,
+        oneShotOnly,
+        allowSerialize,
+        getHook("onFork"),
+        getHook("onSuspend"),
+        getHook("onAbort"),
+      )
+      const list = vm.worldGuards.get(vm.activeWorld)
+      if (list !== undefined) list.push(guard)
+      else vm.worldGuards.set(vm.activeWorld, [guard])
+      callerFrame.regs[callerFrame.sp++] = guard
+      return 0
     }
     case "Effect.clone": {
       const k = slots[0] as ContinuationObj
+      if (k.aborted) throw typeError(`Cannot clone aborted continuation for '${k.opName}'.`, site)
       const newWorld = vm.allocateWorld(vm.activeWorld)
       const clonedFrames = cloneWorldGraph(vm, k.frames, k.worldId, newWorld, k.worldParents, k.spec.isolate)
       const cloned = new ContinuationObj(
@@ -810,14 +1048,40 @@ export const handleEffectPush = (
         k.opName,
         k.asyncSettling,
         k.asyncInner,
+        [...k.guards],
       )
       callerFrame.regs[callerFrame.sp++] = cloned
       return 0
     }
     case "Effect.serialize": {
       const k = slots[0] as Value
+      const skipHooks = Boolean(slots[1])
       if (!(k instanceof ContinuationObj)) {
         throw typeError("Effect.serialize expects a Continuation.", site)
+      }
+      if (k.aborted) {
+        throw typeError(`Cannot serialize aborted continuation for '${k.opName}'.`, site)
+      }
+      if (!skipHooks) {
+        const suspendHooks: Array<Callable> = []
+        for (const g of k.guards) {
+          if (g.released) continue
+          if (!g.allowSerialize && g.onSuspend === undefined) {
+            throw typeError(`Resource '${g.name}' does not allow serialization.`, site)
+          }
+          if (g.onSuspend !== undefined) suspendHooks.push(g.onSuspend)
+        }
+        if (suspendHooks.length > 0) {
+          const info = new Obj(vm.ctx.builtins.Object)
+          define(info, "op", k.opName)
+          vm.pushInternal(
+            internalCode("$vmSuspendSerialize"),
+            [new Arr(vm.ctx.builtins.Array, suspendHooks), info, k],
+            site ?? callerFrame.origin,
+            Mode.CALLER,
+          )
+          return 1
+        }
       }
       const bytes = serializeContinuation(vm, k)
       const buf = new ArrayBufferObj(vm.ctx.builtins.ArrayBuffer, bytes.buffer as ArrayBuffer)
@@ -832,6 +1096,63 @@ export const handleEffectPush = (
       }
       const k = deserializeContinuation(vm, input.bytes)
       callerFrame.regs[callerFrame.sp++] = k
+      return 0
+    }
+    case "Effect.delimitedRun": {
+      const asyncFn = slots[0] as Value
+      if (!(asyncFn instanceof Callable)) {
+        throw typeError("Effect.runDelimited expects a function as its first argument.", site)
+      }
+      vm.pushInternal(internalCode("$vmRunDelimited"), [asyncFn], site ?? callerFrame.origin, Mode.CALLER)
+      return 1
+    }
+    case "Effect.delimitedStart": {
+      const sched = new DelimitedSchedulerObj(vm.ctx.builtins.DelimitedScheduler, vm.scheduler.activeDelimited)
+      vm.scheduler.activeDelimited = sched
+      callerFrame.regs[callerFrame.sp++] = sched
+      return 0
+    }
+    case "Effect.delimitedStep": {
+      const sched = slots[0] as DelimitedSchedulerObj
+      const rawIdx = slots[1] as Value
+      const idx = typeof rawIdx === "number" && Number.isInteger(rawIdx) ? rawIdx : 0
+      if (idx < 0 || idx >= sched.queue.length) {
+        throw rangeError(`Delimited scheduler index ${idx} out of range (0..${sched.queue.length - 1}).`, site)
+      }
+      vm.scheduler.activeDelimited = sched
+      const job = sched.queue.splice(idx, 1)[0]!
+      callerFrame.regs[callerFrame.sp++] = undefined
+      callerFrame.pc++
+      vm.scheduler.beginJob(job)
+      return 1
+    }
+    case "Effect.delimitedFinish": {
+      const sched = slots[0] as DelimitedSchedulerObj
+      const promise = slots[1] as Value
+      if (!(promise instanceof PromiseObj)) {
+        callerFrame.regs[callerFrame.sp++] = promise
+        return 0
+      }
+      if (promise.state === "fulfilled") {
+        callerFrame.regs[callerFrame.sp++] = promise.result as Value
+        return 0
+      }
+      if (promise.state === "rejected") {
+        throw promise.result
+      }
+      throw new PendingThrow(
+        "Error",
+        `Delimited async computation did not settle (${sched.queue.length} pending jobs remaining).`,
+        site,
+      )
+    }
+    case "Effect.delimitedClose": {
+      const sched = slots[0] as DelimitedSchedulerObj
+      sched.active = false
+      if (vm.scheduler.activeDelimited === sched) {
+        vm.scheduler.activeDelimited = sched.prevDelimited
+      }
+      callerFrame.regs[callerFrame.sp++] = undefined
       return 0
     }
     default:
@@ -864,11 +1185,26 @@ const execPerform = (
     }
   }
 
-  // No guest handler found: check host comodels (Runtime.make({ effects }))!
+  // No guest handler found: check full Host.effect continuation handlers first, then tail-resumptive host comodels!
   if (hIdx < 0) {
-    const hostEffect = op.named ? vm.ctx.hostEffects.get(op.name) : undefined
-    if (hostEffect !== undefined) {
-      return vm.invokeHostEffect(callerFrame, hostEffect, [arg], op.name, site)
+    if (op.named) {
+      const fullHostHandler = vm.ctx.hostEffectHandlers.get(op.name)
+      if (fullHostHandler !== undefined) {
+        // Cross `arg` to the host cleanly via ctx.hosts.toHost (or plain JSON), then yield `Stop { kind: "hostEffect" }`.
+        const crossed =
+          vm.ctx.hosts !== undefined ? vm.ctx.hosts.toHost([arg], `effect:${op.name}`, [], undefined)[0] : arg
+        vm.pendingHostEffect = {
+          opName: op.name,
+          arg: crossed,
+          handler: fullHostHandler,
+          site,
+        }
+        return 2
+      }
+      const hostEffect = vm.ctx.hostEffects.get(op.name)
+      if (hostEffect !== undefined) {
+        return vm.invokeHostEffect(callerFrame, hostEffect, [arg], op.name, site)
+      }
     }
     const err = createErrorValue(vm.ctx.builtins.Error, `Unhandled effect: ${op.name}`)
     define(err, "name", "UnhandledEffectError", hidden)
@@ -878,6 +1214,16 @@ const execPerform = (
 
   const markerFrame = vm.frames[hIdx]!
   const target = markerFrame.target as HandlerTarget
+
+  // Collect all active resource guards inside this handler's world subtree.
+  const activeGuards: Array<ResourceGuardObj> = []
+  for (const [w, guards] of vm.worldGuards) {
+    if (isWorldInSubtree(w, target.worldId, vm.worldParents)) {
+      for (const g of guards) {
+        if (!g.released) activeGuards.push(g)
+      }
+    }
+  }
 
   // Splice the delimited continuation frames above the marker frame.
   const rawSlice = vm.frames.splice(hIdx + 1)
@@ -919,6 +1265,7 @@ const execPerform = (
     op.name,
     target.asyncSettling,
     target.asyncInner,
+    activeGuards,
   )
 
   // Invoke the handler clause in the enclosing scope.
@@ -962,10 +1309,40 @@ const execResumeContinuation = (
   val: Value,
   shallowOverride: boolean,
   asThrow: boolean,
+  skipHooks: boolean,
   site: AstNode | undefined,
 ): number => {
+  if (k.aborted) {
+    throw typeError(`Continuation for effect '${k.opName}' has been aborted and cannot be resumed.`, site)
+  }
   if (k.spec.oneShot && k.used > 0) {
     throw typeError(`Continuation for effect '${k.opName}' is one-shot and has already been resumed.`, site)
+  }
+  // Enforce linear/affine resource guards when forking (2nd+ shot)!
+  if (!skipHooks && k.used > 0 && k.guards.length > 0) {
+    const forkHooks: Array<Callable> = []
+    for (const g of k.guards) {
+      if (g.released) continue
+      if (g.oneShotOnly && g.onFork === undefined) {
+        throw typeError(
+          `Resource '${g.name}' is one-shot only and cannot be forked across multi-shot resumption.`,
+          site,
+        )
+      }
+      if (g.onFork !== undefined) forkHooks.push(g.onFork)
+    }
+    if (forkHooks.length > 0) {
+      const info = new Obj(vm.ctx.builtins.Object)
+      define(info, "op", k.opName)
+      define(info, "shot", k.used + 1)
+      vm.pushInternal(
+        internalCode("$vmForkResume"),
+        [new Arr(vm.ctx.builtins.Array, forkHooks), info, k, val, shallowOverride],
+        site ?? callerFrame.origin,
+        Mode.CALLER,
+      )
+      return 1
+    }
   }
   if (vm.depth + k.frames.length > MAX_CALL_DEPTH) {
     throw rangeError("Maximum call stack size exceeded", site)
@@ -1028,6 +1405,82 @@ const execResumeContinuation = (
   top.regs[top.sp++] = val
   top.pc++
   return 1
+}
+
+/**
+ * Aborts a suspended continuation `k`: marks it aborted, unwinds every pending `finally` block along `k`'s
+ * call stack (skipping user `catch` blocks), and invokes any registered resource `onAbort` hooks.
+ */
+const execAbortContinuation = (
+  vm: Vm,
+  callerFrame: Frame,
+  k: ContinuationObj,
+  reason: Value,
+  site: AstNode | undefined,
+): number => {
+  if (k.aborted) {
+    callerFrame.regs[callerFrame.sp++] = undefined
+    return 0
+  }
+  k.aborted = true
+
+  const abortHooks: Array<Callable> = []
+  for (const g of k.guards) {
+    if (!g.released) {
+      g.released = true
+      if (g.onAbort !== undefined) abortHooks.push(g.onAbort)
+    }
+  }
+
+  const parentWorld = vm.activeWorld
+  const abortWorld = vm.allocateWorld(parentWorld)
+  const clonedSlice = cloneWorldGraph(vm, k.frames, k.worldId, abortWorld, k.worldParents, k.spec.isolate)
+
+  const barrier = new AbortBarrierTarget(parentWorld, abortHooks, reason)
+  const marker = vm.pushInternal(k.markerCode, [undefined], site ?? callerFrame.origin, Mode.ABORT_BARRIER, barrier)
+  marker.pc = findMarkerReturnPc(k.markerCode)
+  marker.sp = k.markerCode.locals
+  vm.setWorld(abortWorld)
+
+  for (const f of clonedSlice) {
+    if (f.counted) vm.depth++
+    vm.frames.push(f)
+  }
+
+  // Trigger finally-only unwinding from the suspended perform call site up to `Mode.ABORT_BARRIER`.
+  vm.unwind(new ContinuationAbort(reason))
+  return 1
+}
+
+/** Called from `Vm.unwind` when a `ContinuationAbort` (or error inside a finally block) reaches `Mode.ABORT_BARRIER`. */
+export const handleAbortBarrierUnwind = (vm: Vm, frame: Frame, error: unknown): boolean => {
+  const barrier = frame.target as AbortBarrierTarget
+  vm.setWorld(barrier.parentWorldId)
+  vm.release(frame)
+
+  // If a `finally` block itself threw a real user error (not ContinuationAbort), let that error propagate!
+  if (!(error instanceof ContinuationAbort)) {
+    return false
+  }
+
+  // Run any registered resource `onAbort` hooks in guest bytecode before returning `undefined` to `k.abort()`'s caller.
+  if (barrier.onAbortHooks.length > 0) {
+    vm.pushInternal(
+      internalCode("$vmRunGuards"),
+      [new Arr(vm.ctx.builtins.Array, barrier.onAbortHooks), barrier.reason],
+      frame.origin,
+      Mode.CALLER,
+    )
+    return true
+  }
+
+  const caller = vm.frames[vm.frames.length - 1]
+  if (caller !== undefined) {
+    caller.regs[caller.sp++] = undefined
+    caller.pc++
+    return true
+  }
+  return false
 }
 
 /** Called from `Vm.execReturnSlow` when a `Mode.HANDLE` marker frame finishes normally with value `v`. */
@@ -1343,10 +1796,35 @@ export const effectClassSpecs = (): ReadonlyArray<ClassSpec> => [
     fields: ["settling", "innerPromise", "continuation"],
   },
   {
+    name: "ContinuationAbort",
+    ctor: ContinuationAbort,
+    fields: ["reason"],
+  },
+  {
+    name: "AbortBarrierTarget",
+    ctor: AbortBarrierTarget,
+    fields: ["parentWorldId", "onAbortHooks", "reason"],
+  },
+  {
+    name: "ResourceGuardObj",
+    ctor: ResourceGuardObj,
+    fields: ["released", "name", "oneShotOnly", "allowSerialize", "onFork", "onSuspend", "onAbort"],
+    obj: true,
+    constants: { tag: "ResourceGuard" },
+  },
+  {
+    name: "DelimitedSchedulerObj",
+    ctor: DelimitedSchedulerObj,
+    fields: ["queue", "active", "prevDelimited"],
+    obj: true,
+    constants: { tag: "DelimitedScheduler" },
+  },
+  {
     name: "ContinuationObj",
     ctor: ContinuationObj,
     fields: [
       "used",
+      "aborted",
       "frames",
       "markerCode",
       "markerPc",
@@ -1357,13 +1835,49 @@ export const effectClassSpecs = (): ReadonlyArray<ClassSpec> => [
       "opName",
       "asyncSettling",
       "asyncInner",
+      "guards",
     ],
     obj: true,
     constants: { tag: "Continuation" },
   },
 ]
 
-// --- Guest Global: `Effect` ---
+/** Registers VM-internal `$` intrinsics used by `$vmRunDelimited`, `$vmForkResume`, and `$vmSuspendSerialize`. */
+export const registerEffectIntrinsics = (map: Map<string, unknown>, vm: Vm): void => {
+  const add = (name: string, fn: (args: Array<Value>) => Value | Push) => {
+    map.set(name, new VmIntrinsic(name, fn))
+  }
+  add("$ResumeDirect", ([k, val, shallow]) => new Push("Effect.resume", [k, val, Boolean(shallow), true]))
+  add("$SerializeDirect", ([k]) => new Push("Effect.serialize", [k, true]))
+  add("$DelimitedStart", () => new Push("Effect.delimitedStart", []))
+  add("$DelimitedCount", ([sched]) => {
+    const s = sched as DelimitedSchedulerObj
+    // Re-activate this branch's delimited scheduler after a multi-shot `Effect.Schedule` resume!
+    if (s.active) vm.scheduler.activeDelimited = s
+    return s.queue.length
+  })
+  add("$DelimitedStep", ([sched, pick]) => new Push("Effect.delimitedStep", [sched, pick]))
+  add("$DelimitedFinish", ([sched, promise]) => new Push("Effect.delimitedFinish", [sched, promise]))
+  add("$DelimitedClose", ([sched]) => new Push("Effect.delimitedClose", [sched]))
+}
+
+// --- Guest Globals: `Effect` & `Continuation` ---
+
+export const continuationGlobal = <R>(ctx: Interpreter<R>): Obj => {
+  const builtins = ctx.builtins
+  const contObj = new Obj(builtins.Object)
+  define(
+    contObj,
+    "fromBytes",
+    native(builtins, {
+      name: "fromBytes",
+      length: 1,
+      call: (_, args) => new Push("Effect.deserialize", [args[0]]),
+    }),
+    hidden,
+  )
+  return contObj
+}
 
 export const effectGlobal = <R>(ctx: Interpreter<R>): Obj => {
   const builtins = ctx.builtins
@@ -1391,6 +1905,22 @@ export const effectGlobal = <R>(ctx: Interpreter<R>): Obj => {
     },
   )
 
+  // ResourceGuard.prototype
+  const guardSelf = (thisValue: Value, method: string): ResourceGuardObj =>
+    receiver(ResourceGuardObj, thisValue, `ResourceGuard.prototype.${method}`)
+  methods(builtins, builtins.ResourceGuard, [
+    [
+      "release",
+      0,
+      (thisValue) => {
+        guardSelf(thisValue, "release").released = true
+        return undefined
+      },
+    ],
+  ])
+  defineAccessor(builtins.ResourceGuard, "released", (thisValue) => guardSelf(thisValue, "released").released)
+  defineAccessor(builtins.ResourceGuard, "name", (thisValue) => guardSelf(thisValue, "name").name)
+
   // Continuation.prototype
   const contSelf = (thisValue: Value, method: string): ContinuationObj =>
     receiver(ContinuationObj, thisValue, `Continuation.prototype.${method}`)
@@ -1402,16 +1932,19 @@ export const effectGlobal = <R>(ctx: Interpreter<R>): Obj => {
       (thisValue, args) => new Push("Effect.resume", [contSelf(thisValue, "resumeShallow"), args[0], true]),
     ],
     ["throw", 1, (thisValue, args) => new Push("Effect.throw", [contSelf(thisValue, "throw"), args[0]])],
+    ["abort", 1, (thisValue, args) => new Push("Effect.abort", [contSelf(thisValue, "abort"), args[0]])],
     ["clone", 0, (thisValue) => new Push("Effect.clone", [contSelf(thisValue, "clone")])],
     ["toBytes", 0, (thisValue) => new Push("Effect.serialize", [contSelf(thisValue, "toBytes")])],
   ])
   defineAccessor(builtins.Continuation, "used", (thisValue) => contSelf(thisValue, "used").used)
+  defineAccessor(builtins.Continuation, "aborted", (thisValue) => contSelf(thisValue, "aborted").aborted)
   defineAccessor(builtins.Continuation, "op", (thisValue) => contSelf(thisValue, "op").opName)
   defineAccessor(builtins.Continuation, "oneShot", (thisValue) => contSelf(thisValue, "oneShot").spec.oneShot)
 
   // Effect namespace object
   const effectObj = new Obj(builtins.Object)
   define(effectObj, "wildcard", WILDCARD_KEY, readonly)
+  define(effectObj, "Schedule", new EffectOpObj(builtins.EffectOp, SCHEDULE_OP_NAME, SCHEDULE_OP_NAME, true), readonly)
   define(
     effectObj,
     "op",
@@ -1487,6 +2020,26 @@ export const effectGlobal = <R>(ctx: Interpreter<R>): Obj => {
     effectObj,
     "shared",
     fn(builtins, "shared", 1, (_, args) => new SharedCellObj(builtins.SharedCell, args[0])),
+    hidden,
+  )
+  define(
+    effectObj,
+    "guard",
+    native(builtins, {
+      name: "guard",
+      length: 1,
+      call: (_, args) => new Push("Effect.guard", [args[0]]),
+    }),
+    hidden,
+  )
+  define(
+    effectObj,
+    "runDelimited",
+    native(builtins, {
+      name: "runDelimited",
+      length: 1,
+      call: (_, args) => new Push("Effect.delimitedRun", [args[0]]),
+    }),
     hidden,
   )
   define(
