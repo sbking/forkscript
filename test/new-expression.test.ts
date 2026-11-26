@@ -1,0 +1,86 @@
+import { describe, expect, test } from "bun:test"
+import { Effect } from "effect"
+import { Host, Runtime } from "../src/effect/index.js"
+
+// `new` is supported syntax; only the callee decides whether construction succeeds. A callee without
+// construction support is a TypeError naming it, like JS, rather than an unsupported-syntax diagnostic
+// that would suggest `new` itself is unavailable.
+const echo = Host.fn(() => Effect.succeed({}))
+const host = Host.namespace({ keys: () => ["echo"], resolve: () => echo })
+const run = (code: string) => Effect.runPromise(Runtime.make({ globals: () => ({ host }) }).execute(code))
+const value = async (code: string) => {
+  const result = await run(code)
+  if (!result.ok) throw new Error(`expected success, got ${result.error.kind}: ${result.error.message}`)
+  return result.value
+}
+const error = async (code: string) => {
+  const result = await run(code)
+  if (result.ok) throw new Error(`expected failure, got value ${JSON.stringify(result.value)}`)
+  return result.error
+}
+
+describe("new on a non-constructible callee", () => {
+  test("built-in functions without construction point at the plain call", async () => {
+    // Number is a real constructor in JS, so the message must not claim otherwise.
+    const failure = await error(`return new Number(42)`)
+    expect(failure.kind).toBe("ExecutionFailure")
+    expect(failure.message).toStartWith(
+      "TypeError: new Number(...) is not supported; call Number(...) without new instead.",
+    )
+    expect(failure.suggestions).toBeUndefined()
+    expect((await error(`return new String("a")`)).message).toStartWith("TypeError: new String(...) is not supported")
+    expect((await error(`return new Math.abs(1)`)).message).toStartWith(
+      "TypeError: new Math.abs(...) is not supported; call Math.abs(...) without new instead.",
+    )
+  })
+
+  test("non-callable values are not constructors", async () => {
+    expect((await error(`return new host.echo()`)).message).toStartWith("TypeError: host.echo is not a constructor.")
+    expect((await error(`return new (1)()`)).message).toStartWith("TypeError: The called value is not a constructor.")
+    expect((await error(`const Date = 5; return new Date()`)).message).toStartWith(
+      "TypeError: Date is not a constructor.",
+    )
+  })
+
+  test("user-defined functions explain the documented gap", async () => {
+    const failure = await error(`function Point(x) { return { x } }; return new Point(1)`)
+    expect(failure.message).toStartWith(
+      "TypeError: Point is not a constructor: only classes can be constructed with new. Use a class, or call it as a function that returns an object.",
+    )
+    expect((await error(`const make = () => ({}); return new make()`)).message).toStartWith(
+      "TypeError: make is not a constructor",
+    )
+  })
+
+  test("the arguments are evaluated before the callee is checked", async () => {
+    expect(
+      await value(`
+        let x = 1
+        const seen = []
+        try { new x(x = Date, seen.push("argument")) } catch (error) { seen.push(error.name) }
+        try { new Number(...missing) } catch (error) { seen.push(error.name) }
+        return [seen, x === Date]
+      `),
+    ).toEqual([["argument", "TypeError", "ReferenceError"], true])
+  })
+
+  test("the failure is a catchable TypeError", async () => {
+    expect(
+      await value(`
+        try { new Number(1) } catch (error) { return [error.name, error instanceof TypeError] }
+      `),
+    ).toEqual(["TypeError", true])
+  })
+
+  test("an undeclared callee still fails as an unknown identifier", async () => {
+    expect((await error(`return new Function("return 1")`)).message).toContain("Function")
+    expect((await error(`return new Function("return 1")`)).message).not.toContain("not a constructor")
+  })
+
+  test("extending a built-in other than errors is refused", async () => {
+    const failure = await error(`class A extends Object {}; return new A()`)
+    expect(failure.message).toStartWith(
+      "TypeError: Extending the built-in Object is not supported. Only classes and Error types can be extended.",
+    )
+  })
+})
