@@ -8,7 +8,7 @@ import {
   Obj,
   Opaque,
   Position,
-  type PromiseObj,
+  PromiseObj,
   type Value,
 } from "./runtime/objects.js"
 import { requireIteratorMethod, requireIteratorObject } from "./runtime/operations.js"
@@ -293,7 +293,6 @@ export const execAwait = (vm: Vm, frame: Frame, a: number, pc: number, sp: numbe
   // Only `$vmHostWait` awaits under synchronous code (a host call waiting on its arguments): a getter an iterator op
   // runs (`Mode.REDO`) and a synchronous generator's body run inside their caller's job, so the await parks it all.
   while (bIdx > 0 && synchronous(vm.frames[bIdx]!)) bIdx--
-  const handlerEnv = captureHandlerEnv(vm, bIdx)
   const cut = vm.frames.splice(bIdx)
   for (const f of cut) {
     if (f.counted) vm.depth--
@@ -305,6 +304,7 @@ export const execAwait = (vm: Vm, frame: Frame, a: number, pc: number, sp: numbe
       : root.mode === Mode.GENERATOR
         ? (root.target as GeneratorObj).queue[0]?.resolving.promise
         : undefined
+  const handlerEnv = captureHandlerEnv(vm, vm.frames.length, result instanceof PromiseObj ? result : undefined)
   vm.deliverAnswer(root)
   vm.scheduler.park(cut, promise, site, result, handlerEnv)
 }

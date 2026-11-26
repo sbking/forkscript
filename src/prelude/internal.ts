@@ -157,9 +157,14 @@ function $vmRunGuards(hooks, arg) {
   }
 }
 
-function $vmForkResume(hooks, info, k, val, shallow) {
+function $vmRunGuardsAndRethrow(hooks, arg, error) {
+  $vmRunGuards(hooks, arg)
+  throw error
+}
+
+function $vmForkResume(hooks, info, k, val, shallow, asThrow) {
   $vmRunGuards(hooks, info)
-  return $ResumeDirect(k, val, shallow)
+  return $ResumeDirect(k, val, shallow, asThrow)
 }
 
 function $vmSuspendSerialize(hooks, info, k) {

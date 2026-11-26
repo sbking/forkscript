@@ -6,8 +6,8 @@ import { nodeId, type Source } from "./runtime/source.js"
 import { type ClassSpec, codecShape, decode, encode, type Json, SnapshotError } from "./snapshot/codec.js"
 import { FORMAT, type Header, hash, hostsId, type Snapshot, validate } from "./snapshot/snapshot.js"
 import { AsyncFromSyncCloseTarget, FinallyTarget, VmScheduler } from "./async.js"
-import { Code, codeFromJson, codeToJson, type CodeJson, hashOf } from "./code.js"
-import { effectClassSpecs, registerEffectVmSpecsProvider } from "./effects.js"
+import { Code, codeFromJson, codeToJson, type CodeJson, hashCodeUnit, hashOf } from "./code.js"
+import { effectClassSpecs, registerContinuationResetProviders } from "./effects.js"
 import { COMPILER_VERSION, compileSource } from "./compiler/compile.js"
 import { HostCalls } from "./host.js"
 import { getInternalPrelude } from "./prelude/internal.js"
@@ -132,7 +132,7 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
     ...effectClassSpecs(),
   ])
 
-registerEffectVmSpecsProvider(vmSpecs)
+registerContinuationResetProviders(restoreFrame, restoreFn)
 
 /**
  * For tests: the frames a saved state holds (the job stack, parked awaits, suspended generators), each as its
@@ -285,13 +285,21 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
       if (data[0] === "code" && typeof data[1] === "string" && typeof data[2] === "number") {
         return vm.sourceCodes.get(data[1])?.[data[2]]
       }
-      if (data[0] === "imported-code" && typeof data[1] === "object" && data[1] !== null) {
-        const json = data[1] as CodeJson
-        const restored = codeFromJson(json, undefined as never)
-        const existing = vm.codeByHash.get(restored.contentHash)
-        if (existing !== undefined) return existing
-        vm.codeByHash.set(restored.contentHash, restored)
-        return restored
+      if (data[0] === "imported-unit" && typeof data[1] === "string" && typeof data[2] === "number" && Array.isArray(data[3])) {
+        const uHash = data[1]
+        const index = data[2]
+        const srcId = `unit:${uHash}`
+        let unitCodes = vm.sourceCodes.get(srcId)
+        if (unitCodes === undefined) {
+          unitCodes = (data[3] as Array<CodeJson>).map((j) => {
+            const c = codeFromJson(j, undefined as never)
+            ;(c as { source: { id: string; hash: string } }).source = { id: srcId, hash: uHash }
+            return c
+          })
+          vm.sourceCodes.set(srcId, unitCodes)
+          for (const c of unitCodes) vm.codeByHash.set(c.contentHash, c)
+        }
+        return unitCodes[index]
       }
       return undefined
     },
@@ -323,14 +331,19 @@ const sourcesOf = (vm: Vm): Map<string, Source> => {
 
 const codeRef = (vm: Vm, code: object): Json | undefined => {
   if (!(code instanceof Code)) return undefined
-  if (vm.sourceCodes.get(code.source.id)?.[code.index] === code) {
-    return ["code", code.source.id, code.index]
+  const srcId = code.source.id
+  if (srcId.startsWith("unit:")) {
+    const unitCodes = vm.sourceCodes.get(srcId)
+    if (unitCodes !== undefined && unitCodes[code.index] === code) {
+      const uHash = hashCodeUnit(unitCodes)
+      const serialized = unitCodes.map((c) => ({ ...codeToJson(c), sites: [] }))
+      return ["imported-unit", uHash, code.index, serialized as unknown as Json]
+    }
   }
-  if (vm.codeByHash.get(code.contentHash) === code) {
-    const json = codeToJson(code)
-    return ["imported-code", { ...json, sites: [] } as unknown as Json]
+  if (vm.sourceCodes.get(srcId)?.[code.index] === code) {
+    return ["code", srcId, code.index]
   }
-  throw new SnapshotError(`Codec gap: function ${code.index} of ${code.source.id} is not this run's code.`)
+  throw new SnapshotError(`Codec gap: function ${code.index} of ${srcId} is not this run's code.`)
 }
 
 const invalid = (message: string): never => {

@@ -1,15 +1,10 @@
 /**
  * EffScript 100% Valid-TypeScript 3-Level Progressive Algebraic Effects SDK.
  *
- * Designed for dual use:
- * - Import types/helpers in `.ts` guest code (or ambiently via `effscript/sdk`) for full VS Code autocomplete,
- *   full generic method preservation (`<T>(options: T[]) => returns<T>()`), return-type transformation tracking,
- *   and compile-time `tsc` capability checking.
- * - Use `EffScript.make(...)` on the host to run `.ts` guest programs directly with type-stripping enabled.
+ * Has ZERO dependency on the optional `effect` peer package (Effect TS presets live in `effscript/effect`).
  */
 
 import { Runtime, type Options, type Globals } from "./runtime.js"
-import { Runtime as EffectRuntime, type Services } from "./effect/runtime.js"
 
 // --- Operation Spec Types ---
 
@@ -35,14 +30,12 @@ export type EffectOp<Name extends string = string> = {
 export type AnyEffectDef = {
   readonly $name: string
   readonly $ops: Record<string, EffectOp>
-  readonly $arity: Record<string, number>
 }
 
 /** A typed, callable effect capability namespace created by `defineEffect`. */
 export type EffectDef<Name extends string, Spec extends EffectSpec> = {
   readonly $name: Name
   readonly $ops: { readonly [K in keyof Spec & string]: EffectOp<`${Name}.${K}`> }
-  readonly $arity: { readonly [K in keyof Spec]: number }
 } & {
   readonly [K in keyof Spec]: Spec[K]
 }
@@ -121,46 +114,52 @@ export type CollectArray = { readonly [CollectArrayBrand]: true }
 /**
  * A reusable handler layer carrying:
  * - `E`: the `EffectDef` it handles
- * - `Out`: whether it preserves the body's return type (`IdentityReturn`), collects to `A[]` (`CollectArray`), or maps to `Out`
+ * - `Out`: return-type transform (`IdentityReturn`, `CollectArray`, or fixed output type `Out`)
  */
 export type HandlerLayer<E extends AnyEffectDef = AnyEffectDef, Out = IdentityReturn> = {
   readonly $effHandler: true
   readonly effect: E
-  apply<A>(body: () => A): ApplyReturn<A, Out>
+  apply<A>(body: () => A): ApplyTransform<A, Out>
 }
 
-type ApplyReturn<A, Out> = Out extends IdentityReturn ? A : Out extends CollectArray ? A[] : Out
+type ApplyTransform<A, T> = T extends IdentityReturn ? A : T extends CollectArray ? A[] : T
 
-type MergeReturn<OuterOut, InnerOut> = InnerOut extends IdentityReturn
-  ? OuterOut
-  : OuterOut extends IdentityReturn
-    ? InnerOut
-    : OuterOut extends CollectArray
-      ? ApplyReturn<InnerOut, CollectArray>
-      : OuterOut
+/** Applies a stack of transforms from innermost (last element) to outermost (first element). */
+type ApplyTransforms<A, Stack extends ReadonlyArray<unknown>> = Stack extends readonly [
+  ...infer Outer extends ReadonlyArray<unknown>,
+  infer Inner,
+]
+  ? ApplyTransforms<ApplyTransform<A, Inner>, Outer>
+  : A
+
+/** Last-write-wins object merge matching runtime `caps[key] = effect` overwrite semantics. */
+type Overwrite<Base, Extra> = Omit<Base, keyof Extra> & Extra
 
 /**
  * Flat, composable handler pipeline tracking BOTH:
- * - `Caps`: the exact record of provided capabilities (checked at compile time by `runWith`!)
- * - `Out`: the composed return-type transformation (e.g., `IdentityReturn`, `CollectArray`, or custom `Out`)
+ * - `Caps`: exact provided capabilities (last-write-wins, checked at compile time by `runWith`!)
+ * - `Transforms`: ordered list of return-type transforms (so two stacked collectors produce `A[][]`, never `CollectArray[]`!)
  */
-export type HandlerPipeline<Caps extends Record<string, any> = {}, Out = IdentityReturn> = {
+export type HandlerPipeline<
+  Caps extends Record<string, any> = {},
+  Transforms extends ReadonlyArray<unknown> = readonly [],
+> = {
   readonly $effPipeline: true
   use<Name extends string, Spec extends EffectSpec, NextOut>(
     handler: HandlerLayer<EffectDef<Name, Spec>, NextOut>,
-  ): HandlerPipeline<Caps & Record<Name, Cap<EffectDef<Name, Spec>>>, MergeReturn<Out, NextOut>>
-  use<OtherCaps extends Record<string, any>, NextOut>(
-    pipeline: HandlerPipeline<OtherCaps, NextOut>,
-  ): HandlerPipeline<Caps & OtherCaps, MergeReturn<Out, NextOut>>
+  ): HandlerPipeline<Overwrite<Caps, Record<Name, Cap<EffectDef<Name, Spec>>>>, readonly [...Transforms, NextOut]>
+  use<OtherCaps extends Record<string, any>, OtherTransforms extends ReadonlyArray<unknown>>(
+    pipeline: HandlerPipeline<OtherCaps, OtherTransforms>,
+  ): HandlerPipeline<Overwrite<Caps, OtherCaps>, readonly [...Transforms, ...OtherTransforms]>
   provide<Key extends string, E extends AnyEffectDef, NextOut>(
     key: Key,
     handler: HandlerLayer<E, NextOut>,
-  ): HandlerPipeline<Caps & Record<Key, Cap<E>>, MergeReturn<Out, NextOut>>
-  concat<OtherCaps extends Record<string, any>, NextOut>(
-    other: HandlerPipeline<OtherCaps, NextOut>,
-  ): HandlerPipeline<Caps & OtherCaps, MergeReturn<Out, NextOut>>
+  ): HandlerPipeline<Overwrite<Caps, Record<Key, Cap<E>>>, readonly [...Transforms, NextOut]>
+  concat<OtherCaps extends Record<string, any>, OtherTransforms extends ReadonlyArray<unknown>>(
+    other: HandlerPipeline<OtherCaps, OtherTransforms>,
+  ): HandlerPipeline<Overwrite<Caps, OtherCaps>, readonly [...Transforms, ...OtherTransforms]>
   /** Runs an ambient-effect function `(...args) => A` through this handler stack. */
-  run<Args extends any[], A>(fn: (...args: Args) => A, ...args: Args): ApplyReturn<A, Out>
+  run<Args extends any[], A>(fn: (...args: Args) => A, ...args: Args): ApplyTransforms<A, Transforms>
   /**
    * Runs a capability-injected function `(cap: RequiredCaps, ...args) => A` through this handler stack.
    * Fails to typecheck in vanilla `tsc` if `Caps` is missing any capability required by `fn`!
@@ -168,7 +167,7 @@ export type HandlerPipeline<Caps extends Record<string, any> = {}, Out = Identit
   runWith<RequiredCaps extends Record<string, any>, Args extends any[], A>(
     fn: (cap: RequiredCaps, ...args: Args) => A,
     ...args: Caps extends RequiredCaps ? Args : [missingCapabilities: Exclude<keyof RequiredCaps, keyof Caps>]
-  ): ApplyReturn<A, Out>
+  ): ApplyTransforms<A, Transforms>
 }
 
 export type PromiseInterleaving<T> = {
@@ -204,7 +203,10 @@ export type EffectGlobal = {
     impl: HandlerImpl<Spec, any, Out> | (() => HandlerImpl<Spec, any, Out>),
     options?: HandleOptions,
   ): HandlerLayer<EffectDef<Name, Spec>, Out>
-  /** Typed helper for branching/search handlers that collect branch results into `A[]`. */
+  /**
+   * Typed helper for branching/search handlers that collect branch results into `A[]`.
+   * Automatically installs a default `return(v) { return [v] }` clause if omitted so runtime matches the declared `A[]` type.
+   */
   collector<Name extends string, Spec extends EffectSpec>(
     effectDef: EffectDef<Name, Spec>,
     impl: HandlerImpl<Spec, any, any[]> | (() => HandlerImpl<Spec, any, any[]>),
@@ -224,14 +226,14 @@ export type EffectGlobal = {
 export type HandlersGlobal = {
   use<Name extends string, Spec extends EffectSpec, Out>(
     handler: HandlerLayer<EffectDef<Name, Spec>, Out>,
-  ): HandlerPipeline<Record<Name, Cap<EffectDef<Name, Spec>>>, Out>
-  use<Caps extends Record<string, any>, Out>(
-    pipeline: HandlerPipeline<Caps, Out>,
-  ): HandlerPipeline<Caps, Out>
+  ): HandlerPipeline<Record<Name, Cap<EffectDef<Name, Spec>>>, readonly [Out]>
+  use<Caps extends Record<string, any>, Transforms extends ReadonlyArray<unknown>>(
+    pipeline: HandlerPipeline<Caps, Transforms>,
+  ): HandlerPipeline<Caps, Transforms>
   provide<Key extends string, E extends AnyEffectDef, Out>(
     key: Key,
     handler: HandlerLayer<E, Out>,
-  ): HandlerPipeline<Record<Key, Cap<E>>, Out>
+  ): HandlerPipeline<Record<Key, Cap<E>>, readonly [Out]>
   stack(...handlers: ReadonlyArray<HandlerLayer<any, any> | HandlerPipeline<any, any>>): HandlerPipeline<any, any>
   run<Args extends any[], A>(fn: (...args: Args) => A, ...args: Args): A
   runWith<Args extends any[], A>(fn: (cap: {}, ...args: Args) => A, ...args: Args): A
@@ -253,14 +255,10 @@ export const defineEffect = <Name extends string, Spec extends EffectSpec>(
   throw new Error("defineEffect() is a guest EffScript built-in; execute this code inside EffScript.make().")
 }
 
-// --- Convenience Host Presets (TypeScript stripping enabled by default!) ---
+// --- Convenience Host Preset (Promise API, zero `effect` peer dependency!) ---
 
 export const EffScript = {
   /** Creates a Promise-based EffScript runtime with TypeScript guest stripping enabled by default. */
   make: <const G extends Globals = {}, const E extends Globals = {}>(options: Options<G, E> = {}) =>
     Runtime.make({ typescript: true, ...options }),
-  /** Creates an Effect TS EffScript runtime with TypeScript guest stripping enabled by default. */
-  makeEffect: <const G extends Globals = {}, const E extends Globals = {}>(
-    options: Options<G, E> = {},
-  ): EffectRuntime.Runtime<Services<G> | Services<E>> => EffectRuntime.make({ typescript: true, ...options }),
 }

@@ -375,9 +375,9 @@ export const forInKeys = <R>(ctx: Interpreter<R>, value: Value, node: AstNode): 
 
 // GetValue applies ToObject to the base before ToPropertyKey, so a nullish base throws before the key's own
 // toString runs.
-export const requireMemberBase = (node: MemberExpression, objectValue: Value, keyValue: Value): void => {
+export const requireMemberBase = (node: MemberExpression | undefined, objectValue: Value, keyValue: Value): void => {
   if (objectValue === null || objectValue === undefined) {
-    throw typeError(`Cannot read properties of ${objectValue} (reading '${coerceToString(keyValue)}').`, node.object)
+    throw typeError(`Cannot read properties of ${objectValue} (reading '${coerceToString(keyValue)}').`, node?.object)
   }
 }
 

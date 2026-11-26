@@ -74,6 +74,35 @@ describe("EffScript SDK Type-Level Checks", () => {
       // @ts-expect-error missing required capability 'search'
       dryRun.runWith(fixBug, { title: "missing search" })
 
+      // Stacked collectors compose return-type transforms: Winner -> Winner[] -> Winner[][]
+      const OuterSearch = defineEffect("OuterSearch", {
+        pick: <T>(_xs: T[]) => returns<T>(),
+      })
+      const outerCollector = Effect.collector(OuterSearch, {
+        pick(xs, k) {
+          return xs.map((x) => k.resume(x))
+        },
+      })
+      const nested: Winner[][] = Handlers.provide("llm", liveLLM)
+        .provide("fs", overlayFS)
+        .provide("search", beamSearch)
+        .use(outerCollector)
+        .runWith(fixBug, { title: "nested" })
+
+      // Repeated provide() is last-write-wins (replacing a capability key with a different effect)
+      const AltLLM = defineEffect("AltLLM", {
+        embed: (_text: string) => returns<number[]>(),
+      })
+      const altLLM = Effect.intercept(AltLLM, {
+        embed(_t, _next) {
+          return [1, 2, 3]
+        },
+      })
+      const replaced = Handlers.provide("llm", liveLLM).provide("llm", altLLM)
+      const _embedRes: number[] = replaced.runWith((cap: { llm: Cap<typeof AltLLM> }) => cap.llm.embed("hi"))
+      // @ts-expect-error 'llm' was replaced by AltLLM, so Cap<typeof LLM> is no longer satisfied
+      replaced.runWith((cap: { llm: Cap<typeof LLM> }) => cap.llm.complete("hi"))
+
       // Level 3 durable continuation API types
       const _level3 = (bytes: Uint8Array) => {
         const k = Continuation.fromBytes<string, number>(bytes)
@@ -82,7 +111,7 @@ describe("EffScript SDK Type-Level Checks", () => {
         return n
       }
 
-      return { winners, winners2, _level3 }
+      return { winners, winners2, nested, _embedRes, _level3 }
     }
 
     expect(typeof _typecheckOnly).toBe("function")

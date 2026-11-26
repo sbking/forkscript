@@ -44,6 +44,7 @@ export type Reaction =
       readonly onFulfilled: Callable | undefined
       readonly onRejected: Callable | undefined
       readonly derived: Resolving
+      readonly handlerEnv?: HandlerEnv | undefined
     }
   | { readonly kind: "combinator"; readonly combination: Combination; readonly index: number; called: boolean }
   | {
@@ -51,6 +52,7 @@ export type Reaction =
       readonly cleanup: Callable
       readonly target: Resolving
       readonly site: AstNode | undefined
+      readonly handlerEnv?: HandlerEnv | undefined
     }
   | { readonly kind: "finallyCleaned"; readonly target: Resolving }
   | { readonly kind: "finallyOutcome"; readonly target: Resolving; readonly outcome: Completion }

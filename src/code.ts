@@ -129,18 +129,136 @@ const words = ["code", "captures", "handlers", "finallies", "finallyOffsets", "s
 
 export type CodeJson = { readonly [field: string]: unknown }
 
+/** Encodes a single `ConstValue` into lossless JSON (preserving `bigint`, `-0`, `NaN`, `Infinity`). */
+const encodeConst = (k: ConstValue): unknown => {
+  if (typeof k === "bigint") return ["$b", k < 0n ? `-${(-k).toString(16)}` : k.toString(16)]
+  if (typeof k === "number") {
+    if (Number.isFinite(k) && !Object.is(k, -0)) return k
+    return ["$n", Object.is(k, -0) ? "-0" : String(k)]
+  }
+  return k
+}
+
+const decodeConst = (raw: unknown): ConstValue => {
+  if (Array.isArray(raw)) {
+    if (raw[0] === "$b" && typeof raw[1] === "string") {
+      const s = raw[1]
+      return s.startsWith("-") ? -BigInt(`0x${s.slice(1)}`) : BigInt(`0x${s}`)
+    }
+    if (raw[0] === "$n" && typeof raw[1] === "string") {
+      if (raw[1] === "-0") return -0
+      if (raw[1] === "NaN") return NaN
+      if (raw[1] === "Infinity") return Infinity
+      if (raw[1] === "-Infinity") return -Infinity
+    }
+  }
+  return raw as ConstValue
+}
+
 /** Code as JSON, for bytecode compiled ahead of time: every field but the source tree, which `codeFromJson` is given. */
 export const codeToJson = (code: Code): CodeJson => {
-  const { sourceObj: _, ...fields } = code
-  return { ...fields, ...Object.fromEntries(words.map((field) => [field, [...code[field]]])) }
+  const { sourceObj: _, _contentHash: _h, ...fields } = code as unknown as {
+    sourceObj: unknown
+    _contentHash: unknown
+    [k: string]: unknown
+  }
+  return {
+    ...fields,
+    consts: code.consts.map(encodeConst),
+    ...Object.fromEntries(words.map((field) => [field, [...code[field]]])),
+  }
 }
 
 export const codeFromJson = (data: CodeJson, sourceObj: Source): Code =>
   new Code({
     ...(data as unknown as ConstructorParameters<typeof Code>[0]),
+    consts: Array.isArray(data.consts) ? data.consts.map(decodeConst) : [],
     ...Object.fromEntries(words.map((field) => [field, Int32Array.from(data[field] as Array<number>)])),
     sourceObj,
   })
+
+/** Content-addressed hash for an entire compilation unit (`ReadonlyArray<Code>`), independent of `source.id` and `sites`. */
+export const hashCodeUnit = (codes: ReadonlyArray<Code>): string => {
+  let h1 = 0x811c9dc5
+  let h2 = 0x9e3779b9
+  const mixStr = (s: string) => {
+    for (let i = 0; i < s.length; i++) {
+      const ch = s.charCodeAt(i)
+      h1 = Math.imul(h1 ^ ch, 0x01000193)
+      h2 = Math.imul(h2 ^ ch, 0xff000193) ^ (h2 >>> 13)
+    }
+  }
+  mixStr(`unit:${codes.length}:`)
+  for (const c of codes) {
+    mixStr(`${c.index}:${c.contentHash};`)
+  }
+  return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0")
+}
+
+const VALID_OPS = new Set<number>(Object.values(Op))
+
+/**
+ * Validates an untrusted imported compilation unit before installing it into `vm.sourceCodes`:
+ * checks structural bounds, valid opcode bytes, handler/finally offsets, capture slots, and `Op.CLOSURE` child indices.
+ */
+export const validateCodeUnit = (codes: ReadonlyArray<Code>, fail: (msg: string) => never): void => {
+  if (codes.length === 0 || codes.length > 4096) fail("imported code unit size is out of bounds.")
+  for (let i = 0; i < codes.length; i++) {
+    const c = codes[i]!
+    if (c.index !== i) fail(`imported code index mismatch at ${i}.`)
+    if (!Number.isSafeInteger(c.params) || c.params < 0 || c.params > 4096) fail("invalid params count.")
+    if (!Number.isSafeInteger(c.locals) || c.locals < c.params || c.locals > 16384) fail("invalid locals count.")
+    if (!Number.isSafeInteger(c.maxStack) || c.maxStack < 0 || c.maxStack > 16384) fail("invalid maxStack.")
+    if (c.code.length === 0 || c.code.length > 1_000_000) fail("invalid bytecode length.")
+    for (let pc = 0; pc < c.code.length; pc++) {
+      const w = c.code[pc]!
+      const op = w & 0xff
+      if (!VALID_OPS.has(op)) fail(`unknown opcode ${op} at pc ${pc}.`)
+      if (op === Op.CLOSURE) {
+        const prev = pc > 0 ? c.code[pc - 1]! : 0
+        const fnIdx = (prev & 0xff) === Op.EXTRA ? ((prev >>> 16) << 16) | (w >>> 16) : w >>> 16
+        if (fnIdx < 0 || fnIdx >= codes.length) fail(`closure child index ${fnIdx} out of bounds.`)
+      }
+      if (op === Op.PUSH_CONST) {
+        const prev = pc > 0 ? c.code[pc - 1]! : 0
+        const kIdx = (prev & 0xff) === Op.EXTRA ? ((prev >>> 16) << 16) | (w >>> 16) : w >>> 16
+        if (kIdx < 0 || kIdx >= c.consts.length) fail(`constant index ${kIdx} out of bounds.`)
+      }
+    }
+    if (c.handlers.length % 4 !== 0) fail("malformed handlers table.")
+    for (let h = 0; h < c.handlers.length; h += 4) {
+      const start = c.handlers[h]!
+      const end = c.handlers[h + 1]!
+      const target = c.handlers[h + 2]!
+      const depth = c.handlers[h + 3]!
+      if (start < 0 || end > c.code.length || start > end || target < 0 || target >= c.code.length) {
+        fail("handler bounds out of range.")
+      }
+      if (depth < 0 || depth > c.maxStack) fail("handler stack depth out of range.")
+    }
+    if (c.captures.length % 2 !== 0) fail("malformed captures table.")
+    for (let cap = 0; cap < c.captures.length; cap += 2) {
+      const from = c.captures[cap]!
+      const slot = c.captures[cap + 1]!
+      if ((from !== 0 && from !== 1) || slot < 0 || slot > 16384) fail("capture descriptor out of range.")
+    }
+    for (let level = 0; level < c.finallyOffsets.length; level++) {
+      const off = c.finallyOffsets[level]!
+      if (off < 0 || off + 4 > c.finallies.length) fail("finally offset out of range.")
+      const tagSlot = c.finallies[off]!
+      const valSlot = c.finallies[off + 1]!
+      const targets = c.finallies[off + 3]!
+      if (tagSlot < 0 || tagSlot >= c.locals || valSlot < 0 || valSlot >= c.locals) {
+        fail("finally slot out of range.")
+      }
+      if (targets < 0 || off + 4 + targets > c.finallies.length) fail("finally targets out of range.")
+      for (let t = 0; t < targets; t++) {
+        const tgt = c.finallies[off + 4 + t]!
+        if (tgt !== -1 && (tgt < 0 || tgt >= c.code.length)) fail("finally target pc out of range.")
+      }
+    }
+  }
+}
 
 /** Raised when a narrow-jump function exceeds 16-bit jump range (`65,535` words) and must recompile in wide mode. */
 export class CodeSizeOverflow extends RangeError {

@@ -314,7 +314,7 @@ const runRestoredHostContinuation = async <R>(
   }
   const run: Run = { id: saw.runId, metadata: saw.metadata }
   const fresh = instantiate(resumed, run)
-  restoreInto(snapshot, fresh.vm, true)
+  restoreInto(snapshot, fresh.vm, false)
   if (action.kind === "resume") {
     const val =
       fresh.hosts !== undefined
@@ -529,7 +529,7 @@ export class Running<R> {
     this.ctx = ctx
     this.run_ = run
     this.driver = new Driver(ctx.vm, options?.context)
-    this.driver.onHostEffect = (stop) => this.runHostEffect(stop, options)
+    this.driver.onHostEffect = (stop, driverSignal) => this.runHostEffect(stop, options, driverSignal)
     if (roundTrip) this.driver.checkpoint = () => this.trip()
     this.startedAt = Date.now()
     return this.execute(options?.signal)
@@ -538,17 +538,36 @@ export class Running<R> {
   private async runHostEffect(
     stop: { readonly opName: string; readonly arg: unknown; readonly handler: EffectHandler<unknown> },
     options: RunOptions | undefined,
-  ): Promise<Completion> {
-    const captured = this.ctx.vm.capture({
-      limits: {
-        timeoutMs: this.setup.limits.timeoutMs ?? null,
-        maxOutputBytes: this.setup.limits.maxOutputBytes ?? null,
-      },
-      activeMs: this.activeBefore + (Date.now() - this.startedAt),
-      metadata: this.run_.metadata,
-      strict: false,
-    })
-    const snapshot = captured.snapshot
+    driverSignal: AbortSignal,
+  ): Promise<Completion | typeof CANCELLED> {
+    // Reuse the same suspend-eligibility and idempotent-replay rules as `Running.save()` so restored
+    // continuations never strand live `running` host calls!
+    const blocking = this.driver.blocking()
+    if (blocking.length > 0) {
+      return abrupt(
+        new SuspendError({
+          message: `Cannot capture continuation for host effect '${stop.opName}' while non-suspendable host calls are in progress (${blocking.map((b) => b.path).join(", ")}).`,
+          running: blocking,
+        }),
+      )
+    }
+    const replayed = this.ctx.vm.calls().filter((c) => c.status === "running" && c.policy === "idempotent")
+    for (const c of replayed) c.status = "queued"
+    let snapshot: Snapshot
+    try {
+      snapshot = this.ctx.vm.capture({
+        limits: {
+          timeoutMs: this.setup.limits.timeoutMs ?? null,
+          maxOutputBytes: this.setup.limits.maxOutputBytes ?? null,
+        },
+        activeMs: this.activeBefore + (Date.now() - this.startedAt),
+        metadata: this.run_.metadata,
+        strict: false,
+      }).snapshot
+    } finally {
+      for (const c of replayed) c.status = "running"
+    }
+
     let used = 0
     let aborted = false
     const rawCont: HostContinuation<Promise<Result>> = {
@@ -580,29 +599,51 @@ export class Running<R> {
       stop.handler.effectApi && this.setup.wrapContinuation !== undefined
         ? this.setup.wrapContinuation(rawCont)
         : rawCont
-    const controller = new AbortController()
+
+    // Link both the caller's signal and the driver's timeout/cancel signal into one AbortController.
+    const linked = new AbortController()
+    const onAbort = () => linked.abort(driverSignal.reason ?? options?.signal?.reason)
+    if (driverSignal.aborted || options?.signal?.aborted) onAbort()
+    driverSignal.addEventListener("abort", onAbort, { once: true })
+    options?.signal?.addEventListener("abort", onAbort, { once: true })
+
     const call: Call = {
       key: `${this.run_.id}:effect:${stop.opName}`,
       suspending: () => false,
-      signal: options?.signal ?? controller.signal,
+      signal: linked.signal,
       context: options?.context,
     }
     try {
-      let result = stop.handler.handle(stop.arg, k, call)
-      if (result instanceof HostWork) {
-        result = await new Promise<unknown>((resolve, reject) => {
-          result instanceof HostWork &&
-            result.start(options?.context, (settled) => {
-              if (settled.ok) resolve(settled.value)
-              else reject(settled.error)
-            })
+      const cancelled = new Promise<typeof CANCELLED>((resolve) => {
+        if (linked.signal.aborted) resolve(CANCELLED)
+        else linked.signal.addEventListener("abort", () => resolve(CANCELLED), { once: true })
+      })
+      const raw = stop.handler.handle(stop.arg, k, call)
+      let workPromise: Promise<unknown>
+      if (raw instanceof HostWork) {
+        workPromise = new Promise<unknown>((resolve, reject) => {
+          const stopWork = raw.start(options?.context, (settled) => {
+            if (settled.ok) resolve(settled.value)
+            else reject(settled.error)
+          })
+          if (typeof stopWork === "function") {
+            linked.signal.addEventListener("abort", () => stopWork(), { once: true })
+          }
         })
-      } else if (result instanceof Promise) {
-        result = await result
+      } else if (raw instanceof Promise) {
+        workPromise = raw
+      } else {
+        return normal(raw)
       }
-      return normal(result)
+      const raced = await Promise.race([workPromise.then((v) => ({ done: true as const, v })), cancelled.then(() => ({ done: false as const }))])
+      if (!raced.done) return CANCELLED
+      return normal(raced.v)
     } catch (error) {
+      if (linked.signal.aborted) return CANCELLED
       return abrupt(error)
+    } finally {
+      driverSignal.removeEventListener("abort", onAbort)
+      options?.signal?.removeEventListener("abort", onAbort)
     }
   }
 

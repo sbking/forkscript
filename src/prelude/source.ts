@@ -755,36 +755,50 @@ function effDefineEffect(namespace, spec, options) {
     const fullName = namespace + "." + methodName
     const op = lexical ? Effect.op(fullName) : Effect.named(fullName)
     ops[methodName] = op
-    const fnSpec = spec[methodName]
-    const count = typeof fnSpec === "function" ? fnSpec.length : 1
-    arity[methodName] = count
-    def[methodName] = (...args) => Effect.perform(op, count <= 1 ? args[0] : args)
+    arity[methodName] = typeof spec[methodName] === "function" ? spec[methodName].length : 0
+    def[methodName] = (...args) => Effect._performTuple(op, args)
   }
   return def
 }
 
-function effBuildClauses(effectDef, impl, isIntercept) {
+function effBuildClauses(effectDef, impl, isIntercept, isCollector) {
   const clauses = {}
   const names = Object.keys(impl)
+  let hasReturn = false
   for (let i = 0; i < names.length; i++) {
     const methodName = names[i]
     const userFn = impl[methodName]
     if (userFn === undefined) continue
-    if (methodName === "return" || methodName === "throw") {
+    if (methodName === "return") {
+      hasReturn = true
+      clauses[methodName] = userFn
+      continue
+    }
+    if (methodName === "throw") {
       clauses[methodName] = userFn
       continue
     }
     const op = effectDef && effectDef.$ops && methodName in effectDef.$ops ? effectDef.$ops[methodName] : methodName
-    const count = effectDef && effectDef.$arity && methodName in effectDef.$arity ? effectDef.$arity[methodName] : 1
+    const declaredArity = effectDef && effectDef.$arity && methodName in effectDef.$arity ? effectDef.$arity[methodName] : 0
+    const padArgs = (rawArg) => {
+      const args = rawArg && rawArg.$effTuple === true ? [...rawArg.args] : [rawArg]
+      while (args.length < declaredArity) args.push(undefined)
+      return args
+    }
     if (isIntercept) {
       clauses[op] = (rawArg, k) => {
-        const next = (...nextArgs) => Effect.perform(op, count <= 1 ? nextArgs[0] : nextArgs)
-        const out = count <= 1 ? userFn(rawArg, next) : userFn(...rawArg, next)
+        const next = (...nextArgs) => Effect._performTuple(op, nextArgs)
+        const out = userFn(...padArgs(rawArg), next)
         return k.resume(out)
       }
     } else {
-      clauses[op] = (rawArg, k) => (count <= 1 ? userFn(rawArg, k) : userFn(...rawArg, k))
+      clauses[op] = (rawArg, k) => {
+        return userFn(...padArgs(rawArg), k)
+      }
     }
+  }
+  if (isCollector && !hasReturn) {
+    clauses.return = (v) => [v]
   }
   return clauses
 }
@@ -795,7 +809,7 @@ function Effect$intercept(effectDef, implOrFactory, options) {
     effect: effectDef,
     apply(bodyFn) {
       const impl = typeof implOrFactory === "function" ? implOrFactory() : implOrFactory
-      return Effect.handle(bodyFn, effBuildClauses(effectDef, impl, true), options)
+      return Effect.handle(bodyFn, effBuildClauses(effectDef, impl, true, false), options)
     },
   }
 }
@@ -806,13 +820,20 @@ function Effect$handler(effectDef, implOrFactory, options) {
     effect: effectDef,
     apply(bodyFn) {
       const impl = typeof implOrFactory === "function" ? implOrFactory() : implOrFactory
-      return Effect.handle(bodyFn, effBuildClauses(effectDef, impl, false), options)
+      return Effect.handle(bodyFn, effBuildClauses(effectDef, impl, false, false), options)
     },
   }
 }
 
 function Effect$collector(effectDef, implOrFactory, options) {
-  return Effect$handler(effectDef, implOrFactory, options)
+  return {
+    $effHandler: true,
+    effect: effectDef,
+    apply(bodyFn) {
+      const impl = typeof implOrFactory === "function" ? implOrFactory() : implOrFactory
+      return Effect.handle(bodyFn, effBuildClauses(effectDef, impl, false, true), options)
+    },
+  }
 }
 
 function Effect$explorePromises(asyncFn, options) {

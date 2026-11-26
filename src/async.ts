@@ -26,7 +26,13 @@ import { abrupt, type Completion, Interruption, Invoke, MAX_CALL_DEPTH, normal }
 import { type Combination, type Job, type Reaction, Resolving } from "./scheduler.js"
 import { internalCode, VmIntrinsic } from "./prelude/internal.js"
 import { CodeFlags } from "./opcodes.js"
-import { type DelimitedSchedulerObj, type HandlerEnv, restoreHandlerEnvOnWake } from "./effects.js"
+import {
+  captureHandlerEnv,
+  type DelimitedSchedulerObj,
+  type HandlerEnv,
+  restoreHandlerEnvOnCallback,
+  restoreHandlerEnvOnWake,
+} from "./effects.js"
 import { type Frame, type FrameMode, Mode, type Vm } from "./vm.js"
 
 export type SettlingTarget = {
@@ -119,12 +125,17 @@ export class VmScheduler {
   }
 
   then(promise: PromiseObj, reaction: Reaction): void {
+    let attached = reaction
+    if ((reaction.kind === "handler" || reaction.kind === "finally") && reaction.handlerEnv === undefined) {
+      const env = captureHandlerEnv(this.vm, this.vm.frames.length, undefined)
+      if (env !== undefined) attached = { ...reaction, handlerEnv: env }
+    }
     if (promise.state === "pending") {
-      promise.reactions.push(reaction)
+      promise.reactions.push(attached)
     } else {
       if (promise.state === "rejected") this.unhandled.delete(promise)
       const settled = promise.state === "fulfilled" ? normal(promise.result) : abrupt(promise.result)
-      this.enqueue({ kind: "reaction", reaction, settled })
+      this.enqueue({ kind: "reaction", reaction: attached, settled })
     }
     promise.handled = true
   }
@@ -316,6 +327,9 @@ export class VmScheduler {
     const call = react(vm.ctx, reaction, job.settled)
     if (call === undefined) return
     if (call.kind === "handler") {
+      if (reaction.kind === "handler" && reaction.handlerEnv !== undefined) {
+        restoreHandlerEnvOnCallback(vm, reaction.handlerEnv, call.derived)
+      }
       this.enterSettlingCall(
         undefined,
         call.handler,
@@ -329,13 +343,17 @@ export class VmScheduler {
       return
     }
     if (call.kind === "finally") {
+      const target = new FinallyTarget(vm, call.made, call.site, call.outcome)
+      if (reaction.kind === "finally" && reaction.handlerEnv !== undefined) {
+        restoreHandlerEnvOnCallback(vm, reaction.handlerEnv, target)
+      }
       this.enterSettlingCall(
         undefined,
         call.cleanup,
         undefined,
         [],
         Mode.SETTLE,
-        new FinallyTarget(vm, call.made, call.site, call.outcome),
+        target,
         undefined,
         call.site,
       )

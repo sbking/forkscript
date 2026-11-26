@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test"
 import { Context, Effect as Fx } from "effect"
 import { EffScript, Host } from "../src/index.js"
-import { Host as EffectHost } from "../src/effect/index.js"
+import { EffScript as EffectEffScript, Host as EffectHost } from "../src/effect/index.js"
 
 const runTS = async (code: string, options?: Parameters<typeof EffScript.make>[0]) => {
   const runtime = EffScript.make(options)
@@ -435,7 +435,7 @@ describe("EffScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", (
 
     const saved = new Map<string, Uint8Array>()
 
-    const fxRuntime = EffScript.makeEffect({
+    const fxRuntime = EffectEffScript.make({
       effects: () => ({
         "LLM.complete": EffectHost.fn(([prompt]) => Fx.map(ModelService, (m) => m.complete(String(prompt)))),
         "Approval.request": EffectHost.effect((req: { title: string }, k) =>

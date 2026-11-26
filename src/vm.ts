@@ -96,6 +96,7 @@ import { registerAsyncIntrinsics, type SettlingTarget, VmScheduler } from "./asy
 import type { Code } from "./code.js"
 import {
   ContinuationAbort,
+  handleAbortBarrierReturn,
   handleAbortBarrierUnwind,
   handleEffectPush,
   handleEffectReturn,
@@ -2169,6 +2170,9 @@ export class Vm {
     if (frame.mode === Mode.HANDLE) {
       return handleEffectReturn(this, frame, v)
     }
+    if (frame.mode === Mode.ABORT_BARRIER) {
+      return handleAbortBarrierReturn(this, frame)
+    }
     frames.pop()
     this.release(frame)
     return true
@@ -2646,11 +2650,11 @@ export class Vm {
       }
     }
     const site = frame.code.siteAt(pc)!
-    const memberNode = site as MemberExpression
-    if (mode !== 2) requireMemberBase(memberNode, o, keyVal)
+    const memberNode = site as MemberExpression | undefined
+    if (mode !== 2) requireMemberBase(memberNode as MemberExpression, o, keyVal)
     if (keyVal instanceof Obj && !isOpaque(keyVal)) {
       frame.sp = sp - 2
-      this.pushInternalCall("$vmGetElem", [o, keyVal], memberNode.property ?? site)
+      this.pushInternalCall("$vmGetElem", [o, keyVal], memberNode?.property ?? site)
       return GETTER_ENTERED
     }
     return this.readMember(frame, sp - 2, mode, o, propertyKey(keyVal), site, pc)
@@ -2671,8 +2675,8 @@ export class Vm {
 
   // The reference `o[key]` that the member expression at `site` names.
   private resolveMember(o: Value, key: PropertyKey, site: AstNode) {
-    const member = site as MemberExpression
-    return resolveProperty(this.ctx.builtins, o, key, member.object ?? site, member.property ?? site)
+    const member = site as MemberExpression | undefined
+    return resolveProperty(this.ctx.builtins, o, key, member?.object ?? site, member?.property ?? site)
   }
 
   // `o[key] = v`, with `v` popped and `o` at `sp - 1`. True when a program setter runs (`$vmSet` answers `v`).

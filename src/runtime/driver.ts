@@ -50,12 +50,16 @@ export class Driver {
   checkpoint: (() => void) | undefined
   /** Called when an unhandled guest `Effect.perform` hits a full `Host.effect((arg, k, call) => ...)` handler. */
   onHostEffect:
-    | ((stop: {
-        readonly opName: string
-        readonly arg: unknown
-        readonly handler: EffectHandler<unknown>
-      }) => Promise<Completion>)
+    | ((
+        stop: {
+          readonly opName: string
+          readonly arg: unknown
+          readonly handler: EffectHandler<unknown>
+        },
+        signal: AbortSignal,
+      ) => Promise<Completion | typeof CANCELLED>)
     | undefined
+  private activeHostEffectController: AbortController | undefined
 
   constructor(
     public vm: Vm,
@@ -96,7 +100,16 @@ export class Driver {
         if (this.onHostEffect === undefined) {
           return abrupt(new HostFailure("ExecutionFailure", `No host effect runner registered for '${stop.opName}'.`))
         }
-        return await this.onHostEffect(stop)
+        const controller = new AbortController()
+        this.activeHostEffectController = controller
+        try {
+          const outcome = await this.onHostEffect(stop, controller.signal)
+          if (this.cancelled) return CANCELLED
+          if (this.interrupted) throw new Interrupted()
+          return outcome
+        } finally {
+          if (this.activeHostEffectController === controller) this.activeHostEffectController = undefined
+        }
       }
       if (stop.kind === "stuck") {
         return abrupt(
@@ -150,6 +163,7 @@ export class Driver {
   /** Stops the run: `run` returns `CANCELLED` at its next step. */
   cancel(): void {
     this.cancelled = true
+    this.activeHostEffectController?.abort()
     this.wake?.()
   }
 
@@ -159,6 +173,7 @@ export class Driver {
    */
   interrupt(): Promise<void> {
     this.stopping = true
+    this.activeHostEffectController?.abort()
     return (this.stopped ??= this.stop())
   }
 
