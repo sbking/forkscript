@@ -119,7 +119,17 @@ export type CollectorImpl<Spec extends EffectSpec, Ret = never> = {
  * What a collector's clauses answer with: its `return` clause's output, or (with the default `return(v) { return [v] }`)
  * an array of results whose element type is the body's, which a collector's definition can't name yet.
  */
-export type CollectorAnswer<Ret> = [Ret] extends [never] ? ReadonlyArray<unknown> : Ret
+export type CollectorAnswer<Ret> = [Ret] extends [never] ? ReadonlyArray<Collected> : Ret
+
+/**
+ * One result of a default collector's handled body. Its real type is the body's result type, which the collector's
+ * definition can't name (the same collector collects a `number` body into `number[]` and a `string` body into
+ * `string[]`), so its clauses see it as this opaque stand-in: `k` resumes to an array of them, and a clause answers
+ * with what its resumptions gave (spread, concatenated, filtered or flat-mapped) or with nothing (`[]`). An answer the
+ * clause made up, such as `["wrong"]`, is not one, so it can't slip into a result typed as the body's `A[]`.
+ */
+export declare const CollectedBrand: unique symbol
+export type Collected = { readonly [CollectedBrand]: true }
 
 /** The result transform of a collector: `CollectArray` with the default return clause, else its return clause's output. */
 export type CollectorOut<Ret> = [Ret] extends [never] ? CollectArray : Ret

@@ -15,7 +15,7 @@ import { hostGlobals } from "./extensions.js"
 import { createBuiltins } from "./intrinsics.js"
 import { Interpreter } from "./interpreter.js"
 import type { Value } from "./objects.js"
-import { type Diagnostic, formatLocation, sourceLocation, Throw } from "./model.js"
+import { type Diagnostic, formatLocation, PendingThrow, sourceLocation, Throw } from "./model.js"
 import { CANCELLED, Driver, SUSPENDED } from "./driver.js"
 import { abrupt, type Completion, Interruption, normal } from "./signals.js"
 import { Source } from "./source.js"
@@ -316,11 +316,22 @@ const decodeHostContinuation = (key: Uint8Array, bytes: Uint8Array): HostContinu
   return parsed as HostContinuationEnvelope
 }
 
+/** What a restored host continuation does at its paused `Effect.perform`. */
+type RestoreAction =
+  | { readonly kind: "resume"; readonly value: unknown }
+  | { readonly kind: "throw"; readonly error: unknown }
+  | { readonly kind: "abort"; readonly reason: unknown }
+
 const runRestoredHostContinuation = async <R>(
   setup: Setup<R>,
   snapshot: Snapshot,
-  action: { readonly kind: "resume"; readonly value: unknown } | { readonly kind: "throw"; readonly error: unknown } | { readonly kind: "abort"; readonly reason: unknown },
+  action: RestoreAction,
   options?: RunOptions,
+  /**
+   * Called once the restored run exists and the action has been applied to it, just before it starts. Nothing in this
+   * function awaits before then, so a caller learns synchronously whether the replacement run was created.
+   */
+  onReady?: () => void,
 ): Promise<Result> => {
   const saw = header(snapshot)
   const resumed: Setup<R> = {
@@ -332,6 +343,47 @@ const runRestoredHostContinuation = async <R>(
     },
   }
   const run: Run = { id: saw.runId, metadata: saw.metadata }
+  let fresh: Interpreter<R>
+  try {
+    fresh = prepareRestored(resumed, run, snapshot, action)
+  } catch (error) {
+    throw hostSideError(error)
+  }
+  onReady?.()
+  const running = new Running(resumed, saw.budget.activeMs, () => [fresh, run] as const, true)
+  return finishExecution(running.run(options))
+}
+
+/**
+ * A failure the VM raised before a restored run started (a resume value that can't cross into the program), as the
+ * host-side error the caller's promise rejects with, rather than the VM's internal record of it.
+ */
+const hostSideError = (error: unknown): unknown => {
+  if (error instanceof PendingThrow) {
+    const Type = hostErrorTypes[error.type] ?? Error
+    return new Type(error.message)
+  }
+  if (error instanceof Throw) return new Error(normalizeError(error).message)
+  return error
+}
+
+const hostErrorTypes: Readonly<Record<string, ErrorConstructor>> = {
+  Error,
+  TypeError,
+  RangeError,
+  ReferenceError,
+  SyntaxError,
+  URIError,
+  EvalError,
+}
+
+/** A fresh instance holding `snapshot`'s state, with `action` applied at the paused `Effect.perform`. */
+const prepareRestored = <R>(
+  resumed: Setup<R>,
+  run: Run,
+  snapshot: Snapshot,
+  action: RestoreAction,
+): Interpreter<R> => {
   const fresh = instantiate(resumed, run)
   restoreInto(snapshot, fresh.vm, false)
   if (action.kind === "resume") {
@@ -357,8 +409,7 @@ const runRestoredHostContinuation = async <R>(
         : fromJson(fresh, (action.reason as Json) ?? null)
     fresh.vm.abortFromHostEffect(reasonVal)
   }
-  const running = new Running(resumed, saw.budget.activeMs, () => [fresh, run] as const, true)
-  return finishExecution(running.run(options))
+  return fresh
 }
 
 /** Resumes a serialized host continuation (`k.toBytes()`) with `value` inside `setup` (allowing hot-swapped handlers). */
@@ -597,7 +648,9 @@ export class Running<R> {
     // run keeps owning it until the handler hands the continuation on, by exporting it (`k.toBytes()`) or running it
     // (`k.resume`, `k.throw`, `k.abort`). From then on the continuation's restored runs wait on or cancel that work, and
     // this run ending does not cancel it. A handler that does neither (it returns, throws, or never runs because the run
-    // was cancelled first) leaves the work to this run, whose teardown cancels it.
+    // was cancelled first) leaves the work to this run, whose teardown cancels it. Running the continuation hands the
+    // work on only once its replacement run exists: a resume that fails first (a value that cannot cross, a snapshot
+    // that does not fit this host) leaves the work with this run.
     const startedAtCapture = this.ctx.vm
       .calls()
       .filter((c) => c.status === "started")
@@ -622,21 +675,22 @@ export class Running<R> {
       },
       resume: (value?: unknown) => {
         if (aborted) return Promise.reject(new TypeError(`Host continuation '${stop.opName}' has been aborted.`))
-        used++
-        handOver()
-        return runRestoredHostContinuation(this.setup, snapshot, { kind: "resume", value }, options)
+        return runRestoredHostContinuation(this.setup, snapshot, { kind: "resume", value }, options, () => {
+          used++
+          handOver()
+        })
       },
       throw: (error: unknown) => {
         if (aborted) return Promise.reject(new TypeError(`Host continuation '${stop.opName}' has been aborted.`))
-        used++
-        handOver()
-        return runRestoredHostContinuation(this.setup, snapshot, { kind: "throw", error }, options)
+        return runRestoredHostContinuation(this.setup, snapshot, { kind: "throw", error }, options, () => {
+          used++
+          handOver()
+        })
       },
       abort: async (reason?: unknown) => {
         if (aborted) return
         aborted = true
-        handOver()
-        await runRestoredHostContinuation(this.setup, snapshot, { kind: "abort", reason }, options)
+        await runRestoredHostContinuation(this.setup, snapshot, { kind: "abort", reason }, options, handOver)
       },
     }
     const k =

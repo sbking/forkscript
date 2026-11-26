@@ -23,15 +23,25 @@
   and runs every hook even when one throws (the first failure is thrown after). A guard keeps its owning handler
   world across an outer resume. With `isolate: false`, the program's objects are shared between shots but each shot
   still gets its own async control flow (promises, their reactions and resolving functions, handler targets, delimited
-  schedulers) and handler worlds, so an awaited helper's shots each settle, and guards keep their owners. Forked async
-  generators and `for await` over a sync iterable settle their own branch's state.
+  schedulers) and handler worlds, so an awaited helper's shots each settle, and guards keep their owners. A guard shared
+  between shots is owned by the shot that is running, so after an inner resume and then an outer one, an inner
+  `k.abort()` still runs its `onAbort`. Generators are control flow too, so a forked async generator's pending
+  `return()` settles each shot's own promise. Forked async generators and `for await` over a sync iterable settle their
+  own branch's state, and a program-defined sync iterator under `for await` is copied with each isolated shot, so every
+  shot sees the same remaining sequence. Copying a shot's state no longer recurses once per link of a long chain (a
+  linked list thousands deep), so whatever `k.toBytes()` writes, `Continuation.fromBytes` restores.
 - `Host.effect`: a durable call in `wait` when the continuation is captured passes to the continuation once the
   handler exports it (`k.toBytes()`) or runs it (`k.resume`, `k.throw`, `k.abort`), so the run ending then doesn't
   cancel it; a handler that returns or throws without doing either leaves the work to the run, which cancels it as it
-  ends. An abort that arrives while the handler's work starts stops that work. Snapshot host-global checks cover every
-  registered host global by name and kind, primitives and second names for one value included.
+  ends. Running it hands the work on only once the restored run exists: a `k.resume(value)` that is refused first (a
+  value that can't cross, such as a circular object) rejects with a `TypeError` and leaves the work to the run. An
+  abort that arrives while the handler's work starts stops that work. Snapshot host-global checks cover every
+  registered host global by name and kind, primitives and second names for one value included, and don't depend on the
+  order the host added its globals or their properties in.
 - `defineEffect` counts defaulted parameters of an operation's spec, so `k` never shifts into one. A collector's custom
-  `return` clause types the pipeline result, and its operation and `throw` clauses must answer with that type.
+  `return` clause types the pipeline result, and its operation and `throw` clauses must answer with that type. A
+  default collector's clauses answer with what their resumptions gave (or `[]`), so one can't type `["wrong"]` into a
+  numeric body's `number[]`.
   `Handlers.stack(...)` keeps its layers' result types; spread over an array of unknown length, the result is
   `unknown` unless every layer it can hold keeps the body's type.
 - `ArrayBuffer`: the constructor, `byteLength`, `slice`, `ArrayBuffer.isView`, and the `resizable`, `maxByteLength`

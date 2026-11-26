@@ -175,9 +175,16 @@ const tagOf = (macKey: Uint8Array, domain: string, nonce: Uint8Array, ciphertext
   hmacSha256(macKey, MAGIC, domainBytes(domain), nonce, ciphertext)
 
 /** Encrypts and seals `payload` for `domain` (what kind of envelope it is, so one kind can't be passed off as another). */
-export const seal = (key: Uint8Array, domain: string, payload: Uint8Array): Uint8Array => {
+export const seal = (key: Uint8Array, domain: string, payload: Uint8Array): Uint8Array =>
+  sealWithNonce(key, domain, payload, crypto.getRandomValues(new Uint8Array(NONCE_BYTES)))
+
+/**
+ * `seal` with a given nonce instead of a fresh random one: deterministic, for conformance vectors that pin the wire
+ * format byte for byte. A nonce must never be reused with the same key outside of such a vector.
+ */
+export const sealWithNonce = (key: Uint8Array, domain: string, payload: Uint8Array, nonce: Uint8Array): Uint8Array => {
+  if (nonce.byteLength !== NONCE_BYTES) throw new RangeError(`A seal nonce is ${NONCE_BYTES} bytes.`)
   const { encKey, macKey } = deriveKeys(key)
-  const nonce = crypto.getRandomValues(new Uint8Array(NONCE_BYTES))
   const ciphertext = ctrXor(encKey, nonce, payload)
   const out = new Uint8Array(HEADER_BYTES + ciphertext.byteLength)
   out.set(MAGIC, 0)

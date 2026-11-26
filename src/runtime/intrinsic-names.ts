@@ -53,17 +53,24 @@ export class IntrinsicNames {
       for (; next < this.hostValues.length; next++) {
         const item = this.hostValues[next]!
         const base = this.hostNames[next]!
-        for (const [key, slot] of item.props) if ("value" in slot) visit(slot.value, () => member(base, key))
+        // In name order, as the globals are: which path names a value two of them reach does not depend on the order
+        // the host happened to add properties in.
+        const named: Array<readonly [string, Value]> = []
+        for (const [key, slot] of item.props) if ("value" in slot) named.push([member(base, key), slot.value])
+        named.sort(byName)
+        for (const [path, value] of named) visit(value, () => path)
         if (item.proto !== null) visit(item.proto, () => member(base, prototypeKey))
       }
     }
-    for (const [name, value] of hosts) {
+    // Walked in name order, so the names (and the fingerprint made of them) don't depend on the order the host listed
+    // its globals in.
+    for (const [name, value] of [...hosts].sort(byName)) {
       visit(value, () => `@${name}`)
       drain()
     }
     this.globalHostCount = this.hostValues.length
     // `&` starts no host global's name (those are `@name`) and no static name, so these can't collide with either.
-    for (const [name, value] of effects) {
+    for (const [name, value] of [...effects].sort(byName)) {
       visit(value, () => `&effect:${name}`)
       drain()
     }
@@ -215,6 +222,10 @@ const symbolNames = new Map<symbol, string>([
 ])
 
 /** How a program reads `key` from `base`: `base.key`, or `base["key"]` for a key that isn't a name. */
+/** Orders `[name, value]` pairs by name, by UTF-16 code units (the same in every JavaScript runtime). */
+const byName = (a: readonly [string, unknown], b: readonly [string, unknown]): number =>
+  a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0
+
 export const member = (base: string, key: string | symbol): string => {
   if (typeof key === "symbol") return `${base}${symbolNames.get(key) ?? `[${String(key)}]`}`
   return /^[A-Za-z_$][\w$]*$/.test(key) ? `${base}.${key}` : `${base}[${JSON.stringify(key)}]`

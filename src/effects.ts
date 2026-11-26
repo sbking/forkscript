@@ -482,6 +482,9 @@ export type CloneOptions = {
   readonly liveAnswer?: PromiseObj | undefined
 }
 
+/** How many fills `cloneWorldGraph` nests before it queues the next (see `fill` there). */
+const CLONE_NESTING = 256
+
 /**
  * Clones `frames` and every mutable VM object reachable from `frames` whose allocation `world` is
  * inside `rootWorld`'s subtree. Preserves the exact nested world hierarchy via a bijective `worldMap`
@@ -544,6 +547,36 @@ export const cloneWorldGraph = (
   }
 
   const memo = new Map<unknown, unknown>(options.substitutions ?? [])
+  // Filling in a copy (an object's properties, an array's items, a cell's value, a collection's entries) recurses into
+  // what it holds. Past `CLONE_NESTING` nested fills the fill is queued instead, to run once the current one unwinds:
+  // a long chain (a linked list thousands deep) clones in bounded stack, as the serializer walks it. Each copy is in the
+  // memo before it is filled, so every reference still reaches the one copy, and the queue is drained before anything
+  // reads the clone. A queued fill keeps the live-answer depth it was queued under.
+  let nesting = 0
+  const queued: Array<readonly [() => void, number]> = []
+  const fill = (task: () => void): void => {
+    if (nesting >= CLONE_NESTING) {
+      queued.push([task, insideLiveAnswer])
+      return
+    }
+    nesting++
+    try {
+      task()
+    } finally {
+      nesting--
+    }
+  }
+  const drainQueued = (): void => {
+    for (let next = queued.pop(); next !== undefined; next = queued.pop()) {
+      const outer = insideLiveAnswer
+      insideLiveAnswer = next[1]
+      try {
+        fill(next[0])
+      } finally {
+        insideLiveAnswer = outer
+      }
+    }
+  }
   const prevWorld = setActiveWorld(newRootWorld)
   try {
     const cloneValue = <T>(val: T): T => {
@@ -557,7 +590,9 @@ export const cloneWorldGraph = (
         const copy = new Cell(HOLE)
         copy.world = remapWorld(val.world)
         memo.set(val, copy)
-        copy.v = cloneValue(val.v)
+        fill(() => {
+          copy.v = cloneValue(val.v)
+        })
         return copy as unknown as T
       }
       if (val instanceof CustomIter) {
@@ -646,7 +681,13 @@ export const cloneWorldGraph = (
         ) {
           return val
         }
-        const control = val instanceof PromiseObj || val instanceof Resolver || val instanceof DelimitedSchedulerObj
+        // A generator is control state too: its suspended frame and its queue of requests (each with the resolving
+        // functions of the promise a caller awaits) are how a shot's own awaits settle.
+        const control =
+          val instanceof PromiseObj ||
+          val instanceof Resolver ||
+          val instanceof DelimitedSchedulerObj ||
+          val instanceof GeneratorObj
         if (!(control ? inControl(val.world) : inWorld(val.world))) return val
         return cloneObj(val) as unknown as T
       }
@@ -661,7 +702,9 @@ export const cloneWorldGraph = (
       return val
     }
 
-    const copyObjProps = (src: Obj, dst: Obj): void => {
+    const copyObjProps = (src: Obj, dst: Obj): void => fill(() => fillObjProps(src, dst))
+
+    const fillObjProps = (src: Obj, dst: Obj): void => {
       dst.extensible = src.extensible
       dst.hasProgramAccessors = src.hasProgramAccessors
       dst.proto = src.proto === null ? null : cloneValue(src.proto)
@@ -707,9 +750,11 @@ export const cloneWorldGraph = (
         const items: Array<Value> = new Array(obj.items.length)
         const copy = new Arr(baseProto, items)
         memo.set(obj, copy)
-        for (let i = 0; i < obj.items.length; i++) {
-          if (i in obj.items) items[i] = cloneValue(obj.items[i])
-        }
+        fill(() => {
+          for (let i = 0; i < obj.items.length; i++) {
+            if (i in obj.items) items[i] = cloneValue(obj.items[i])
+          }
+        })
         copy.elements = { ...obj.elements }
         copyObjProps(obj, copy)
         return copy
@@ -743,14 +788,18 @@ export const cloneWorldGraph = (
       if (obj instanceof MapObj) {
         const copy = new MapObj(baseProto)
         memo.set(obj, copy)
-        ;(copy as { map: OrderedTable }).map = cloneValue(obj.map)
+        fill(() => {
+          ;(copy as { map: OrderedTable }).map = cloneValue(obj.map)
+        })
         copyObjProps(obj, copy)
         return copy
       }
       if (obj instanceof SetObj) {
         const copy = new SetObj(baseProto)
         memo.set(obj, copy)
-        ;(copy as { set: OrderedTable }).set = cloneValue(obj.set)
+        fill(() => {
+          ;(copy as { set: OrderedTable }).set = cloneValue(obj.set)
+        })
         copyObjProps(obj, copy)
         return copy
       }
@@ -855,13 +904,16 @@ export const cloneWorldGraph = (
         return copy
       }
       if (obj instanceof IteratorObj) {
-        const copy = new IteratorObj(baseProto, cloneValue(obj.cursor))
+        const copy = new IteratorObj(baseProto, cloneCursor(obj.cursor))
         memo.set(obj, copy)
         copyObjProps(obj, copy)
         return copy
       }
       if (obj instanceof AsyncFromSyncIterator) {
-        const copy = new AsyncFromSyncIterator(baseProto, cloneValue(obj.sync), obj.site)
+        // A program iterator's record is a plain object, which `cloneValue` hands back as is: `cloneCursor` copies it
+        // with its iterator (and so the iterator's own state), the same copy the adapter's close-on-rejection reaction
+        // gets through the memo.
+        const copy = new AsyncFromSyncIterator(baseProto, cloneCursor(obj.sync), obj.site)
         memo.set(obj, copy)
         copyObjProps(obj, copy)
         return copy
@@ -1153,6 +1205,7 @@ export const cloneWorldGraph = (
 
     const clonedFrames = frames.map((f) => cloneFrame(f))
     const clonedExtra = extraRoots === undefined ? [] : extraRoots.map((x) => cloneValue(x))
+    drainQueued()
     for (const [source, cursor] of cursors) sink.track(source instanceof MapObj ? source.map : source.set, cursor)
     return { frames: clonedFrames, extra: clonedExtra, worldMap, remap: remapWorld }
   } finally {
@@ -1646,16 +1699,35 @@ const execPerform = (
   const target = markerFrame.target as HandlerTarget
 
   // Collect all active resource guards inside this handler's world subtree, with the world each is registered under
-  // (its logical owner, which for a guard shared by an `isolate: false` shot is not the world it was made in).
+  // (its logical owner, which for a guard shared by an `isolate: false` shot is not the world it was made in). A shared
+  // guard is registered once per shot that resumed it, so it can appear under several worlds here: its owner is the
+  // one on the performing code's own world path (the deepest such), since that is the shot actually running. An
+  // earlier shot's registration (or the world the guard was first made in) would place the guard outside this shot's
+  // handlers once the continuation resumes, and a later capture by them would miss it.
+  const performerWorld = vm.activeWorld
+  const worldDepth = (w: number): number => {
+    let depth = 0
+    for (let cur: number | undefined = w; cur !== undefined && cur !== 0 && depth < 4096; depth++) {
+      cur = vm.worldParents.get(cur)
+    }
+    return depth
+  }
   const activeGuards: Array<ResourceGuardObj> = []
   const activeOwners: Array<number> = []
+  const ownerOnPath: Array<boolean> = []
   for (const [w, guards] of vm.worldGuards) {
-    if (isWorldInSubtree(w, target.worldId, vm.worldParents)) {
-      for (const g of guards) {
-        if (!g.released && !activeGuards.includes(g)) {
-          activeGuards.push(g)
-          activeOwners.push(w)
-        }
+    if (!isWorldInSubtree(w, target.worldId, vm.worldParents)) continue
+    const onPath = isWorldInSubtree(performerWorld, w, vm.worldParents)
+    for (const g of guards) {
+      if (g.released) continue
+      const i = activeGuards.indexOf(g)
+      if (i < 0) {
+        activeGuards.push(g)
+        activeOwners.push(w)
+        ownerOnPath.push(onPath)
+      } else if (onPath && (!ownerOnPath[i] || worldDepth(w) > worldDepth(activeOwners[i]!))) {
+        activeOwners[i] = w
+        ownerOnPath[i] = true
       }
     }
   }

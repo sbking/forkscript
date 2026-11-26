@@ -60,16 +60,21 @@ export type SnapshotHeader = Header
 
 /**
  * The host globals' fingerprint: every registered global by name and kind (primitives and second names for one object
- * included; see `Interpreter.hostGlobalShape`), the objects they reach, and the hooks and namespaces among them.
+ * included; see `Interpreter.hostGlobalShape`), the objects they reach, and the hooks and namespaces among them. Each
+ * list is sorted before hashing, so the fingerprint depends on what the host registered, not on the order its objects'
+ * properties were added in (which differs between hosts building the same globals, and between JavaScript runtimes).
  */
 export const hostsId = (ctx: Interpreter<unknown>): string =>
   hash(
     [
-      ...(ctx.hostGlobalShape ?? []).map((row) => `global ${row}`),
-      ...ctx.intrinsics.globalHosts(),
-      ...(ctx.hosts?.shape ?? []),
+      ...sortedText((ctx.hostGlobalShape ?? []).map((row) => `global ${row}`)),
+      ...sortedText(ctx.intrinsics.globalHosts()),
+      ...sortedText(ctx.hosts?.shape ?? []),
     ].join("\n"),
   )
+
+/** A sorted copy, by UTF-16 code units (the same in every JavaScript runtime, unlike `localeCompare`). */
+const sortedText = (rows: ReadonlyArray<string>): Array<string> => [...rows].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
 
 // --- Validation ---
 

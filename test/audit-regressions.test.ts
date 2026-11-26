@@ -3,8 +3,8 @@ import path from "node:path"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { EffScript, Host } from "../src/index.js"
-import { createHmac } from "node:crypto"
-import { continuationKeyBytes, hmacSha256, openSealed, seal, sha256 } from "../src/runtime/seal.js"
+import { createHash, createHmac } from "node:crypto"
+import { continuationKeyBytes, hmacSha256, openSealed, seal, sealWithNonce, sha256 } from "../src/runtime/seal.js"
 import { codeFromJson } from "../src/code.js"
 import { createBuiltins } from "../src/runtime/intrinsics.js"
 import { Interpreter } from "../src/runtime/interpreter.js"
@@ -1337,6 +1337,29 @@ const repeat = (byte: number, length: number) => new Uint8Array(length).fill(byt
 const containsBytes = (haystack: ArrayLike<number>, needle: Uint8Array): boolean =>
   Buffer.from(Uint8Array.from(haystack)).indexOf(Buffer.from(needle)) >= 0
 
+/** A runtime whose `job` is durable work (counting starts and cancels) and whose `Gate.pause` is `handler`. */
+const durableRuntime = (handler: (arg: unknown, k: any) => unknown) => {
+  const counts = { starts: 0, cancels: 0 }
+  const pending = Promise.withResolvers<number>()
+  const runtime = EffScript.make({
+    globals: () => ({
+      fastTick: Host.fn(async () => "tick", { type: "async", idempotent: true }),
+      job: Host.durableFn({
+        start: () => {
+          counts.starts++
+          return "job-1"
+        },
+        wait: () => pending.promise,
+        cancel: () => {
+          counts.cancels++
+        },
+      }),
+    }),
+    effects: () => ({ "Gate.pause": Host.effect(handler as any) }),
+  })
+  return { runtime, counts, pending }
+}
+
 describe("Sign-off hardening of 75e2a3a", () => {
   it("S1. HMAC-SHA256 matches the RFC 4231 known-answer vectors (and SHA-256 its FIPS 180 vector)", () => {
     expect(hex(sha256(ascii("abc")))).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
@@ -1536,28 +1559,6 @@ describe("Sign-off hardening of 75e2a3a", () => {
       forked: "30|Resource 'conn' is one-shot only and cannot be forked across multi-shot resumption.",
     })
   })
-
-  const durableRuntime = (handler: (arg: unknown, k: any) => unknown) => {
-    const counts = { starts: 0, cancels: 0 }
-    const pending = Promise.withResolvers<number>()
-    const runtime = EffScript.make({
-      globals: () => ({
-        fastTick: Host.fn(async () => "tick", { type: "async", idempotent: true }),
-        job: Host.durableFn({
-          start: () => {
-            counts.starts++
-            return "job-1"
-          },
-          wait: () => pending.promise,
-          cancel: () => {
-            counts.cancels++
-          },
-        }),
-      }),
-      effects: () => ({ "Gate.pause": Host.effect(handler as any) }),
-    })
-    return { runtime, counts, pending }
-  }
 
   it("S4. a Host.effect handler that exports k keeps the durable call alive for the restored continuation", async () => {
     const { runtime, counts, pending } = durableRuntime((_arg, k) => ({ exported: Array.from(k.toBytes()) }))
@@ -1794,5 +1795,223 @@ describe("Sign-off hardening of 75e2a3a", () => {
     if (suspended.ok !== "suspended") throw new Error("expected a suspended run")
     const other = EffScript.make({ globals: () => ({ gate, limit: "1" }) })
     await expect(other.resume(suspended.state).run()).rejects.toThrow("other host globals")
+  })
+})
+
+describe("Sign-off hardening of ea4b166", () => {
+  it("T1. isolate: false keeps a resumed shot's guard owner: inner resume, outer resume, then inner abort runs onAbort", async () => {
+    const val = await runTS(`
+      const Outer = Effect.op("Outer")
+      const Inner = Effect.op("Inner")
+      const log: string[] = []
+      const result = Effect.handle(() => {
+        return Effect.handle(() => {
+          const g = Effect.guard({ name: "g", onAbort(r: unknown) { log.push("abort:" + String(r)) } })
+          log.push("first:" + Effect.perform(Inner, "first"))
+          log.push("outer:" + Effect.perform(Outer, null))
+          Effect.perform(Inner, "second")
+          g.release()
+          return "done"
+        }, {
+          [Inner](which: string, k: any) {
+            if (which === "first") return k.resume("resumed")
+            k.abort("inner-cancel")
+            return "inner-aborted"
+          },
+        }, { isolate: false })
+      }, {
+        [Outer](_a: unknown, k: any) { return k.resume("resumed") },
+      }, { isolate: false })
+      return { result, log }
+    `)
+    expect(val).toEqual({
+      result: "inner-aborted",
+      log: ["first:resumed", "outer:resumed", "abort:inner-cancel"],
+    })
+  })
+
+  it("T2. a Host.effect resume that fails before its restored run starts leaves the durable call to teardown", async () => {
+    const program = `
+      const p = job()
+      await fastTick()
+      const Gate = defineEffect("Gate", { pause: () => returns<number>() })
+      return "returned:" + Gate.pause()
+    `
+    let refusal = ""
+    const circular: Record<string, unknown> = {}
+    circular.self = circular
+    const tryResume = (k: any) =>
+      k.resume(circular).then(
+        () => {
+          refusal = "UNEXPECTED_OK"
+        },
+        (e: unknown) => {
+          refusal = e instanceof Error ? `${e.name}: ${e.message}` : `NOT_AN_ERROR: ${String(e)}`
+        },
+      )
+
+    // The resume is refused (its value can't cross), and the handler then answers: the run ends, and its teardown
+    // still cancels the work no restored run took over.
+    let pendingResume: Promise<void> | undefined
+    const returning = durableRuntime((_arg, k) => {
+      pendingResume = tryResume(k)
+      return 7
+    })
+    expect(await returning.runtime.execute(program)).toMatchObject({ ok: true, value: 7 })
+    await pendingResume
+    expect(refusal).toBe("TypeError: continuation.resume.self produced a circular value.")
+    expect(returning.counts).toEqual({ starts: 1, cancels: 1 })
+
+    // The same when the handler throws after the failed resume.
+    refusal = ""
+    const throwing = durableRuntime((_arg, k) => {
+      pendingResume = tryResume(k)
+      throw new Error("gave up")
+    })
+    const thrown = await throwing.runtime.execute(program)
+    await pendingResume
+    expect(JSON.stringify(thrown)).toContain("gave up")
+    expect(refusal).toBe("TypeError: continuation.resume.self produced a circular value.")
+    expect(throwing.counts).toEqual({ starts: 1, cancels: 1 })
+  })
+
+  it("T3. isolate: false forks an async generator's pending return(): each shot settles its own result promise", async () => {
+    const val = await runTS(`
+      const Choose = Effect.op("Choose")
+      return await Effect.handle(async () => {
+        async function* gen() { yield 1 }
+        const it = gen()
+        const { promise: gate, resolve } = Promise.withResolvers<string>()
+        const ret = it.return(gate)
+        const tag = Effect.perform(Choose, null)
+        resolve(tag)
+        const r = await ret
+        return r.value + ":" + r.done
+      }, {
+        async [Choose](_a: unknown, k: any) {
+          const a = await k.resume("A")
+          const b = await k.resume("B")
+          return [a, b]
+        },
+      }, { isolate: false })
+    `)
+    expect(val).toEqual(["A:true", "B:true"])
+  })
+
+  it("T4. an isolated fork inside for await over a stateful program sync iterator gives each shot the same remaining sequence", async () => {
+    const val = await runTS(`
+      const Choose = Effect.op("Choose")
+      return await Effect.handle(async () => {
+        const iterable = {
+          [Symbol.iterator]() {
+            let i = 0
+            return {
+              next() {
+                i++
+                return i <= 5 ? { value: i, done: false } : { value: undefined, done: true }
+              },
+            }
+          },
+        }
+        const seen: Array<string | number> = []
+        for await (const x of iterable) {
+          seen.push(x)
+          if (x === 2) seen.push(Effect.perform(Choose, null))
+        }
+        return seen.join(",")
+      }, {
+        async [Choose](_a: unknown, k: any) {
+          const a = await k.resume("A")
+          const b = await k.resume("B")
+          return [a, b]
+        },
+      })
+    `)
+    expect(val).toEqual(["1,2,A,3,4,5", "1,2,B,3,4,5"])
+  })
+
+  it("T6. a deep linked chain within budget round-trips through toBytes() and fromBytes() without exhausting the stack", async () => {
+    const roundTrip = async (depth: number) =>
+      runTS(`
+        const Pause = Effect.op("Pause")
+        return Effect.handle(() => {
+          let head: any = null
+          for (let i = 0; i < ${depth}; i++) head = { i, next: head }
+          const tag = Effect.perform(Pause, null)
+          let n = 0
+          let sum = 0
+          for (let c = head; c !== null; c = c.next) {
+            n++
+            sum += c.i
+          }
+          return tag + ":" + n + ":" + sum
+        }, {
+          [Pause](_a: unknown, k: any) {
+            const restored = Continuation.fromBytes(k.toBytes())
+            return [restored.resume("a"), restored.clone().resume("b"), k.resume("live")]
+          },
+        })
+      `)
+    const sum = (depth: number) => (depth * (depth - 1)) / 2
+    expect(await roundTrip(5000)).toEqual([`a:5000:${sum(5000)}`, `b:5000:${sum(5000)}`, `live:5000:${sum(5000)}`])
+    // Near the serializer's record budget: still no recursion limit on either side.
+    expect(await roundTrip(20000)).toEqual([`a:20000:${sum(20000)}`, `b:20000:${sum(20000)}`, `live:20000:${sum(20000)}`])
+  })
+
+  it("T7. the host fingerprint does not depend on the order globals (or their properties) were added in", () => {
+    const make = (globals: Record<string, unknown>) =>
+      new Interpreter<never>({ builtins: createBuiltins(), globals: (ctx) => hostGlobals(ctx, globals) })
+    const tool = Host.fn(() => 1)
+    const a = Host.fn(() => 2)
+    const b = Host.fn(() => 3)
+    const forward = hostsId(make({ tool, limit: 1, alias: tool, tools: { a, b, again: tool } }) as any)
+    const backward = hostsId(make({ tools: { again: tool, b, a }, alias: tool, limit: 1, tool }) as any)
+    expect(backward).toBe(forward)
+    // Still a different fingerprint for different globals.
+    expect(hostsId(make({ tool, limit: 1, alias: tool, tools: { a, b } }) as any)).not.toBe(forward)
+  })
+
+  it("T7. EFFSEAL2 full-envelope conformance vector: fixed key, nonce and plaintext give these exact bytes", () => {
+    const key = Uint8Array.from({ length: 32 }, (_, i) => i)
+    const nonce = Uint8Array.from({ length: 16 }, (_, i) => 0xa0 + i)
+    const domain = CONTINUATION_FORMAT
+    const plaintext = ascii('{"format":"effscript-continuation-v3","vector":"EFFSEAL2 wire conformance"}')
+    // Computed independently (Python hashlib/hmac) from the format in seal.ts; a Rust port must produce these bytes.
+    const expected =
+      "4546465345414c32" + // "EFFSEAL2"
+      "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf" + // nonce
+      "341b9982f26a6c9bf280b849163862bcce39f1fdf199f53f262ad4f618df0705" + // tag
+      "5e67a8b2bbd6dd6dc3fa428cfce6db41ab82ca554c2bc2960f1a181dcf332a78dc05e997ef8512925ce7ee8d7e4f100acf5949b22ddd0a0da3d6accfae029fd30f01a3a3e1e4b6d3535952" // ciphertext
+
+    // node:crypto, from the documented construction: SHA-256-CTR under encKey, then HMAC-SHA256 under macKey.
+    const nodeHmac = (k: Uint8Array, ...parts: Array<Uint8Array>) => {
+      const mac = createHmac("sha256", k)
+      for (const part of parts) mac.update(part)
+      return new Uint8Array(mac.digest())
+    }
+    const encKey = nodeHmac(key, ascii("effscript-seal-v2 encryption\0"))
+    const macKey = nodeHmac(key, ascii("effscript-seal-v2 authentication\0"))
+    const ciphertext = new Uint8Array(plaintext.byteLength)
+    for (let block = 0; block * 32 < plaintext.byteLength; block++) {
+      const counter = new Uint8Array(4)
+      new DataView(counter.buffer).setUint32(0, block)
+      const stream = createHash("sha256").update(encKey).update(nonce).update(counter).digest()
+      for (let i = 0; i < 32 && block * 32 + i < plaintext.byteLength; i++) {
+        ciphertext[block * 32 + i] = plaintext[block * 32 + i]! ^ stream[i]!
+      }
+    }
+    const magic = ascii("EFFSEAL2")
+    const tag = nodeHmac(macKey, magic, ascii(domain + "\0"), nonce, ciphertext)
+    const independent = hex(magic) + hex(nonce) + hex(tag) + hex(ciphertext)
+    expect(independent).toBe(expected)
+
+    // The runtime writes exactly these bytes, opens them to the plaintext, and refuses them for another domain.
+    const sealed = sealWithNonce(key, domain, plaintext, nonce)
+    expect(hex(sealed)).toBe(expected)
+    const opened = openSealed(key, domain, Uint8Array.from(Buffer.from(expected, "hex")))
+    expect(opened.ok).toBe(true)
+    if (opened.ok) expect(hex(opened.payload)).toBe(hex(plaintext))
+    expect(openSealed(key, "effscript-host-continuation", sealed).ok).toBe(false)
+    expect(() => sealWithNonce(key, domain, plaintext, nonce.subarray(1))).toThrow("16 bytes")
   })
 })

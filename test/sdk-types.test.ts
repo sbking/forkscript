@@ -176,6 +176,35 @@ describe("EffScript SDK Type-Level Checks", () => {
       // @ts-expect-error a default collector's result is string[], not string
       const _notString: string = Handlers.use(all).run(() => "x")
 
+      // A default collector's clauses answer with what its resumptions gave (here concatenated and filtered) or with
+      // nothing; whatever the body's type turns out to be, that is an array of it.
+      const kept = Effect.collector(Pick, {
+        pick(xs, k) {
+          return xs
+            .map((x) => k.resume(x))
+            .flat()
+            .filter((_, i) => i % 2 === 0)
+        },
+        throw(_error: unknown) {
+          return []
+        },
+      })
+      const keptOut: number[] = Handlers.use(kept).run(() => 1)
+      // A value the clause made up is not one of the body's results: a numeric body would otherwise be typed number[]
+      // while it answers ["wrong"].
+      Effect.collector(Pick, {
+        // @ts-expect-error a default collector's op clause answers with its resumptions' results, not its own values
+        pick(_xs, _k) {
+          return ["wrong"]
+        },
+      })
+      Effect.collector(Pick, {
+        // @ts-expect-error so does its throw clause
+        throw(_error: unknown) {
+          return ["wrong"]
+        },
+      })
+
       // Handlers.stack keeps each layer's transform (outermost first) and capability.
       const quiet = Effect.intercept(Log, {
         write(_line, _next) {},
@@ -212,6 +241,7 @@ describe("EffScript SDK Type-Level Checks", () => {
         withCaps,
         _notArray,
         _notString,
+        keptOut,
         _stackedWrong,
         dynamic,
         _dynamicWrong,
