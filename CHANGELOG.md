@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Continuation bytes are sealed. `k.toBytes()` in a program and a `Host.effect` continuation's `toBytes()` carry an
+  HMAC-SHA256 tag under the runtime's continuation key, and `Continuation.fromBytes`, `Effect.deserialize` and
+  `runtime.resumeContinuation` (and `throwContinuation`, `abortContinuation`) refuse bytes the key doesn't
+  authenticate before decoding anything. Each runtime makes a random key; give runtimes in other processes or workers
+  the same `continuationKey` (a string or `Uint8Array`) to move continuations between them. Bytes from earlier builds
+  don't restore. A refused import changes nothing: code caches, worlds and scheduler counters are committed only once
+  the whole continuation checks out. A restored continuation keeps its `used` count, and `toBytes()` refuses a
+  continuation the reader would refuse (over 2 MiB or 50,000 objects).
+- A lexical effect op prints as `<lexical:Name>` (`String(op)`, `op.toString()`, template literals); its capability
+  key is only its property key in a handler object. Op names can't start with the reserved capability prefix.
+- Async effects: an awaited helper that performs after it wakes resumes the rest of the async handled body on every
+  shot; a user-defined thenable's `then` (method or getter) runs under the active handlers; a promise reaction runs in
+  the `Effect.runDelimited` scheduler it was registered in.
+- `k.abort()` sees a guard a `finally` block released in that branch, releases each guard as its `onAbort` hook runs,
+  and runs every hook even when one throws (the first failure is thrown after). A guard keeps its owning handler
+  world across an outer resume.
+- `Host.effect`: a durable call in `wait` when the continuation is captured belongs to the continuation, so the run
+  ending (say, after exporting `k.toBytes()`) doesn't cancel it; an abort that arrives while the handler's work starts
+  stops that work. Snapshot host-global checks cover a host global whatever its name.
+- `defineEffect` counts defaulted parameters of an operation's spec, so `k` never shifts into one. A collector's custom
+  `return` clause types the pipeline result, and `Handlers.stack(...)` keeps its layers' result types.
 - `ArrayBuffer`: the constructor, `byteLength`, `slice`, `ArrayBuffer.isView`, and the `resizable`, `maxByteLength`
   and `detached` accessors. `Uint8Array` and `Buffer` sit on real `ArrayBuffer`s: `.buffer` works,
   `new Uint8Array(arrayBuffer, offset, length)`, `subarray` and `Buffer.from(arrayBuffer, offset, length)` view its

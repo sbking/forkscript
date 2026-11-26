@@ -87,7 +87,7 @@ export class AsyncFromSyncCloseTarget implements SettlingTarget {
   }
 }
 
-type Parked = {
+export type Parked = {
   readonly promise: PromiseObj
   readonly node: AstNode | undefined
   readonly result: Value
@@ -96,6 +96,11 @@ type Parked = {
 export class VmScheduler {
   intrinsicThen: Callable | undefined
   readonly parked = new Map<Frame, Parked>()
+  /**
+   * Parked awaits inside continuation templates (a captured continuation's frames never run; each resume runs a clone
+   * of them). A resumed clone's awaits are parked from these, and their entries leave `parked` when they wake.
+   */
+  readonly parkedTemplates = new WeakMap<Frame, Parked>()
   readonly queue: Array<Job> = []
   head = 0
   pending = 0
@@ -130,14 +135,34 @@ export class VmScheduler {
       const env = captureHandlerEnv(this.vm, this.vm.frames.length, undefined)
       if (env !== undefined) attached = { ...reaction, handlerEnv: env }
     }
+    // The delimited scheduler running now owns the reaction: its job runs there, whoever settles the promise.
+    const owner = this.runningDelimited()
+    if (owner !== undefined) attached.owner = owner
     if (promise.state === "pending") {
       promise.reactions.push(attached)
     } else {
       if (promise.state === "rejected") this.unhandled.delete(promise)
       const settled = promise.state === "fulfilled" ? normal(promise.result) : abrupt(promise.result)
-      this.enqueue({ kind: "reaction", reaction: attached, settled })
+      this.enqueueOwned(attached.owner, { kind: "reaction", reaction: attached, settled })
     }
     promise.handled = true
+  }
+
+  /** The delimited sub-scheduler that new jobs go to now, if one is running. */
+  private runningDelimited(): DelimitedSchedulerObj | undefined {
+    const active = this.activeDelimited
+    return active !== undefined && active.active ? active : undefined
+  }
+
+  /**
+   * Queues a job for the scheduler that owns it: `owner`, or (once it has closed) the nearest one it ran inside that
+   * is still running, or the main queue.
+   */
+  enqueueOwned(owner: DelimitedSchedulerObj | undefined, job: Job): void {
+    let target = owner
+    while (target !== undefined && !target.active) target = target.prevDelimited
+    if (target !== undefined) target.queue.push(job)
+    else this.queue.push(job)
   }
 
   detach(promise: PromiseObj, reaction: Reaction): void {
@@ -167,16 +192,28 @@ export class VmScheduler {
       return
     }
     const then = access(resolution, "then")
-    // A program `then` getter is program code, so it runs in a job of its own (`$vmThenableGet`).
+    // A program `then` getter is program code, so it runs in a job of its own (`$vmThenableGet`), under the effect
+    // handlers active here, as a native promise's reactions are.
     if (then instanceof GetterCall) {
-      this.enqueue({ kind: "thenable-get", promise, thenable: resolution })
+      const handlerEnv = captureHandlerEnv(this.vm, this.vm.frames.length, undefined)
+      this.enqueue(
+        handlerEnv === undefined
+          ? { kind: "thenable-get", promise, thenable: resolution }
+          : { kind: "thenable-get", promise, thenable: resolution, handlerEnv },
+      )
       return
     }
     if (typeofValue(then) !== "function") {
       this.settle(promise, normal(resolution))
       return
     }
-    this.enqueue({ kind: "thenable", promise, thenable: resolution, then })
+    // A native promise's `then` runs no program code; any other `then` is a program method, run under these handlers.
+    const handlerEnv = then === this.intrinsicThen ? undefined : captureHandlerEnv(this.vm, this.vm.frames.length, undefined)
+    this.enqueue(
+      handlerEnv === undefined
+        ? { kind: "thenable", promise, thenable: resolution, then }
+        : { kind: "thenable", promise, thenable: resolution, then, handlerEnv },
+    )
   }
 
   settle(promise: PromiseObj, completion: Completion): void {
@@ -194,16 +231,13 @@ export class VmScheduler {
       })
     }
     for (const reaction of reactions) {
-      this.enqueue({ kind: "reaction", reaction, settled: completion })
+      this.enqueueOwned(reaction.owner, { kind: "reaction", reaction, settled: completion })
     }
   }
 
+  /** Queues a job made now: in the running delimited sub-scheduler, if there is one, else the main queue. */
   enqueue(job: Job): void {
-    if (this.activeDelimited !== undefined && this.activeDelimited.active) {
-      this.activeDelimited.queue.push(job)
-      return
-    }
-    this.queue.push(job)
+    this.enqueueOwned(this.runningDelimited(), job)
   }
 
   dequeue(): Job | undefined {
@@ -256,6 +290,7 @@ export class VmScheduler {
     if (job.kind === "thenable-get") {
       const resolving = this.resolving(job.promise)
       const proto = vm.ctx.builtins.Function
+      if (job.handlerEnv !== undefined) restoreHandlerEnvOnCallback(vm, job.handlerEnv, resolving)
       vm.pushInternal(
         internalCode("$vmThenableGet"),
         [job.thenable, new Resolver(proto, "", resolving, "resolve"), new Resolver(proto, "", resolving, "reject")],
@@ -268,6 +303,7 @@ export class VmScheduler {
     if (job.kind === "thenable") {
       const call = adoptThenable(vm.ctx, job.promise, job.thenable, job.then)
       if (call === undefined || call.kind !== "thenable") return
+      if (job.handlerEnv !== undefined) restoreHandlerEnvOnCallback(vm, job.handlerEnv, call.resolving)
       this.enterSettlingCall(
         undefined,
         call.then,

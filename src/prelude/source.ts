@@ -755,7 +755,9 @@ function effDefineEffect(namespace, spec, options) {
     const fullName = namespace + "." + methodName
     const op = lexical ? Effect.op(fullName) : Effect.named(fullName)
     ops[methodName] = op
-    arity[methodName] = typeof spec[methodName] === "function" ? spec[methodName].length : 0
+    // Every declared parameter, defaulted ones too (a function's length stops at the first default), so a handler's
+    // k or next always lands after them however many arguments a perform passes.
+    arity[methodName] = typeof spec[methodName] === "function" ? $FormalCount(spec[methodName]) : 0
     def[methodName] = (...args) => Effect._performTuple(op, args)
   }
   return def

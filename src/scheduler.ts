@@ -6,7 +6,7 @@ import type { AstNode } from "./runtime/model.js"
 import type { Callable, Cursor, GeneratorObj, Obj, PromiseObj, Value } from "./runtime/objects.js"
 import type { Completion } from "./runtime/signals.js"
 import type { Frame } from "./vm.js"
-import type { HandlerEnv } from "./effects.js"
+import type { DelimitedSchedulerObj, HandlerEnv } from "./effects.js"
 
 // The scheduler's records: jobs, reactions, resolvers, and host calls. All of them are data the VM keeps, so a run's
 // queue and the work it waits on can be read (and saved) between `run()`s.
@@ -36,7 +36,15 @@ export type Combination = {
  * - `asyncFromSync`: an async-from-sync iterator method's result value settled: answer `made` with it, closing the
  *   synchronous iterator `close` first on a rejection when one is given.
  */
-export type Reaction =
+export type Reaction = ReactionBody & {
+  /**
+   * The delimited sub-scheduler (`Effect.runDelimited`) that was running when the reaction was registered: its job
+   * runs in that scheduler's queue, whichever one is running when the promise settles. Unset outside one.
+   */
+  owner?: DelimitedSchedulerObj | undefined
+}
+
+type ReactionBody =
   | { readonly kind: "await"; readonly frames: Array<Frame>; readonly handlerEnv?: HandlerEnv | undefined }
   | { readonly kind: "settle"; readonly target: Resolving }
   | {
@@ -68,8 +76,20 @@ export type Reaction =
 /** One queued job, as data: run a settled promise's reaction (resuming parked frames, say), or adopt a thenable. */
 export type Job =
   | { readonly kind: "reaction"; readonly reaction: Reaction; readonly settled: Completion }
-  | { readonly kind: "thenable"; readonly promise: PromiseObj; readonly thenable: Obj; readonly then: Value }
-  | { readonly kind: "thenable-get"; readonly promise: PromiseObj; readonly thenable: Obj }
+  | {
+      readonly kind: "thenable"
+      readonly promise: PromiseObj
+      readonly thenable: Obj
+      readonly then: Value
+      /** The effect handlers active where the thenable was resolved, reinstalled around its `then` call. */
+      readonly handlerEnv?: HandlerEnv | undefined
+    }
+  | {
+      readonly kind: "thenable-get"
+      readonly promise: PromiseObj
+      readonly thenable: Obj
+      readonly handlerEnv?: HandlerEnv | undefined
+    }
 
 /**
  * How a host call runs, from its function's options (see `Host.Type`): `sync` and `sync-thenable` calls block the job

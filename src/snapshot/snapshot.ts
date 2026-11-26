@@ -60,7 +60,7 @@ export type SnapshotHeader = Header
 
 export const hostsId = (ctx: Interpreter<unknown>): string =>
   hash(
-    [...ctx.intrinsics.hosts().filter((name) => !name.startsWith("@__effect_")), ...(ctx.hosts?.shape ?? [])].join("\n"),
+    [...ctx.intrinsics.globalHosts(), ...(ctx.hosts?.shape ?? [])].join("\n"),
   )
 
 // --- Validation ---

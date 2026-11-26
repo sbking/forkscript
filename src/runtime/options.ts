@@ -1,5 +1,6 @@
 import type { Json } from "../data.js"
 import type { Run, Setup } from "./execute.js"
+import { continuationKeyBytes } from "./seal.js"
 
 /** Budgets enforced on each run. Time counts active time only, across every resume of a run. */
 export type Limits = {
@@ -52,6 +53,14 @@ export type Options<G extends Globals = Globals, E extends Globals = Globals> = 
   readonly translate?: Translate | undefined
   /** When true, strip TypeScript type annotations from guest source code before compiling to bytecode. */
   readonly typescript?: boolean | undefined
+  /**
+   * The secret that seals continuation bytes (`k.toBytes()` in a program, and a `Host.effect` continuation's
+   * `toBytes()`) with HMAC-SHA256. Continuation bytes are only restored when this runtime's key authenticates them, so
+   * tampered or foreign bytes are refused before anything in them is decoded. By default each runtime makes its own
+   * random key, so its continuations restore only in it; give runtimes (in other processes or workers) the same key to
+   * move continuations between them. Keep it secret: anyone holding it can mint continuations those runtimes run.
+   */
+  readonly continuationKey?: Uint8Array | string | undefined
 }
 
 /** Options for `Runtime.program`. */
@@ -82,6 +91,7 @@ export const makeSetup = <R>(options: Options<Globals, Globals>): Setup<R> => ({
     promises: options.translate?.promises ?? "error",
   },
   typescript: options.typescript === true,
+  continuationKey: continuationKeyBytes(options.continuationKey),
 })
 
 const validateLimit = (name: string, value: number | undefined, minimum: number): number | undefined => {

@@ -97,6 +97,23 @@ export type HandlerImpl<Spec extends EffectSpec, In = any, Out = In> = {
     : never
 }
 
+/**
+ * A collector's implementation: branch clauses (`(...args, k)`) plus optional `return`/`throw`. Without a `return`
+ * clause the runtime installs `return(v) { return [v] }`, so branches collect into `A[]`; with one, the pipeline result
+ * is what that clause returns (`Ret`), not an array of the body's results.
+ */
+export type CollectorImpl<Spec extends EffectSpec, Ret = never> = {
+  readonly return?: (value: any) => Ret
+  readonly throw?: (error: unknown) => any
+} & {
+  readonly [K in keyof Spec]?: Spec[K] extends (...args: infer Args) => infer R
+    ? (...args: [...Args, k: Continuation<R, any>]) => any
+    : never
+}
+
+/** The result transform of a collector: `CollectArray` with the default return clause, else its return clause's output. */
+export type CollectorOut<Ret> = [Ret] extends [never] ? CollectArray : Ret
+
 export type HandleOptions = {
   readonly shallow?: boolean
   readonly oneShot?: boolean
@@ -170,6 +187,32 @@ export type HandlerPipeline<
   ): ApplyTransforms<A, Transforms>
 }
 
+/** The capabilities one `Handlers.stack` item provides: a pipeline's, or a layer's effect under its name. */
+type ItemCaps<Item> =
+  Item extends HandlerPipeline<infer Caps, any>
+    ? Caps
+    : Item extends HandlerLayer<EffectDef<infer Name, infer Spec>, any>
+      ? Record<Name, Cap<EffectDef<Name, Spec>>>
+      : {}
+
+/** The result transforms one `Handlers.stack` item adds: a pipeline's, or a layer's one. */
+type ItemTransforms<Item> =
+  Item extends HandlerPipeline<any, infer Transforms extends ReadonlyArray<unknown>>
+    ? Transforms
+    : Item extends HandlerLayer<any, infer Out>
+      ? readonly [Out]
+      : readonly []
+
+/** The capabilities of `Handlers.stack(...items)`, last write wins as at run time. */
+export type StackCaps<Items, Acc = {}> = Items extends readonly [infer Head, ...infer Rest]
+  ? StackCaps<Rest, Overwrite<Acc, ItemCaps<Head>>>
+  : Acc
+
+/** The result transforms of `Handlers.stack(...items)`, in order (the first item outermost). */
+export type StackTransforms<Items> = Items extends readonly [infer Head, ...infer Rest]
+  ? readonly [...ItemTransforms<Head>, ...StackTransforms<Rest>]
+  : readonly []
+
 export type PromiseInterleaving<T> = {
   readonly value: T
   readonly schedule: ReadonlyArray<number>
@@ -207,11 +250,11 @@ export type EffectGlobal = {
    * Typed helper for branching/search handlers that collect branch results into `A[]`.
    * Automatically installs a default `return(v) { return [v] }` clause if omitted so runtime matches the declared `A[]` type.
    */
-  collector<Name extends string, Spec extends EffectSpec>(
+  collector<Name extends string, Spec extends EffectSpec, Ret = never>(
     effectDef: EffectDef<Name, Spec>,
-    impl: HandlerImpl<Spec, any, any[]> | (() => HandlerImpl<Spec, any, any[]>),
+    impl: CollectorImpl<Spec, Ret> | (() => CollectorImpl<Spec, Ret>),
     options?: HandleOptions,
-  ): HandlerLayer<EffectDef<Name, Spec>, CollectArray>
+  ): HandlerLayer<EffectDef<Name, Spec>, CollectorOut<Ret>>
   shared<T>(initialValue: T): SharedCell<T>
   guard(options?: ResourceGuardOptions): ResourceGuard
   runDelimited<T>(asyncFn: () => Promise<T>): T
@@ -234,7 +277,10 @@ export type HandlersGlobal = {
     key: Key,
     handler: HandlerLayer<E, Out>,
   ): HandlerPipeline<Record<Key, Cap<E>>, readonly [Out]>
-  stack(...handlers: ReadonlyArray<HandlerLayer<any, any> | HandlerPipeline<any, any>>): HandlerPipeline<any, any>
+  /** `Handlers.use(a).use(b)...` in one call: the outermost first, keeping each layer's capability and result transform. */
+  stack<const Items extends ReadonlyArray<HandlerLayer<any, any> | HandlerPipeline<any, any>>>(
+    ...handlers: Items
+  ): HandlerPipeline<StackCaps<Items>, StackTransforms<Items>>
   run<Args extends any[], A>(fn: (...args: Args) => A, ...args: Args): A
   runWith<Args extends any[], A>(fn: (cap: {}, ...args: Args) => A, ...args: Args): A
 }

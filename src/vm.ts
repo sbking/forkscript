@@ -1725,7 +1725,7 @@ export class Vm {
 
   private execToKey(frame: Frame, v: Value, pc: number, sp: number): boolean {
     if (!(v instanceof Obj) || isOpaque(v)) {
-      frame.regs[sp - 1] = coerceToString(v)
+      frame.regs[sp - 1] = v instanceof Obj ? v.toPropertyKey() : coerceToString(v)
       return false
     }
     frame.pc = pc

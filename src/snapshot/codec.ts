@@ -187,6 +187,9 @@ const symbols = new Map<string, symbol>([
 const symbolNames = new Map([...symbols].map(([name, symbol]) => [symbol, name]))
 
 /** How one class saves: its own fields in order, and how a restored instance is made whole. */
+/** What `DecodeEnv.external` returns for an external value that decodes to `undefined` (a dropped source site). */
+export const EXTERNAL_UNDEFINED: unique symbol = Symbol("psychoscript.externalUndefined")
+
 export type ClassSpec = {
   readonly name: string
   readonly ctor: Function
@@ -348,6 +351,8 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
       "hostNamespaces",
       "hostEffects",
       "hostEffectHandlers",
+      // The continuation key is a secret: never saved. A restored run is made with its runtime's own key.
+      "continuationKey",
       "moduleGlobals",
       "sources",
       "prelude",
@@ -1073,8 +1078,11 @@ class Decoder {
       }
       case "s":
         return symbols.get(text(value[1], "a symbol")) ?? invalid(`unknown symbol ${String(value[1])}.`)
-      case "x":
-        return this.env.external?.(value[1] as Json) ?? invalid(`unknown external value ${JSON.stringify(value[1])}.`)
+      case "x": {
+        const external = this.env.external?.(value[1] as Json)
+        if (external === EXTERNAL_UNDEFINED) return undefined
+        return external ?? invalid(`unknown external value ${JSON.stringify(value[1])}.`)
+      }
       case "i": {
         const name = text(value[1], "a built-in name")
         return this.env.named(name) ?? invalid(`this runtime has no built-in or host global named ${name}.`)

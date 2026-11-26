@@ -11,6 +11,7 @@ import type { HostResult } from "../host.js"
 import { Prelude } from "../prelude/prelude.js"
 import type { ConsoleState } from "../stdlib/console.js"
 import type { NodeId, Source } from "./source.js"
+import { continuationKeyBytes } from "./seal.js"
 
 /** What a host namespace does, by the global it is under; see `HostNamespace`. */
 export type NamespaceHandler = {
@@ -38,6 +39,8 @@ export class Interpreter<R> {
   readonly hostEffects = new Map<string, Value>()
   /** Full host algebraic effect handlers (`Host.effect((arg, k, call) => ...)`), keyed by effect op name. */
   readonly hostEffectHandlers = new Map<string, EffectHandler<unknown>>()
+  /** The secret that seals and authenticates this runtime's continuation bytes (see `Options.continuationKey`). */
+  readonly continuationKey: Uint8Array
   /** The parsed sources this execution runs, by id, so a `NodeId` resolves to its node. */
   readonly sources = new Map<string, Source>()
   /** The global bindings: the intrinsics, the host's globals, and the program's bindings. */
@@ -63,8 +66,11 @@ export class Interpreter<R> {
     readonly effectHandlers?: ReadonlyArray<readonly [string, EffectHandler<unknown>]>
     /** Data bound for this program, part of its saved state; host globals of the same name win. */
     readonly bindings?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
+    /** The continuation key (see `Options.continuationKey`); a random one when absent. */
+    readonly continuationKey?: Uint8Array | undefined
   }) {
     this.builtins = options.builtins
+    this.continuationKey = options.continuationKey ?? continuationKeyBytes(undefined)
     this.logs = options.logs ?? []
     this.moduleGlobals = options.modules ?? {}
     // Program code has no receiver: top-level `this` is undefined, as in a module.
@@ -95,7 +101,10 @@ export class Interpreter<R> {
           ["PreludeHelpers", this.prelude.helpers],
         ],
       },
-      [...hosts, ...effectEntries.map(([name, value]) => [`__effect_${name}`, value] as const)],
+      hosts,
+      // Host effect comodels are named apart from the host globals, by where they were registered (not by spelling),
+      // so a snapshot's host-globals fingerprint covers every real host global whatever its name.
+      effectEntries,
     )
     for (const [name, value] of [...intrinsics, ...(options.bindings?.(this) ?? []), ...hosts]) {
       this.globalScope.set(name, { value })

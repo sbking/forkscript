@@ -22,6 +22,8 @@ export class IntrinsicNames {
   private readonly hostValues: Array<Obj> = []
   private readonly hostNames: Array<string> = []
   private readonly hostIndex = new Map<Obj, number>()
+  /** How many of `hostNames` come from the host globals; the rest come from host effect comodels. */
+  private readonly globalHostCount: number
   private named: Array<Obj> | undefined
 
   constructor(
@@ -29,6 +31,8 @@ export class IntrinsicNames {
     private readonly made: ReadonlyArray<Obj>,
     roots: Roots,
     hosts: ReadonlyArray<readonly [string, Value]> = [],
+    /** Host effect comodels, by effect name: named `&effect:<name>`, apart from the host globals. */
+    effects: ReadonlyArray<readonly [string, Value]> = [],
   ) {
     made.forEach((value, id) => {
       value.intrinsic = id + 1
@@ -45,14 +49,23 @@ export class IntrinsicNames {
       value.intrinsic = table!.count + this.hostValues.length
     }
     let next = 0
-    for (const [name, value] of hosts) {
-      visit(value, () => `@${name}`)
+    const drain = () => {
       for (; next < this.hostValues.length; next++) {
         const item = this.hostValues[next]!
         const base = this.hostNames[next]!
         for (const [key, slot] of item.props) if ("value" in slot) visit(slot.value, () => member(base, key))
         if (item.proto !== null) visit(item.proto, () => member(base, prototypeKey))
       }
+    }
+    for (const [name, value] of hosts) {
+      visit(value, () => `@${name}`)
+      drain()
+    }
+    this.globalHostCount = this.hostValues.length
+    // `&` starts no host global's name (those are `@name`) and no static name, so these can't collide with either.
+    for (const [name, value] of effects) {
+      visit(value, () => `&effect:${name}`)
+      drain()
     }
   }
 
@@ -84,9 +97,17 @@ export class IntrinsicNames {
     return [...table!.names, ...this.hostNames]
   }
 
-  /** The host globals' names, `@name`, in walk order. */
+  /** The host globals' and host effects' names, in walk order. */
   hosts(): ReadonlyArray<string> {
     return this.hostNames
+  }
+
+  /**
+   * The names of what the host globals reach (`@name` and what is under it), in walk order, without the host effect
+   * comodels: what a saved state must find again on restore.
+   */
+  globalHosts(): ReadonlyArray<string> {
+    return this.hostNames.slice(0, this.globalHostCount)
   }
 
   /**

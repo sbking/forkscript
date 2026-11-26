@@ -65,7 +65,11 @@ const primitiveOperators = new Set([
 
 /** ToPropertyKey on a primitive (or an opaque value, which keeps its built-in string form). */
 export const propertyKey = (value: Value): PropertyKey =>
-  typeof value === "string" || typeof value === "number" || typeof value === "symbol" ? value : coerceToString(value)
+  typeof value === "string" || typeof value === "number" || typeof value === "symbol"
+    ? value
+    : value instanceof Obj
+      ? value.toPropertyKey()
+      : coerceToString(value)
 
 // Native engines name the callee (`search(...).catch is not a function`), including call chains. Returns
 // undefined when a link cannot be named, so a chain is either named completely or not at all.

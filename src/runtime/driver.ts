@@ -60,6 +60,11 @@ export class Driver {
       ) => Promise<Completion | typeof CANCELLED>)
     | undefined
   private activeHostEffectController: AbortController | undefined
+  /**
+   * Durable calls a `Host.effect` continuation took over: it was captured while they were `started`, so their work
+   * belongs to it (restored runs of it wait on them), and ending this run must not cancel that work.
+   */
+  private readonly transferred = new Set<number>()
 
   constructor(
     public vm: Vm,
@@ -160,6 +165,16 @@ export class Driver {
     this.wake?.()
   }
 
+  /**
+   * Hands the durable calls now `started` over to a continuation captured from this run (see `transferred`): their
+   * work keeps running when this run ends, and only the continuation's restored runs wait on or cancel it.
+   */
+  transferStartedDurableCalls(): void {
+    for (const call of this.vm.calls()) {
+      if (call.status === "started") this.transferred.add(call.id)
+    }
+  }
+
   /** Stops the run: `run` returns `CANCELLED` at its next step. */
   cancel(): void {
     this.cancelled = true
@@ -188,6 +203,8 @@ export class Driver {
     if (this.suspending) return
     for (const call of this.vm.calls()) {
       if (call.status !== "started") continue
+      // A continuation captured from this run owns this work now (see `transferred`).
+      if (this.transferred.has(call.id)) continue
       call.status = "completed"
       const fn = this.function(call)
       if (!(fn instanceof DurableFn)) continue

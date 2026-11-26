@@ -395,7 +395,10 @@ describe("Algebraic Effects & Transactional Delimited Continuations", () => {
       return bytes
     `
 
-    const runtimeA = Runtime.make()
+    // Continuation bytes are sealed with the runtime's continuation key: runtimes that move them between each other
+    // (other processes, workers) share one.
+    const continuationKey = "shared-continuation-key-for-this-test"
+    const runtimeA = Runtime.make({ continuationKey })
     const resA = await runtimeA.execute(programA)
     expect(resA.ok).toBe(true)
     if (!resA.ok) throw new Error(resA.error.message)
@@ -419,10 +422,15 @@ describe("Algebraic Effects & Transactional Delimited Continuations", () => {
       return { branch1, branch2, used: k.used, op: k.op }
     `
 
-    const runtimeB = Runtime.make()
+    const runtimeB = Runtime.make({ continuationKey })
     const resB = await runtimeB.execute(programB, { bindings: { savedContinuation: serializedBase64 } })
     expect(resB.ok).toBe(true)
     if (!resB.ok) throw new Error(resB.error.message)
+
+    // A runtime with another key refuses the bytes before decoding anything.
+    const foreign = await Runtime.make().execute(programB, { bindings: { savedContinuation: serializedBase64 } })
+    expect(foreign.ok).toBe(false)
+    if (!foreign.ok) expect(foreign.error.message).toContain("authentication failed")
 
     expect(resB.value).toEqual({
       branch1: "V2-PROD:11:init/APPROVED",

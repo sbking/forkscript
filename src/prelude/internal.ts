@@ -157,8 +157,34 @@ function $vmRunGuards(hooks, arg) {
   }
 }
 
-function $vmRunGuardsAndRethrow(hooks, arg, error) {
-  $vmRunGuards(hooks, arg)
+// k.abort()'s resource guards: each still-held guard is released just before its onAbort hook runs. A hook that throws
+// doesn't stop the others; once every hook has run, the first failure is thrown.
+function $vmRunAbortGuards(guards, reason) {
+  let failed = false
+  let failure = undefined
+  let i = 0
+  while (i < guards.length) {
+    const hook = $GuardTakeAbort(guards[i])
+    if (hook !== undefined) {
+      try {
+        $Call(hook, undefined, reason)
+      } catch (error) {
+        if (!failed) {
+          failed = true
+          failure = error
+        }
+      }
+    }
+    i++
+  }
+  if (failed) throw failure
+}
+
+// A finally block threw while k.abort() unwound: every onAbort hook still runs, then that error wins.
+function $vmRunAbortGuardsAndRethrow(guards, reason, error) {
+  try {
+    $vmRunAbortGuards(guards, reason)
+  } catch (ignored) {}
   throw error
 }
 

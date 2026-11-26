@@ -116,4 +116,58 @@ describe("EffScript SDK Type-Level Checks", () => {
 
     expect(typeof _typecheckOnly).toBe("function")
   })
+
+  it("types custom collector return clauses and keeps Handlers.stack() transforms", () => {
+    const _typecheckOnly = () => {
+      const Pick = defineEffect("Pick", {
+        pick: <T>(_xs: T[]) => returns<T>(),
+      })
+      const Log = defineEffect("Log", {
+        write: (_line: string) => returns<void>(),
+      })
+
+      // A custom return clause decides the pipeline result: not an array of the body's results.
+      const best = Effect.collector(Pick, {
+        return(v: number) {
+          return { best: v }
+        },
+        pick(xs, k) {
+          return xs.map((x) => k.resume(x))
+        },
+      })
+      const scored: { best: number } = Handlers.use(best).run(() => 1)
+      // @ts-expect-error the custom return clause's output is not an array
+      const _notArray: number[] = Handlers.use(best).run(() => 1)
+
+      // The default return clause still collects into the body's result type.
+      const all = Effect.collector(Pick, {
+        pick(xs, k) {
+          return xs.flatMap((x) => k.resume(x))
+        },
+      })
+      const collected: string[] = Handlers.use(all).run(() => "x")
+      // @ts-expect-error a default collector's result is string[], not string
+      const _notString: string = Handlers.use(all).run(() => "x")
+
+      // Handlers.stack keeps each layer's transform (outermost first) and capability.
+      const quiet = Effect.intercept(Log, {
+        write(_line, _next) {},
+      })
+      const stacked = Handlers.stack(quiet, all)
+      const stackedOut: string[] = stacked.run(() => "y")
+      // @ts-expect-error the stack's collector makes the result string[]
+      const _stackedWrong: string = stacked.run(() => "y")
+      const nestedStack: string[][] = Handlers.stack(all, Handlers.use(quiet).use(all)).run(() => "z")
+      const withCaps: string[] = stacked.runWith((cap: { Log: Cap<typeof Log> }) => {
+        cap.Log.write("hi")
+        return "w"
+      })
+      // @ts-expect-error the stack provides no 'Missing' capability
+      stacked.runWith((cap: { Missing: Cap<typeof Log> }) => String(cap))
+
+      return { scored, collected, stackedOut, nestedStack, withCaps, _notArray, _notString, _stackedWrong }
+    }
+
+    expect(typeof _typecheckOnly).toBe("function")
+  })
 })

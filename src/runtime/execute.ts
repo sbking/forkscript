@@ -23,6 +23,7 @@ import { compileCodes, type Vm } from "../vm.js"
 import type { Code } from "../code.js"
 import type { Translate } from "../runtime.js"
 import { stripTypeScript } from "../typescript.js"
+import { continuationKeyBytes, openSealed, seal } from "./seal.js"
 
 /**
  * A suspend that failed, leaving the run running: `running` names each host call that blocked it by its key and its
@@ -139,6 +140,17 @@ export type Setup<R> = {
   readonly programGlobals?: Globals<R> | undefined
   /** Strip TypeScript type annotations before parsing guest code. */
   readonly typescript?: boolean | undefined
+  /** The secret sealing this runtime's continuation bytes (see `Options.continuationKey`); random when absent. */
+  readonly continuationKey?: Uint8Array | undefined
+}
+
+// A setup made without a key (an internal harness) gets one random key for its lifetime.
+const generatedKeys = new WeakMap<object, Uint8Array>()
+const keyOf = <R>(setup: Setup<R>): Uint8Array => {
+  if (setup.continuationKey !== undefined) return setup.continuationKey
+  let key = generatedKeys.get(setup)
+  if (key === undefined) generatedKeys.set(setup, (key = continuationKeyBytes(undefined)))
+  return key
 }
 
 /** Turns a suspended outcome into a failure, for callers that only run programs to their end. */
@@ -230,6 +242,7 @@ export const resumeProgram = <R>(
       const saw = header(state)
       const resumed: Setup<R> = {
         ...setup,
+        continuationKey: keyOf(setup),
         limits: {
           timeoutMs: saw.limits.timeoutMs ?? undefined,
           maxOutputBytes: saw.limits.maxOutputBytes ?? undefined,
@@ -278,13 +291,18 @@ type HostContinuationEnvelope = {
   readonly snapshot: Snapshot
 }
 
-const encodeHostContinuation = (op: string, snapshot: Snapshot): Uint8Array =>
-  new TextEncoder().encode(JSON.stringify({ format: HOST_CONTINUATION_FORMAT, op, snapshot }))
+// Host continuation bytes are sealed with the runtime's continuation key (see `seal.ts`): only a runtime holding the
+// same key restores them, and it checks the seal before parsing anything.
+const encodeHostContinuation = (key: Uint8Array, op: string, snapshot: Snapshot): Uint8Array =>
+  seal(key, HOST_CONTINUATION_FORMAT, new TextEncoder().encode(JSON.stringify({ format: HOST_CONTINUATION_FORMAT, op, snapshot })))
 
-const decodeHostContinuation = (bytes: Uint8Array): HostContinuationEnvelope => {
+const decodeHostContinuation = (key: Uint8Array, bytes: Uint8Array): HostContinuationEnvelope => {
+  if (!(bytes instanceof Uint8Array)) throw new SnapshotError("Invalid host continuation bytes: expected a Uint8Array.")
+  const opened = openSealed(key, HOST_CONTINUATION_FORMAT, bytes)
+  if (!opened.ok) throw new SnapshotError(`Invalid host continuation bytes: ${opened.reason}`)
   let parsed: unknown
   try {
-    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))
+    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(opened.payload))
   } catch (err) {
     throw new SnapshotError(`Invalid host continuation bytes: ${String(err)}`)
   }
@@ -307,6 +325,7 @@ const runRestoredHostContinuation = async <R>(
   const saw = header(snapshot)
   const resumed: Setup<R> = {
     ...setup,
+    continuationKey: keyOf(setup),
     limits: {
       timeoutMs: setup.limits.timeoutMs ?? saw.limits.timeoutMs ?? undefined,
       maxOutputBytes: setup.limits.maxOutputBytes ?? saw.limits.maxOutputBytes ?? undefined,
@@ -343,24 +362,24 @@ const runRestoredHostContinuation = async <R>(
 }
 
 /** Resumes a serialized host continuation (`k.toBytes()`) with `value` inside `setup` (allowing hot-swapped handlers). */
-export const resumeHostContinuation = <R>(
+export const resumeHostContinuation = async <R>(
   setup: Setup<R>,
   bytes: Uint8Array,
   value?: unknown,
   options?: RunOptions,
 ): Promise<Result> => {
-  const env = decodeHostContinuation(bytes)
+  const env = decodeHostContinuation(keyOf(setup), bytes)
   return runRestoredHostContinuation(setup, env.snapshot, { kind: "resume", value }, options)
 }
 
 /** Resumes a serialized host continuation (`k.toBytes()`) by throwing `error` at the paused `Effect.perform` site. */
-export const throwHostContinuation = <R>(
+export const throwHostContinuation = async <R>(
   setup: Setup<R>,
   bytes: Uint8Array,
   error: unknown,
   options?: RunOptions,
 ): Promise<Result> => {
-  const env = decodeHostContinuation(bytes)
+  const env = decodeHostContinuation(keyOf(setup), bytes)
   return runRestoredHostContinuation(setup, env.snapshot, { kind: "throw", error }, options)
 }
 
@@ -371,7 +390,7 @@ export const abortHostContinuation = async <R>(
   reason?: unknown,
   options?: RunOptions,
 ): Promise<void> => {
-  const env = decodeHostContinuation(bytes)
+  const env = decodeHostContinuation(keyOf(setup), bytes)
   await runRestoredHostContinuation(setup, env.snapshot, { kind: "abort", reason }, options)
 }
 
@@ -460,6 +479,7 @@ const instantiate = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<st
     },
     effects: () => effectValues,
     effectHandlers,
+    continuationKey: keyOf(setup),
     bindings:
       bindings === undefined
         ? undefined
@@ -567,6 +587,11 @@ export class Running<R> {
     } finally {
       for (const c of replayed) c.status = "running"
     }
+    // The contract for durable work in flight: a `started` durable call is saved in the continuation's state, so the
+    // continuation owns it from here. Its restored runs (`k.resume`, or `Runtime.resumeContinuation` on exported
+    // bytes) wait on it; this run ending — say, because the handler exported `k.toBytes()` and returned — does not
+    // cancel it.
+    this.driver.transferStartedDurableCalls()
 
     let used = 0
     let aborted = false
@@ -578,7 +603,7 @@ export class Running<R> {
       get aborted() {
         return aborted
       },
-      toBytes: () => encodeHostContinuation(stop.opName, snapshot),
+      toBytes: () => encodeHostContinuation(keyOf(this.setup), stop.opName, snapshot),
       resume: (value?: unknown) => {
         if (aborted) return Promise.reject(new TypeError(`Host continuation '${stop.opName}' has been aborted.`))
         used++
@@ -614,6 +639,8 @@ export class Running<R> {
       context: options?.context,
     }
     try {
+      // Cancelled before the handler runs: it never starts.
+      if (linked.signal.aborted) return CANCELLED
       const cancelled = new Promise<typeof CANCELLED>((resolve) => {
         if (linked.signal.aborted) resolve(CANCELLED)
         else linked.signal.addEventListener("abort", () => resolve(CANCELLED), { once: true })
@@ -621,13 +648,17 @@ export class Running<R> {
       const raw = stop.handler.handle(stop.arg, k, call)
       let workPromise: Promise<unknown>
       if (raw instanceof HostWork) {
+        // Cancelled while the handler ran: its work never starts.
+        if (linked.signal.aborted) return CANCELLED
         workPromise = new Promise<unknown>((resolve, reject) => {
           const stopWork = raw.start(options?.context, (settled) => {
             if (settled.ok) resolve(settled.value)
             else reject(settled.error)
           })
           if (typeof stopWork === "function") {
-            linked.signal.addEventListener("abort", () => stopWork(), { once: true })
+            // An abort that arrived during `start` already fired: stop the work now rather than wait for one more.
+            if (linked.signal.aborted) stopWork()
+            else linked.signal.addEventListener("abort", () => stopWork(), { once: true })
           }
         })
       } else if (raw instanceof Promise) {

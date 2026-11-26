@@ -1,3 +1,4 @@
+import { MAX_BIGINT_BITS } from "./runtime/limits.js"
 import type { AstNode } from "./runtime/model.js"
 import type { Source } from "./runtime/source.js"
 import { type ConstValue, Op, type OpCode, packWord } from "./opcodes.js"
@@ -143,7 +144,13 @@ const decodeConst = (raw: unknown): ConstValue => {
   if (Array.isArray(raw)) {
     if (raw[0] === "$b" && typeof raw[1] === "string") {
       const s = raw[1]
-      return s.startsWith("-") ? -BigInt(`0x${s.slice(1)}`) : BigInt(`0x${s}`)
+      const magnitude = s.startsWith("-") ? s.slice(1) : s
+      // The graph codec's BigInt bound: hex digits only, at most MAX_BIGINT_BITS bits, so imported bytecode can't make
+      // a constant larger than a program could.
+      if (!/^[\da-f]+$/.test(magnitude) || magnitude.length > MAX_BIGINT_BITS / 4) {
+        throw new RangeError(`Invalid BigInt constant ${s.slice(0, 64)} in bytecode.`)
+      }
+      return s.startsWith("-") ? -BigInt(`0x${magnitude}`) : BigInt(`0x${magnitude}`)
     }
     if (raw[0] === "$n" && typeof raw[1] === "string") {
       if (raw[1] === "-0") return -0

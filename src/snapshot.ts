@@ -6,7 +6,7 @@ import { nodeId, type Source } from "./runtime/source.js"
 import { type ClassSpec, codecShape, decode, encode, type Json, SnapshotError } from "./snapshot/codec.js"
 import { FORMAT, type Header, hash, hostsId, type Snapshot, validate } from "./snapshot/snapshot.js"
 import { AsyncFromSyncCloseTarget, FinallyTarget, VmScheduler } from "./async.js"
-import { Code, codeFromJson, codeToJson, type CodeJson, hashCodeUnit, hashOf } from "./code.js"
+import { Code, codeFromJson, codeToJson, type CodeJson, hashCodeUnit, hashOf, validateCodeUnit } from "./code.js"
 import { effectClassSpecs, registerContinuationResetProviders } from "./effects.js"
 import { COMPILER_VERSION, compileSource } from "./compiler/compile.js"
 import { HostCalls } from "./host.js"
@@ -85,7 +85,8 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       ctor: VmScheduler,
       anchor: "scheduler",
       fields: ["intrinsicThen", "parked", "queue", "head", "pending", "nextID", "unhandled", "activeDelimited"],
-      skip: ["vm"],
+      // Parked awaits inside continuation templates only name where a template's await waits, for diagnostics.
+      skip: ["vm", "parkedTemplates"],
     },
     {
       name: "HostCalls",
@@ -291,13 +292,26 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
         const srcId = `unit:${uHash}`
         let unitCodes = vm.sourceCodes.get(srcId)
         if (unitCodes === undefined) {
-          unitCodes = (data[3] as Array<CodeJson>).map((j) => {
-            const c = codeFromJson(j, undefined as never)
+          // Imported bytecode is held to the same checks as a continuation import: structurally valid, and its content
+          // hash recomputed and matched against the id it is saved under.
+          unitCodes = (data[3] as Array<unknown>).map((j) => {
+            if (typeof j !== "object" || j === null || Array.isArray(j)) return invalid(`imported unit ${uHash} is malformed.`)
+            let c: Code
+            try {
+              c = codeFromJson(j as CodeJson, undefined as never)
+            } catch (error) {
+              return invalid(`imported unit ${uHash} is malformed (${error instanceof Error ? error.message : String(error)}).`)
+            }
             ;(c as { source: { id: string; hash: string } }).source = { id: srcId, hash: uHash }
             return c
           })
+          validateCodeUnit(unitCodes, (message) => invalid(`imported unit ${uHash}: ${message}`))
+          if (hashCodeUnit(unitCodes) !== uHash) invalid(`imported unit ${uHash} does not match its content hash.`)
           vm.sourceCodes.set(srcId, unitCodes)
           for (const c of unitCodes) vm.codeByHash.set(c.contentHash, c)
+        }
+        if (!Number.isSafeInteger(index) || index < 0 || index >= unitCodes.length) {
+          return invalid(`imported unit ${uHash} has no function ${index}.`)
         }
         return unitCodes[index]
       }

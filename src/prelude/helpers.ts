@@ -6,6 +6,7 @@ import { weakKey } from "../stdlib/collections.js"
 import { buildPairs } from "../stdlib/url.js"
 import type { Interpreter } from "../runtime/interpreter.js"
 import { checkArrayLength } from "../runtime/limits.js"
+import { CodeFlags, Op } from "../opcodes.js"
 import { AsyncIteratorSymbol, invalidData, IteratorSymbol, PendingThrow } from "../runtime/model.js"
 import { native, receiver } from "../runtime/native.js"
 import {
@@ -14,6 +15,7 @@ import {
   coerceToString,
   data,
   define,
+  Fn,
   hidden,
   hasPrototype,
   keys,
@@ -160,6 +162,30 @@ export const helpers = (ctx: Interpreter<unknown>): Array<readonly [string, Valu
         withReads(() => buildPairs({ kind: kind as "Headers", proto: proto as Obj }, value, String(label))),
     ],
     $IsCallable: [1, ([value]) => isSupportedCallback(value)],
+    /**
+     * How many arguments a function declares before any rest parameter, counting defaulted ones (which `length` stops
+     * at): `(a = 1, b = 2) => x` declares 2, `(a, ...rest) => x` declares 1. Other callables give their `length`.
+     */
+    $FormalCount: [
+      1,
+      ([value]) => {
+        if (value instanceof Fn) {
+          const code = value.code
+          if ((code.flags & CodeFlags.SIMPLE_PARAMS) !== 0) return code.params
+          // A rest parameter at position i is bound by `ARGS 1, i` (see the compiler's parameter prologue).
+          for (let pc = 0; pc < code.code.length; pc++) {
+            const word = code.code[pc]!
+            if ((word & 0xff) === Op.ARGS && ((word >>> 8) & 0xff) === 1) return word >>> 16
+          }
+          return code.params
+        }
+        if (value instanceof Obj) {
+          const length = get(value, "length")
+          return typeof length === "number" && Number.isSafeInteger(length) && length >= 0 ? length : 0
+        }
+        return 0
+      },
+    ],
     /**
      * An iterator object as `for...of` steps it, reading `next` once and calling it only then (GetIteratorDirect);
      * with `arrays`, an array's values.

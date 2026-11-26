@@ -336,7 +336,10 @@ describe("EffScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", (
 
     // 2. Durable pause on Runtime 1 -> save k.toBytes() -> resume days later on Runtime 2 with HOT-SWAPPED LLM comodel!
     let savedBytes: Uint8Array | undefined
+    // Continuation bytes are sealed with the runtime's continuation key; the runtime that resumes them shares it.
+    const continuationKey = crypto.getRandomValues(new Uint8Array(32))
     const runtimeV1 = EffScript.make({
+      continuationKey,
       effects: () => ({
         "LLM.complete": async (prompt: unknown) => `v1-draft:${String(prompt)}`,
         "Approval.request": Host.effect(async (req: { action: string }, k) => {
@@ -370,10 +373,21 @@ describe("EffScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", (
 
     // Days later on a brand-new Runtime V2 with HOT-SWAPPED LLM.complete comodel!
     const runtimeV2 = EffScript.make({
+      continuationKey,
       effects: () => ({
         "LLM.complete": async (prompt: unknown) => `v2-prod:${String(prompt)}`,
       }),
     })
+
+    // A runtime without the key refuses the bytes, and so does any runtime once they are tampered with.
+    await expect(EffScript.make().resumeContinuation(savedBytes!, { approved: true, by: "x" })).rejects.toThrow(
+      "authentication failed",
+    )
+    const tamperedBytes = savedBytes!.slice()
+    tamperedBytes[tamperedBytes.length - 2] ^= 1
+    await expect(runtimeV2.resumeContinuation(tamperedBytes, { approved: true, by: "x" })).rejects.toThrow(
+      "authentication failed",
+    )
 
     const resumedApproved = await runtimeV2.resumeContinuation(savedBytes!, { approved: true, by: "stephen" })
     expect(resumedApproved.ok).toBe(true)

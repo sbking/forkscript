@@ -161,6 +161,14 @@ export class Obj {
     return `[object ${this.tag}]`
   }
 
+  /**
+   * ToPropertyKey without consulting program-defined methods. The same as `toString` except for a capability whose key
+   * must not be what it prints as (a lexical effect operation).
+   */
+  toPropertyKey(): string {
+    return this.toString()
+  }
+
   /** ToPrimitive without consulting program-defined methods: only a Date answers a number hint differently. */
   toPrimitive(hint: "default" | "number" | "string"): string | number {
     return this.toString()
