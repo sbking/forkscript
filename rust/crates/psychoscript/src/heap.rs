@@ -76,11 +76,16 @@ impl Vm {
 
     /// Runs `setup`, a lazy group's, noting the objects it makes as built-ins when the run has a heap limit.
     pub(crate) fn making_builtins(&mut self, setup: fn(&mut Vm)) {
+        // Built-ins belong to the run, not to the effect world a program happens to name them in (see `effects.rs`).
+        let world = std::mem::take(&mut self.world);
         if self.heap_meter.is_none() {
-            return setup(self);
+            setup(self);
+            self.world = world;
+            return;
         }
         let (len, free) = (self.heap.len(), self.gc.free_objects().to_vec());
         setup(self);
+        self.world = world;
         let left = self.gc.free_objects().len().min(free.len());
         self.lazy_builtins.extend_from_slice(&free[left..]);
         self.lazy_builtins.extend(len as Id..self.heap.len() as Id);

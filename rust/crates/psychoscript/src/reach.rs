@@ -65,6 +65,9 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
         std.params,
         std.headers,
         std.array_buffer,
+        std.effect_op,
+        std.continuation,
+        std.shared_cell,
     ]
     .into_iter()
     .chain(std.typed)
@@ -259,11 +262,20 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
         for c in f.upvals.iter() {
             (self.0)(Ref::Cell(*c));
         }
-        if let FrameKind::Generator(g, resume) = f.kind {
-            self.id(g);
-            if let Resume::Collect(a) = resume {
-                self.id(a);
+        match f.kind {
+            FrameKind::Generator(g, resume) => {
+                self.id(g);
+                if let Resume::Collect(a) = resume {
+                    self.id(a);
+                }
             }
+            // A handler's marker keeps its handler's id while its body runs (see `effects.rs`).
+            FrameKind::Native(crate::native::NativeOp::Effects, crate::effects::HANDLE)
+                if f.yield_pc != crate::vm::NO_YIELD =>
+            {
+                self.id(f.yield_pc);
+            }
+            _ => {}
         }
     }
 
@@ -428,6 +440,39 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
             Kind::AsyncFromSync { sync, next } => {
                 self.id(*sync);
                 self.val(next);
+            }
+            Kind::EffectOp(op) => {
+                self.atom(op.name);
+                self.atom(op.key);
+            }
+            Kind::SharedCell(v) => self.val(v),
+            Kind::Handler(h) => {
+                for (k, f) in &h.clauses {
+                    self.atom(*k);
+                    self.val(f);
+                }
+                self.val(&h.wildcard);
+                self.val(&h.ret);
+                self.val(&h.throw);
+            }
+            Kind::Continuation(c) => {
+                if let Some(s) = &c.saved {
+                    self.saved(s);
+                }
+                self.id(c.handler);
+                self.atom(c.op);
+                // What the trail keeps of the continuation's worlds as captured: each before-image's references,
+                // and the cells it overwrote.
+                if let Some(t) = &c.trail {
+                    for o in t.objs.values() {
+                        self.head(o);
+                        bulk(o, 0, usize::MAX, &mut *self.0);
+                    }
+                    for (cell, s) in &t.cells {
+                        (self.0)(Ref::Cell(*cell));
+                        self.val(&s.get());
+                    }
+                }
             }
         }
     }

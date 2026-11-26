@@ -74,9 +74,12 @@ pub enum NativeOp {
     Iteration,
     /// A conversion that calls the program, by sub-op (see `conversion.rs`).
     Convert,
+    /// Algebraic effects' frames, by sub-op: a handler's marker, an op clause's call, a resumed continuation's delivery
+    /// (see `effects.rs`).
+    Effects,
 }
 
-const OPS: [NativeOp; 22] = [
+const OPS: [NativeOp; 23] = [
     NativeOp::ArrayEach,
     NativeOp::ArrayReduce,
     NativeOp::SortWith,
@@ -99,6 +102,7 @@ const OPS: [NativeOp; 22] = [
     NativeOp::Callbacks,
     NativeOp::Iteration,
     NativeOp::Convert,
+    NativeOp::Effects,
 ];
 
 impl NativeOp {
@@ -159,6 +163,7 @@ pub fn proto() -> FuncProto {
         needs_extra: false,
         callees: Vec::new(),
         sites: Vec::new(),
+        cell_slots: Box::default(),
     }
 }
 
@@ -193,6 +198,7 @@ pub fn step(vm: &mut Vm, op: NativeOp, sub: u16, base: usize, input: Input) -> R
         NativeOp::Callbacks => crate::builtins::object::family_step(vm, sub, frame, input),
         NativeOp::Iteration => crate::iteration::step(vm, sub, frame, input),
         NativeOp::Convert => crate::conversion::step(vm, sub, frame, input),
+        NativeOp::Effects => crate::effects::step(vm, sub, frame, input),
     }
 }
 

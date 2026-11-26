@@ -2044,6 +2044,7 @@ impl<'a, 's> Compiler<'a, 's> {
             0,
             FuncProto {
                 name,
+                cell_slots: crate::bytecode::cell_slots(&f.code),
                 code: f.code,
                 pos: f.pos,
                 nparams: 0,
@@ -2293,6 +2294,7 @@ impl<'a, 's> Compiler<'a, 's> {
         let name = self.atom(spec.name);
         self.protos.push(FuncProto {
             name,
+            cell_slots: crate::bytecode::cell_slots(&f.code),
             code: f.code,
             pos: f.pos,
             nparams,

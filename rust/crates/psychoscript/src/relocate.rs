@@ -1,0 +1,631 @@
+//! Relocating clones of a continuation's worlds, for each multi-shot resume and `k.clone()` (see `effects.rs` and
+//! `worlds.rs`).
+//!
+//! A clone copies the continuation's parked frames, and every object and closure cell they reach whose world is one
+//! of the continuation's, into fresh worlds mirroring those (each one's parent the copy of its parent, the
+//! continuation's own world the new root): the program's own objects stay shared outside them. It reads what each
+//! object or cell was as the continuation was captured: its before-image in the continuation's trail if it was written
+//! since, else the heap. References are relocated through one map, so every path to an object reaches one copy; a
+//! copy is allocated before its contents are filled, from a work list, so a long chain clones in bounded stack.
+//!
+//! Stack slots hold closure cells as raw indexes, which read as tiny numbers: a bytecode frame's cell locals are known
+//! from its function (`FuncProto::cell_slots`), and only those are taken as cells. Under `isolate: false` only the
+//! control state is copied (handlers and promises), and the program's objects and cells stay shared.
+//!
+//! What can't be copied (a crossing to the host in progress, a promise an `await` parks a coroutine on) makes the
+//! resume a TypeError before anything the program can see changed.
+
+use rustc_hash::FxHashMap;
+use std::sync::Arc;
+
+use crate::effects::{Cont, HandlerData, ISOLATE, OPS_OFF};
+use crate::object::*;
+use crate::value::{Id, Slot, Value};
+use crate::vm::{Frame, FrameKind, NO_YIELD, Reaction, SavedFrame, Vm};
+
+/// How a saved frame's stack is laid out: a park's segment starts two slots below its first frame's locals and keeps
+/// the other frames' bases relative to it; a suspended generator's stack is its own, its frame's base absolute.
+#[derive(Clone, Copy)]
+enum Layout {
+    Park,
+    Generator,
+}
+
+struct Cloner {
+    /// The continuation whose trail overlays the heap.
+    src: Option<Id>,
+    /// The continuation's worlds, ascending.
+    set: Box<[u32]>,
+    isolate: bool,
+    /// The new world the continuation's own world becomes.
+    root: u32,
+    worlds: FxHashMap<u32, u32>,
+    objs: FxHashMap<Id, Id>,
+    cells: FxHashMap<u32, u32>,
+    /// Copies allocated but not filled yet, with the contents to relocate into them.
+    work: Vec<(Id, Obj)>,
+    cell_work: Vec<(u32, Slot)>,
+    /// Continuations copied with an armed trail, armed once the copy is complete.
+    arm: Vec<Id>,
+    /// Coroutines made for copied async frames, freed again if the copy fails.
+    coroutines: Vec<u32>,
+}
+
+fn unsupported(vm: &mut Vm, what: &str) -> Value {
+    vm.type_error(&format!(
+        "Cannot fork a continuation across {what}: resume it once (oneShot: true) instead."
+    ))
+}
+
+impl Cloner {
+    fn in_set(&self, w: u32) -> bool {
+        w != 0 && self.set.binary_search(&w).is_ok()
+    }
+
+    /// The copy of world `w`, made on first use under the copy of its parent; a world outside the set is its own.
+    fn world(&mut self, vm: &mut Vm, w: u32) -> u32 {
+        if !self.in_set(w) {
+            return w;
+        }
+        if let Some(&n) = self.worlds.get(&w) {
+            return n;
+        }
+        let p = vm.worlds_mut().parent_of(w);
+        let np = if p != w && self.in_set(p) {
+            self.world(vm, p)
+        } else {
+            self.root
+        };
+        let n = vm.alloc_world(np);
+        self.worlds.insert(w, n);
+        n
+    }
+
+    /// Object `id` as the continuation was captured.
+    fn image(&self, vm: &Vm, id: Id) -> Obj {
+        if let Some(k) = self.src
+            && let Kind::Continuation(c) = &vm.heap[k as usize].kind
+            && let Some(t) = &c.trail
+            && let Some(o) = t.objs.get(&id)
+        {
+            return o.clone();
+        }
+        vm.heap[id as usize].clone()
+    }
+
+    fn cell_image(&self, vm: &Vm, c: u32) -> Slot {
+        if let Some(k) = self.src
+            && let Kind::Continuation(cont) = &vm.heap[k as usize].kind
+            && let Some(t) = &cont.trail
+            && let Some(s) = t.cells.get(&c)
+        {
+            return *s;
+        }
+        vm.cells.get(c as usize).copied().unwrap_or(Slot::UNDEF)
+    }
+
+    /// The copy of object `id`, allocated now and filled later; `id` itself when it is not copied.
+    fn obj(&mut self, vm: &mut Vm, id: Id) -> Result<Id, Value> {
+        if let Some(&n) = self.objs.get(&id) {
+            return Ok(n);
+        }
+        let tag = vm.obj_world(id);
+        if !self.in_set(tag) {
+            return Ok(id);
+        }
+        let image = self.image(vm, id);
+        let copy = match &image.kind {
+            // Shared by every branch, or immutable.
+            Kind::EffectOp(_) | Kind::SharedCell(_) | Kind::Namespace(_) | Kind::BigInt(_) => false,
+            // Control state, each shot's own.
+            Kind::Handler(_) | Kind::Promise(_) | Kind::Resolvers { .. } => true,
+            _ => self.isolate,
+        };
+        if !copy {
+            return Ok(id);
+        }
+        let w = self.world(vm, tag);
+        let n = vm.alloc(Obj::new(None, Kind::Ordinary));
+        vm.tag_obj(n, w);
+        self.objs.insert(id, n);
+        self.work.push((n, image));
+        Ok(n)
+    }
+
+    fn cell(&mut self, vm: &mut Vm, c: u32) -> Result<u32, Value> {
+        if let Some(&n) = self.cells.get(&c) {
+            return Ok(n);
+        }
+        let tag = vm.cell_world(c);
+        if !self.isolate || !self.in_set(tag) {
+            return Ok(c);
+        }
+        let image = self.cell_image(vm, c);
+        let w = self.world(vm, tag);
+        let n = vm.new_cell() as u32;
+        vm.tag_cell(n, w);
+        self.cells.insert(c, n);
+        self.cell_work.push((n, image));
+        Ok(n)
+    }
+
+    fn val(&mut self, vm: &mut Vm, v: Value) -> Result<Value, Value> {
+        Ok(match v {
+            Value::Obj(id) => Value::Obj(self.obj(vm, id)?),
+            other => other,
+        })
+    }
+
+    fn vals(&mut self, vm: &mut Vm, vs: &mut [Value]) -> Result<(), Value> {
+        for v in vs {
+            *v = self.val(vm, *v)?;
+        }
+        Ok(())
+    }
+
+    fn slot(&mut self, vm: &mut Vm, s: Slot) -> Result<Slot, Value> {
+        Ok(match s.obj() {
+            Some(id) => Slot::pack(Value::Obj(self.obj(vm, id)?)),
+            None => s,
+        })
+    }
+
+    fn upvals(&mut self, vm: &mut Vm, upvals: &Arc<[u32]>) -> Result<Arc<[u32]>, Value> {
+        if upvals.is_empty() {
+            return Ok(upvals.clone());
+        }
+        let mut out = Vec::with_capacity(upvals.len());
+        for c in upvals.iter() {
+            out.push(self.cell(vm, *c)?);
+        }
+        Ok(Arc::from(out))
+    }
+
+    fn frame(&mut self, vm: &mut Vm, f: &mut Frame) -> Result<(), Value> {
+        self.vals(vm, &mut f.extra)?;
+        f.upvals = self.upvals(vm, &f.upvals)?;
+        match f.kind {
+            FrameKind::Generator(g, r) => {
+                let g = self.obj(vm, g)?;
+                let r = match r {
+                    crate::vm::Resume::Collect(a) => crate::vm::Resume::Collect(self.obj(vm, a)?),
+                    r => r,
+                };
+                f.kind = FrameKind::Generator(g, r);
+            }
+            FrameKind::Async(c) => {
+                let promise = match vm.coroutines.get(c as usize).and_then(|co| co.promise) {
+                    Some(p) => Some(self.obj(vm, p)?),
+                    None => return Err(unsupported(vm, "the program's own body")),
+                };
+                let n = vm.new_coroutine(promise);
+                self.coroutines.push(n);
+                f.kind = FrameKind::Async(n);
+            }
+            FrameKind::Native(crate::native::NativeOp::Effects, crate::effects::HANDLE)
+                if f.yield_pc != NO_YIELD =>
+            {
+                f.yield_pc = self.obj(vm, f.yield_pc)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Relocates a saved frame's frames and stack in place.
+    fn saved(&mut self, vm: &mut Vm, s: &mut SavedFrame, layout: Layout) -> Result<(), Value> {
+        let mut cell_at = vec![false; s.stack.len()];
+        let mark = |f: &Frame, start: usize, cell_at: &mut Vec<bool>| {
+            if matches!(f.kind, FrameKind::Native(..)) {
+                return;
+            }
+            for c in f.func.cell_slots.iter() {
+                if let Some(b) = cell_at.get_mut(start + *c as usize) {
+                    *b = true;
+                }
+            }
+        };
+        if let Some(f) = s.frame.as_deref_mut() {
+            let start = match layout {
+                Layout::Park => 2,
+                Layout::Generator => f.base,
+            };
+            mark(f, start, &mut cell_at);
+            self.frame(vm, f)?;
+        }
+        for f in s.above.iter_mut() {
+            mark(f, f.base + 2, &mut cell_at);
+            self.frame(vm, f)?;
+        }
+        let cells = vm.cells.len() as u64;
+        for (i, slot) in s.stack.iter_mut().enumerate() {
+            if cell_at[i] && slot.0 < cells {
+                *slot = Slot(self.cell(vm, slot.0 as u32)? as u64);
+            } else {
+                *slot = self.slot(vm, *slot)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn gen_state(&mut self, vm: &mut Vm, g: &mut GenState) -> Result<(), Value> {
+        match g {
+            GenState::Suspended(s) => self.saved(vm, s, Layout::Generator),
+            // Its body runs in frames the copy reinstates (which give it its resumer's stack back), or nowhere.
+            GenState::Running(_) => {
+                *g = GenState::Running(crate::effects::blank_saved());
+                Ok(())
+            }
+            GenState::Done => Ok(()),
+        }
+    }
+
+    fn reaction(&mut self, vm: &mut Vm, r: &mut Reaction) -> Result<(), Value> {
+        match r {
+            Reaction::Then {
+                on_ful,
+                on_rej,
+                derived,
+            } => {
+                *on_ful = self.val(vm, *on_ful)?;
+                *on_rej = self.val(vm, *on_rej)?;
+                *derived = self.obj(vm, *derived)?;
+            }
+            Reaction::Await(_) | Reaction::Program | Reaction::Cross(_) => {
+                return Err(unsupported(vm, "pending async work"));
+            }
+            Reaction::Resolve(t) => *t = self.obj(vm, *t)?,
+            Reaction::Comb { comb, .. } => *comb = self.obj(vm, *comb)?,
+            Reaction::Finally { cleanup, derived } => {
+                *cleanup = self.val(vm, *cleanup)?;
+                *derived = self.obj(vm, *derived)?;
+            }
+            Reaction::Restore { derived, outcome } => {
+                *derived = self.obj(vm, *derived)?;
+                match outcome {
+                    Ok(v) | Err(v) => *v = self.val(vm, *v)?,
+                }
+            }
+            Reaction::AwaitGen(g) | Reaction::GenReturn(g) => *g = self.obj(vm, *g)?,
+            Reaction::FromSync { made, close, .. } => {
+                *made = self.obj(vm, *made)?;
+                if let Some(c) = close {
+                    *c = self.obj(vm, *c)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn map(&mut self, vm: &mut Vm, m: &mut Box<OrderedMap>) -> Result<(), Value> {
+        let end = m.end();
+        let old: Vec<(u64, Value, Value)> = m.positioned().collect();
+        let mut entries = Vec::with_capacity(old.len());
+        let mut keys = Vec::with_capacity(old.len());
+        for (pos, k, v) in old {
+            let k = self.val(vm, k)?;
+            let v = self.val(vm, v)?;
+            let key = vm.map_key(&k);
+            keys.push(key);
+            entries.push((pos, vm.map_entry_key(key, k), v));
+        }
+        if let Some(new) = OrderedMap::restore(end, entries, keys) {
+            **m = new;
+        }
+        Ok(())
+    }
+
+    fn cont(&mut self, vm: &mut Vm, copy: Option<Id>, c: &mut Cont) -> Result<(), Value> {
+        if let Some(s) = c.saved.as_deref_mut() {
+            self.saved(vm, s, Layout::Park)?;
+        }
+        c.handler = self.obj(vm, c.handler)?;
+        c.world = self.world(vm, c.world);
+        c.active = self.world(vm, c.active);
+        let mut worlds: Vec<u32> = c.worlds.to_vec();
+        for w in worlds.iter_mut() {
+            *w = self.world(vm, *w);
+        }
+        worlds.sort_unstable();
+        worlds.dedup();
+        c.worlds = worlds.into_boxed_slice();
+        if let Some(t) = c.trail.as_deref_mut() {
+            let objs = std::mem::take(&mut t.objs);
+            for (id, mut image) in objs {
+                let n = self.obj(vm, id)?;
+                self.relocate(vm, None, &mut image)?;
+                t.objs.insert(n, image);
+            }
+            let cells = std::mem::take(&mut t.cells);
+            for (cell, s) in cells {
+                let n = self.cell(vm, cell)?;
+                let s = self.slot(vm, s)?;
+                t.cells.insert(n, s);
+            }
+            if let Some(n) = copy {
+                self.arm.push(n);
+            }
+        }
+        Ok(())
+    }
+
+    /// Relocates the references `o` holds; `copy` is the object it is the contents of, if it is one.
+    fn relocate(&mut self, vm: &mut Vm, copy: Option<Id>, o: &mut Obj) -> Result<(), Value> {
+        if let Some(p) = o.proto {
+            o.proto = Some(self.obj(vm, p)?);
+        }
+        for p in o.props.items.iter_mut() {
+            p.value = self.val(vm, p.value)?;
+        }
+        match &mut o.kind {
+            Kind::Ordinary
+            | Kind::Error(_)
+            | Kind::RegExp(_)
+            | Kind::Date(_)
+            | Kind::Storage(_)
+            | Kind::TextDecoder(_)
+            | Kind::Headers(_)
+            | Kind::BigInt(_)
+            | Kind::EffectOp(_)
+            | Kind::StrIter { .. } => {}
+            Kind::SharedCell(v) => *v = self.val(vm, *v)?,
+            Kind::Array(items) | Kind::Arguments(items) => self.vals(vm, items)?,
+            Kind::Closure(c) => {
+                c.upvals = self.upvals(vm, &c.upvals)?;
+                c.this = self.val(vm, c.this)?;
+                c.home = self.val(vm, c.home)?;
+                c.fields = self.val(vm, c.fields)?;
+            }
+            Kind::Native { data, .. } => *data = self.val(vm, *data)?,
+            Kind::Bound(b) => {
+                b.0 = self.val(vm, b.0)?;
+                b.1 = self.val(vm, b.1)?;
+                self.vals(vm, &mut b.2)?;
+            }
+            Kind::Promise(p) => {
+                match &mut p.state {
+                    PromiseState::Pending => {}
+                    PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => {
+                        *v = self.val(vm, *v)?
+                    }
+                }
+                for r in p.reactions.iter_mut() {
+                    self.reaction(vm, r)?;
+                }
+            }
+            Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => self.map(vm, m)?,
+            Kind::Generator(g) => self.gen_state(vm, g)?,
+            Kind::ArrayIter { target, .. }
+            | Kind::MapIter { target, .. }
+            | Kind::ExoticIter { target, .. } => *target = self.obj(vm, *target)?,
+            Kind::ListIter { items, .. } => {
+                let mut v: Vec<Value> = items.to_vec();
+                self.vals(vm, &mut v)?;
+                *items = Arc::from(v);
+            }
+            Kind::Namespace(ns) => {
+                if !ns.is_root() {
+                    ns.parent = self.obj(vm, ns.parent)?;
+                }
+            }
+            Kind::Resolvers { promise, .. } => *promise = self.obj(vm, *promise)?,
+            Kind::Combinator(c) => {
+                c.promise = self.obj(vm, c.promise)?;
+                self.vals(vm, &mut c.values)?;
+            }
+            Kind::Bytes(b) => b.store = self.obj(vm, b.store)?,
+            Kind::IterHelper(h) => {
+                use crate::builtins::iterator::HelperOp;
+                h.iter = self.val(vm, h.iter)?;
+                h.next = self.val(vm, h.next)?;
+                h.site = self.val(vm, h.site)?;
+                match &mut h.op {
+                    HelperOp::Map(f) | HelperOp::Filter(f) => *f = self.val(vm, *f)?,
+                    HelperOp::FlatMap(f, inner) => {
+                        *f = self.val(vm, *f)?;
+                        if let Some((a, b)) = inner {
+                            *a = self.val(vm, *a)?;
+                            *b = self.val(vm, *b)?;
+                        }
+                    }
+                    HelperOp::Wrap | HelperOp::Take(_) | HelperOp::Drop(_) => {}
+                }
+            }
+            Kind::Url(u) => u.params = self.obj(vm, u.params)?,
+            Kind::SearchParams(p) => {
+                if let Some(u) = p.url {
+                    p.url = Some(self.obj(vm, u)?);
+                }
+            }
+            Kind::Cross(_) => return Err(unsupported(vm, "a crossing to the host")),
+            Kind::AsyncGenerator(a) => {
+                self.gen_state(vm, &mut a.state)?;
+                for r in a.queue.iter_mut() {
+                    r.value = self.val(vm, r.value)?;
+                    r.promise = self.obj(vm, r.promise)?;
+                }
+            }
+            Kind::AsyncFromSync { sync, next } => {
+                *sync = self.obj(vm, *sync)?;
+                *next = self.val(vm, *next)?;
+            }
+            Kind::Accessor(a) => {
+                a.get = self.val(vm, a.get)?;
+                a.set = self.val(vm, a.set)?;
+            }
+            Kind::Continuation(c) => self.cont(vm, copy, c)?,
+            Kind::Handler(h) => self.handler(vm, h)?,
+        }
+        Ok(())
+    }
+
+    fn handler(&mut self, vm: &mut Vm, h: &mut HandlerData) -> Result<(), Value> {
+        for (_, f) in h.clauses.iter_mut() {
+            *f = self.val(vm, *f)?;
+        }
+        h.wildcard = self.val(vm, h.wildcard)?;
+        h.ret = self.val(vm, h.ret)?;
+        h.throw = self.val(vm, h.throw)?;
+        h.world = self.world(vm, h.world);
+        h.parent = self.world(vm, h.parent);
+        Ok(())
+    }
+
+    /// Fills every copy allocated so far, then arms the copied continuations' trails.
+    fn finish(&mut self, vm: &mut Vm) -> Result<(), Value> {
+        loop {
+            if let Some((n, mut image)) = self.work.pop() {
+                self.relocate(vm, Some(n), &mut image)?;
+                vm.heap[n as usize] = image;
+                continue;
+            }
+            if let Some((n, s)) = self.cell_work.pop() {
+                let s = self.slot(vm, s)?;
+                vm.cells[n as usize] = s;
+                continue;
+            }
+            break;
+        }
+        for k in std::mem::take(&mut self.arm) {
+            let worlds = match &vm.heap[k as usize].kind {
+                Kind::Continuation(c) => c.worlds.clone(),
+                _ => continue,
+            };
+            vm.heap.arm(k, &worlds);
+        }
+        Ok(())
+    }
+
+    /// A failed copy leaves nothing the program can see: its copies are garbage, its coroutines freed.
+    fn abandon(&mut self, vm: &mut Vm) {
+        for c in std::mem::take(&mut self.coroutines) {
+            vm.free_coroutine(c);
+        }
+    }
+}
+
+/// Reads what a copy of continuation `k` starts from: its frames, handler, worlds and options.
+struct Source {
+    saved: Box<SavedFrame>,
+    handler: HandlerData,
+    world: u32,
+    worlds: Box<[u32]>,
+    active: u32,
+    op: Atom,
+    flags: u8,
+}
+
+fn source(vm: &Vm, k: Id) -> Option<Source> {
+    let Kind::Continuation(c) = &vm.heap[k as usize].kind else {
+        return None;
+    };
+    let handler = match &vm.heap[c.handler as usize].kind {
+        Kind::Handler(h) => (**h).clone(),
+        _ => HandlerData::default(),
+    };
+    Some(Source {
+        saved: c.saved.clone()?,
+        handler,
+        world: c.world,
+        worlds: c.worlds.clone(),
+        active: c.active,
+        op: c.op,
+        flags: c.flags,
+    })
+}
+
+/// Copies continuation `k` into a fresh world under the running one: its frames, its handler (as a shallow one, its op
+/// clauses off, if `shallow`) and the world the performing code ran in, each the copy's.
+fn copy(
+    vm: &mut Vm,
+    k: Id,
+    src: Source,
+    shallow: bool,
+) -> Result<(Box<SavedFrame>, HandlerData, u32, u32), Value> {
+    let root = vm.alloc_world(vm.world);
+    let mut c = Cloner {
+        src: Some(k),
+        set: src.worlds.clone(),
+        isolate: src.flags & ISOLATE != 0,
+        root,
+        worlds: FxHashMap::default(),
+        objs: FxHashMap::default(),
+        cells: FxHashMap::default(),
+        work: Vec::new(),
+        cell_work: Vec::new(),
+        arm: Vec::new(),
+        coroutines: Vec::new(),
+    };
+    c.worlds.insert(src.world, root);
+    let mut saved = src.saved;
+    let mut h = src.handler;
+    let r = (|| {
+        c.saved(vm, &mut saved, Layout::Park)?;
+        for (_, f) in h.clauses.iter_mut() {
+            *f = c.val(vm, *f)?;
+        }
+        h.wildcard = c.val(vm, h.wildcard)?;
+        h.ret = c.val(vm, h.ret)?;
+        h.throw = c.val(vm, h.throw)?;
+        let active = c.world(vm, src.active);
+        c.finish(vm)?;
+        Ok(active)
+    })();
+    let active = match r {
+        Ok(a) => a,
+        Err(e) => {
+            c.abandon(vm);
+            return Err(e);
+        }
+    };
+    h.world = root;
+    h.parent = vm.world;
+    if shallow {
+        h.flags |= OPS_OFF;
+    }
+    Ok((saved, h, root, active))
+}
+
+/// A multi-shot resume's copy of continuation `k`: its frames, the handler for its marker, and the world to run in.
+pub(crate) fn shot(vm: &mut Vm, k: Id, shallow: bool) -> Result<(Box<SavedFrame>, Id, u32), Value> {
+    let Some(src) = source(vm, k) else {
+        return Err(vm.type_error("The continuation has no frames to resume."));
+    };
+    let (saved, h, root, active) = copy(vm, k, src, shallow)?;
+    if let Kind::Continuation(c) = &mut vm.heap[k as usize].kind {
+        c.used += 1;
+    }
+    let hid = vm.alloc(Obj::new(None, Kind::Handler(Box::new(h))));
+    vm.tag_obj(hid, root);
+    Ok((saved, hid, active))
+}
+
+/// `k.clone()`: a new continuation over a copy of `k`'s worlds, as captured.
+pub(crate) fn template(vm: &mut Vm, k: Id) -> Result<Id, Value> {
+    let Some(src) = source(vm, k) else {
+        return Err(vm.type_error("The continuation has no frames to clone."));
+    };
+    let (op, flags) = (src.op, src.flags);
+    let (saved, h, root, active) = copy(vm, k, src, false)?;
+    let hid = vm.alloc(Obj::new(None, Kind::Handler(Box::new(h))));
+    vm.tag_obj(hid, root);
+    let worlds = vm.worlds_mut().subtree(root);
+    let armed = flags & crate::effects::ONE_SHOT == 0 && flags & ISOLATE != 0;
+    let proto = vm.realm.std.continuation;
+    let cont = Cont {
+        saved: Some(saved),
+        handler: hid,
+        world: root,
+        worlds: worlds.clone(),
+        active,
+        op,
+        used: 0,
+        flags,
+        trail: armed.then(Default::default),
+    };
+    let n = vm.alloc(Obj::new(Some(proto), Kind::Continuation(Box::new(cont))));
+    if armed {
+        vm.heap.arm(n, &worlds);
+    }
+    Ok(n)
+}

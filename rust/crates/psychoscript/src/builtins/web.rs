@@ -7,18 +7,21 @@ use crate::object::*;
 use crate::value::{Id, Value};
 use crate::vm::{Res, Vm};
 
+#[derive(Clone)]
 pub struct UrlData {
     pub url: url::Url,
     /// The linked `searchParams` object.
     pub params: Id,
 }
 
+#[derive(Clone)]
 pub struct Params {
     pub list: Vec<(String, String)>,
     /// The URL whose query this list mirrors, for `url.searchParams`.
     pub url: Option<Id>,
 }
 
+#[derive(Clone)]
 pub struct HeaderList {
     /// Lowercased names and normalized values, in insertion order.
     pub list: Vec<(String, String)>,
@@ -1111,7 +1114,7 @@ pub fn setup_globals(vm: &mut Vm) {
 }
 
 /// Random bytes from the operating system, falling back to the run's generator where there is none.
-fn random_bytes(vm: &mut Vm, n: usize) -> Vec<u8> {
+pub(crate) fn random_bytes(vm: &mut Vm, n: usize) -> Vec<u8> {
     use std::io::Read;
     let mut buf = vec![0u8; n];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom")

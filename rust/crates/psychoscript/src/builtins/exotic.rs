@@ -18,6 +18,9 @@ pub fn is_exotic(kind: &Kind) -> bool {
             | Kind::SearchParams(_)
             | Kind::Map(_)
             | Kind::Set(_)
+            | Kind::EffectOp(_)
+            | Kind::Continuation(_)
+            | Kind::SharedCell(_)
     )
 }
 
@@ -33,6 +36,9 @@ pub fn get(vm: &mut Vm, id: Id, key: Atom) -> Option<Value> {
         Kind::SearchParams(_) if key == vm.names.size => {
             Some(Value::Num(web::params_size(vm, id) as f64))
         }
+        Kind::EffectOp(_) | Kind::Continuation(_) | Kind::SharedCell(_) => {
+            crate::effects::get_prop(vm, id, key)
+        }
         _ => None,
     }
 }
@@ -43,6 +49,9 @@ pub fn set(vm: &mut Vm, id: Id, key: Atom, val: Value) -> Option<Result<(), Valu
         Kind::RegExp(_) => regexp::set_prop(vm, id, key, val),
         Kind::Bytes(_) => bytes::set_prop(vm, id, key, val),
         Kind::Url(_) => web::url_set(vm, id, key, val),
+        Kind::EffectOp(_) | Kind::Continuation(_) | Kind::SharedCell(_) => {
+            crate::effects::set_prop(vm, id, key, val)
+        }
         Kind::SearchParams(_) | Kind::Map(_) | Kind::Set(_) if key == vm.names.size => {
             Some(Err(vm.only_getter(&Value::Obj(id), key)))
         }
@@ -98,6 +107,9 @@ pub fn inspect(vm: &mut Vm, id: Id) -> Option<String> {
         Kind::SearchParams(_) => Some(web::params_text(vm, id)),
         Kind::Headers(_) => Some(web::headers_inspect(vm, id)),
         Kind::WeakSet(_) => Some("WeakSet { <items unknown> }".into()),
+        Kind::EffectOp(_) | Kind::Continuation(_) | Kind::SharedCell(_) => {
+            crate::effects::inspect(vm, id)
+        }
         _ => None,
     }
 }

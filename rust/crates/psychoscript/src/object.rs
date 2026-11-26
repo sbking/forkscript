@@ -204,6 +204,7 @@ pub struct Failure {
     pub host: bool,
 }
 
+#[derive(Clone)]
 pub struct Closure {
     pub proto: Arc<FuncProto>,
     pub upvals: Arc<[u32]>,
@@ -215,12 +216,14 @@ pub struct Closure {
     pub fields: Value,
 }
 
+#[derive(Clone)]
 pub enum PromiseState {
     Pending,
     Fulfilled(Value),
     Rejected(Value),
 }
 
+#[derive(Clone)]
 pub struct PromiseData {
     pub state: PromiseState,
     pub reactions: Vec<crate::vm::Reaction>,
@@ -259,7 +262,7 @@ impl std::hash::Hash for MapKey {
 /// Insertion-ordered hash map. Each entry has a logical position, numbered in insertion order and never reused, and
 /// iterators hold logical positions, so they stay valid across deletes, inserts, `clear()` and compaction.
 /// A delete leaves a tombstone (`None`); once tombstones outnumber live entries they are dropped.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct OrderedMap {
     entries: Vec<Option<(Value, Value)>>,
     /// While `sparse` is `None`, entry `i` is at logical position `base + i`.
@@ -272,6 +275,7 @@ pub struct OrderedMap {
 }
 
 /// The logical positions of a map whose compaction left gaps between them.
+#[derive(Clone)]
 struct Sparse {
     /// One per entry, increasing.
     positions: Vec<u64>,
@@ -489,6 +493,7 @@ pub enum IterKind {
     Entries,
 }
 
+#[derive(Clone)]
 pub enum GenState {
     /// Not running: its frame and its own value stack.
     Suspended(Box<SavedFrame>),
@@ -498,6 +503,7 @@ pub enum GenState {
 }
 
 /// An async generator: its body, where it is, and the requests waiting for it.
+#[derive(Clone)]
 pub struct AsyncGen {
     pub state: GenState,
     pub phase: AsyncPhase,
@@ -517,12 +523,14 @@ pub enum AsyncPhase {
 }
 
 /// A `next`, `throw` or `return` (0, 1, 2) request and the promise it answers.
+#[derive(Clone)]
 pub struct AsyncRequest {
     pub kind: u8,
     pub value: Value,
     pub promise: Id,
 }
 
+#[derive(Clone)]
 pub enum Kind {
     Ordinary,
     Array(Vec<Value>),
@@ -602,8 +610,17 @@ pub enum Kind {
     Accessor(Box<Accessor>),
     /// The integer of a `Value::Big`, immutable and never reachable as an object; boxed, so `Kind` stays small.
     BigInt(Box<num_bigint::BigInt>),
+    /// An algebraic effect operation (`Effect.op`, `Effect.named`); see `effects.rs`.
+    EffectOp(Box<crate::effects::EffectOp>),
+    /// A captured delimited continuation; see `effects.rs`.
+    Continuation(Box<crate::effects::Cont>),
+    /// `Effect.shared(initial)`: a cell every multi-shot branch shares.
+    SharedCell(Value),
+    /// The handler an `Effect.handle` marker frame installs, never reachable as a value; see `effects.rs`.
+    Handler(Box<crate::effects::HandlerData>),
 }
 
+#[derive(Clone)]
 pub struct Combinator {
     pub kind: CombKind,
     pub promise: Id,
@@ -634,6 +651,7 @@ pub const NOT_CALLBACK: u8 = 64;
 /// take their slow paths.
 pub const ACCESSORS: u8 = 128;
 
+#[derive(Clone)]
 pub struct Obj {
     pub proto: Option<Id>,
     pub props: Props,
@@ -656,7 +674,7 @@ impl Obj {
 
     pub fn is_callable(&self) -> bool {
         match &self.kind {
-            Kind::Closure(_) | Kind::Native { .. } | Kind::Bound(_) => true,
+            Kind::Closure(_) | Kind::Native { .. } | Kind::Bound(_) | Kind::Continuation(_) => true,
             Kind::Namespace(n) => !n.is_root(),
             _ => false,
         }

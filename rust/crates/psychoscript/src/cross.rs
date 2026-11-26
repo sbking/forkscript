@@ -22,6 +22,7 @@ const REVISITS: u32 = 2048;
 
 /// A walk in progress: the values it crosses (`roots`), what it has crossed of them, and the `visit` generators that
 /// run now, outermost first.
+#[derive(Clone)]
 pub struct Cross {
     pub roots: Vec<Value>,
     pub crossed: Vec<Value>,
@@ -45,6 +46,7 @@ pub enum Waiting {
 }
 
 /// One `visit(holder, key, depth)` generator.
+#[derive(Clone)]
 pub struct Visit {
     pub holder: Value,
     pub key: Value,
@@ -53,6 +55,7 @@ pub struct Visit {
 }
 
 /// Where a visit is: not past its promise check yet, or inside its container's loop, waiting for the child at `i`.
+#[derive(Clone)]
 pub enum Step {
     Start,
     Array {
@@ -1080,6 +1083,8 @@ pub(crate) fn opaque(kind: &Kind) -> bool {
             | Kind::Resolvers { .. }
             | Kind::Combinator(_)
             | Kind::Cross(_)
+            | Kind::SharedCell(_)
+            | Kind::Handler(_)
     )
 }
 

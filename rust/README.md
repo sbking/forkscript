@@ -79,6 +79,11 @@ Only TypeScript has:
   `"scientific"`, `"engineering"` or `"compact"` (so `currency`, `currencyDisplay`, `currencySign`, `unit`,
   `unitDisplay` and `compactDisplay` only take effect in TypeScript; Rust validates them and leaves the decimal style as
   it is).
+- The rest of the algebraic effects API. Rust has `Effect.op`, `named`, `perform`, `handle` (with `shallow`, `oneShot` and
+  `isolate`), `shallow` and `shared`, plus continuations (`k(v)`, `resume`, `resumeShallow`, `throw`, `clone`, `used`).
+  It doesn't yet have `k.abort`, `Effect.guard`, `runDelimited`, `serialize`/`deserialize` or host effect handlers.
+  Handlers don't follow a body past its first `await`, and forking a shot that waits on an `await` is refused. A perform
+  or resume inside a conversion Rust runs from native code (`valueOf`, `toString`, a computed key) throws a TypeError.
 - A host failure thrown inside a built-in the reference writes as bytecode with handlers (`Map.prototype.forEach`, the
   iterator helpers) becomes an ordinary error there; Rust's native built-ins keep its host kind.
 

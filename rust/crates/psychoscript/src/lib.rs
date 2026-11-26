@@ -22,6 +22,7 @@ mod cpu;
 mod cross;
 mod data;
 mod diagnostic;
+mod effects;
 mod exec;
 #[cfg(feature = "gc-stats")]
 mod gc;
@@ -37,6 +38,7 @@ mod ops;
 mod program;
 mod promise;
 mod reach;
+mod relocate;
 mod run;
 mod runtime;
 mod snapshot;
@@ -51,6 +53,7 @@ pub mod thread_clock;
 mod time;
 mod value;
 mod vm;
+mod worlds;
 
 pub use convert::MAX_VALUE_DEPTH_LIMIT;
 pub use data::Data;

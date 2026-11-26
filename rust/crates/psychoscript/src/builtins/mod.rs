@@ -51,6 +51,10 @@ pub struct StdProtos {
     pub bigint: Id,
     /// The prototypes of the typed arrays other than Uint8Array, in `Elem::TYPED` order.
     pub typed: [Id; 5],
+    /// The prototypes of effect ops, continuations and shared cells, made with `Effect` (`LAZY_EFFECTS`).
+    pub effect_op: Id,
+    pub continuation: Id,
+    pub shared_cell: Id,
     /// The lazily installed groups already set up (see `LAZY`).
     pub loaded: u16,
 }
@@ -122,6 +126,7 @@ const LAZY: &[LazyGroup] = &[
     (256, &["console"], object::setup_console),
     (LAZY_SYMBOLS, &["Symbol", "Object"], object::setup_symbols),
     (LAZY_FROM_ASYNC, &["Array"], array::setup_from_async),
+    (LAZY_EFFECTS, &["Effect"], crate::effects::setup),
 ];
 
 pub const LAZY_REGEXP: u16 = 1;
@@ -133,6 +138,7 @@ pub const LAZY_BIGINT: u16 = 128;
 pub const LAZY_SYMBOLS: u16 = 512;
 pub const LAZY_FROM_ASYNC: u16 = 1024;
 pub const LAZY_TYPED: u16 = 2048;
+pub const LAZY_EFFECTS: u16 = 4096;
 
 fn setup_bytes(vm: &mut Vm) {
     bytes::setup(vm);
@@ -245,6 +251,7 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "NaN",
     "Infinity",
     "globalThis",
+    "Effect",
 ];
 
 #[inline]
@@ -280,7 +287,7 @@ impl Vm {
         v
     }
 
-    fn methods(&mut self, target: Id, list: &[(&'static str, u8, NativeFn)]) {
+    pub(crate) fn methods(&mut self, target: Id, list: &[(&'static str, u8, NativeFn)]) {
         for (name, len, f) in list {
             self.method(target, name, *len, *f);
         }
@@ -316,12 +323,12 @@ impl Vm {
         c
     }
 
-    fn global(&mut self, name: &'static str, v: Value) {
+    pub(crate) fn global(&mut self, name: &'static str, v: Value) {
         let a = self.atoms.intern_static(name);
         self.global_map.insert(a, v);
     }
 
-    fn plain(&mut self, proto: Id) -> Id {
+    pub(crate) fn plain(&mut self, proto: Id) -> Id {
         self.alloc(Obj::new(Some(proto), Kind::Ordinary))
     }
 
@@ -603,7 +610,7 @@ pub fn unsupported_callable(vm: &mut Vm, name: &str, role: &str, example: &str) 
 /// Declares getter-only accessor properties on a built-in prototype. Instances answer them through their exotic
 /// hooks; the slot on the prototype holds `Uninit`, which a property read turns into `accessor_error`, so reading
 /// one from the prototype itself (or an object that merely inherits it) throws as the reference's getters do.
-fn accessors(vm: &mut Vm, proto: Id, names: &[&'static str]) {
+pub(crate) fn accessors(vm: &mut Vm, proto: Id, names: &[&'static str]) {
     for name in names {
         let k = vm.atoms.intern_static(name);
         vm.heap[proto as usize].props.insert(k, Value::Uninit, 0);

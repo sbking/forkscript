@@ -316,6 +316,24 @@ pub struct FuncProto {
     /// The source offsets of the object and the key of each member instruction whose errors may point at them
     /// instead of at the member, by the instruction's index, ascending.
     pub sites: Vec<(u32, [u32; 2])>,
+    /// The locals that hold a closure cell's raw index (each `NewCell`'s slot), ascending: the compiler never reuses a
+    /// local, so these slots hold a cell once their `NewCell` ran. A relocating continuation clone reads them to know
+    /// which stack slots are cells rather than tiny numbers (see `relocate.rs`).
+    pub cell_slots: Box<[u32]>,
+}
+
+/// The locals of `code` that hold closure cells: every `NewCell`'s slot, once each, ascending.
+pub fn cell_slots(code: &[Op]) -> Box<[u32]> {
+    let mut slots: Vec<u32> = code
+        .iter()
+        .filter_map(|op| match op {
+            Op::NewCell(c) => Some(*c),
+            _ => None,
+        })
+        .collect();
+    slots.sort_unstable();
+    slots.dedup();
+    slots.into_boxed_slice()
 }
 
 impl FuncProto {

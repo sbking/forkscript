@@ -65,6 +65,7 @@ pub enum Resume {
     Native,
 }
 
+#[derive(Clone)]
 pub struct Frame {
     pub func: Arc<FuncProto>,
     pub pc: usize,
@@ -96,6 +97,7 @@ pub const REQ_RETURN: u8 = 2;
 
 /// A suspended frame and its stack segment. The box is kept while the frame runs, so suspending again allocates
 /// nothing.
+#[derive(Clone)]
 pub struct SavedFrame {
     pub frame: Option<Box<Frame>>,
     pub stack: Vec<Slot>,
@@ -127,6 +129,7 @@ pub struct Coroutine {
     pub promise: Option<Id>,
 }
 
+#[derive(Clone)]
 pub enum Reaction {
     Then {
         on_ful: Value,
@@ -354,6 +357,14 @@ pub struct Vm {
     pub(crate) slice: Option<Box<crate::cpu::Slice>>,
     /// What `console.count`, `group` and `time` remember, once one is called. Saved with the run.
     pub(crate) console: Option<Box<crate::builtins::object::ConsoleState>>,
+    /// The allocation world of algebraic effects (see `effects.rs`): 0 outside every `Effect.handle`, where allocation
+    /// tags nothing. Saved with the run.
+    pub(crate) world: u32,
+    /// Set while a native function runs called from Rust (`call`), not from the dispatch loop: a Rust frame waits on
+    /// it, so it must not capture or reinstate a continuation.
+    pub(crate) rust_native: bool,
+    /// Algebraic effects' own state, once a program uses `Effect`. Last, away from the hot fields.
+    pub(crate) effects: Option<Box<crate::effects::EffectState>>,
 }
 
 impl Vm {
@@ -462,6 +473,9 @@ impl Vm {
             cpu: None,
             slice: None,
             console: None,
+            world: 0,
+            rust_native: false,
+            effects: None,
         }
     }
 
@@ -500,19 +514,31 @@ impl Vm {
             && let Some(id) = self.gc_alloc()
         {
             self.heap.put(id as usize, obj);
+            if self.world != 0 {
+                self.tag_obj(id, self.world);
+            }
             return id;
         }
         self.heap.push(obj);
-        (self.heap.len() - 1) as Id
+        let id = (self.heap.len() - 1) as Id;
+        if self.world != 0 {
+            self.tag_obj(id, self.world);
+        }
+        id
     }
 
     #[inline(always)]
-    fn new_cell(&mut self) -> u64 {
-        if self.cells.len() >= self.gc.cell_limit {
-            return self.gc_new_cell();
+    pub(crate) fn new_cell(&mut self) -> u64 {
+        let c = if self.cells.len() >= self.gc.cell_limit {
+            self.gc_new_cell()
+        } else {
+            self.cells.push(Slot::UNINIT);
+            self.cells.len() as u64 - 1
+        };
+        if self.world != 0 {
+            self.tag_cell(c as u32, self.world);
         }
-        self.cells.push(Slot::UNINIT);
-        self.cells.len() as u64 - 1
+        c
     }
 
     /// Asks the run to stop at its next safe point.
@@ -905,7 +931,9 @@ impl Vm {
                     self.native_depth += 1;
                     self.host.meter.counted = true;
                     self.reads.fault = None;
+                    let outer = std::mem::replace(&mut self.rust_native, true);
                     let r = f(self, this, args, id);
+                    self.rust_native = outer;
                     let r = self.checked_native(r);
                     if self.entered {
                         let r = self.drive_entered(true);
@@ -1332,7 +1360,9 @@ impl Vm {
                 self.native_depth += 1;
                 self.host.meter.counted = false;
                 self.reads.fault = None;
+                let outer = std::mem::replace(&mut self.rust_native, true);
                 let r = f(self, this, args, id);
+                self.rust_native = outer;
                 let r = self.checked_native(r);
                 if self.entered {
                     let r = self.drive_entered(false);
@@ -1359,6 +1389,13 @@ impl Vm {
                 if self.entered {
                     return self.drive_entered(false);
                 }
+                r
+            }
+            // Called from Rust, a continuation can't reinstate its frames: `resume` refuses it.
+            Kind::Continuation(_) => {
+                let outer = std::mem::replace(&mut self.rust_native, true);
+                let r = crate::effects::resume_value(self, Value::Obj(id), args);
+                self.rust_native = outer;
                 r
             }
             _ => Err(self.type_error("The called value is not a function.")),
@@ -1735,11 +1772,33 @@ impl Vm {
                 self.push(r);
                 Ok(false)
             }
+            Kind::Continuation(_) => self.call_continuation(id, fpos),
             _ => {
                 self.stack.truncate(fpos);
                 Err(self.not_a_function())
             }
         }
+    }
+
+    /// `k(v)`: a continuation called as a function resumes it, as `k.resume(v)` does.
+    #[cold]
+    #[inline(never)]
+    fn call_continuation(&mut self, id: Id, fpos: usize) -> Result<bool, Value> {
+        let args: Vec<Value> = self.stack.drain(fpos + 2..).map(Slot::get).collect();
+        self.stack.truncate(fpos);
+        self.host.meter.counted = true;
+        let r = crate::effects::resume_value(self, Value::Obj(id), &args)?;
+        if self.entered {
+            self.entered = false;
+            self.host.meter.bytecode = false;
+            if let Some(f) = self.frames.last_mut() {
+                f.argc = 1;
+            }
+            return Ok(true);
+        }
+        self.push(r);
+        self.native_spent();
+        Ok(false)
     }
 
     /// How the running call or `new` instruction names its callee, as the reference does: `o.f`, or "The called
@@ -2264,21 +2323,30 @@ impl Vm {
     }
 
     fn restore_frame(&mut self, saved: &mut SavedFrame) -> bool {
+        self.restore_frame_as(saved, true)
+    }
+
+    /// `restore_frame`, with the first frame made the base of the run that continues it (`base`), as a coroutine's
+    /// is, or left as it was parked, as a continuation's frames are reinstated above the frame resuming them.
+    pub(crate) fn restore_frame_as(&mut self, saved: &mut SavedFrame, base: bool) -> bool {
         if !saved.splits.is_empty() {
-            return self.restore_split(saved);
+            return self.restore_split(saved, base);
         }
         let Some(mut frame) = saved.frame.take() else {
             return false;
         };
-        let (base, hbase) = (self.stack.len() + 2, self.handlers.len() as u32);
-        frame.base = base;
-        frame.is_base = true;
+        let (base_at, hbase) = (self.stack.len() + 2, self.handlers.len() as u32);
+        let base_slot = base_at;
+        frame.base = base_slot;
+        if base {
+            frame.is_base = true;
+        }
         frame.hbase = hbase;
         self.stack.append(&mut saved.stack);
         self.handlers.append(&mut saved.handlers);
         self.push_frame(frame);
         if !saved.above.is_empty() {
-            self.restore_above(saved, base, hbase);
+            self.restore_above(saved, base_slot, hbase);
         }
         true
     }
@@ -2288,7 +2356,7 @@ impl Vm {
     /// does.
     #[cold]
     #[inline(never)]
-    fn restore_split(&mut self, saved: &mut SavedFrame) -> bool {
+    fn restore_split(&mut self, saved: &mut SavedFrame, base: bool) -> bool {
         let Some(mut first) = saved.frame.take() else {
             return false;
         };
@@ -2307,7 +2375,9 @@ impl Vm {
         let below = self.stack.len();
         let hbase = self.handlers.len() as u32;
         first.base = below + 2;
-        first.is_base = true;
+        if base {
+            first.is_base = true;
+        }
         first.hbase = hbase;
         self.handlers.append(&mut saved.handlers);
         let end = |r: usize| splits.get(r).map_or(flat.len(), |s| s.1 as usize);
@@ -2388,16 +2458,34 @@ impl Vm {
                 })
             })
             .unwrap_or(0);
+        let reuse = self.coroutines[c as usize].saved.take();
+        let (saved, is_base) = self.park_range(k, reuse);
+        self.coroutines[c as usize].saved = Some(saved);
+        let result = match self.coroutines[c as usize].promise {
+            Some(p) => Value::Obj(p),
+            None => Value::Undef,
+        };
+        (result, is_base)
+    }
+
+    /// Parks the frames from `k` up, with their stack segment and handlers, into a saved frame (`reuse`'s box if
+    /// given), as `park_frames` keeps them: returns it and whether frame `k` was this run's base. A continuation's
+    /// capture parks its body's frames this way (see `effects.rs`).
+    pub(crate) fn park_range(
+        &mut self,
+        k: usize,
+        reuse: Option<Box<SavedFrame>>,
+    ) -> (Box<SavedFrame>, bool) {
         if self.frames[k..]
             .iter()
             .any(|f| matches!(f.kind, FrameKind::Generator(..)))
         {
-            return self.park_split(c, k);
+            return self.park_split(k, reuse);
         }
         let mut parked: Vec<Box<Frame>> = self.frames.drain(k..).collect();
         let first = parked.remove(0);
         let (base, hbase) = (first.base, first.hbase);
-        let mut saved = self.coroutines[c as usize].saved.take().unwrap_or_else(|| {
+        let mut saved = reuse.unwrap_or_else(|| {
             Box::new(SavedFrame {
                 frame: None,
                 stack: Vec::new(),
@@ -2422,12 +2510,18 @@ impl Vm {
             .collect();
         let is_base = first.is_base;
         saved.frame = Some(first);
-        self.coroutines[c as usize].saved = Some(saved);
-        let result = match self.coroutines[c as usize].promise {
-            Some(p) => Value::Obj(p),
-            None => Value::Undef,
-        };
-        (result, is_base)
+        (saved, is_base)
+    }
+
+    /// Pops the top frame with its slots and handlers, keeping its box for a later frame; returns whether it was this
+    /// run's base.
+    pub(crate) fn drop_top_frame(&mut self) -> bool {
+        let frame = self.frames.pop().expect("frame");
+        self.handlers.truncate(frame.hbase as usize);
+        self.stack.truncate(frame.base - 2);
+        let is_base = frame.is_base;
+        self.spare_frames.push(frame);
+        is_base
     }
 
     /// What a running generator keeps while its frame runs: its resumer's stack.
@@ -2448,7 +2542,7 @@ impl Vm {
     /// frame's base is kept as its index in the segment less two.
     #[cold]
     #[inline(never)]
-    fn park_split(&mut self, c: u32, k: usize) -> (Value, bool) {
+    fn park_split(&mut self, k: usize, reuse: Option<Box<SavedFrame>>) -> (Box<SavedFrame>, bool) {
         let mut parked: Vec<Box<Frame>> = self.frames.drain(k..).collect();
         let first = parked.remove(0);
         let (base, hbase) = (first.base, first.hbase);
@@ -2500,7 +2594,7 @@ impl Vm {
         if generator_first {
             splits.insert(0, (GENERATOR_FIRST, 0));
         }
-        let mut saved = self.coroutines[c as usize].saved.take().unwrap_or_else(|| {
+        let mut saved = reuse.unwrap_or_else(|| {
             Box::new(SavedFrame {
                 frame: None,
                 stack: Vec::new(),
@@ -2518,12 +2612,7 @@ impl Vm {
         saved.splits = splits;
         let is_base = first.is_base;
         saved.frame = Some(first);
-        self.coroutines[c as usize].saved = Some(saved);
-        let result = match self.coroutines[c as usize].promise {
-            Some(p) => Value::Obj(p),
-            None => Value::Undef,
-        };
-        (result, is_base)
+        (saved, is_base)
     }
 
     /// After a call that parked its frames (a host call's wait): the promise the call answers, pushed for the frame below, or
@@ -2543,7 +2632,7 @@ impl Vm {
 
     /// Resumes a suspended async function with the settled value of what it awaited.
     /// A coroutine record for an async function (with its promise) or a park: a free one again, or a new one.
-    fn new_coroutine(&mut self, promise: Option<Id>) -> u32 {
+    pub(crate) fn new_coroutine(&mut self, promise: Option<Id>) -> u32 {
         match self.free_coroutines.pop() {
             Some(c) => {
                 self.coroutines[c as usize].promise = promise;
@@ -2561,7 +2650,7 @@ impl Vm {
 
     /// Frees a coroutine record nothing refers to any more. Its saved frame, emptied when it was restored, stays for
     /// the next one to reuse.
-    fn free_coroutine(&mut self, c: u32) {
+    pub(crate) fn free_coroutine(&mut self, c: u32) {
         let co = &mut self.coroutines[c as usize];
         co.promise = None;
         if co
@@ -2928,8 +3017,11 @@ impl Vm {
         };
         let cooked: Vec<Value> = site.cooked.iter().map(|c| c.unwrap_or_default()).collect();
         let raw = site.raw.clone();
+        // A site's strings are one object for the whole run, which no effect world owns.
+        let world = std::mem::take(&mut self.world);
         let raw = self.new_array(raw);
         let strings = self.new_array(cooked);
+        self.world = world;
         if let Value::Obj(id) = strings {
             let rk = self.atoms.intern_static("raw");
             self.heap[id as usize].props.push_new(rk, raw, FIXED);
@@ -3265,8 +3357,8 @@ impl Vm {
                     Op::SetCell(i) => {
                         let v = self.stack.pop().unwrap_or_default();
                         let c = self.stack[base + i as usize].0 as usize;
-                        if self.heap.marking {
-                            self.gc_cell_write(c);
+                        if self.heap.barrier != 0 {
+                            self.cell_barrier(c);
                         }
                         if let Some(cell) = self.cells.get_mut(c) {
                             *cell = v;
@@ -3288,8 +3380,8 @@ impl Vm {
                     Op::SetUpval(i) => {
                         let v = self.stack.pop().unwrap_or_default();
                         let c = self.frames[fi].upvals[i as usize];
-                        if self.heap.marking {
-                            self.gc_cell_write(c as usize);
+                        if self.heap.barrier != 0 {
+                            self.cell_barrier(c as usize);
                         }
                         self.cells[c as usize] = v;
                     }

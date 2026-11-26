@@ -481,7 +481,10 @@ impl Enc<'_> {
             "lazyBuiltins": vm.lazy_builtins,
             "std": [std.regexp, std.date, std.uint8, std.buffer, std.text_encoder, std.text_decoder,
                     std.weak_map, std.weak_set, std.iterator_helper, std.uri_error, std.url, std.params,
-                    std.headers, std.loaded, std.array_buffer, std.typed, std.bigint],
+                    std.headers, std.loaded, std.array_buffer, std.typed, std.bigint, std.effect_op,
+                    std.continuation, std.shared_cell],
+            "world": vm.world,
+            "worlds": worlds_json(vm),
             "host": host,
         }))
     }
@@ -713,6 +716,59 @@ impl Enc<'_> {
             }
             Kind::AsyncFromSync { sync, next } => json!(["afs", sync, val(next)]),
             Kind::Accessor(a) => json!(["acc", val(&a.get), val(&a.set)]),
+            Kind::EffectOp(op) => json!(["eo", op.name, op.key, op.named]),
+            Kind::SharedCell(v) => json!(["sc", val(v)]),
+            Kind::Handler(h) => json!([
+                "hd",
+                h.clauses
+                    .iter()
+                    .map(|(k, f)| json!([k, val(f)]))
+                    .collect::<Vec<_>>(),
+                val(&h.wildcard),
+                val(&h.ret),
+                val(&h.throw),
+                h.flags,
+                h.world,
+                h.parent
+            ]),
+            Kind::Continuation(c) => {
+                let saved = match &c.saved {
+                    Some(s) => self.saved(s)?,
+                    None => J::Null,
+                };
+                let trail = match &c.trail {
+                    None => J::Null,
+                    Some(t) => {
+                        let mut objs: Vec<(&Id, &Obj)> = t.objs.iter().collect();
+                        objs.sort_by_key(|(id, _)| **id);
+                        let mut images = Vec::with_capacity(objs.len());
+                        for (id, o) in objs {
+                            images.push(json!([id, self.obj(o)?]));
+                        }
+                        let mut cells: Vec<(&u32, &Slot)> = t.cells.iter().collect();
+                        cells.sort_by_key(|(c, _)| **c);
+                        json!([
+                            images,
+                            cells
+                                .iter()
+                                .map(|(c, s)| json!([c, slot(s)]))
+                                .collect::<Vec<_>>()
+                        ])
+                    }
+                };
+                json!([
+                    "k",
+                    saved,
+                    c.handler,
+                    c.world,
+                    c.worlds.to_vec(),
+                    c.active,
+                    c.op,
+                    c.used,
+                    c.flags,
+                    trail
+                ])
+            }
         })
     }
 
@@ -2084,6 +2140,74 @@ impl Dec<'_> {
                 sync: self.id(f(1)?)?,
                 next: self.val(f(2)?)?,
             },
+            "eo" => Kind::EffectOp(Box::new(crate::effects::EffectOp {
+                name: u32_(f(1)?)?,
+                key: u32_(f(2)?)?,
+                named: boolean(f(3)?)?,
+            })),
+            "sc" => Kind::SharedCell(self.val(f(1)?)?),
+            "hd" => {
+                let mut clauses = Vec::new();
+                for c in f(1)?
+                    .as_array()
+                    .ok_or_else(|| invalid("a handler's clauses are not a list."))?
+                {
+                    clauses.push((u32_(at(c, 0)?)?, self.val(at(c, 1)?)?));
+                }
+                Kind::Handler(Box::new(crate::effects::HandlerData {
+                    clauses,
+                    wildcard: self.val(f(2)?)?,
+                    ret: self.val(f(3)?)?,
+                    throw: self.val(f(4)?)?,
+                    flags: u32_(f(5)?)? as u8,
+                    world: u32_(f(6)?)?,
+                    parent: u32_(f(7)?)?,
+                }))
+            }
+            "k" => {
+                let saved = match f(1)? {
+                    J::Null => None,
+                    s => Some(self.saved(vm, s)?),
+                };
+                let worlds = f(4)?
+                    .as_array()
+                    .ok_or_else(|| invalid("a continuation's worlds are not a list."))?
+                    .iter()
+                    .map(u32_)
+                    .collect::<R<Vec<u32>>>()?;
+                let trail = match f(9)? {
+                    J::Null => None,
+                    t => {
+                        let mut trail = crate::effects::Trail::default();
+                        for o in at(t, 0)?
+                            .as_array()
+                            .ok_or_else(|| invalid("a continuation's trail is not a list."))?
+                        {
+                            trail
+                                .objs
+                                .insert(self.id(at(o, 0)?)?, self.obj(vm, at(o, 1)?)?);
+                        }
+                        for c in at(t, 1)?
+                            .as_array()
+                            .ok_or_else(|| invalid("a continuation's trail is not a list."))?
+                        {
+                            trail.cells.insert(u32_(at(c, 0)?)?, self.slot(at(c, 1)?)?);
+                        }
+                        Some(Box::new(trail))
+                    }
+                };
+                Kind::Continuation(Box::new(crate::effects::Cont {
+                    saved,
+                    handler: self.id(f(2)?)?,
+                    world: u32_(f(3)?)?,
+                    worlds: worlds.into_boxed_slice(),
+                    active: u32_(f(5)?)?,
+                    op: u32_(f(6)?)?,
+                    used: u32_(f(7)?)?,
+                    flags: u32_(f(8)?)? as u8,
+                    trail,
+                }))
+            }
             _ => return Err(invalid(format!("an object kind {tag} is unknown."))),
         })
     }
@@ -2379,6 +2503,11 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         realm.typed[i] = u32_(t)?;
     }
     realm.bigint = id(16)?;
+    let opt = |i: usize| -> R<Id> { std.get(i).map_or(Ok(0), u32_) };
+    realm.effect_op = opt(17)?;
+    realm.continuation = opt(18)?;
+    realm.shared_cell = opt(19)?;
+    restore_worlds(vm, st)?;
     if !vm.intern_restored(base.heap) {
         return Err(invalid("a BigInt is saved twice."));
     }
@@ -2388,6 +2517,110 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     for i in inbox {
         let entry = restore_settlement(vm, &dec, i)?;
         vm.inbox.push_back(entry);
+    }
+    Ok(())
+}
+
+/// Algebraic effects' world tables (see `worlds.rs`): each world's parent, and the objects and cells tagged with one,
+/// as `[id, world]` pairs.
+fn worlds_json(vm: &Vm) -> J {
+    let Some(w) = vm.heap.worlds.as_deref() else {
+        return J::Null;
+    };
+    let tagged = |tags: &[u32]| -> Vec<J> {
+        tags.iter()
+            .enumerate()
+            .filter(|(_, t)| **t != 0)
+            .map(|(i, t)| json!([i, t]))
+            .collect()
+    };
+    json!({
+        "parent": w.parent,
+        "obj": tagged(&w.obj),
+        "cell": tagged(&w.cell),
+    })
+}
+
+/// Restores the world tables and re-arms the trails of the continuations that kept one.
+fn restore_worlds(vm: &mut Vm, st: &J) -> R<()> {
+    vm.world = match st.get("world") {
+        Some(w) => u32_(w)?,
+        None => 0,
+    };
+    let Some(j) = st.get("worlds").filter(|j| !j.is_null()) else {
+        if vm.world != 0 {
+            return Err(invalid("the run's world is unknown."));
+        }
+        return Ok(());
+    };
+    let mut w = crate::worlds::Worlds::new();
+    w.parent = field_list(j, "parent")?
+        .iter()
+        .map(u32_)
+        .collect::<R<Vec<u32>>>()?;
+    let n = w.parent.len();
+    if n == 0 || vm.world as usize >= n {
+        return Err(invalid("the run's worlds are malformed."));
+    }
+    w.kids = vec![Vec::new(); n];
+    for x in 1..n {
+        let p = w.parent[x];
+        if p == crate::worlds::FREE_WORLD {
+            w.free.push(x as u32);
+        } else if (p as usize) < n {
+            w.kids[p as usize].push(x as u32);
+        } else {
+            return Err(invalid("a world's parent is out of range."));
+        }
+    }
+    // Every live world must reach the root: a cycle would send the walks down the tree around it forever.
+    let mut seen = vec![false; n];
+    seen[0] = true;
+    let mut path = Vec::new();
+    for x in 1..n {
+        if w.parent[x] == crate::worlds::FREE_WORLD {
+            continue;
+        }
+        let mut at = x;
+        while !seen[at] {
+            if path.len() >= n {
+                return Err(invalid("the run's worlds form a cycle."));
+            }
+            path.push(at);
+            at = w.parent[at] as usize;
+            if at >= n {
+                return Err(invalid("a world's parent is out of range."));
+            }
+        }
+        for p in path.drain(..) {
+            seen[p] = true;
+        }
+    }
+    for (key, cells) in [("obj", false), ("cell", true)] {
+        for pair in field_list(j, key)? {
+            let (i, t) = (u32_(at(pair, 0)?)?, u32_(at(pair, 1)?)?);
+            if t as usize >= n {
+                return Err(invalid("an object's world is out of range."));
+            }
+            if cells {
+                w.set_cell(i, t);
+            } else {
+                w.set_obj(i, t);
+            }
+        }
+    }
+    vm.heap.worlds = Some(Box::new(w));
+    let armed: Vec<(Id, Box<[u32]>)> = vm
+        .heap
+        .iter()
+        .enumerate()
+        .filter_map(|(id, o)| match &o.kind {
+            Kind::Continuation(c) if c.trail.is_some() => Some((id as Id, c.worlds.clone())),
+            _ => None,
+        })
+        .collect();
+    for (k, worlds) in armed {
+        vm.heap.arm(k, &worlds);
     }
     Ok(())
 }

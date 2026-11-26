@@ -95,9 +95,18 @@ pub(crate) fn first_limit() -> usize {
 /// goes through `IndexMut`.
 pub struct Heap {
     objs: Vec<Obj>,
-    pub(crate) marking: bool,
+    /// The write barrier's switches in one byte, so a write tests a single flag: `MARKING` while the collector marks,
+    /// `TRAILING` while a multi-shot continuation keeps a trail of what writes overwrite (see `worlds.rs`).
+    pub(crate) barrier: u8,
     marks: Marks,
+    /// Algebraic effects' worlds and trails, once a program enters one (see `worlds.rs`).
+    pub(crate) worlds: Option<Box<crate::worlds::Worlds>>,
 }
+
+/// `Heap::barrier`: the collector is marking.
+pub(crate) const MARKING: u8 = 1;
+/// `Heap::barrier`: a continuation's trail records the first write to each object or cell of its worlds.
+pub(crate) const TRAILING: u8 = 2;
 
 #[derive(Default)]
 struct Marks {
@@ -113,15 +122,40 @@ impl Heap {
     pub fn with_capacity(n: usize) -> Heap {
         Heap {
             objs: Vec::with_capacity(n),
-            marking: false,
+            barrier: 0,
             marks: Marks::default(),
+            worlds: None,
         }
     }
 
-    /// The bytes of storage object `i` (`Kind::Storage`), past the barrier: bytes hold no references, so writing them
-    /// changes nothing marking must see.
+    /// Whether the collector is marking.
+    #[inline(always)]
+    pub(crate) fn marking(&self) -> bool {
+        self.barrier & MARKING != 0
+    }
+
+    pub(crate) fn set_marking(&mut self, on: bool) {
+        if on {
+            self.barrier |= MARKING;
+        } else {
+            self.barrier &= !MARKING;
+        }
+    }
+
+    /// Object `i` past every barrier, for the barriers' own bookkeeping (a trail's records) and for objects nothing can
+    /// have seen yet.
+    #[inline(always)]
+    pub(crate) fn raw_mut(&mut self, i: usize) -> &mut Obj {
+        &mut self.objs[i]
+    }
+
+    /// The bytes of storage object `i` (`Kind::Storage`), past the marking barrier: bytes hold no references, so
+    /// writing them changes nothing marking must see. A continuation's trail still records them first.
     #[inline(always)]
     pub(crate) fn bytes_of(&mut self, i: Id) -> Option<&mut Vec<u8>> {
+        if self.barrier & TRAILING != 0 {
+            self.trail_obj(i as usize);
+        }
         match &mut self.objs.get_mut(i as usize)?.kind {
             Kind::Storage(data) => Some(data),
             _ => None,
@@ -141,10 +175,20 @@ impl Heap {
         std::mem::forget(std::mem::replace(&mut self.objs[i], o));
     }
 
-    /// Traces object `i` as it is, before a write, unless it is black already.
+    /// The write barrier's slow path: what marking and a continuation's trail each need before object `i` is written.
     #[cold]
     #[inline(never)]
-    fn barrier(&mut self, i: usize) {
+    fn write_barrier(&mut self, i: usize) {
+        if self.barrier & MARKING != 0 {
+            self.mark_barrier(i);
+        }
+        if self.barrier & TRAILING != 0 {
+            self.trail_obj(i);
+        }
+    }
+
+    /// Traces object `i` as it is, before a write, unless it is black already.
+    fn mark_barrier(&mut self, i: usize) {
         let m = &mut self.marks;
         if !matches!(m.color.get(i), Some(&WHITE | &GREY)) {
             return;
@@ -160,6 +204,13 @@ impl Heap {
             }
             _ => m.pending.push(r),
         });
+    }
+}
+
+impl Heap {
+    /// Whether object `i` survived the marking that just ended (or was made since).
+    pub(crate) fn marked(&self, i: usize) -> bool {
+        self.marks.color.get(i).is_none_or(|c| *c == BLACK)
     }
 }
 
@@ -184,8 +235,8 @@ impl<I: SliceIndex<[Obj]>> Index<I> for Heap {
 impl IndexMut<usize> for Heap {
     #[inline(always)]
     fn index_mut(&mut self, i: usize) -> &mut Obj {
-        if self.marking {
-            self.barrier(i);
+        if self.barrier != 0 {
+            self.write_barrier(i);
         }
         &mut self.objs[i]
     }
@@ -242,6 +293,11 @@ impl Gc {
     /// The freed object slots the next allocations reuse, the last first.
     pub(crate) fn free_objects(&self) -> &[Id] {
         &self.free
+    }
+
+    /// Whether cell `c` survived the marking that just ended.
+    pub(crate) fn cell_marked(&self, c: usize) -> bool {
+        self.cell_color.get(c).is_none_or(|k| *k == BLACK)
     }
 
     /// Someone other than the collector asks the run to stop.
@@ -806,7 +862,7 @@ impl Vm {
         self.heap.marks.color.resize(self.heap.len(), WHITE);
         self.gc.cell_color.resize(self.cells.len(), WHITE);
         self.atoms.start_cycle(self.snapshot_base.bufs);
-        self.heap.marking = true;
+        self.heap.set_marking(true);
         let base = self.snapshot_base.heap.min(self.heap.len());
         for id in 0..base {
             self.heap.marks.color[id] = GREY;
@@ -819,7 +875,10 @@ impl Vm {
         if !self.with_marker(|m| m.propagate(budget)) {
             return;
         }
-        self.heap.marking = false;
+        self.heap.set_marking(false);
+        if self.heap.worlds.is_some() {
+            self.reclaim_worlds();
+        }
         self.gc.live = self.gc_used();
         self.gc.phase = Phase::Sweep;
         self.atoms.gc.phase = Phase::Sweep;
@@ -881,6 +940,9 @@ impl Vm {
                     if let Kind::BigInt(n) = &self.heap.objs[at].kind {
                         self.bigints.forget(at as Id, n);
                     }
+                    if self.heap.worlds.is_some() {
+                        self.heap.forget_world_obj(at);
+                    }
                     self.heap.objs[at] = Obj::new(None, Kind::Ordinary);
                     self.gc.free.push(at as Id);
                     work += FREE_WORK;
@@ -898,6 +960,11 @@ impl Vm {
                 WHITE => {
                     self.gc.cell_color[at] = FREE;
                     self.cells[at] = Slot::UNDEF;
+                    if let Some(w) = self.heap.worlds.as_deref_mut()
+                        && let Some(t) = w.cell.get_mut(at)
+                    {
+                        *t = 0;
+                    }
                     self.gc.cell_free.push(at as u32);
                 }
                 BLACK => self.gc.cell_color[at] = WHITE,

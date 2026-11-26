@@ -440,7 +440,11 @@ impl Vm {
                 let s = self.big_text(*id);
                 self.atoms.intern(&s)
             }
-            Value::Obj(_) => {
+            Value::Obj(id) => {
+                // An effect op names its clause in a handler object by its key, which no conversion shows.
+                if let Some(key) = crate::effects::op_key(self, *id) {
+                    return Ok(key);
+                }
                 // A member's key that fails to convert fails at the key.
                 let p = self
                     .primitive_of(k, Hint::String)
@@ -497,6 +501,8 @@ impl Vm {
                 "[object Generator]"
             }
             Kind::AsyncFromSync { .. } => "[object AsyncFromSyncIterator]",
+            Kind::Continuation(_) => "[object Continuation]",
+            Kind::SharedCell(_) => "[object SharedCell]",
             _ if self.heap[id as usize].is_callable() => "[object Function]",
             _ => match crate::builtins::object::tag_of(self, &Value::Obj(id)) {
                 "Array Iterator" => "[object Array Iterator]",
