@@ -26,6 +26,7 @@ import { abrupt, type Completion, Interruption, Invoke, MAX_CALL_DEPTH, normal }
 import { type Combination, type Job, type Reaction, Resolving } from "./scheduler.js"
 import { internalCode, VmIntrinsic } from "./prelude/internal.js"
 import { CodeFlags } from "./opcodes.js"
+import { type HandlerEnv, restoreHandlerEnvOnWake } from "./effects.js"
 import { type Frame, type FrameMode, Mode, type Vm } from "./vm.js"
 
 export type SettlingTarget = {
@@ -209,9 +210,15 @@ export class VmScheduler {
     this.head = 0
   }
 
-  park(frames: Array<Frame>, promise: PromiseObj, node: AstNode | undefined, result: Value): void {
+  park(
+    frames: Array<Frame>,
+    promise: PromiseObj,
+    node: AstNode | undefined,
+    result: Value,
+    handlerEnv?: HandlerEnv | undefined,
+  ): void {
     this.parked.set(frames[0]!, { promise, node, result })
-    this.then(promise, { kind: "await", frames })
+    this.then(promise, handlerEnv !== undefined ? { kind: "await", frames, handlerEnv } : { kind: "await", frames })
   }
 
   stuckAwait(): AstNode | undefined {
@@ -261,6 +268,7 @@ export class VmScheduler {
     if (reaction.kind === "await") {
       const frames = reaction.frames
       this.parked.delete(frames[0]!)
+      if (reaction.handlerEnv !== undefined) restoreHandlerEnvOnWake(vm, reaction.handlerEnv)
       for (const f of frames) {
         if (f.counted) vm.depth++
         vm.frames.push(f)

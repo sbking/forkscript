@@ -120,6 +120,26 @@ export class OrderedTable {
     for (const [key] of this.entries()) yield key
   }
 
+  /** Returns an independent copy of this table, applying `mapKey` and `mapVal` to each live entry. */
+  clone(mapKey: (k: Value) => Value, mapVal: (v: Value) => Value): OrderedTable {
+    const copy = new OrderedTable()
+    for (let i = 0; i < this.keys.length; i++) {
+      const k = this.keys[i]
+      if (k === deleted) {
+        copy.keys.push(deleted)
+        copy.values.push(undefined)
+        copy.tombstones++
+      } else {
+        const ck = mapKey(k as Value)
+        copy.index.set(ck, i)
+        copy.keys.push(ck)
+        copy.values.push(mapVal(this.values[i]))
+      }
+    }
+    copy.pruneAt = this.pruneAt
+    return copy
+  }
+
   // Drops the tombstones; a cursor moves to the count of live entries before it, which is where it now points.
   private compact(): void {
     const before: Array<number> = []

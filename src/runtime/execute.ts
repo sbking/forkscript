@@ -1,6 +1,6 @@
 import { parse, type Program } from "acorn"
 import { fromJson, type Json } from "../data.js"
-import { type Call, DurableFn, Interrupted } from "./contract.js"
+import { type Call, DurableFn, Fn as HostFn, HostWork, Interrupted } from "./contract.js"
 import { fromBytes, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
 import { normalizeError } from "./errors.js"
 import { hostGlobals } from "./extensions.js"
@@ -120,6 +120,8 @@ export type Setup<R> = {
   readonly adapt?: ((value: unknown, call: Call) => unknown) | undefined
   /** Each run's host globals (see `Host`): made when it starts, and again for a restored run. */
   readonly globals?: ((run: Run) => Readonly<Record<string, unknown>>) | undefined
+  /** Each run's host effect comodels, invoked for unhandled guest `Effect.perform(...)` calls. */
+  readonly effects?: ((run: Run) => Readonly<Record<string, unknown>>) | undefined
   /** Module names that load a global, beyond its own name; see `Runtime.Options`. */
   readonly modules?: Readonly<Record<string, string>> | undefined
   /** Globals made as program values (a test harness), made again the same way for a restored run. */
@@ -236,16 +238,83 @@ const restoreInto = (saved: unknown, vm: Vm): Snapshot =>
     interruption: () => new Interruption(),
   })
 
-// A new runtime for a run: intrinsics, the host globals, the program's bindings, and its VM.
+// Wraps a Promise returned by a host effect comodel into a blocking HostWork so `Effect.perform` stays colorless.
+const promiseToHostWork = (promise: Promise<unknown>): HostWork =>
+  new HostWork((_context, done) => {
+    let cancelled = false
+    promise.then(
+      (value) => {
+        if (!cancelled) done({ ok: true, value })
+      },
+      (error) => {
+        if (!cancelled) done({ ok: false, error })
+      },
+    )
+    return () => {
+      cancelled = true
+    }
+  })
+
+// Normalizes a host effect entry (Host.fn or plain function) into a blocking HostFn for colorless `Effect.perform`.
+const wrapHostEffect = (
+  entry: unknown,
+  adapt: ((value: unknown, call: Call) => unknown) | undefined,
+): HostFn<unknown> => {
+  const invoke = (args: ReadonlyArray<unknown>, call: Call): unknown => {
+    let res: unknown
+    if (entry instanceof HostFn) {
+      res = entry.run(args, call)
+    } else if (typeof entry === "function") {
+      res = (entry as (arg: unknown, call: Call) => unknown)(args[0], call)
+    } else {
+      throw new TypeError("Host effect handler must be a function or Host.fn.")
+    }
+    if (adapt !== undefined) res = adapt(res, call)
+    if (res instanceof Promise) return promiseToHostWork(res)
+    return res
+  }
+  return new HostFn(invoke, "sync", false, undefined, false, false)
+}
+
+const EFFECT_BRIDGE_KEY = "\0__effscript_effects__"
+
+// A new runtime for a run: intrinsics, the host globals, host effects, the program's bindings, and its VM.
 const instantiate = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<string, Json>>): Interpreter<R> => {
+  let effectValues: Array<readonly [string, Value]> = []
   const ctx = new Interpreter<R>({
     builtins: createBuiltins(),
     logs: [],
     modules: setup.modules,
-    globals: (ctx) => [
-      ...(setup.programGlobals?.(ctx) ?? []),
-      ...(setup.globals === undefined ? [] : hostGlobals(ctx, setup.globals(run), setup.translate, setup.adapt)),
-    ],
+    globals: (ctx) => {
+      const userGlobals = setup.globals?.(run)
+      const userEffects = setup.effects?.(run)
+      if (userGlobals === undefined && userEffects === undefined) {
+        return [...(setup.programGlobals?.(ctx) ?? [])]
+      }
+      const merged: Record<string, unknown> = userGlobals === undefined ? {} : { ...userGlobals }
+      if (userEffects !== undefined) {
+        const wrappedEffects: Record<string, unknown> = {}
+        for (const [name, handler] of Object.entries(userEffects)) {
+          wrappedEffects[name] = wrapHostEffect(handler, setup.adapt)
+        }
+        merged[EFFECT_BRIDGE_KEY] = wrappedEffects
+      }
+      const converted = hostGlobals(ctx, merged, setup.translate, setup.adapt)
+      const publicGlobals: Array<readonly [string, Value]> = [...(setup.programGlobals?.(ctx) ?? [])]
+      for (const [name, value] of converted) {
+        if (name === EFFECT_BRIDGE_KEY && value !== null && typeof value === "object" && "props" in value) {
+          for (const [effName, slot] of (value as { props: Map<string | symbol, { value?: Value }> }).props) {
+            if (typeof effName === "string" && "value" in slot && slot.value !== undefined) {
+              effectValues.push([effName, slot.value])
+            }
+          }
+        } else {
+          publicGlobals.push([name, value])
+        }
+      }
+      return publicGlobals
+    },
+    effects: () => effectValues,
     bindings:
       bindings === undefined
         ? undefined

@@ -16,6 +16,9 @@
       "peerDependencies": {
         "effect": "^4.1.0",
       },
+      "optionalPeers": [
+        "effect",
+      ],
     },
   },
   "packages": {

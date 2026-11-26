@@ -28,6 +28,14 @@ export type PushKind =
   | "Promise executor"
   | "Promise.try"
   | "Promise combinator"
+  | "Effect.op"
+  | "Effect.handle"
+  | "Effect.perform"
+  | "Effect.resume"
+  | "Effect.throw"
+  | "Effect.clone"
+  | "Effect.serialize"
+  | "Effect.deserialize"
 
 /** Continue a suspended generator's frame with `request`: what `next`/`return`/`throw` return once it can run. */
 export class Resume {

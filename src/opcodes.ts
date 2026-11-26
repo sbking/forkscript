@@ -1,12 +1,16 @@
 import type { DiagnosticKind } from "./runtime/model.js"
 import type { ErrorType } from "./runtime/intrinsics.js"
+import { getActiveWorld } from "./world.js"
 
 /** Uninitialized lexical binding sentinel (temporal dead zone). */
 export const HOLE: unique symbol = Symbol("psychoscript.hole")
 
 /** Mutable box for a binding captured by a closure. */
 export class Cell {
-  constructor(public v: unknown) {}
+  world: number
+  constructor(public v: unknown) {
+    this.world = getActiveWorld()
+  }
 }
 
 const initCell = new Cell(0)

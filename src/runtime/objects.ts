@@ -14,6 +14,7 @@ import type { Code } from "../code.js"
 import { type Cell, CodeFlags } from "../opcodes.js"
 import type { Reaction, Resolving } from "../scheduler.js"
 import type { Frame } from "../vm.js"
+import { getActiveWorld } from "../world.js"
 import { OrderedTable, type TableCursor } from "./table.js"
 
 /** Property attributes, as in a JS property descriptor. */
@@ -137,9 +138,12 @@ export class Obj {
   intrinsic = 0
   /** Whether a program accessor was ever defined here: the bulk readers' cue to take their slow paths. */
   hasProgramAccessors = false
+  /** Allocation world id for transactional multi-shot effect continuations (0 = root world). */
+  world: number
   /** Only on `Array.prototype` and the built-in iterators' prototype: the key whose change clears the protector. */
   declare guard?: { readonly key: PropertyKey; readonly protector: Protector }
   constructor(public proto: Obj | null) {
+    this.world = getActiveWorld()
     if (making !== undefined) making.push(this)
   }
 

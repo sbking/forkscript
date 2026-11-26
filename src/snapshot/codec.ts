@@ -207,7 +207,7 @@ export type ClassSpec = {
 }
 
 // `intrinsic` is not saved: a restored object is the program's, or a named intrinsic that keeps its own.
-const objFields = ["props", "extensible", "proto", "intrinsic"]
+const objFields = ["props", "extensible", "proto", "intrinsic", "world"]
 const callable = { tag: "Function" }
 
 // Built on first use: the VM's modules and this one import each other, so the classes aren't there at load time.
@@ -340,7 +340,7 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
     ctor: Interpreter,
     anchor: "ctx",
     fields: ["logs", "globalScope", "modules", "namespaces", "protector", "consoleState"],
-    skip: ["builtins", "vm", "intrinsics", "hosts", "hostNamespaces", "moduleGlobals", "sources", "prelude"],
+    skip: ["builtins", "vm", "intrinsics", "hosts", "hostNamespaces", "hostEffects", "moduleGlobals", "sources", "prelude"],
   },
 ]
 
@@ -616,7 +616,14 @@ class Encoder {
         )
       }
     }
-    return { f: values, p: object.proto === null ? null : this.value(object.proto), x: object.extensible, o: props }
+    const out: { [field: string]: Json } = {
+      f: values,
+      p: object.proto === null ? null : this.value(object.proto),
+      x: object.extensible,
+      o: props,
+    }
+    if (object.world !== 0) out.w = object.world
+    return out
   }
 
   // An accessor half: a program function as itself, a native one as its companion (a named intrinsic).
@@ -1009,12 +1016,14 @@ class Decoder {
       extensible: boolean
       intrinsic: number
       hasProgramAccessors: boolean
+      world: number
     }
     writable.intrinsic ??= 0
     writable.props = props
     writable.hasProgramAccessors = [...props.values()].some(isProgramAccessor)
     writable.extensible = record.x as boolean
     writable.proto = proto as Obj | null
+    writable.world = typeof record.w === "number" ? record.w : 0
   }
 
   value(value: unknown): unknown {

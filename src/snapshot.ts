@@ -6,7 +6,8 @@ import { nodeId, type Source } from "./runtime/source.js"
 import { type ClassSpec, codecShape, decode, encode, type Json, SnapshotError } from "./snapshot/codec.js"
 import { FORMAT, type Header, hash, hostsId, type Snapshot, validate } from "./snapshot/snapshot.js"
 import { AsyncFromSyncCloseTarget, FinallyTarget, VmScheduler } from "./async.js"
-import { Code, hashOf } from "./code.js"
+import { Code, codeFromJson, codeToJson, type CodeJson, hashOf } from "./code.js"
+import { effectClassSpecs, registerEffectVmSpecsProvider } from "./effects.js"
 import { COMPILER_VERSION, compileSource } from "./compiler/compile.js"
 import { HostCalls } from "./host.js"
 import { getInternalPrelude } from "./prelude/internal.js"
@@ -49,8 +50,20 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       name: "Vm",
       ctor: Vm,
       anchor: "vm",
-      fields: ["frames", "templates", "scheduler", "hosts", "depth", "sliced", "outcome"],
-      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo"],
+      fields: [
+        "frames",
+        "templates",
+        "scheduler",
+        "hosts",
+        "depth",
+        "sliced",
+        "outcome",
+        "worldCounter",
+        "activeWorld",
+        "worldParents",
+        "effectOpCounter",
+      ],
+      skip: ["ctx", "pool", "sourceCodes", "codeByHash", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo"],
       reset: restoreStack,
     },
     {
@@ -100,9 +113,12 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
     { name: "VmInternalFn", ctor: VmInternalFn, fields: ["code", "boundArgs"] },
     { name: "FinallyTarget", ctor: FinallyTarget, fields: ["vm", "made", "site", "outcome"] },
     { name: "AsyncFromSyncCloseTarget", ctor: AsyncFromSyncCloseTarget, fields: ["made", "reason"] },
-    { name: "Cell", ctor: Cell, fields: ["v"] },
+    { name: "Cell", ctor: Cell, fields: ["v", "world"] },
     { name: "CustomIter", ctor: CustomIter, fields: ["done", "rawGen", "iterator", "next"] },
+    ...effectClassSpecs(),
   ])
+
+registerEffectVmSpecsProvider(vmSpecs)
 
 /**
  * For tests: the frames a saved state holds (the job stack, parked awaits, suspended generators), each as its
@@ -234,6 +250,7 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
     }
     ctx.sources.set(source.id, parsed)
     vm.sourceCodes.set(source.id, codes)
+    for (const c of codes) vm.codeByHash.set(c.contentHash, c)
   }
   const sources = sourcesOf(vm)
   const anchors = new Map(anchorsOf(vm).map(([object, name]) => [name, object]))
@@ -253,6 +270,14 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
       }
       if (data[0] === "code" && typeof data[1] === "string" && typeof data[2] === "number") {
         return vm.sourceCodes.get(data[1])?.[data[2]]
+      }
+      if (data[0] === "imported-code" && typeof data[1] === "object" && data[1] !== null) {
+        const json = data[1] as CodeJson
+        const restored = codeFromJson(json, undefined as never)
+        const existing = vm.codeByHash.get(restored.contentHash)
+        if (existing !== undefined) return existing
+        vm.codeByHash.set(restored.contentHash, restored)
+        return restored
       }
       return undefined
     },
@@ -284,10 +309,14 @@ const sourcesOf = (vm: Vm): Map<string, Source> => {
 
 const codeRef = (vm: Vm, code: object): Json | undefined => {
   if (!(code instanceof Code)) return undefined
-  if (vm.sourceCodes.get(code.source.id)?.[code.index] !== code) {
-    throw new SnapshotError(`Codec gap: function ${code.index} of ${code.source.id} is not this run's code.`)
+  if (vm.sourceCodes.get(code.source.id)?.[code.index] === code) {
+    return ["code", code.source.id, code.index]
   }
-  return ["code", code.source.id, code.index]
+  if (vm.codeByHash.get(code.contentHash) === code) {
+    const json = codeToJson(code)
+    return ["imported-code", { ...json, sites: [] } as unknown as Json]
+  }
+  throw new SnapshotError(`Codec gap: function ${code.index} of ${code.source.id} is not this run's code.`)
 }
 
 const invalid = (message: string): never => {

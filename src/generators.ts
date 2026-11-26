@@ -17,6 +17,7 @@ import { abrupt, type Completion, type GeneratorRequest, Interruption, normal, R
 import type { Reaction, Resolving } from "./scheduler.js"
 import { internalCode, VmIntrinsic } from "./prelude/internal.js"
 import { CodeFlags, Op } from "./opcodes.js"
+import { captureHandlerEnv } from "./effects.js"
 import { CustomIter, type Frame, Mode, REDO, REDO_ENTERED, type Vm } from "./vm.js"
 
 /**
@@ -292,6 +293,7 @@ export const execAwait = (vm: Vm, frame: Frame, a: number, pc: number, sp: numbe
   // Only `$vmHostWait` awaits under synchronous code (a host call waiting on its arguments): a getter an iterator op
   // runs (`Mode.REDO`) and a synchronous generator's body run inside their caller's job, so the await parks it all.
   while (bIdx > 0 && synchronous(vm.frames[bIdx]!)) bIdx--
+  const handlerEnv = captureHandlerEnv(vm, bIdx)
   const cut = vm.frames.splice(bIdx)
   for (const f of cut) {
     if (f.counted) vm.depth--
@@ -304,7 +306,7 @@ export const execAwait = (vm: Vm, frame: Frame, a: number, pc: number, sp: numbe
         ? (root.target as GeneratorObj).queue[0]?.resolving.promise
         : undefined
   vm.deliverAnswer(root)
-  vm.scheduler.park(cut, promise, site, result)
+  vm.scheduler.park(cut, promise, site, result, handlerEnv)
 }
 
 export const execYstar = (vm: Vm, frame: Frame, itSlot: number, bx: number, pc: number, sp: number): number => {

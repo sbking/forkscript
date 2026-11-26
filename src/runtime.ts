@@ -74,7 +74,9 @@ export type Program = {
  * Creates a runtime whose programs reach the host globals `options.globals` makes for each run. Throws a `RangeError`
  * for invalid limits.
  */
-export const make = <const G extends Globals = {}>(options: Options<G> = {}): Runtime => {
+export const make = <const G extends Globals = {}, const E extends Globals = {}>(
+  options: Options<G, E> = {},
+): Runtime => {
   const setup = makeSetup<never>(options)
   const start = (code: string | Compiled, programOptions?: ProgramOptions) =>
     makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId))

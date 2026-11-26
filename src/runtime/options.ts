@@ -32,13 +32,18 @@ export type Translate = {
 /** A runtime's host globals for one run: `Host.fn`, `Host.durableFn`, `Host.namespace`, and plain values of them. */
 export type Globals = Readonly<Record<string, unknown>>
 
-/** How `Runtime.make` sets up a runtime: its host globals, module aliases, limits, and argument translation. */
-export type Options<G extends Globals = Globals> = {
+/** How `Runtime.make` sets up a runtime: its host globals, host effect comodels, module aliases, limits, and argument translation. */
+export type Options<G extends Globals = Globals, E extends Globals = Globals> = {
   /**
    * The globals a program reaches, made for each run when it starts and again when it resumes, so they can keep the
    * run's own state in `run.metadata`.
    */
   readonly globals?: ((run: Run) => G) | undefined
+  /**
+   * Host effect comodels invoked when guest code calls `Effect.perform(op, arg)` for an unhandled named effect.
+   * Async Promises and Effect TS Effects block the guest transparently (colorless effects!).
+   */
+  readonly effects?: ((run: Run) => E) | undefined
   /** Module names that load a global, beyond its own name: `{ bun: "Bun" }` makes `import "bun"` load `Bun`. */
   readonly modules?: Readonly<Record<string, string>> | undefined
   /** Budgets every run gets; none by default. */
@@ -62,12 +67,13 @@ export type SuspendOptions = {
 }
 
 /** A runtime's setup from its options. Throws a `RangeError` for invalid limits. */
-export const makeSetup = <R>(options: Options<Globals>): Setup<R> => ({
+export const makeSetup = <R>(options: Options<Globals, Globals>): Setup<R> => ({
   limits: {
     timeoutMs: validateLimit("timeoutMs", options.limits?.timeoutMs, 1),
     maxOutputBytes: validateLimit("maxOutputBytes", options.limits?.maxOutputBytes, 0),
   },
   globals: options.globals,
+  effects: options.effects,
   modules: options.modules,
   translate: {
     functions: options.translate?.functions ?? "error",

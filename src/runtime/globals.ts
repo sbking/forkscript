@@ -26,6 +26,7 @@ import { stringGlobal } from "../stdlib/string.js"
 import { uriGlobal, urlGlobal, urlSearchParamsGlobal } from "../stdlib/url.js"
 import { headersGlobal } from "../stdlib/headers.js"
 import { iteratorGlobals } from "../stdlib/iterator.js"
+import { effectGlobal } from "../effects.js"
 import { coercion } from "../stdlib/value.js"
 import { base64Global, cryptoGlobal, structuredCloneGlobal } from "../stdlib/web.js"
 import { arrayBufferGlobal } from "../stdlib/typed-array.js"
@@ -159,6 +160,7 @@ const table: Record<string, Factory> = {
   JSON: (ctx) => jsonGlobal(ctx),
   console: (ctx) => consoleGlobal(ctx),
   Promise: (ctx) => promiseGlobal(ctx),
+  Effect: (ctx) => effectGlobal(ctx),
   Symbol: (ctx) => symbolGlobal(ctx),
   Iterator: (ctx) => iteratorGlobals(ctx),
   Number: (ctx) => numberGlobal(ctx),

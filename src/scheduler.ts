@@ -6,6 +6,7 @@ import type { AstNode } from "./runtime/model.js"
 import type { Callable, Cursor, GeneratorObj, Obj, PromiseObj, Value } from "./runtime/objects.js"
 import type { Completion } from "./runtime/signals.js"
 import type { Frame } from "./vm.js"
+import type { HandlerEnv } from "./effects.js"
 
 // The scheduler's records: jobs, reactions, resolvers, and host calls. All of them are data the VM keeps, so a run's
 // queue and the work it waits on can be read (and saved) between `run()`s.
@@ -36,7 +37,7 @@ export type Combination = {
  *   synchronous iterator `close` first on a rejection when one is given.
  */
 export type Reaction =
-  | { readonly kind: "await"; readonly frames: Array<Frame> }
+  | { readonly kind: "await"; readonly frames: Array<Frame>; readonly handlerEnv?: HandlerEnv | undefined }
   | { readonly kind: "settle"; readonly target: Resolving }
   | {
       readonly kind: "handler"

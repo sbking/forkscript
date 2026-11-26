@@ -49,6 +49,9 @@ const builtins = [
   "GeneratorFunction",
   "AsyncGeneratorFunction",
   "AsyncFunction",
+  "EffectOp",
+  "Continuation",
+  "SharedCell",
 ] as const
 
 /**
@@ -139,6 +142,9 @@ export const createBuiltins = (): Builtins => {
     GeneratorFunction: functionKind(generator),
     AsyncGeneratorFunction: functionKind(asyncGenerator),
     AsyncFunction: functionKind(),
+    EffectOp: plain(),
+    Continuation: plain(),
+    SharedCell: plain(),
     Error: error,
     TypeError: derived("TypeError"),
     RangeError: derived("RangeError"),

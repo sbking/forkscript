@@ -77,8 +77,10 @@ type ServicesOf<T, Depth extends ReadonlyArray<unknown>> = Depth["length"] exten
  * Creates a runtime whose programs reach the host globals `options.globals` makes for each run. Throws a `RangeError`
  * for invalid limits.
  */
-export const make = <const G extends Globals = {}>(options: Options<G> = {}): Runtime<Services<G>> => {
-  type R = Services<G>
+export const make = <const G extends Globals = {}, const E extends Globals = {}>(
+  options: Options<G, E> = {},
+): Runtime<Services<G> | Services<E>> => {
+  type R = Services<G> | Services<E>
   const setup = { ...makeSetup<R>(options), adapt }
   const program = (code: string | Compiled, programOptions?: ProgramOptions): Program<R> =>
     wrap(makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId)))

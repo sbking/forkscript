@@ -134,6 +134,20 @@ function $vmRedo(getter, receiver) {
   return $Call(getter, receiver)
 }
 
+// Delimited algebraic effect handler marker frame (Mode.HANDLE).
+function $vmHandleMarker(bodyFn) {
+  return $Call(bodyFn)
+}
+
+// Invokes a handler clause or return/throw clause with arbitrary callable (Fn, BoundFn, Native).
+function $vmHandleCall1(fn, a) {
+  return $Call(fn, undefined, a)
+}
+
+function $vmHandleCall2(fn, a, b) {
+  return $Call(fn, undefined, a, b)
+}
+
 // A promise resolved with an object whose then is a program getter: the getter runs in this job.
 function $vmThenableGet(thenable, resolve, reject) {
   const then = thenable.then

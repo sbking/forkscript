@@ -94,6 +94,8 @@ import { constructRegExp } from "./stdlib/regexp.js"
 import { enumerableSource } from "./stdlib/object.js"
 import { registerAsyncIntrinsics, type SettlingTarget, VmScheduler } from "./async.js"
 import type { Code } from "./code.js"
+import { handleEffectPush, handleEffectReturn, handleEffectUnwind } from "./effects.js"
+import { setActiveWorld } from "./world.js"
 import { type CaptureOptions, captureVm, type RestoreOptions, restoreVm } from "./snapshot.js"
 import { compileSource } from "./compiler/compile.js"
 import {
@@ -168,6 +170,8 @@ export const Mode = {
   REDO: 7,
   /** A class constructor run by `new`: hands the caller its result if that is an object, else its `this`. */
   CONSTRUCT: 8,
+  /** Delimited algebraic effect handler marker frame (`$vmHandleMarker`). */
+  HANDLE: 9,
 } as const
 
 export type FrameMode = (typeof Mode)[keyof typeof Mode]
@@ -257,11 +261,21 @@ export class Vm {
   readonly frames: Array<Frame> = contiguous<Frame>()
   private readonly pool: Array<Frame> = contiguous<Frame>()
   readonly sourceCodes = new Map<string, ReadonlyArray<Code>>()
+  readonly codeByHash = new Map<string, Code>()
   readonly templates = new Map<string, Arr>()
   readonly intrinsics = new Map<string, unknown>()
   readonly scheduler: VmScheduler
   /** Host calls: queued, running, completed, and the blocking one the job on the stack waits on. */
   readonly hosts: HostCalls
+
+  /** Monotonic allocation world id counter for transactional multi-shot effect continuations. */
+  worldCounter = 0
+  /** Currently active allocation world id (0 = root world). */
+  activeWorld = 0
+  /** Child world -> parent world map for transactional world subtree queries. */
+  readonly worldParents = new Map<number, number>()
+  /** Monotonic id for lexical `Effect.op(...)` descriptors. */
+  effectOpCounter = 0
 
   depth = 0
   fuel = INITIAL_FUEL
@@ -287,6 +301,8 @@ export class Vm {
     const prelude = compiledPrelude()
     this.sourceCodes.set("@vm-internal", internal.codes)
     this.sourceCodes.set("@prelude", prelude.codes)
+    for (const c of internal.codes) this.codeByHash.set(c.contentHash, c)
+    for (const c of prelude.codes) this.codeByHash.set(c.contentHash, c)
     for (const val of ctx.prelude.scope.values()) {
       if (val instanceof Fn && val.cells.length === 0 && val.cells !== EMPTY_CELLS) {
         ;(val as { cells: ReadonlyArray<Cell> }).cells = EMPTY_CELLS
@@ -318,6 +334,7 @@ export class Vm {
       return
     }
     this.sourceCodes.set(source.id, codes)
+    for (const c of codes) this.codeByHash.set(c.contentHash, c)
     const progCode = codes[0]!
     const frame = this.acquire(progCode)
     frame.fn = null
@@ -338,7 +355,40 @@ export class Vm {
    * completed blocking call waits on; wait while the job on the stack is blocked; continue a sliced job before any
    * other; the outcome; the next job; one inbox completion; wait for running calls; stuck.
    */
+  /** Allocates a fresh child allocation world under `parent` for a new handler or resumed branch. */
+  allocateWorld(parent: number): number {
+    const id = ++this.worldCounter
+    this.worldParents.set(id, parent)
+    return id
+  }
+
+  /** Sets the VM's active allocation world and updates the fast module-level world tracker. */
+  setWorld(world: number): void {
+    this.activeWorld = world
+    setActiveWorld(world)
+  }
+
+  /** Invokes a host effect comodel registered via `Runtime.make({ effects })` as a colorless blocking call. */
+  invokeHostEffect(
+    callerFrame: Frame,
+    hostEffect: Value,
+    args: Array<Value>,
+    _opName: string,
+    site: AstNode | undefined,
+  ): number {
+    return this.invokeCallable(callerFrame, hostEffect, undefined, args, site, callerFrame.pc)
+  }
+
   run(): Stop {
+    const prevWorld = setActiveWorld(this.activeWorld)
+    try {
+      return this.runLoop()
+    } finally {
+      setActiveWorld(prevWorld)
+    }
+  }
+
+  private runLoop(): Stop {
     if (this.sliceStart < 0) this.sliceStart = performance.now()
     if (this.tripEvery > 0) this.fuel = this.tripEvery
     const sched = this.scheduler
@@ -2063,6 +2113,9 @@ export class Vm {
       this.release(frame)
       return true
     }
+    if (frame.mode === Mode.HANDLE) {
+      return handleEffectReturn(this, frame, v)
+    }
     frames.pop()
     this.release(frame)
     return true
@@ -2364,6 +2417,12 @@ export class Vm {
         this.release(frame)
         target.reject(error)
         return this.frames.length > 0
+      }
+      if (mode === Mode.HANDLE) {
+        if (handleEffectUnwind(this, frame, error, interrupted)) {
+          return this.frames.length > 0
+        }
+        continue
       }
       this.release(frame)
       if (mode === Mode.PROGRAM || mode === Mode.BOUNDARY_OUT) {
@@ -2893,6 +2952,8 @@ export class Vm {
       }
       const promiseHandled = this.scheduler.handlePromisePush(callerFrame, kindName, slots, site ?? callerFrame.origin)
       if (promiseHandled !== undefined) return promiseHandled
+      const effectHandled = handleEffectPush(this, callerFrame, kindName, slots, site ?? callerFrame.origin)
+      if (effectHandled !== undefined) return effectHandled
       throw new NotYetImplemented(`Push kind: ${kindName}`)
     }
     callerFrame.regs[callerFrame.sp++] = res as Value

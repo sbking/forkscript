@@ -115,6 +115,13 @@ export class Code {
   withSource(sourceObj: Source): Code {
     return new Code({ ...this, sourceObj })
   }
+
+  private _contentHash: string | undefined
+
+  /** Content-addressed fingerprint of this function's bytecode and constants, independent of source id or AST sites. */
+  get contentHash(): string {
+    return (this._contentHash ??= hashCodeContent(this))
+  }
 }
 
 // The fields of a `Code` that are packed words.
@@ -433,6 +440,65 @@ export const hashOf = (codes: ReadonlyArray<Code>): string => {
         mixStr(k.type)
         mixStr(k.message)
       }
+    }
+  }
+  return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0")
+}
+
+/** Content-addressed hash for a single compiled function (independent of source id, function index, or AST sites). */
+export const hashCodeContent = (c: Code): string => {
+  let h1 = 0x811c9dc5
+  let h2 = 0x9e3779b9
+  const mix = (v: number) => {
+    h1 = Math.imul(h1 ^ (v & 0xff), 0x01000193)
+    h1 = Math.imul(h1 ^ ((v >>> 8) & 0xff), 0x01000193)
+    h2 = Math.imul(h2 ^ ((v >>> 16) & 0xff), 0x01000193)
+    h2 = Math.imul(h2 ^ ((v >>> 24) & 0xff), 0xff000193)
+  }
+  const mixStr = (s: string) => {
+    mix(s.length)
+    for (let i = 0; i < s.length; i++) mix(s.charCodeAt(i))
+  }
+  const mixArr = (arr: Int32Array) => {
+    mix(arr.length)
+    for (let i = 0; i < arr.length; i++) mix(arr[i]!)
+  }
+  mixStr(c.name)
+  mix(c.flags)
+  mix(c.length)
+  mix(c.params)
+  mix(c.locals)
+  mix(c.maxStack)
+  mixArr(c.code)
+  mixArr(c.captures)
+  mixArr(c.handlers)
+  mixArr(c.finallies)
+  mix(c.consts.length)
+  for (const k of c.consts) {
+    if (typeof k === "string") {
+      mix(1)
+      mixStr(k)
+    } else if (typeof k === "number") {
+      mix(2)
+      mixStr(Object.is(k, -0) ? "-0" : String(k))
+    } else if (typeof k === "bigint") {
+      mix(7)
+      mixStr(k.toString(16))
+    } else if ("pattern" in k) {
+      mix(3)
+      mixStr(k.pattern)
+      mixStr(k.flags)
+    } else if ("cooked" in k) {
+      mix(4)
+      for (const s of k.raw) mixStr(s)
+    } else if ("specifier" in k) {
+      mix(5)
+      mixStr(k.specifier)
+      if (k.imported !== undefined) mixStr(k.imported)
+    } else {
+      mix(6)
+      mixStr(k.type)
+      mixStr(k.message)
     }
   }
   return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0")

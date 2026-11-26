@@ -33,6 +33,8 @@ export class Interpreter<R> {
   hosts: HostBridge | undefined
   /** The host namespaces among the globals, by the global they are under. */
   readonly hostNamespaces = new Map<string, NamespaceHandler>()
+  /** Host effect comodels registered via `Runtime.make({ effects })`, keyed by effect op name. */
+  readonly hostEffects = new Map<string, Value>()
   /** The parsed sources this execution runs, by id, so a `NodeId` resolves to its node. */
   readonly sources = new Map<string, Source>()
   /** The global bindings: the intrinsics, the host's globals, and the program's bindings. */
@@ -52,6 +54,8 @@ export class Interpreter<R> {
     readonly modules?: Readonly<Record<string, string>> | undefined
     /** The host's globals (extensions, a test harness): made again, the same way, when a saved run is restored. */
     readonly globals?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
+    /** Host effect comodels (keyed by effect op name) invoked when guest code performs an unhandled named op. */
+    readonly effects?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
     /** Data bound for this program, part of its saved state; host globals of the same name win. */
     readonly bindings?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
   }) {
@@ -69,6 +73,10 @@ export class Interpreter<R> {
     this.builtins.Array.guard = { key: IteratorSymbol, protector: this.protector }
     this.builtins.Iterator.guard = { key: "next", protector: this.protector }
     const hosts = options.globals?.(this) ?? []
+    const effectEntries = options.effects?.(this) ?? []
+    for (const [name, value] of effectEntries) {
+      this.hostEffects.set(name, value)
+    }
     this.intrinsics = new IntrinsicNames(
       made,
       {
@@ -79,7 +87,7 @@ export class Interpreter<R> {
           ["PreludeHelpers", this.prelude.helpers],
         ],
       },
-      hosts,
+      [...hosts, ...effectEntries.map(([name, value]) => [`__effect_${name}`, value] as const)],
     )
     for (const [name, value] of [...intrinsics, ...(options.bindings?.(this) ?? []), ...hosts]) {
       this.globalScope.set(name, { value })
