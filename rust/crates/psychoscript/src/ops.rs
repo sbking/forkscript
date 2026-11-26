@@ -483,10 +483,11 @@ impl Vm {
 
     /// The reference's `isOpaque`: a function, a promise, a generator, an iterator or a namespace path. It is not
     /// data: ToPrimitive keeps it as it is, without consulting its methods, and operators reject it.
+    /// `EffectOp` is excluded here so `String(op)` and template literals still consult `EffectOp.prototype.toString`.
     pub fn is_opaque_operand(&self, v: &Value) -> bool {
         matches!(v, Value::Obj(id) if {
             let o = &self.heap[*id as usize];
-            o.is_callable() || crate::cross::opaque(&o.kind)
+            !matches!(o.kind, Kind::EffectOp(_)) && (o.is_callable() || crate::cross::opaque(&o.kind))
         })
     }
 
@@ -503,6 +504,8 @@ impl Vm {
             Kind::AsyncFromSync { .. } => "[object AsyncFromSyncIterator]",
             Kind::Continuation(_) => "[object Continuation]",
             Kind::SharedCell(_) => "[object SharedCell]",
+            Kind::ResourceGuard(_) => "[object ResourceGuard]",
+            Kind::DelimitedScheduler(_) => "[object DelimitedScheduler]",
             _ if self.heap[id as usize].is_callable() => "[object Function]",
             _ => match crate::builtins::object::tag_of(self, &Value::Obj(id)) {
                 "Array Iterator" => "[object Array Iterator]",

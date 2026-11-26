@@ -659,6 +659,30 @@ impl Marker<'_> {
             if from == 0 {
                 self.work += 1;
                 crate::reach::head(o, &mut |r| self.mark(r));
+                // Unreleased implicit guards owned by any reachable parked handler activation survive GC.
+                if let Some(w) = vm.heap.worlds.as_deref()
+                    && !w.guards.is_empty()
+                {
+                    let world = match &o.kind {
+                        Kind::Handler(h) if h.world != 0 => Some(h.world),
+                        Kind::HandlerEnv(e) if e.world != 0 => Some(e.world),
+                        _ => None,
+                    };
+                    if let Some(root) = world {
+                        for (&wid, list) in &w.guards {
+                            if w.within(wid, root) {
+                                for &gid in list {
+                                    if matches!(
+                                        vm.heap.get(gid as usize).map(|go| &go.kind),
+                                        Some(Kind::ResourceGuard(g)) if !g.released()
+                                    ) {
+                                        self.mark(Ref::Obj(gid));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let len = crate::reach::bulk_len(o);
             let to = from + if stress() { STRESS_CHUNK } else { CHUNK };

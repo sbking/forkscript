@@ -1085,6 +1085,12 @@ pub(crate) fn opaque(kind: &Kind) -> bool {
             | Kind::Cross(_)
             | Kind::SharedCell(_)
             | Kind::Handler(_)
+            | Kind::HandlerSpec(_)
+            | Kind::HandlerEnv(_)
+            | Kind::EffectOp(_)
+            | Kind::ResourceGuard(_)
+            | Kind::DelimitedScheduler(_)
+            | Kind::Abort(_)
     )
 }
 

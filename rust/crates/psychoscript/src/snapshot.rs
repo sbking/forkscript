@@ -203,9 +203,12 @@ fn hex(h: u64) -> String {
     format!("{h:016x}")
 }
 
-/// The shape of a run's host globals: their names, the functions among them by label (with whether they have
-/// `snapshot` hooks or are durable), and their namespaces, the reference's `hosts` shape.
-pub(crate) fn hosts_id(globals: &[(String, HostValue)]) -> String {
+/// The shape of a run's host globals and host effects: their names, the functions among them by label (with whether
+/// they have `snapshot` hooks or are durable), their namespaces, and registered `HostEffect` operations.
+pub(crate) fn hosts_id(
+    globals: &[(String, HostValue)],
+    effects: &[(String, crate::HostEffect)],
+) -> String {
     fn shape(v: &HostValue, label: &str, text: &mut String) {
         match v {
             HostValue::Function(f) => {
@@ -234,6 +237,19 @@ pub(crate) fn hosts_id(globals: &[(String, HostValue)]) -> String {
         text.push(',');
         shape(value, name, &mut text);
         text.push('\n');
+    }
+    if !effects.is_empty() {
+        text.push_str("--effects--\n");
+        for (op, eff) in effects {
+            text.push_str(op);
+            match &eff.kind {
+                crate::host_function::HostEffectKind::Fn(f) => {
+                    text.push_str(if f.idempotent { ":fi\n" } else { ":f\n" });
+                }
+                crate::host_function::HostEffectKind::Sync(_) => text.push_str(":s\n"),
+                crate::host_function::HostEffectKind::Async(_) => text.push_str(":a\n"),
+            }
+        }
     }
     hex(hash(text.as_bytes()))
 }
@@ -398,7 +414,7 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     let metadata = vm.host.run.metadata();
     let mut header = json!({
         "build": build_id(),
-        "hosts": hosts_id(&vm.host.globals),
+        "hosts": hosts_id(&vm.host.globals, &vm.host.effects),
         "runId": vm.host.run.id.get().cloned(),
         "metadata": metadata.to_json(),
         "metadataData": (!well_formed(&metadata)).then(|| host_value(&metadata.to_host())),
@@ -726,7 +742,7 @@ impl Enc<'_> {
             }
             Kind::AsyncFromSync { sync, next } => json!(["afs", sync, val(next)]),
             Kind::Accessor(a) => json!(["acc", val(&a.get), val(&a.set)]),
-            Kind::EffectOp(op) => json!(["eo", op.name, op.key, op.named]),
+            Kind::EffectOp(op) => json!(["eo", op.name, op.key, op.named, op.arity]),
             Kind::SharedCell(v) => json!(["sc", val(v)]),
             Kind::HandlerSpec(s) => json!([
                 "hs",
@@ -755,7 +771,8 @@ impl Enc<'_> {
                 e.world,
                 opt_id(e.parent),
                 opt_id(e.async_settling),
-                opt_id(e.async_inner)
+                opt_id(e.async_inner),
+                e.ops_off
             ]),
             Kind::DelimitedScheduler(d) => json!([
                 "ds",
@@ -2246,6 +2263,7 @@ impl Dec<'_> {
                 name: u32_(f(1)?)?,
                 key: u32_(f(2)?)?,
                 named: boolean(f(3)?)?,
+                arity: f(4).ok().and_then(|v| u32_(v).ok()).unwrap_or(0) as u16,
             })),
             "sc" => Kind::SharedCell(self.val(f(1)?)?),
             "hs" => {
@@ -2279,6 +2297,7 @@ impl Dec<'_> {
                 parent: self.opt_id(f(3)?)?,
                 async_settling: self.opt_id(f(4)?)?,
                 async_inner: self.opt_id(f(5)?)?,
+                ops_off: f(6).ok().and_then(|v| boolean(v).ok()).unwrap_or(false),
             })),
             "ds" => {
                 let queue = f(1)?
@@ -2707,7 +2726,14 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         realm.typed[i] = u32_(t)?;
     }
     realm.bigint = id(16)?;
-    let opt = |i: usize| -> R<Id> { std.get(i).map_or(Ok(0), u32_) };
+    let heap_len = vm.heap.len();
+    let opt = |i: usize| -> R<Id> {
+        let id = std.get(i).map_or(Ok(0), u32_)?;
+        if id != 0 && (id as usize) >= heap_len {
+            return Err(invalid("a built-in prototype id is out of range."));
+        }
+        Ok(id)
+    };
     realm.effect_op = opt(17)?;
     realm.continuation = opt(18)?;
     realm.shared_cell = opt(19)?;
@@ -2719,6 +2745,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         None => None,
     };
     restore_worlds(vm, st)?;
+    vm.recount_active_handlers();
     if !vm.intern_restored(base.heap) {
         return Err(invalid("a BigInt is saved twice."));
     }
@@ -2894,6 +2921,23 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
             _ => true,
         })
     };
+    let reaction_ok = |r: &Reaction| -> bool {
+        match r {
+            Reaction::Await(cid) => (*cid as usize) < vm.coroutines.len(),
+            Reaction::Then { env, .. } | Reaction::Finally { env, .. } => {
+                env.is_none_or(|e| matches!(kind(e), Some(Kind::HandlerEnv(_))))
+            }
+            _ => true,
+        }
+    };
+    let job_ok = |j: &Job| -> bool {
+        match j {
+            Job::Thenable { env, .. } => {
+                env.is_none_or(|e| matches!(kind(e), Some(Kind::HandlerEnv(_))))
+            }
+            Job::Reaction(r, _) => reaction_ok(r),
+        }
+    };
     let bad = |what: &str| invalid(format!("{what} is malformed."));
     if !live(vm.heap.world) {
         return Err(bad("the run's world"));
@@ -2903,6 +2947,9 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
         .is_some_and(|d| !matches!(kind(d), Some(Kind::DelimitedScheduler(_))))
     {
         return Err(bad("the active delimited scheduler"));
+    }
+    if !vm.jobs.iter().all(&job_ok) {
+        return Err(bad("a queued job"));
     }
     if !vm
         .frames
@@ -2932,13 +2979,27 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
     if vm.coroutines.iter().any(|c| {
         c.owner
             .is_some_and(|k| !matches!(kind(k), Some(Kind::Continuation(_))))
+            || c.handler_env
+                .is_some_and(|e| !matches!(kind(e), Some(Kind::HandlerEnv(_))))
     }) {
-        return Err(bad("a coroutine's owner"));
+        return Err(bad("a coroutine's owner or handler environment"));
     }
     let mut reached: Option<Vec<bool>> = None;
     let mut embedded: Vec<&Obj> = Vec::new();
     for (id, o) in vm.heap.iter().enumerate() {
         match &o.kind {
+            Kind::Promise(p) => {
+                if !p.reactions.is_empty()
+                    && reached.get_or_insert_with(|| reachable(vm))[id]
+                    && !p.reactions.iter().all(|sr| {
+                        sr.sched
+                            .is_none_or(|s| matches!(kind(s), Some(Kind::DelimitedScheduler(_))))
+                            && reaction_ok(&sr.reaction)
+                    })
+                {
+                    return Err(bad("a promise's reactions"));
+                }
+            }
             Kind::Handler(h) => {
                 if !live(h.world) || !live(h.parent) {
                     return Err(bad("a handler's world"));
@@ -2973,8 +3034,10 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
             }
             Kind::DelimitedScheduler(d) => {
                 if reached.get_or_insert_with(|| reachable(vm))[id]
-                    && d.prev
+                    && (d
+                        .prev
                         .is_some_and(|p| !matches!(kind(p), Some(Kind::DelimitedScheduler(_))))
+                        || !d.queue.iter().all(&job_ok))
                 {
                     return Err(bad("a delimited scheduler"));
                 }
@@ -3013,6 +3076,7 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
             }
             Kind::Continuation(c) => {
                 let one_shot = c.flags & crate::effects::ONE_SHOT != 0;
+                let aborted = c.aborted();
                 if !nonzero_live(c.world)
                     || !live(c.active)
                     || !c.worlds.iter().all(|x| nonzero_live(*x))
@@ -3027,10 +3091,14 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                 {
                     return Err(bad("a continuation's coroutines"));
                 }
-                if c.trail.is_some() == one_shot
+                if (c.trail.is_some() && one_shot)
+                    || (c.trail.is_none() && !one_shot && !aborted)
                     || c.guards.iter().any(|(_, w)| !live(*w))
                     || c.trail.as_ref().is_some_and(|t| {
                         t.cells.keys().any(|cell| *cell as usize >= vm.cells.len())
+                            || t.coroutines
+                                .keys()
+                                .any(|cid| *cid as usize >= vm.coroutines.len())
                     })
                 {
                     return Err(bad("a continuation's trail or guards"));
@@ -3042,7 +3110,7 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                 if is_reached {
                     if !handler(c.handler)
                         || !matches!(kind(c.shot_state), Some(Kind::SharedCell(_)))
-                        || (!one_shot && !c.trail.as_ref().is_some_and(|t| t.armed))
+                        || (!one_shot && !aborted && !c.trail.as_ref().is_some_and(|t| t.armed))
                         || c.saved_delimited
                             .is_some_and(|d| !matches!(kind(d), Some(Kind::DelimitedScheduler(_))))
                         || c.async_settling
@@ -3063,7 +3131,8 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                             .is_none_or(|s| saved_asyncs_in_list(s, &c.asyncs))
                         || c.trail.as_deref().is_some_and(|t| {
                             t.coroutines.values().any(|(sv, p, e)| {
-                                !sv.as_deref().is_none_or(|s| markers_ok(s, true))
+                                !sv.as_deref()
+                                    .is_none_or(|s| markers_ok(s, true) && async_ids_in_bounds(s))
                                     || p.is_some_and(|pid| {
                                         !matches!(kind(pid), Some(Kind::Promise(_)))
                                     })
@@ -3089,6 +3158,15 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
     // handlers or generators that a multi-shot fork will relocate and later execute).
     while let Some(o) = embedded.pop() {
         match &o.kind {
+            Kind::Promise(p) => {
+                if !p.reactions.iter().all(|sr| {
+                    sr.sched
+                        .is_none_or(|s| matches!(kind(s), Some(Kind::DelimitedScheduler(_))))
+                        && reaction_ok(&sr.reaction)
+                }) {
+                    return Err(bad("a trailed promise's reactions"));
+                }
+            }
             Kind::Handler(h) => {
                 if !live(h.world)
                     || !live(h.parent)
@@ -3119,6 +3197,7 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
             Kind::DelimitedScheduler(d) => {
                 if d.prev
                     .is_some_and(|p| !matches!(kind(p), Some(Kind::DelimitedScheduler(_))))
+                    || !d.queue.iter().all(&job_ok)
                 {
                     return Err(bad("a trailed delimited scheduler"));
                 }
@@ -3137,6 +3216,7 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
             }
             Kind::Continuation(c) => {
                 let one_shot = c.flags & crate::effects::ONE_SHOT != 0;
+                let aborted = c.aborted();
                 if !nonzero_live(c.world)
                     || !live(c.active)
                     || !c.worlds.iter().all(|x| nonzero_live(*x))
@@ -3145,16 +3225,32 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                 {
                     return Err(bad("a trailed continuation's worlds"));
                 }
-                if c.trail.is_some() == one_shot
+                if c.asyncs
+                    .iter()
+                    .any(|(r, _)| *r as usize >= vm.coroutines.len())
+                {
+                    return Err(bad("a trailed continuation's coroutines"));
+                }
+                if (c.trail.is_some() && one_shot)
+                    || (c.trail.is_none() && !one_shot && !aborted)
                     || c.guards.iter().any(|(_, w)| !live(*w))
                     || c.trail.as_ref().is_some_and(|t| {
                         t.cells.keys().any(|cell| *cell as usize >= vm.cells.len())
+                            || t.coroutines
+                                .keys()
+                                .any(|cid| *cid as usize >= vm.coroutines.len())
                     })
                 {
                     return Err(bad("a trailed continuation's trail or guards"));
                 }
                 if !handler(c.handler)
                     || !matches!(kind(c.shot_state), Some(Kind::SharedCell(_)))
+                    || c.saved_delimited
+                        .is_some_and(|d| !matches!(kind(d), Some(Kind::DelimitedScheduler(_))))
+                    || c.async_settling
+                        .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
+                    || c.async_inner
+                        .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
                     || c.guards
                         .iter()
                         .any(|(g, _)| !matches!(kind(*g), Some(Kind::ResourceGuard(_))))
@@ -3166,6 +3262,16 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                         .saved
                         .as_deref()
                         .is_none_or(|s| saved_asyncs_in_list(s, &c.asyncs))
+                    || c.trail.as_deref().is_some_and(|t| {
+                        t.coroutines.values().any(|(sv, p, e)| {
+                            !sv.as_deref()
+                                .is_none_or(|s| markers_ok(s, true) && async_ids_in_bounds(s))
+                                || p.is_some_and(|pid| !matches!(kind(pid), Some(Kind::Promise(_))))
+                                || e.is_some_and(|eid| {
+                                    !matches!(kind(eid), Some(Kind::HandlerEnv(_)))
+                                })
+                        })
+                    })
                 {
                     return Err(bad(
                         "a trailed continuation's handler, shot state, guards or coroutines",
@@ -3258,7 +3364,9 @@ fn restore_worlds(vm: &mut Vm, st: &J) -> R<()> {
     if let Some(guards) = j.get("guards").and_then(J::as_array) {
         for entry in guards {
             let wid = u32_(at(entry, 0)?)?;
-            if wid as usize >= n {
+            if wid as usize >= n
+                || (wid != 0 && w.parent[wid as usize] == crate::worlds::FREE_WORLD)
+            {
                 return Err(invalid("a guard's world is out of range."));
             }
             let list = at(entry, 1)?
@@ -3267,8 +3375,11 @@ fn restore_worlds(vm: &mut Vm, st: &J) -> R<()> {
             let mut ids = Vec::with_capacity(list.len());
             for g in list {
                 let gid = u32_(g)?;
-                if gid as usize >= vm.heap.len() {
-                    return Err(invalid("a world's guard id is out of range."));
+                if !matches!(
+                    vm.heap.get(gid as usize).map(|o| &o.kind),
+                    Some(Kind::ResourceGuard(_))
+                ) {
+                    return Err(invalid("a world's guard id is malformed."));
                 }
                 ids.push(gid);
             }
@@ -3797,6 +3908,20 @@ mod tests {
                                 .push(json!([id, bad_img.clone()]));
                         }
                     }
+                }),
+            ),
+            (
+                "a delimited scheduler queue naming an out-of-range await coroutine",
+                Box::new(move |st, base| {
+                    let new_id = base + st["heap"].as_array().unwrap().len();
+                    let bad_ds = json!([
+                        null,
+                        [],
+                        true,
+                        ["ds", [["r", ["await", 999_999], ["ok", null]]], null, true]
+                    ]);
+                    st["heap"].as_array_mut().unwrap().push(bad_ds);
+                    st["delimited"] = json!(new_id);
                 }),
             ),
         ];

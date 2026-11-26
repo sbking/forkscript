@@ -335,7 +335,8 @@ pub struct Vm {
     pub suspended: bool,
     /// For the round-trip test mode: back-edges between checkpoints, 0 when off.
     pub roundtrip_every: u32,
-    run_depth: u32,
+    /// Depth of nested `Vm::run()` loops currently active.
+    pub(crate) run_depth: u32,
     /// Set by a driver entry point before it runs bytecode that may stop at a back-edge and continue from its
     /// frames later: the program's body, a resumed `await`.
     pub resumable_run: bool,
@@ -403,6 +404,10 @@ pub struct Vm {
     pub(crate) rust_native: bool,
     /// Active delimited microtask sub-scheduler (`Kind::DelimitedScheduler`), if inside `Effect.runDelimited`.
     pub(crate) delimited: Option<Id>,
+    /// Number of active `HANDLE` markers (`yield_pc != NO_YIELD`) currently on `self.frames` (O(1) fast path for async).
+    pub(crate) active_handlers: u32,
+    /// True while inside a driver-owned resumable `run_frames(true)` loop (false inside nested Rust callbacks like `toJSON`).
+    pub(crate) in_resumable: bool,
     /// Algebraic effects' own state, once a program uses `Effect`. Last, away from the hot fields.
     pub(crate) effects: Option<Box<crate::effects::EffectState>>,
 }
@@ -515,6 +520,8 @@ impl Vm {
             console: None,
             rust_native: false,
             delimited: None,
+            active_handlers: 0,
+            in_resumable: false,
             effects: None,
         }
     }
@@ -2344,6 +2351,7 @@ impl Vm {
                 FrameKind::Native(crate::native::NativeOp::Effects, crate::effects::HANDLE)
                     if frame.yield_pc != NO_YIELD =>
                 {
+                    self.active_handlers = self.active_handlers.saturating_sub(1);
                     if let Some(Kind::Handler(h)) =
                         self.heap.get(frame.yield_pc as usize).map(|o| &o.kind)
                     {
@@ -2356,7 +2364,15 @@ impl Vm {
                     }
                 }
                 FrameKind::Async(c) if !fatal => {
-                    if aborting {
+                    if aborting
+                        && self.frames.iter().any(|f| {
+                            f.kind
+                                == FrameKind::Native(
+                                    crate::native::NativeOp::Effects,
+                                    crate::effects::ABORT_BARRIER,
+                                )
+                        })
+                    {
                         self.free_coroutine(c);
                         if frame.is_base {
                             return Err(Err(e));
@@ -2430,11 +2446,29 @@ impl Vm {
         (saved, is_base)
     }
 
+    /// Recomputes `self.active_handlers` from the frames currently on the stack.
+    #[inline]
+    pub(crate) fn recount_active_handlers(&mut self) {
+        let mut count = 0u32;
+        for f in &self.frames {
+            if f.kind == FrameKind::Native(crate::native::NativeOp::Effects, crate::effects::HANDLE)
+                && f.yield_pc != NO_YIELD
+            {
+                count += 1;
+            }
+        }
+        self.active_handlers = count;
+    }
+
     /// `restore_frame_as`, with the first frame made the base of the run that continues it (`base`), as a coroutine's
     /// is, or left as it was parked, as a continuation's frames are reinstated above the frame resuming them.
     pub(crate) fn restore_frame_as(&mut self, saved: &mut SavedFrame, base: bool) -> bool {
         if !saved.splits.is_empty() {
-            return self.restore_split(saved, base);
+            let ok = self.restore_split(saved, base);
+            if ok && self.heap.worlds.is_some() {
+                self.recount_active_handlers();
+            }
+            return ok;
         }
         let Some(mut frame) = saved.frame.take() else {
             return false;
@@ -2451,6 +2485,9 @@ impl Vm {
         self.push_frame(frame);
         if !saved.above.is_empty() {
             self.restore_above(saved, base_slot, hbase);
+        }
+        if self.heap.worlds.is_some() {
+            self.recount_active_handlers();
         }
         true
     }
@@ -2584,7 +2621,11 @@ impl Vm {
             .iter()
             .any(|f| matches!(f.kind, FrameKind::Generator(..)))
         {
-            return self.park_split(k, reuse);
+            let r = self.park_split(k, reuse);
+            if self.heap.worlds.is_some() {
+                self.recount_active_handlers();
+            }
+            return r;
         }
         let mut parked: Vec<Box<Frame>> = self.frames.drain(k..).collect();
         let first = parked.remove(0);
@@ -2614,6 +2655,9 @@ impl Vm {
             .collect();
         let is_base = first.is_base;
         saved.frame = Some(first);
+        if self.heap.worlds.is_some() {
+            self.recount_active_handlers();
+        }
         (saved, is_base)
     }
 
@@ -2621,6 +2665,11 @@ impl Vm {
     /// run's base.
     pub(crate) fn drop_top_frame(&mut self) -> bool {
         let frame = self.frames.pop().expect("frame");
+        if frame.kind == FrameKind::Native(crate::native::NativeOp::Effects, crate::effects::HANDLE)
+            && frame.yield_pc != NO_YIELD
+        {
+            self.active_handlers = self.active_handlers.saturating_sub(1);
+        }
         self.handlers.truncate(frame.hbase as usize);
         self.stack.truncate(frame.base - 2);
         let is_base = frame.is_base;
@@ -2788,13 +2837,20 @@ impl Vm {
             self.coroutines[c as usize].saved = Some(saved);
             return Ok(());
         }
-        let pushed_markers = match env {
+        let wake = match env {
             Some(e) => crate::effects::restore_handler_env_on_wake(self, e, None, true),
-            None => false,
+            None => None,
         };
+        let pushed_markers = wake.is_some();
+        if let Some(f) = saved.frame.as_deref_mut() {
+            f.is_base = !pushed_markers;
+        }
         let restored = self.restore_frame_as(&mut saved, !pushed_markers);
         self.coroutines[c as usize].saved = Some(saved);
         if !restored {
+            if let Some(rollback) = wake {
+                crate::effects::rollback_handler_env_wake(self, rollback);
+            }
             return Ok(());
         }
         match outcome {
@@ -3215,9 +3271,11 @@ impl Vm {
 
     pub fn run(&mut self) -> Result<Exit, Value> {
         let resumable = std::mem::take(&mut self.resumable_run) && self.run_depth == 0;
+        let prev = std::mem::replace(&mut self.in_resumable, resumable);
         self.run_depth += 1;
         let r = self.run_frames(resumable);
         self.run_depth -= 1;
+        self.in_resumable = prev;
         r
     }
 
@@ -3228,9 +3286,11 @@ impl Vm {
         if self.resumable_run {
             return self.run();
         }
+        let prev = std::mem::replace(&mut self.in_resumable, false);
         self.run_depth += 1;
         let r = self.run_frames(false);
         self.run_depth -= 1;
+        self.in_resumable = prev;
         r
     }
 
@@ -4574,6 +4634,21 @@ impl Vm {
                             self.trail_coroutine(c);
                         }
                         let inner_p = self.coroutines[c as usize].promise;
+                        if let Some(p) = inner_p
+                            && let Some(bi) = self.frames[..fi].iter().rposition(|f| {
+                                f.kind
+                                    == FrameKind::Native(
+                                        crate::native::NativeOp::Effects,
+                                        crate::effects::ABORT_BARRIER,
+                                    )
+                            })
+                        {
+                            let barrier_base = self.frames[bi].base;
+                            let pending_slot = barrier_base + crate::effects::AB_PENDING_ASYNC;
+                            if pending_slot < self.stack.len() {
+                                self.stack[pending_slot] = Slot::pack(Value::Obj(p));
+                            }
+                        }
                         let env = crate::effects::capture_handler_env(self, fi, inner_p);
                         let reuse = self.coroutines[c as usize].saved.take();
                         let (saved, is_base) = self.save_top_frame(pc, true, reuse);

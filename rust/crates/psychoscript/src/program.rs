@@ -16,12 +16,19 @@ use crate::time::Instant;
 use crate::vm::Vm;
 use crate::{Code, Interrupted, Outcome, Runtime};
 
+struct HostEffectState {
+    running: Box<Running>,
+    fut: crate::BoxFuture<'static, crate::HostResult>,
+    op: Arc<str>,
+    call_key: String,
+}
+
 enum State {
     Running(Box<Running>),
     /// Computing on the program's worker thread.
     Away,
     /// Waiting on an asynchronous `HostEffect` continuation handler future (boxed to keep `State` and `poll_run` small).
-    HostEffect(Box<(Box<Running>, crate::BoxFuture<'static, crate::HostResult>)>),
+    HostEffect(Box<HostEffectState>),
     /// It ended before running: the program did not compile.
     Failed(Box<Outcome>),
     Done,
@@ -328,8 +335,10 @@ impl<'a> Program<'a> {
 
     /// Ends a run waiting on the calling thread, which can't wait (wasm32), with an `ExecutionFailure`.
     fn cannot_wait(&mut self) -> Result<RunOutcome, Interrupted> {
-        let State::Running(mut r) = std::mem::replace(&mut self.state, State::Done) else {
-            unreachable!("only a running program waits")
+        let mut r = match std::mem::replace(&mut self.state, State::Done) {
+            State::Running(r) => r,
+            State::HostEffect(inner) => inner.running,
+            _ => unreachable!("only a running program waits"),
         };
         r.vm.fatal = Some((
             crate::DiagnosticKind::ExecutionFailure,
@@ -376,10 +385,7 @@ impl<'a> Program<'a> {
         }
         loop {
             if matches!(self.state, State::HostEffect(_)) {
-                match self.poll_host_effect(cx) {
-                    Poll::Ready(out) => return Poll::Ready(Ok(out)),
-                    Poll::Pending => return Poll::Pending,
-                }
+                return self.poll_host_effect(cx);
             }
             // Back from a stretch of compute on the worker, or still away running its host code.
             let computed = matches!(self.state, State::Away);
@@ -457,19 +463,25 @@ impl<'a> Program<'a> {
                     && r.vm.fatal.is_none()
                     && !r.vm.suspended
                     && r.vm.frames.is_empty()
+                    && r.vm.jobs.is_empty()
+                    && r.vm.host.calls.is_empty()
+                    && r.vm.host.queued.is_empty()
                 {
                     r.vm.outcome = Some(Ok(crate::value::Value::Undef));
                 }
                 if !r.vm.suspended && r.vm.outcome.is_none() {
                     let _ = r.vm.drive();
                 }
-                // Check if an unhandled named effect paused for a full `HostEffect` continuation handler.
-                if let Some(pending) = crate::effects::take_pending_host(&mut r.vm) {
-                    match self.handle_pending_host_effect(pending) {
-                        HostEffectStep::Done(outcome) => return Poll::Ready(Ok(outcome)),
-                        HostEffectStep::Async => continue,
-                        HostEffectStep::Fatal => break,
-                    }
+                if r.abort_root
+                    && r.vm.outcome.is_none()
+                    && r.vm.fatal.is_none()
+                    && !r.vm.suspended
+                    && r.vm.frames.is_empty()
+                    && r.vm.jobs.is_empty()
+                    && r.vm.host.calls.is_empty()
+                    && r.vm.host.queued.is_empty()
+                {
+                    r.vm.outcome = Some(Ok(crate::value::Value::Undef));
                 }
                 // The stop for the host is a safe point: a step that came due on the way finishes here.
                 if r.vm.gc_pending() && r.vm.fatal.is_none() {
@@ -482,6 +494,16 @@ impl<'a> Program<'a> {
                 r.vm.publish_stats();
                 if let Some(o) = &mut r.vm.host.offload {
                     o.at = None;
+                }
+            }
+            // Check if an unhandled named effect paused for a full `HostEffect` continuation handler (whether it ran
+            // locally or on the offload worker thread).
+            if let Some(pending) = crate::effects::take_pending_host(&mut r.vm) {
+                match self.handle_pending_host_effect(pending) {
+                    HostEffectStep::Done(outcome) => return Poll::Ready(Ok(outcome)),
+                    HostEffectStep::Interrupted => return Poll::Ready(Err(Interrupted)),
+                    HostEffectStep::Async => continue,
+                    HostEffectStep::Fatal => break,
                 }
             }
             // The run stopped: the reference's driver starts the host calls queued so far, unless the heap is over its
@@ -729,21 +751,77 @@ impl<'a> Program<'a> {
 
     #[cold]
     #[inline(never)]
-    fn poll_host_effect(&mut self, cx: &mut Context<'_>) -> Poll<RunOutcome> {
+    fn poll_host_effect(&mut self, cx: &mut Context<'_>) -> Poll<Result<RunOutcome, Interrupted>> {
         let State::HostEffect(inner) = &mut self.state else {
             unreachable!()
         };
-        match inner.1.as_mut().poll(cx) {
+        if inner.running.vm.check_time().is_err() {
+            let State::HostEffect(inner) = std::mem::replace(&mut self.state, State::Done) else {
+                unreachable!()
+            };
+            let outcome = RunOutcome::Done(run::finish(*inner.running));
+            self.shared.finish(&outcome);
+            return Poll::Ready(Ok(outcome));
+        }
+        if self.shared.take_request().is_some() {
+            self.shared
+                .answer(Err(SuspendError::running(vec![RunningCall {
+                    key: inner.call_key.clone(),
+                    path: format!("effect:{}", inner.op),
+                }])));
+        }
+        match inner.fut.as_mut().poll(cx) {
             Poll::Ready(res) => {
                 let State::HostEffect(inner) = std::mem::replace(&mut self.state, State::Done)
                 else {
                     unreachable!()
                 };
-                let outcome = RunOutcome::Done(run::finish_host_effect(*inner.0, res));
-                self.shared.finish(&outcome);
-                Poll::Ready(outcome)
+                match run::finish_host_effect(*inner.running, res) {
+                    Ok(o) => {
+                        let outcome = RunOutcome::Done(o);
+                        self.shared.finish(&outcome);
+                        Poll::Ready(Ok(outcome))
+                    }
+                    Err(Interrupted) => {
+                        self.shared
+                            .finish(&RunOutcome::Done(run::failed_interrupted()));
+                        Poll::Ready(Err(Interrupted))
+                    }
+                }
             }
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                let r = &mut inner.running;
+                r.vm.host.tasks.set_parent(Some(cx.waker()));
+                self.shared.set_waker(cx.waker());
+                if self.shared.take_request().is_some() {
+                    self.shared
+                        .answer(Err(SuspendError::running(vec![RunningCall {
+                            key: inner.call_key.clone(),
+                            path: format!("effect:{}", inner.op),
+                        }])));
+                }
+                if let Some(ms) = r.vm.limits.timeout_ms {
+                    match &mut r.vm.cpu {
+                        None if !r.timer_armed => {
+                            r.timer_armed = true;
+                            exec::wake_at(
+                                r.vm.start + Duration::from_millis(ms),
+                                &r.vm.host.tasks.parent_waker(),
+                            );
+                        }
+                        Some(c) => {
+                            let now = Instant::now();
+                            if c.armed.is_none_or(|at| at <= now) {
+                                let at = now + c.wait_left(Duration::from_millis(ms));
+                                c.armed = Some(at);
+                                exec::wake_at(at, &r.vm.host.tasks.parent_waker());
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                Poll::Pending
+            }
         }
     }
 
@@ -758,6 +836,10 @@ impl<'a> Program<'a> {
         };
         r.vm.suspended = false;
         r.vm.suspend_wanted = false;
+        // Start any queued async/durable host calls before snapshotting so they are captured cleanly.
+        if !r.vm.host.queued.is_empty() {
+            crate::host::launch(&mut r.vm);
+        }
         let used = r.vm.time_used();
         let active_ms = used.max(r.active_before).as_millis() as u64;
         let captured = snapshot::capture(
@@ -783,31 +865,54 @@ impl<'a> Program<'a> {
                 return HostEffectStep::Fatal;
             }
         };
+        let durable_detach: Vec<Arc<AtomicBool>> =
+            r.vm.host.calls.iter().map(|c| c.detached.clone()).collect();
+        let op: Arc<str> = Arc::from(pending.op.as_str());
         let k = crate::HostContinuation {
-            op: Arc::from(pending.op.as_str()),
+            op: op.clone(),
             snapshot: state,
             setup: self.rt.setup().clone(),
-            used: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            aborted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            state: Arc::new(Mutex::new(crate::host_function::HostContState {
+                used: 0,
+                aborted: false,
+                durable_detach,
+            })),
         };
         let call_id = r.vm.host.next_call();
+        let call_key = r.vm.host.key(call_id);
         let call = r.vm.host.call(call_id);
         match pending.handler.kind {
             crate::host_function::HostEffectKind::Sync(f) => {
+                r.vm.host.enter_sync(call_id, format!("effect:{op}"));
                 let res = f(pending.arg, k, &call);
+                r.vm.host.leave_sync();
                 let State::Running(r) = std::mem::replace(&mut self.state, State::Done) else {
                     unreachable!()
                 };
-                let outcome = RunOutcome::Done(run::finish_host_effect(*r, res));
-                self.shared.finish(&outcome);
-                HostEffectStep::Done(outcome)
+                match run::finish_host_effect(*r, res) {
+                    Ok(o) => {
+                        let outcome = RunOutcome::Done(o);
+                        self.shared.finish(&outcome);
+                        HostEffectStep::Done(outcome)
+                    }
+                    Err(Interrupted) => {
+                        self.shared
+                            .finish(&RunOutcome::Done(run::failed_interrupted()));
+                        HostEffectStep::Interrupted
+                    }
+                }
             }
             crate::host_function::HostEffectKind::Async(f) => {
                 let fut = f(pending.arg, k, call);
                 let State::Running(r) = std::mem::replace(&mut self.state, State::Done) else {
                     unreachable!()
                 };
-                self.state = State::HostEffect(Box::new((r, fut)));
+                self.state = State::HostEffect(Box::new(HostEffectState {
+                    running: r,
+                    fut,
+                    op,
+                    call_key,
+                }));
                 HostEffectStep::Async
             }
             crate::host_function::HostEffectKind::Fn(_) => unreachable!(),
@@ -817,6 +922,7 @@ impl<'a> Program<'a> {
 
 enum HostEffectStep {
     Done(RunOutcome),
+    Interrupted,
     Async,
     Fatal,
 }
@@ -882,10 +988,16 @@ pub(crate) fn run_host_continuation(
     setup: crate::runtime::Setup,
     snapshot: Snapshot,
     action: HostContAction,
+    owner: Option<crate::HostContinuation>,
 ) -> Outcome {
     let rt = Runtime::from_setup(setup);
     let prog = match Program::resume_host(&rt, &snapshot, action) {
-        Ok(p) => p,
+        Ok(p) => {
+            if let Some(k) = owner {
+                k.detach_durable();
+            }
+            p
+        }
         Err(e) => return run::failed_snapshot(e),
     };
     match prog.run() {
@@ -898,10 +1010,16 @@ pub(crate) async fn run_host_continuation_async(
     setup: crate::runtime::Setup,
     snapshot: Snapshot,
     action: HostContAction,
+    owner: Option<crate::HostContinuation>,
 ) -> Outcome {
     let rt = Runtime::from_setup(setup);
     let prog = match Program::resume_host(&rt, &snapshot, action) {
-        Ok(p) => p,
+        Ok(p) => {
+            if let Some(k) = owner {
+                k.detach_durable();
+            }
+            p
+        }
         Err(e) => return run::failed_snapshot(e),
     };
     match prog.run_async().await {

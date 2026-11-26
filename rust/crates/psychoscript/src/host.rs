@@ -77,6 +77,10 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "EvalError",
     "URIError",
     "AggregateError",
+    "Effect",
+    "defineEffect",
+    "returns",
+    "Handlers",
 ];
 
 /// The hidden global the compiler loads modules through. Not an identifier, so programs cannot name it.
@@ -523,6 +527,13 @@ impl RunHost {
     /// `hosts.resolve` finds it for a resumed call.
     pub(crate) fn resolve(&self, path: &[HostString]) -> Option<Callee> {
         let (first, rest) = path.split_first()?;
+        if first == "$effect" && rest.len() == 1 {
+            let name = rest[0].as_str()?;
+            return match self.lookup_host_effect(name)?.kind {
+                crate::host_function::HostEffectKind::Fn(f) => Some(Callee::Fn(f)),
+                _ => None,
+            };
+        }
         let mut at = &self.globals.iter().find(|(name, _)| first == name)?.1;
         for (index, key) in rest.iter().enumerate() {
             match at {
@@ -711,7 +722,12 @@ pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
 
 /// What a host function threw, as the program sees it: a failure keeps its kind and suggestions, and a
 /// [`HostValue::Located`] is an error of its class located at `site`, the call's.
-fn thrown_value(vm: &mut Vm, thrown: &HostValue, label: &str, site: Option<u32>) -> Value {
+pub(crate) fn thrown_value(
+    vm: &mut Vm,
+    thrown: &HostValue,
+    label: &str,
+    site: Option<u32>,
+) -> Value {
     match thrown {
         HostValue::Located(e) => {
             let proto = error_proto(vm, e.name.as_str().unwrap_or_default());
@@ -826,12 +842,18 @@ pub(crate) fn invoke_host_effect_fn(
     arg: Value,
     op_name: &str,
 ) -> Res {
+    let label = format!("effect:{op_name}");
+    let path = f
+        .idempotent
+        .then(|| vec![HostString::from("$effect"), HostString::from(op_name)]);
+    let op_str = vm.string_val(op_name.to_owned());
+    let callee = native(vm, &label, 1, crate::effects::host_effect_fn_retry, op_str);
     let target = Target {
-        label: format!("effect:{op_name}"),
-        path: None,
+        label,
+        path,
         owner: None,
     };
-    call_host(vm, &Callee::Fn(f.clone()), &[arg], target, Value::Undef)
+    call_host(vm, &Callee::Fn(f.clone()), &[arg], target, callee)
 }
 
 /// Converts a performed effect's payload into a `HostValue` for a full `HostEffect` continuation handler.
@@ -841,23 +863,28 @@ pub(crate) fn cross_host_effect_arg(
     op_name: &str,
 ) -> Result<HostValue, Value> {
     let label = format!("effect:{op_name}");
-    let mut waiting = Vec::new();
-    let mut seen = Vec::new();
-    let mut cx = ToHost {
-        callee: &label,
-        arg: 0,
-        seen: &mut seen,
-        waiting: &mut waiting,
-        back: None,
-        max: vm.value_depth(),
-    };
-    let v = to_host(vm, &arg, 0, &mut cx)?;
-    if !waiting.is_empty() {
-        return Err(vm.type_error(&format!(
-            "{label} argument contains a pending promise, which cannot cross to a HostEffect handler."
-        )));
+    match vm.with_reads(|vm| {
+        let mut waiting = Vec::new();
+        let mut seen = Vec::new();
+        let mut cx = ToHost {
+            callee: &label,
+            arg: 0,
+            seen: &mut seen,
+            waiting: &mut waiting,
+            back: None,
+            max: vm.value_depth(),
+        };
+        let v = to_host(vm, &arg, 0, &mut cx)?;
+        if !waiting.is_empty() {
+            return Err(vm.type_error(&format!(
+                "{label} argument contains a pending promise, which cannot cross to a HostEffect handler."
+            )));
+        }
+        Ok(v.unwrap_or(HostValue::Undefined))
+    }) {
+        crate::accessors::WithReads::Done(r) => r,
+        crate::accessors::WithReads::Prefetch(missing) => Err(vm.prefetch(missing)),
     }
-    Ok(v.unwrap_or(HostValue::Undefined))
 }
 
 /// Converts a `HostValue` back into a guest VM `Value` (for `HostContinuation::resume` / `throw` / `abort` / `HostEffect` results).

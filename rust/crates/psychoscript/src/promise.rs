@@ -170,18 +170,45 @@ impl Vm {
         matches!(&self.heap[p as usize].kind, Kind::Promise(d) if matches!(d.state, PromiseState::Pending))
     }
 
-    /// Enqueues a microtask job into the active delimited scheduler if `preferred_sched.or(self.delimited)` is active,
-    /// otherwise into the VM's root job queue.
+    /// Returns the nearest active delimited scheduler walking `self.delimited -> prev`, or `None` if at the root.
+    pub(crate) fn active_delimited(&self) -> Option<Id> {
+        let mut cur = self.delimited;
+        let mut guard = 0usize;
+        while let Some(sid) = cur {
+            guard += 1;
+            if guard > 4096 {
+                break;
+            }
+            match self.heap.get(sid as usize).map(|o| &o.kind) {
+                Some(Kind::DelimitedScheduler(s)) if s.active => return Some(sid),
+                Some(Kind::DelimitedScheduler(s)) => cur = s.prev,
+                _ => break,
+            }
+        }
+        None
+    }
+
+    /// Enqueues a microtask job into the nearest active delimited scheduler starting at `preferred_sched` (walking
+    /// `prev` if closed), or into the VM's root job queue when `preferred_sched` is `None` or none in the chain is
+    /// active. Never steals a root reaction (`preferred_sched == None`) into an unrelated delimited scheduler.
     pub(crate) fn enqueue_job(&mut self, job: Job, preferred_sched: Option<Id>) {
-        if let Some(sid) = preferred_sched.or(self.delimited)
-            && matches!(
-                self.heap.get(sid as usize).map(|o| &o.kind),
-                Some(Kind::DelimitedScheduler(s)) if s.active
-            )
-            && let Kind::DelimitedScheduler(s) = &mut self.heap[sid as usize].kind
-        {
-            s.queue.push_back(job);
-            return;
+        let mut cur = preferred_sched;
+        let mut guard = 0usize;
+        while let Some(sid) = cur {
+            guard += 1;
+            if guard > 4096 {
+                break;
+            }
+            match self.heap.get(sid as usize).map(|o| &o.kind) {
+                Some(Kind::DelimitedScheduler(s)) if s.active => {
+                    if let Kind::DelimitedScheduler(s) = &mut self.heap[sid as usize].kind {
+                        s.queue.push_back(job);
+                        return;
+                    }
+                }
+                Some(Kind::DelimitedScheduler(s)) => cur = s.prev,
+                _ => break,
+            }
         }
         self.jobs.push_back(job);
     }
@@ -217,7 +244,7 @@ impl Vm {
     }
 
     pub fn perform_then(&mut self, p: Id, reaction: Reaction) {
-        let sched = self.delimited;
+        let sched = self.active_delimited();
         let Kind::Promise(d) = &mut self.heap[p as usize].kind else {
             return;
         };
@@ -252,7 +279,7 @@ impl Vm {
             let then_key = self.names.then;
             if !namespace && self.has_program_getter(id, then_key) {
                 let env = crate::effects::capture_handler_env(self, self.frames.len(), None);
-                let sched = self.delimited;
+                let sched = self.active_delimited();
                 self.enqueue_job(
                     Job::Thenable {
                         promise: p,
@@ -271,7 +298,7 @@ impl Vm {
             };
             if self.is_callable(&then) {
                 let env = crate::effects::capture_handler_env(self, self.frames.len(), None);
-                let sched = self.delimited;
+                let sched = self.active_delimited();
                 self.enqueue_job(
                     Job::Thenable {
                         promise: p,
@@ -362,7 +389,7 @@ impl Vm {
             } => {
                 if let Value::Undef = then {
                     // A program `then` getter (see `resolve_promise`).
-                    let pushed = env.is_some_and(|e| {
+                    let wake = env.and_then(|e| {
                         crate::effects::restore_handler_env_on_wake(self, e, Some(promise), true)
                     });
                     let (res, rej) = self.create_resolvers(promise);
@@ -372,7 +399,7 @@ impl Vm {
                             .map_or(Value::Undef, |a| a.get),
                         _ => Value::Undef,
                     };
-                    enter_settle(
+                    if let Err(e) = enter_settle(
                         self,
                         Value::Undef,
                         THENABLE_GET,
@@ -382,19 +409,24 @@ impl Vm {
                         getter,
                         thenable,
                         &[],
-                    )?;
-                    return self.run_job_frame_with(pushed);
+                    ) {
+                        if let Some(rb) = wake {
+                            crate::effects::rollback_handler_env_wake(self, rb);
+                        }
+                        return Err(e);
+                    }
+                    return self.run_job_frame_with(wake.is_some());
                 }
                 let intrinsic = matches!(then, Value::Obj(t) if t == self.realm.promise_then);
                 if intrinsic && let Some(q) = self.as_promise(&thenable) {
                     self.perform_then(q, Reaction::Resolve(promise));
                     return Ok(());
                 }
-                let pushed = env.is_some_and(|e| {
+                let wake = env.and_then(|e| {
                     crate::effects::restore_handler_env_on_wake(self, e, Some(promise), true)
                 });
                 let (res, rej) = self.create_resolvers(promise);
-                enter_settle(
+                if let Err(e) = enter_settle(
                     self,
                     Value::Undef,
                     THENABLE,
@@ -404,8 +436,13 @@ impl Vm {
                     then,
                     thenable,
                     &[res, rej],
-                )?;
-                self.run_job_frame_with(pushed)
+                ) {
+                    if let Some(rb) = wake {
+                        crate::effects::rollback_handler_env_wake(self, rb);
+                    }
+                    return Err(e);
+                }
+                self.run_job_frame_with(wake.is_some())
             }
             Job::Reaction(reaction, outcome) => self.run_reaction(reaction, outcome),
         }
@@ -523,12 +560,18 @@ impl Vm {
                         self.coroutines[c as usize].saved = Some(saved);
                         return Ok(false);
                     }
-                    if let Some(e) = env {
-                        crate::effects::restore_handler_env_on_wake(self, e, None, false);
+                    let wake = env.and_then(|e| {
+                        crate::effects::restore_handler_env_on_wake(self, e, None, false)
+                    });
+                    if let Some(f) = saved.frame.as_deref_mut() {
+                        f.is_base = false;
                     }
                     let restored = self.restore_frame_as(&mut saved, false);
                     self.coroutines[c as usize].saved = Some(saved);
                     if !restored {
+                        if let Some(rb) = wake {
+                            crate::effects::rollback_handler_env_wake(self, rb);
+                        }
                         return Ok(false);
                     }
                     let (val, mode) = match outcome {
@@ -649,11 +692,11 @@ impl Vm {
                     if !ok && !self.is_resolver(&handler) {
                         self.receive_host_failure(&arg);
                     }
-                    let pushed = env.is_some_and(|e| {
+                    let wake = env.and_then(|e| {
                         crate::effects::restore_handler_env_on_wake(self, e, Some(derived), true)
                     });
                     let d = Value::Obj(derived);
-                    enter_settle(
+                    if let Err(e) = enter_settle(
                         self,
                         Value::Undef,
                         THEN,
@@ -663,8 +706,13 @@ impl Vm {
                         handler,
                         Value::Undef,
                         &[arg],
-                    )?;
-                    return self.run_job_frame_with(pushed);
+                    ) {
+                        if let Some(rb) = wake {
+                            crate::effects::rollback_handler_env_wake(self, rb);
+                        }
+                        return Err(e);
+                    }
+                    return self.run_job_frame_with(wake.is_some());
                 } else if ok {
                     self.fulfill(derived, arg);
                 } else {
@@ -695,11 +743,11 @@ impl Vm {
                     Ok(v) => (0.0, v),
                     Err(e) => (1.0, e),
                 };
-                let pushed = env.is_some_and(|e| {
+                let wake = env.and_then(|e| {
                     crate::effects::restore_handler_env_on_wake(self, e, Some(derived), true)
                 });
                 let d = Value::Obj(derived);
-                enter_settle(
+                if let Err(e) = enter_settle(
                     self,
                     Value::Undef,
                     FINALLY,
@@ -709,8 +757,13 @@ impl Vm {
                     cleanup,
                     Value::Undef,
                     &[],
-                )?;
-                self.run_job_frame_with(pushed)
+                ) {
+                    if let Some(rb) = wake {
+                        crate::effects::rollback_handler_env_wake(self, rb);
+                    }
+                    return Err(e);
+                }
+                self.run_job_frame_with(wake.is_some())
             }
             Reaction::Restore {
                 derived,

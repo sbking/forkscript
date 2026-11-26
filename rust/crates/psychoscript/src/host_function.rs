@@ -1078,6 +1078,12 @@ impl fmt::Debug for Namespace {
     }
 }
 
+pub(crate) struct HostContState {
+    pub(crate) used: u32,
+    pub(crate) aborted: bool,
+    pub(crate) durable_detach: Vec<Arc<AtomicBool>>,
+}
+
 /// First-class delimited continuation passed to a [`HostEffect`] handler when an unhandled named algebraic effect
 /// reaches the host. `Clone + Send + Sync` so it can be resumed 0, 1, or N times (even concurrently from async Rust
 /// handlers), thrown into, or cleanly aborted (`finally` unwinding + `ResourceGuard.onAbort`).
@@ -1086,11 +1092,41 @@ pub struct HostContinuation {
     pub(crate) op: Arc<str>,
     pub(crate) snapshot: crate::Snapshot,
     pub(crate) setup: crate::runtime::Setup,
-    pub(crate) used: Arc<std::sync::atomic::AtomicU32>,
-    pub(crate) aborted: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) state: Arc<std::sync::Mutex<HostContState>>,
 }
 
 impl HostContinuation {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, HostContState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Marks any captured parent durable calls as detached so dropping the parent VM will not cancel work owned by
+    /// this continuation or an exported snapshot of it.
+    pub(crate) fn detach_durable(&self) {
+        let mut st = self.lock_state();
+        for d in st.durable_detach.drain(..) {
+            d.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn admit_branch(&self) -> bool {
+        let mut st = self.lock_state();
+        if st.aborted {
+            return false;
+        }
+        st.used = st.used.saturating_add(1);
+        true
+    }
+
+    fn try_begin_abort(&self) -> bool {
+        let mut st = self.lock_state();
+        if st.aborted {
+            return false;
+        }
+        st.aborted = true;
+        true
+    }
+
     /// The performed effect operation name (e.g. `"Approval.request"`).
     pub fn op(&self) -> &str {
         &self.op
@@ -1098,89 +1134,114 @@ impl HostContinuation {
 
     /// How many times this continuation handle has been resumed or thrown into.
     pub fn used(&self) -> u32 {
-        self.used.load(std::sync::atomic::Ordering::Relaxed)
+        self.lock_state().used
     }
 
     /// Whether [`HostContinuation::abort`] has been called on this handle.
     pub fn aborted(&self) -> bool {
-        self.aborted.load(std::sync::atomic::Ordering::Relaxed)
+        self.lock_state().aborted
     }
 
-    /// The underlying snapshot captured at the `Effect.perform` boundary.
+    /// The underlying snapshot captured at the `Effect.perform` boundary. Exporting the snapshot transfers ownership
+    /// of any captured durable calls so the parent run does not cancel them on exit.
     pub fn snapshot(&self) -> &crate::Snapshot {
+        self.detach_durable();
         &self.snapshot
     }
 
     /// Resumes the continuation synchronously with `value`, running a fresh isolated branch to completion.
     pub fn resume(&self, value: impl Into<HostValue>) -> crate::Outcome {
-        self.used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !self.admit_branch() {
+            return crate::run::failed_aborted(&self.op);
+        }
         crate::program::run_host_continuation(
             self.setup.clone(),
             self.snapshot.clone(),
             crate::program::HostContAction::Resume(value.into()),
+            Some(self.clone()),
         )
     }
 
     /// Resumes the continuation asynchronously with `value` on any executor.
     pub fn resume_async(&self, value: impl Into<HostValue>) -> BoxFuture<'static, crate::Outcome> {
-        self.used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let setup = self.setup.clone();
-        let snapshot = self.snapshot.clone();
+        let this = self.clone();
         let hv = value.into();
-        Box::pin(crate::program::run_host_continuation_async(
-            setup,
-            snapshot,
-            crate::program::HostContAction::Resume(hv),
-        ))
+        Box::pin(async move {
+            if !this.admit_branch() {
+                return crate::run::failed_aborted(&this.op);
+            }
+            crate::program::run_host_continuation_async(
+                this.setup.clone(),
+                this.snapshot.clone(),
+                crate::program::HostContAction::Resume(hv),
+                Some(this),
+            )
+            .await
+        })
     }
 
     /// Throws `error` into the continuation synchronously, running a fresh isolated branch to completion.
     pub fn throw(&self, error: impl Into<HostError>) -> crate::Outcome {
-        self.used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !self.admit_branch() {
+            return crate::run::failed_aborted(&self.op);
+        }
         crate::program::run_host_continuation(
             self.setup.clone(),
             self.snapshot.clone(),
             crate::program::HostContAction::Throw(error.into()),
+            Some(self.clone()),
         )
     }
 
     /// Throws `error` into the continuation asynchronously.
     pub fn throw_async(&self, error: impl Into<HostError>) -> BoxFuture<'static, crate::Outcome> {
-        self.used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let setup = self.setup.clone();
-        let snapshot = self.snapshot.clone();
+        let this = self.clone();
         let err = error.into();
-        Box::pin(crate::program::run_host_continuation_async(
-            setup,
-            snapshot,
-            crate::program::HostContAction::Throw(err),
-        ))
+        Box::pin(async move {
+            if !this.admit_branch() {
+                return crate::run::failed_aborted(&this.op);
+            }
+            crate::program::run_host_continuation_async(
+                this.setup.clone(),
+                this.snapshot.clone(),
+                crate::program::HostContAction::Throw(err),
+                Some(this),
+            )
+            .await
+        })
     }
 
     /// Aborts the continuation synchronously: unwinds pending `finally` blocks (skipping `catch`) and runs unreleased
-    /// `ResourceGuard` `onAbort` hooks.
+    /// `ResourceGuard` `onAbort` hooks. Terminal and idempotent: subsequent `abort()` calls are no-ops and
+    /// `resume()`/`throw()` fail cleanly.
     pub fn abort(&self, reason: impl Into<HostValue>) -> crate::Outcome {
-        self.aborted
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if !self.try_begin_abort() {
+            return crate::run::aborted_noop();
+        }
         crate::program::run_host_continuation(
             self.setup.clone(),
             self.snapshot.clone(),
             crate::program::HostContAction::Abort(reason.into()),
+            None,
         )
     }
 
-    /// Aborts the continuation asynchronously.
+    /// Aborts the continuation asynchronously (terminal and idempotent).
     pub fn abort_async(&self, reason: impl Into<HostValue>) -> BoxFuture<'static, crate::Outcome> {
-        self.aborted
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        let setup = self.setup.clone();
-        let snapshot = self.snapshot.clone();
+        let this = self.clone();
         let r = reason.into();
-        Box::pin(crate::program::run_host_continuation_async(
-            setup,
-            snapshot,
-            crate::program::HostContAction::Abort(r),
-        ))
+        Box::pin(async move {
+            if !this.try_begin_abort() {
+                return crate::run::aborted_noop();
+            }
+            crate::program::run_host_continuation_async(
+                this.setup.clone(),
+                this.snapshot.clone(),
+                crate::program::HostContAction::Abort(r),
+                None,
+            )
+            .await
+        })
     }
 }
 

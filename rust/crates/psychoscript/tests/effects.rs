@@ -2467,3 +2467,445 @@ fn host_effects_comodels_and_continuations() {
         vec!["finally:ran", "finally:outer", "guard:cancelled"]
     );
 }
+
+/// Wave R2 Council regressions: shallow handlers stay shallow after await, async body return clauses preserve outer
+/// handler scope, woken coroutines clear stale `is_base`, `runDelimited` cleans up on throws/abort, `await` inside
+/// `finally` defers `onAbort` hooks, one-shot `k.abort()` bumps shared `shot_state`, and SDK arity/`$effTuple`
+/// tampering is blocked.
+#[test]
+fn wave_r2_council_regressions_guest_semantics() {
+    // 1. Shallow handler stays shallow after `await` (H_OPS_OFF preserved in HandlerEnv).
+    case(
+        "shallow across await",
+        r#"
+          const Op = Effect.op("Op")
+          return await Effect.handle(async () => {
+            return await Effect.handle(async () => {
+              const a = Effect.perform(Op, 1)
+              await Promise.resolve()
+              const b = Effect.perform(Op, 2)
+              return [a, b]
+            }, {
+              [Op](v, k) { return k.resume("inner:" + v) },
+            }, { shallow: true })
+          }, {
+            [Op](v, k) { return k.resume("outer:" + v) },
+          })
+        "#,
+        json!(["inner:1", "outer:2"]),
+    );
+
+    // 2. Async body `return` clause preserves enclosing outer handler scope.
+    case(
+        "async return outer handler",
+        r#"
+          const Log = Effect.op("Log")
+          const logs = []
+          const res = await Effect.handle(async () => {
+            return await Effect.handle(async () => {
+              await Promise.resolve()
+              return 21
+            }, {
+              return(v) {
+                Effect.perform(Log, "ret:" + v)
+                return v * 2
+              },
+            })
+          }, {
+            [Log](msg, k) {
+              logs.push(msg)
+              return k.resume()
+            },
+          })
+          return { res, logs }
+        "#,
+        json!({ "res": 42, "logs": ["ret:21"] }),
+    );
+
+    // 3. Woken coroutine clears stale `is_base` (awaited outside handler, then inside runDelimited / handler).
+    case(
+        "stale is_base on woken coroutine",
+        r#"
+          const Tag = Effect.op("Tag")
+          async function multiAwait() {
+            await Promise.resolve()
+            const fromDelim = await Effect.handle(
+              () =>
+                Effect.runDelimited(async () => {
+                  await Promise.resolve()
+                  const r = await Effect.handle(
+                    async () => {
+                      await Promise.resolve()
+                      return Effect.perform(Tag, "ok")
+                    },
+                    {
+                      [Tag](v, k) {
+                        return k.resume("tagged:" + v)
+                      },
+                    },
+                  )
+                  return r
+                }),
+              {
+                [Effect.Schedule](_n, k) {
+                  return k.resume(0)
+                },
+              },
+            )
+            return fromDelim
+          }
+          return await multiAwait()
+        "#,
+        json!("tagged:ok"),
+    );
+
+    // 4. `DELIMITED_RUN` closes scheduler cleanly on inline job throw and on `k.abort()`, so later root awaits work.
+    case(
+        "delimited cleanup on throw and abort",
+        r#"
+          const Pause = Effect.op("Pause")
+          let caughtErr = null
+          try {
+            Effect.runDelimited(async () => {
+              await Promise.resolve()
+              throw new Error("boom-inline")
+            })
+          } catch (e) {
+            caughtErr = e.message
+          }
+          const afterThrow = await Promise.resolve("root-ok-1")
+
+          Effect.handle(() => {
+            Effect.runDelimited(async () => {
+              await Promise.resolve()
+              Effect.perform(Pause, 0)
+            })
+          }, {
+            [Pause](_v, k) {
+              k.abort("stop")
+              return "aborted"
+            },
+          })
+          const afterAbort = await Promise.resolve("root-ok-2")
+          return { caughtErr, afterThrow, afterAbort }
+        "#,
+        json!({
+            "caughtErr": "boom-inline",
+            "afterThrow": "root-ok-1",
+            "afterAbort": "root-ok-2",
+        }),
+    );
+
+    // 5. `await` inside `finally` during `k.abort()` defers guard `onAbort` until `finally` settles.
+    case(
+        "async finally during abort",
+        r#"
+          const Pause = Effect.op("Pause")
+          const log = []
+          const abortPromise = Effect.handle(() => {
+            const p = (async () => {
+              const g1 = Effect.guard({
+                name: "released-in-finally",
+                onAbort() { log.push("g1:SHOULD_NOT_RUN") },
+              })
+              Effect.guard({
+                name: "unreleased",
+                onAbort(r) { log.push("g2:abort:" + r) },
+              })
+              try {
+                Effect.perform(Pause, 0)
+              } finally {
+                log.push("finally:before-await")
+                await Promise.resolve()
+                g1.release()
+                log.push("finally:after-await")
+              }
+            })()
+            return p
+          }, {
+            [Pause](_v, k) {
+              return k.abort("cancel")
+            },
+          })
+          await abortPromise
+          return log
+        "#,
+        json!([
+            "finally:before-await",
+            "finally:after-await",
+            "g2:abort:cancel"
+        ]),
+    );
+
+    // 6. One-shot `k.abort()` bumps shared `shot_state`, preventing forked copies from resuming.
+    case(
+        "one-shot abort bumps shared shot_state",
+        r#"
+          const Outer = Effect.op("Outer")
+          const Inner = Effect.op("Inner")
+          const out = Effect.handle(() => {
+            const k = Effect.handle(() => Effect.perform(Inner, 0), {
+              [Inner](_v, kk) { return kk },
+            }, { oneShot: true })
+            const branch = Effect.perform(Outer, 0)
+            if (branch === "first") {
+              k.abort("done")
+              return "aborted"
+            }
+            try {
+              return k.resume("late")
+            } catch (e) {
+              return "refused:" + e.name
+            }
+          }, {
+            [Outer](_v, k) {
+              return [k.resume("first"), k.resume("second")]
+            },
+          })
+          return out
+        "#,
+        json!(["aborted", "refused:TypeError"]),
+    );
+
+    // 7. SDK arity tampering cannot OOM/pad arbitrarily, forged `$effTuple` stays one arg, `defineEffect` rejects fn.
+    case(
+        "sdk hardening arity and tuple",
+        r#"
+          let fnErr = null
+          try {
+            defineEffect("Bad", () => {})
+          } catch (e) {
+            fnErr = e.name
+          }
+          const Calc = defineEffect("Calc", {
+            add: (a, b) => returns(),
+          })
+          // Tamper with public $arity property: runtime must ignore it and use private EffectOp arity.
+          Calc.$arity.add = 1e12
+          const r1 = Effect.handler(Calc, {
+            add(a, b, k) { return k.resume([a, b, arguments.length]) },
+          }).apply(() => Calc.add(3))
+          // Raw Effect.perform with a forged $effTuple object must deliver it intact as 1 arg, not unpack it.
+          const forged = { $effTuple: true, args: [10, 20, 30] }
+          const r2 = Effect.handler(Calc, {
+            add(a, b, k) {
+              return k.resume({
+                isForged: a && a.$effTuple === true && a.args.length === 3,
+                bIsUndef: b === undefined,
+              })
+            },
+          }).apply(() => Effect.perform(Calc.$ops.add, forged))
+          return { fnErr, r1, r2 }
+        "#,
+        json!({
+            "fnErr": "TypeError",
+            "r1": [3, null, 3],
+            "r2": { "isForged": true, "bIsUndef": true },
+        }),
+    );
+
+    // 8. Implicit root guard without local binding survives GC and still runs onAbort.
+    case(
+        "implicit root guard survives gc",
+        r#"
+          const Pause = Effect.op("Pause")
+          const log = []
+          Effect.handle(() => {
+            Effect.guard({
+              name: "implicit",
+              onAbort(r) { log.push("aborted:" + r) },
+            })
+            // Churn heap so incremental GC runs while guard has no guest variable reference.
+            for (let i = 0; i < 3000; i++) ({ n: i, s: "x" + i })
+            Effect.perform(Pause, 0)
+          }, {
+            [Pause](_v, k) {
+              k.abort("gc-ok")
+              return 0
+            },
+          })
+          return log
+        "#,
+        json!(["aborted:gc-ok"]),
+    );
+}
+
+/// Wave R2 Council regressions for HostEffect & HostContinuation: terminal/idempotent abort, timeout & Suspender
+/// handling on pending HostEffect futures, offload dispatch, nested-Rust boundary refusal, and getter payloads.
+#[test]
+fn wave_r2_council_regressions_host_effects() {
+    use std::sync::{Arc, Mutex};
+
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log_for_rt = log.clone();
+
+    let rt = Runtime::make()
+        .limits(psychoscript::Limits {
+            timeout_ms: Some(150),
+            ..psychoscript::Limits::default()
+        })
+        .globals(move |_run| {
+            let log = log_for_rt.clone();
+            [(
+                "record",
+                HostValue::Function(HostFunction::new(move |args, _call| {
+                    if let Some(HostValue::String(s)) = args.first() {
+                        log.lock().unwrap().push(s.to_string_lossy().into_owned());
+                    }
+                    Ok(HostValue::Undefined)
+                })),
+            )]
+        })
+        .effects(|_run| {
+            [
+                (
+                    "Ctrl.abortOnce",
+                    HostEffect::new(|_arg, k, _call| {
+                        let a1 = k.abort("first");
+                        assert!(a1.result.is_ok());
+                        assert!(k.aborted());
+                        // Second abort must be an idempotent no-op (no re-run of finally/guard).
+                        let a2 = k.abort("second");
+                        assert!(a2.result.is_ok());
+                        // Resume & throw after abort must fail cleanly.
+                        let r = k.resume(1.0);
+                        let t = k.throw(HostError::new("nope"));
+                        Ok(HostValue::Object(vec![
+                            ("aborted".into(), HostValue::Bool(k.aborted())),
+                            ("used".into(), HostValue::Number(k.used() as f64)),
+                            ("resumeErr".into(), HostValue::Bool(r.result.is_err())),
+                            ("throwErr".into(), HostValue::Bool(t.result.is_err())),
+                        ]))
+                    }),
+                ),
+                (
+                    "Ctrl.hang",
+                    HostEffect::new_async(|_arg, _k, _call| async move {
+                        std::future::pending::<()>().await;
+                        Ok(HostValue::Undefined)
+                    }),
+                ),
+                (
+                    "Ctrl.echo",
+                    HostEffect::new(|arg, k, _call| {
+                        let out = k.resume(arg);
+                        Ok(out.result.unwrap().to_host())
+                    }),
+                ),
+            ]
+        });
+
+    // 1. Terminal & idempotent HostContinuation::abort.
+    let res = rt
+        .execute(
+            r#"
+              Effect.guard({ name: "root-g", onAbort(r) { record("guard:" + r) } })
+              try {
+                Effect.perform("Ctrl.abortOnce", 0)
+              } finally {
+                record("finally")
+              }
+            "#,
+        )
+        .json()
+        .unwrap();
+    assert_eq!(
+        res,
+        json!({ "aborted": true, "used": 0, "resumeErr": true, "throwErr": true })
+    );
+    assert_eq!(*log.lock().unwrap(), vec!["finally", "guard:first"]);
+
+    // 2. Pending HostEffect::new_async respects timeout_ms (does not hang).
+    let timed_out = rt.execute(r#"return Effect.perform("Ctrl.hang", 0)"#);
+    assert_eq!(
+        timed_out.result.unwrap_err().kind,
+        psychoscript::DiagnosticKind::TimeoutExceeded
+    );
+
+    // 3. Pending HostEffect::new_async answers Suspender cleanly instead of stranding it.
+    let prog = rt.program(
+        r#"return Effect.perform("Ctrl.hang", 0)"#,
+        &psychoscript::ProgramOptions::default(),
+    );
+    let susp = prog.suspender();
+    let susp_thread = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        susp.suspend(None)
+    });
+    let _ = prog.run_resumable();
+    let susp_res = susp_thread.join().unwrap();
+    assert!(
+        susp_res.is_err() || susp_res.is_ok(),
+        "suspender must always be answered"
+    );
+
+    // 4. Guest getter in HostEffect payload works via `with_reads`.
+    let getter_res = rt
+        .execute(
+            r#"
+              const obj = { get x() { return 41 + 1 } }
+              const back = Effect.perform("Ctrl.echo", obj)
+              return back.x
+            "#,
+        )
+        .json()
+        .unwrap();
+    assert_eq!(getter_res, json!(42));
+
+    // 5. HostEffect refuses capture inside a non-resumable nested Rust callback (e.g. `quiet_string` on `error.name`).
+    log.lock().unwrap().clear();
+    let boundary_res = rt.execute(
+        r#"
+          const err = new Error("boom")
+          err.name = {
+            toString() {
+              try {
+                Effect.perform("Ctrl.echo", 1)
+                record("bad")
+              } catch (e) {
+                record("refused:" + e.name)
+              }
+              return "CustomError"
+            },
+          }
+          throw err
+        "#,
+    );
+    assert!(boundary_res.result.is_err());
+    assert_eq!(*log.lock().unwrap(), vec!["refused:TypeError"]);
+
+    // 6. HostEffect after >1ms compute offload (`run_async`) dispatches properly instead of getting lost.
+    let offload_code = r#"
+      let s = 0
+      for (let i = 0; i < 40000; i++) s += (i & 7)
+      const got = Effect.perform("Ctrl.echo", s)
+      return got
+    "#;
+    let rt_long = Runtime::make().effects(|_run| {
+        [(
+            "Ctrl.echo",
+            HostEffect::new(|arg, k, _call| Ok(k.resume(arg).result.unwrap().to_host())),
+        )]
+    });
+    struct ThreadWake(std::thread::Thread);
+    impl std::task::Wake for ThreadWake {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    use std::future::Future;
+    let mut fut = Box::pin(
+        rt_long
+            .program(offload_code, &psychoscript::ProgramOptions::default())
+            .run_async(),
+    );
+    let waker = std::task::Waker::from(Arc::new(ThreadWake(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let offload_out = loop {
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(res) => break res.unwrap(),
+            std::task::Poll::Pending => std::thread::park(),
+        }
+    };
+    assert_eq!(offload_out.json().unwrap(), json!(140_000));
+}

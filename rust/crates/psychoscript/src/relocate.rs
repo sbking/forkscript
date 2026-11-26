@@ -935,6 +935,18 @@ fn copy(
     let r = (|| {
         c.saved(vm, &mut saved, Layout::Park, &src.asyncs, Some(&mut made))?;
         h.spec = c.obj(vm, h.spec)?;
+        h.saved_delimited = match h.saved_delimited {
+            Some(d) => Some(c.obj(vm, d)?),
+            None => None,
+        };
+        h.async_settling = match h.async_settling {
+            Some(p) => Some(c.obj(vm, p)?),
+            None => None,
+        };
+        h.async_inner = match h.async_inner {
+            Some(p) => Some(c.obj(vm, p)?),
+            None => None,
+        };
         for (g, owner) in guards.iter_mut() {
             *g = c.obj(vm, *g)?;
             *owner = c.world(vm, *owner);

@@ -227,12 +227,12 @@ pub fn start_for_resume(
     let setup = rt.setup();
     let run = Run::new(restored.run_id, restored.metadata);
     let globals = setup.globals_for(&run);
-    if crate::snapshot::hosts_id(&globals) != restored.hosts {
+    let effects = setup.effects_for(&run);
+    if crate::snapshot::hosts_id(&globals, &effects) != restored.hosts {
         return Err(crate::snapshot::SnapshotError::new(
             "This state was saved by a runtime with other host globals; resume it with the same ones.",
         ));
     }
-    let effects = setup.effects_for(&run);
     let host = RunHost::new(
         globals,
         effects,
@@ -278,39 +278,46 @@ pub fn failed_snapshot(e: crate::SnapshotError) -> Outcome {
     failed(diagnostic(DiagnosticKind::ExecutionFailure, e.to_string()))
 }
 
-/// Converts a `HostEffect` handler's `HostResult` into a run `Outcome`.
-pub fn finish_host_effect(r: Running, res: crate::HostResult) -> Outcome {
-    let Running { mut vm, code, .. } = r;
-    vm.host.tasks.clear();
-    let result = match res {
-        Ok(hv) => match crate::host::value_from_host(&mut vm, &hv, "effect handler") {
-            Ok(v) => match convert::to_json(&mut vm, &v) {
-                Ok(j) => Ok(Data::from_run_json(j)),
-                Err(e) => Err(diagnose(&mut vm, &e, &code)),
-            },
-            Err(e) => Err(diagnose(&mut vm, &e, &code)),
+/// What a host continuation reports when `resume`/`throw` is called after `abort()`.
+pub fn failed_aborted(op: &str) -> Outcome {
+    failed(diagnostic(
+        DiagnosticKind::ExecutionFailure,
+        format!("TypeError: Host continuation '{op}' has been aborted."),
+    ))
+}
+
+/// Idempotent no-op outcome returned when `HostContinuation::abort` is called a second time.
+pub fn aborted_noop() -> Outcome {
+    Outcome {
+        result: Ok(Data::Null),
+        warnings: Vec::new(),
+        logs: Vec::new(),
+        truncated: false,
+        metadata: Data::Null,
+    }
+}
+
+/// Converts a `HostEffect` handler's `HostResult` into a run `Outcome`, routing through the normal finalizer
+/// (rooting the converted result, enforcing final heap limits and fatal precedence, and reporting warnings).
+pub fn finish_host_effect(
+    mut r: Running,
+    res: crate::HostResult,
+) -> Result<Outcome, crate::Interrupted> {
+    match res {
+        Ok(hv) => match crate::host::value_from_host(&mut r.vm, &hv, "effect handler") {
+            Ok(v) => r.vm.outcome = Some(Ok(v)),
+            Err(e) => r.vm.outcome = Some(Err(e)),
         },
-        Err(he) => {
-            let e =
-                crate::host::value_from_host(&mut vm, &he, "effect handler").unwrap_or_else(|e| e);
-            Err(diagnose(&mut vm, &e, &code))
+        Err(crate::HostValue::Interrupt) => {
+            crate::host::interrupt(&mut r.vm);
+            return Err(crate::Interrupted);
         }
-    };
-    let logs = std::mem::take(&mut vm.logs)
-        .iter()
-        .map(|l| HostString::from_run_text(l))
-        .collect();
-    let metadata = vm.host.run.metadata();
-    bound_output(
-        Outcome {
-            result,
-            warnings: Vec::new(),
-            logs,
-            truncated: false,
-            metadata,
-        },
-        vm.limits.max_output_bytes,
-    )
+        Err(he) => {
+            let e = crate::host::thrown_value(&mut r.vm, &he, "effect handler", None);
+            r.vm.outcome = Some(Err(e));
+        }
+    }
+    Ok(finish(r))
 }
 
 /// Runs the program's body to its first suspension.

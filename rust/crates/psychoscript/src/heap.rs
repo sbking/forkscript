@@ -266,6 +266,8 @@ fn object_bytes(vm: &Vm, o: &Obj) -> u64 {
         Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => {
             own + ENTRY_BYTES * m.live as u64
         }
+        Kind::HandlerSpec(s) => own + ENTRY_BYTES * s.clauses.len() as u64,
+        Kind::DelimitedScheduler(d) => own + OBJECT_BYTES * d.queue.len() as u64,
 
         _ => own,
     }
@@ -294,6 +296,12 @@ pub(crate) fn image_bytes(o: &Obj) -> u64 {
             }
             Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => {
                 total = total.saturating_add(ENTRY_BYTES * m.live as u64);
+            }
+            Kind::HandlerSpec(s) => {
+                total = total.saturating_add(ENTRY_BYTES * s.clauses.len() as u64);
+            }
+            Kind::DelimitedScheduler(d) => {
+                total = total.saturating_add(OBJECT_BYTES * d.queue.len() as u64);
             }
             Kind::Storage(data) => {
                 total = total.saturating_add(data.len() as u64);

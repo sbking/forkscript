@@ -24,9 +24,9 @@
 //! - Nothing parks across a Rust frame: a continuation is refused (a TypeError) where the frames above the marker
 //!   include the base of a nested run (a getter, a conversion such as `valueOf`, a callback a built-in calls from Rust)
 //!   or a conversion's restartable frame, or where `perform` or `resume` themselves were called from Rust.
-//!
-//! The rest of the reference (async handler environments, `k.abort`, guards, delimited schedulers, serialized
-//! continuations and host effects) is not here yet.
+//! - Also implements `k.abort()` finally unwinding + `ResourceGuard`, async `HandlerEnv` propagation +
+//!   `DelimitedScheduler` (`Effect.runDelimited`, `Effect.explorePromises`), the native 3-level progressive SDK
+//!   (`defineEffect`, `returns`, `Effect.intercept`/`handler`/`collector`, `Handlers.*`), and `HostEffect` bridges.
 
 use std::collections::VecDeque;
 
@@ -69,6 +69,11 @@ pub const ABORTED: u8 = 32;
 /// `Cont::flags`: captured after an `await` or inside a `.then`/`.finally`/thenable callback; resuming clones the
 /// pending promise chain onto a fresh per-shot answer promise.
 pub const ASYNC_CHAINED: u8 = 64;
+/// `Cont::flags`: captured via `Effect._performTuple` / `defineEffect` op method (unforgeable tuple-arg marker).
+pub const PERFORMED_TUPLE: u8 = 128;
+
+/// Maximum argument count accepted by SDK arity padding (matches `u16::MAX`).
+const MAX_SDK_ARITY: usize = u16::MAX as usize;
 
 /// `HandlerData::flags` (per-activation flags, distinct from immutable `HandlerSpec::flags`).
 pub const H_FROM_ASYNC_WAKE: u8 = 1;
@@ -93,6 +98,8 @@ const AB_PHASE: usize = 3;
 const AB_IDX: usize = 4;
 const AB_ERR: usize = 5;
 const AB_SAVED_DELIMITED: usize = 6;
+/// Promise of an async `finally` frame that suspended on `await` during abort unwinding (else `Undef`).
+pub(crate) const AB_PENDING_ASYNC: usize = 7;
 
 /// Slots of a `FORK_RESUME` frame.
 const FR_HOOKS: usize = 0;
@@ -155,6 +162,8 @@ pub struct EffectOp {
     pub name: Atom,
     pub key: Atom,
     pub named: bool,
+    /// Private formal parameter count declared by `defineEffect` (0 for raw `Effect.op`), used for safe SDK padding.
+    pub arity: u16,
 }
 
 /// Immutable handler clauses and options, shared by a `HandlerData` activation and any `HandlerEnv` captured across
@@ -208,6 +217,8 @@ pub struct HandlerEnv {
     pub parent: Option<Id>,
     pub async_settling: Option<Id>,
     pub async_inner: Option<Id>,
+    /// Preserves shallow handler `H_OPS_OFF` across async wakes so resumed shallow handlers stay disabled.
+    pub ops_off: bool,
 }
 
 /// First-class delimited microtask scheduler (`Effect.runDelimited` / `Effect.explorePromises`).
@@ -399,6 +410,7 @@ pub fn setup(vm: &mut Vm) {
             name: schedule,
             key: schedule,
             named: true,
+            arity: 0,
         })),
     ));
     vm.realm.std.schedule_op = schedule;
@@ -423,9 +435,9 @@ pub fn setup(vm: &mut Vm) {
     vm.global("Handlers", Value::Obj(handlers_obj));
 }
 
-/// Internal native functions created at run time by `Effect.explorePromises`, `Effect.runDelimited`, and the
-/// 3-level progressive SDK (`defineEffect`, `Effect.intercept`/`handler`/`collector`, `Handlers`).
-pub(crate) fn snapshot_natives() -> [crate::vm::NativeFn; 16] {
+/// Internal native functions created at run time by `Effect.explorePromises`, `Effect.runDelimited`, `k.abort()`,
+/// `HostEffect`, and the 3-level progressive SDK (`defineEffect`, `Effect.intercept`/`handler`/`collector`, `Handlers`).
+pub(crate) fn snapshot_natives() -> [crate::vm::NativeFn; 19] {
     [
         explore_body,
         explore_return,
@@ -443,6 +455,9 @@ pub(crate) fn snapshot_natives() -> [crate::vm::NativeFn; 16] {
         sdk_pipeline_run,
         sdk_pipeline_run_with,
         sdk_pipeline_step_thunk,
+        host_effect_fn_retry,
+        abort_deferred_fulfill,
+        abort_deferred_reject,
     ]
 }
 
@@ -455,7 +470,7 @@ fn op_name_arg(vm: &mut Vm, v: &Value, what: &str) -> Result<String, Value> {
     }
 }
 
-fn make_op(vm: &mut Vm, name: String, named: bool) -> Res {
+fn make_op_with_arity(vm: &mut Vm, name: String, named: bool, arity: u16) -> Res {
     if name.starts_with(LEXICAL_PREFIX) {
         return Err(vm.type_error(
             "Effect operation names cannot start with the reserved lexical capability prefix.",
@@ -492,10 +507,19 @@ fn make_op(vm: &mut Vm, name: String, named: bool) -> Res {
     let world = std::mem::take(&mut vm.heap.world);
     let id = vm.alloc(Obj::new(
         Some(proto),
-        Kind::EffectOp(Box::new(EffectOp { name, key, named })),
+        Kind::EffectOp(Box::new(EffectOp {
+            name,
+            key,
+            named,
+            arity,
+        })),
     ));
     vm.heap.world = world;
     Ok(Value::Obj(id))
+}
+
+fn make_op(vm: &mut Vm, name: String, named: bool) -> Res {
+    make_op_with_arity(vm, name, named, 0)
 }
 
 fn effect_op(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
@@ -768,6 +792,13 @@ pub(crate) fn inspect(vm: &Vm, id: Id) -> Option<String> {
             let name = serde_json::to_string(vm.atoms.text(g.name)).unwrap_or_default();
             format!("ResourceGuard({name}, released={})", g.released())
         }
+        Kind::DelimitedScheduler(d) => {
+            format!(
+                "DelimitedScheduler(pending={}, active={})",
+                d.queue.len(),
+                d.active
+            )
+        }
         _ => return None,
     })
 }
@@ -955,6 +986,7 @@ fn enter_handle_spec(
     if let Some(f) = vm.frames.last_mut() {
         f.yield_pc = hid;
     }
+    vm.active_handlers += 1;
     Ok(Value::Undef)
 }
 
@@ -979,6 +1011,9 @@ pub(crate) fn capture_handler_env(
     end_exclusive: usize,
     inner_promise: Option<Id>,
 ) -> Option<Id> {
+    if vm.active_handlers == 0 {
+        return None;
+    }
     vm.heap.worlds.as_ref()?;
     let end = end_exclusive.min(vm.frames.len());
     let mut active: Vec<HandlerData> = Vec::new();
@@ -1002,6 +1037,7 @@ pub(crate) fn capture_handler_env(
                 parent: env,
                 async_settling: h.async_settling,
                 async_inner: h.async_inner.or(inner_promise),
+                ops_off: h.flags & H_OPS_OFF != 0,
             })),
         ));
         env = Some(eid);
@@ -1010,14 +1046,15 @@ pub(crate) fn capture_handler_env(
     env
 }
 
-/// Re-installs `HandlerEnv` marker frames onto `vm.frames` when an async job wakes up. Returns whether at least one
-/// marker frame was pushed (when `as_base` is true, the outermost pushed marker becomes `is_base = true`).
+/// Re-installs `HandlerEnv` marker frames onto `vm.frames` when an async job wakes up. Returns rollback state
+/// `(pushed_count, orig_world, orig_delimited)` if at least one marker frame was pushed (when `as_base` is true, the
+/// outermost pushed marker becomes `is_base = true`).
 pub(crate) fn restore_handler_env_on_wake(
     vm: &mut Vm,
     env_id: Id,
     override_settling: Option<Id>,
     as_base: bool,
-) -> bool {
+) -> Option<(usize, u32, Option<Id>)> {
     let mut chain: Vec<HandlerEnv> = Vec::new();
     let mut cur = Some(env_id);
     let mut guard = 0usize;
@@ -1033,7 +1070,9 @@ pub(crate) fn restore_handler_env_on_wake(
         cur = e.parent;
     }
     chain.reverse();
-    let mut pushed = false;
+    let orig_world = vm.heap.world;
+    let orig_delimited = vm.delimited;
+    let mut pushed = 0usize;
     for item in chain {
         // Avoid duplicating a handler spec that is already active on the current stack.
         let already_active = vm.frames.iter().any(|f| {
@@ -1060,28 +1099,46 @@ pub(crate) fn restore_handler_env_on_wake(
             } else {
                 item.async_inner
             },
-            flags: H_FROM_ASYNC_WAKE,
+            flags: H_FROM_ASYNC_WAKE | if item.ops_off { H_OPS_OFF } else { 0 },
         };
         let hid = vm.alloc(Obj::new(None, Kind::Handler(Box::new(data))));
         vm.tag_obj(hid, item.world);
         push_marker(vm, hid);
         vm.entered = false;
-        if !pushed
+        if pushed == 0
             && as_base
             && let Some(f) = vm.frames.last_mut()
         {
             f.is_base = true;
         }
-        pushed = true;
+        pushed += 1;
         vm.heap.world = item.world;
     }
-    pushed
+    (pushed > 0).then_some((pushed, orig_world, orig_delimited))
+}
+
+/// Rolls back `HANDLE` markers pushed by `restore_handler_env_on_wake` if pushing/restoring the waking frame fails.
+pub(crate) fn rollback_handler_env_wake(
+    vm: &mut Vm,
+    (count, orig_world, orig_delimited): (usize, u32, Option<Id>),
+) {
+    for _ in 0..count {
+        if !vm.frames.is_empty() {
+            vm.drop_top_frame();
+        }
+    }
+    vm.heap.world = orig_world;
+    vm.delimited = orig_delimited;
+    vm.recount_active_handlers();
 }
 
 /// A marker's body ended: perform no longer finds it, and the run is back in the world and scheduler it was entered from.
 fn body_done(vm: &mut Vm, h: &HandlerData) {
-    if let Some(f) = vm.frames.last_mut() {
+    if let Some(f) = vm.frames.last_mut()
+        && f.yield_pc != NO_YIELD
+    {
         f.yield_pc = NO_YIELD;
+        vm.active_handlers = vm.active_handlers.saturating_sub(1);
     }
     vm.heap.world = h.parent;
     vm.delimited = h.saved_delimited;
@@ -1147,13 +1204,14 @@ fn handle_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
                 && let Some(inner) = vm.as_promise(&v)
             {
                 if has_ret || vm.is_callable(&spec.throw) {
+                    let env = capture_handler_env(vm, vm.frames.len(), None);
                     vm.perform_then(
                         inner,
                         crate::vm::Reaction::Then {
                             on_ful: spec.ret,
                             on_rej: spec.throw,
                             derived: outer,
-                            env: None,
+                            env,
                         },
                     );
                 } else {
@@ -1312,15 +1370,45 @@ fn run_next_abort_guard(vm: &mut Vm, fr: Slots) -> Result<Step, Value> {
 
 /// Barrier frame installed by `k.abort()`: stops `Kind::Abort` unwinds, catches real user errors thrown by `finally`
 /// blocks, restores the caller's world and delimited scheduler, runs every remaining unreleased guard's `onAbort`
-/// hook, and rethrows any real error after all hooks have run.
+/// hook, and rethrows any real error after all hooks have run. If an async `finally` suspends on `await`, defers
+/// guard `onAbort` hooks until that `finally` promise settles.
 fn abort_barrier_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
     let phase = fr.index(vm, AB_PHASE);
     match input {
-        Input::Start => Ok(Step::Done(Value::Undef)),
-        Input::Returned(_) | Input::Finished(_) => {
+        Input::Start => {
+            if phase == 1 {
+                return run_next_abort_guard(vm, fr);
+            }
+            Ok(Step::Done(Value::Undef))
+        }
+        Input::Returned(r) | Input::Finished(r) => {
             if phase == 0 {
-                vm.heap.world = fr.index(vm, AB_PARENT_WORLD) as u32;
-                vm.delimited = fr.get(vm, AB_SAVED_DELIMITED).as_obj();
+                let parent_world = fr.index(vm, AB_PARENT_WORLD) as u32;
+                let saved_delimited = fr.get(vm, AB_SAVED_DELIMITED).as_obj();
+                vm.heap.world = parent_world;
+                vm.delimited = saved_delimited;
+                if let Some(pending_p) = fr.get(vm, AB_PENDING_ASYNC).as_obj()
+                    && r.get().as_obj() == Some(pending_p)
+                {
+                    let guards_arr = fr.get(vm, AB_GUARDS);
+                    let reason = fr.get(vm, AB_REASON);
+                    let world = std::mem::take(&mut vm.heap.world);
+                    let data = vm.new_array(vec![guards_arr, reason]);
+                    let on_ful = vm.native_fn("", 1, abort_deferred_fulfill, data);
+                    let on_rej = vm.native_fn("", 1, abort_deferred_reject, data);
+                    let derived = vm.new_promise();
+                    vm.heap.world = world;
+                    vm.perform_then(
+                        pending_p,
+                        crate::vm::Reaction::Then {
+                            on_ful,
+                            on_rej,
+                            derived,
+                            env: None,
+                        },
+                    );
+                    return Ok(Step::Done(Value::Obj(derived)));
+                }
                 fr.set_index(vm, AB_PHASE, 1);
                 fr.set_index(vm, AB_IDX, 0);
             }
@@ -1341,6 +1429,51 @@ fn abort_barrier_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
             run_next_abort_guard(vm, fr)
         }
     }
+}
+
+fn enter_deferred_abort_guards(vm: &mut Vm, callee: Id, err: Value) -> Res {
+    let (guards_arr, reason) = match &vm.heap[callee as usize].kind {
+        Kind::Native {
+            data: Value::Obj(arr_id),
+            ..
+        } => match &vm.heap[*arr_id as usize].kind {
+            Kind::Array(items) => (
+                items.first().copied().unwrap_or(Value::Undef),
+                items.get(1).copied().unwrap_or(Value::Undef),
+            ),
+            _ => (Value::Undef, Value::Undef),
+        },
+        _ => (Value::Undef, Value::Undef),
+    };
+    let parent_world = vm.heap.world;
+    let saved_del = vm.delimited.map_or(Value::Undef, Value::Obj);
+    vm.enter_native_with(
+        NativeOp::Effects,
+        ABORT_BARRIER,
+        Value::Obj(callee),
+        Value::Undef,
+        &[
+            Value::Num(parent_world as f64),
+            guards_arr,
+            reason,
+            Value::Num(1.0),
+            Value::Num(0.0),
+            err,
+            saved_del,
+            Value::Undef,
+        ],
+    )?;
+    Ok(Value::Undef)
+}
+
+fn abort_deferred_fulfill(vm: &mut Vm, _this: Value, _args: &[Value], callee: Id) -> Res {
+    enter_deferred_abort_guards(vm, callee, Value::Uninit)
+}
+
+fn abort_deferred_reject(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+    let e = arg(args, 0);
+    let err = if vm.is_abort(e) { Value::Uninit } else { e };
+    enter_deferred_abort_guards(vm, callee, err)
 }
 
 // ---------- delimited scheduler & promise exploration ----------
@@ -1395,21 +1528,27 @@ fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
         return Ok(Step::Done(Value::Undef));
     };
     let phase = fr.index(vm, DR_PHASE);
+    let hbase = vm.frames.last().map_or(0, |f| f.hbase as usize);
     match input {
         Input::Start => {
             fr.set_index(vm, DR_PHASE, 1);
             let f = fr.slot(vm, DR_FN);
-            fr.catching(vm, f, Slot::UNDEF, [])
+            vm.handlers_mut()
+                .push(Handler::new(crate::native::THREW as u32, 4, true));
+            fr.call_slots(vm, f, Slot::UNDEF, [])
         }
         Input::Threw(e) => {
+            vm.handlers_mut().truncate(hbase);
             close_delimited(vm, sched);
             Err(e)
         }
         Input::Finished(r) => {
+            vm.handlers_mut().truncate(hbase);
             close_delimited(vm, sched);
             Ok(Step::Done(r.get()))
         }
         Input::Returned(r) => {
+            vm.handlers_mut().truncate(hbase);
             if phase == 1 {
                 fr.set_slot(vm, DR_PROMISE, r);
                 fr.set_index(vm, DR_PHASE, 2);
@@ -1437,10 +1576,15 @@ fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
                 };
                 fr.set_index(vm, DR_PHASE, 2);
                 if let Some(job) = job {
+                    vm.handlers_mut()
+                        .push(Handler::new(crate::native::THREW as u32, 4, true));
                     match vm.begin_job_inline(job) {
                         Ok(true) => return Ok(Step::Pushed),
-                        Ok(false) => {}
+                        Ok(false) => {
+                            vm.handlers_mut().truncate(hbase);
+                        }
                         Err(e) => {
+                            vm.handlers_mut().truncate(hbase);
                             close_delimited(vm, sched);
                             return Err(e);
                         }
@@ -1484,10 +1628,16 @@ fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
                         _ => None,
                     };
                     if let Some(job) = job {
+                        vm.handlers_mut()
+                            .push(Handler::new(crate::native::THREW as u32, 4, true));
                         match vm.begin_job_inline(job) {
                             Ok(true) => return Ok(Step::Pushed),
-                            Ok(false) => continue,
+                            Ok(false) => {
+                                vm.handlers_mut().truncate(hbase);
+                                continue;
+                            }
                             Err(e) => {
+                                vm.handlers_mut().truncate(hbase);
                                 close_delimited(vm, sched);
                                 return Err(e);
                             }
@@ -1495,18 +1645,70 @@ fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
                     }
                     continue;
                 }
-                // More than one ready job: perform `Effect.Schedule(count)` so handlers can pick or fork!
+                // More than one ready job: perform `Effect.Schedule(count)` directly without allocating a wrapper fn!
                 fr.set_index(vm, DR_PHASE, 3);
                 let schedule_op = vm.realm.std.schedule_op;
-                let world = std::mem::take(&mut vm.heap.world);
-                let perform_fn = vm.native_fn("perform", 2, effect_perform, Value::Undef);
-                vm.heap.world = world;
-                return fr.catching(
+                vm.handlers_mut()
+                    .push(Handler::new(crate::native::THREW as u32, 4, true));
+                if let Some(f) = vm.frames.last_mut() {
+                    f.pc = crate::native::RETURNED;
+                }
+                match effect_perform_impl(
                     vm,
-                    Slot::pack(perform_fn),
-                    Slot::UNDEF,
-                    [Slot::pack(Value::Obj(schedule_op)), Slot::num(count as f64)],
-                );
+                    Value::Obj(schedule_op),
+                    Value::Num(count as f64),
+                    false,
+                ) {
+                    Ok(v) if vm.entered => {
+                        let _ = v;
+                        return Ok(Step::Pushed);
+                    }
+                    Ok(v) => {
+                        // A synchronous tail-resumptive host effect returned directly.
+                        vm.handlers_mut().truncate(hbase);
+                        let idx = match v {
+                            Value::Num(n) if n.is_finite() && n.fract() == 0.0 => n as isize,
+                            _ => 0,
+                        };
+                        if idx < 0 || (idx as usize) >= count {
+                            close_delimited(vm, sched);
+                            return Err(vm.range_error(&format!(
+                                "Delimited scheduler index {idx} out of range (0..{}).",
+                                count.saturating_sub(1)
+                            )));
+                        }
+                        vm.delimited = Some(sched);
+                        let job = match &mut vm.heap[sched as usize].kind {
+                            Kind::DelimitedScheduler(s) => s.queue.remove(idx as usize),
+                            _ => None,
+                        };
+                        fr.set_index(vm, DR_PHASE, 2);
+                        if let Some(job) = job {
+                            vm.handlers_mut().push(Handler::new(
+                                crate::native::THREW as u32,
+                                4,
+                                true,
+                            ));
+                            match vm.begin_job_inline(job) {
+                                Ok(true) => return Ok(Step::Pushed),
+                                Ok(false) => {
+                                    vm.handlers_mut().truncate(hbase);
+                                }
+                                Err(e) => {
+                                    vm.handlers_mut().truncate(hbase);
+                                    close_delimited(vm, sched);
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        vm.handlers_mut().truncate(hbase);
+                        close_delimited(vm, sched);
+                        return Err(e);
+                    }
+                }
             }
         }
     }
@@ -1830,10 +2032,18 @@ fn effect_perform_impl(vm: &mut Vm, opv: Value, raw_payload: Value, is_tuple: bo
                     }
                     crate::host_function::HostEffectKind::Sync(_)
                     | crate::host_function::HostEffectKind::Async(_) => {
-                        if at_boundary(vm) {
+                        if !vm.in_resumable
+                            || vm.rust_native
+                            || vm.json_walk != 0
+                            || vm.convert_req.is_some()
+                            || !vm.replay.is_empty()
+                            || vm.run_depth > 1
+                            || vm.frames.iter().skip(1).any(|f| f.is_base)
+                        {
                             return Err(boundary_error(vm, "Effect.perform"));
                         }
                         let crossed = crate::host::cross_host_effect_arg(vm, host_arg, &op_name)?;
+                        let op_str = vm.string_val(op_name.clone());
                         vm.effects.get_or_insert_with(Default::default).pending_host =
                             Some(PendingHostEffect {
                                 op: op_name,
@@ -1845,7 +2055,7 @@ fn effect_perform_impl(vm: &mut Vm, opv: Value, raw_payload: Value, is_tuple: bo
                             HOST_EFFECT_WAIT,
                             Value::Undef,
                             Value::Undef,
-                            &[Value::Num(0.0), Value::Undef],
+                            &[Value::Num(0.0), Value::Undef, op_str, host_arg],
                         )?;
                         return Ok(Value::Undef);
                     }
@@ -1863,7 +2073,7 @@ fn effect_perform_impl(vm: &mut Vm, opv: Value, raw_payload: Value, is_tuple: bo
     }
     let payload = wrap_guest_arg(vm, raw_payload, is_tuple);
     let op_arg = if wildcard { opv } else { Value::Uninit };
-    capture(vm, fi, hid, clause, payload, op_arg, name);
+    capture(vm, fi, hid, clause, payload, op_arg, name, is_tuple);
     Ok(Value::Undef)
 }
 
@@ -1880,6 +2090,7 @@ fn empty_saved() -> Box<SavedFrame> {
 
 /// Parks the frames above marker `fi`, pops the marker and calls `clause` in its place with the payload and the
 /// continuation.
+#[allow(clippy::too_many_arguments)]
 fn capture(
     vm: &mut Vm,
     fi: usize,
@@ -1888,6 +2099,7 @@ fn capture(
     payload: Value,
     op_arg: Value,
     name: Atom,
+    is_tuple: bool,
 ) {
     let active = vm.heap.world;
     let h = handler_data(vm, hid);
@@ -1917,6 +2129,9 @@ fn capture(
     let mut cflags = spec.flags & (ONE_SHOT | ISOLATE | SHALLOW);
     if async_chained {
         cflags |= ASYNC_CHAINED;
+    }
+    if is_tuple {
+        cflags |= PERFORMED_TUPLE;
     }
     let proto = vm.realm.std.continuation;
     let cont = Cont {
@@ -2058,19 +2273,22 @@ fn k_abort(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let parent_world = vm.heap.world;
     let prev_delimited = vm.delimited;
     let (mut saved, active_world, branch_guards, branch_delimited) = if one_shot {
-        let (saved, active, guards, asyncs, saved_delimited) = match &mut vm.heap[k as usize].kind {
-            Kind::Continuation(c) => {
-                c.flags |= ABORTED;
-                (
-                    c.saved.take(),
-                    c.active,
-                    std::mem::take(&mut c.guards),
-                    std::mem::take(&mut c.asyncs),
-                    c.saved_delimited.take(),
-                )
-            }
-            _ => (None, parent_world, Vec::new(), Vec::new(), None),
-        };
+        let (saved, active, guards, asyncs, saved_delimited, shot_state) =
+            match &mut vm.heap[k as usize].kind {
+                Kind::Continuation(c) => {
+                    c.flags |= ABORTED;
+                    (
+                        c.saved.take(),
+                        c.active,
+                        std::mem::take(&mut c.guards),
+                        std::mem::take(&mut c.asyncs),
+                        c.saved_delimited.take(),
+                        c.shot_state,
+                    )
+                }
+                _ => (None, parent_world, Vec::new(), Vec::new(), None, 0),
+            };
+        inc_shot_state(vm, shot_state);
         for (c, _) in asyncs {
             if let Some(co) = vm.coroutines.get_mut(c as usize)
                 && co.owner == Some(k)
@@ -2087,8 +2305,25 @@ fn k_abort(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         )
     } else {
         let (saved, active, gids, branch_delimited) = crate::relocate::abort_copy(vm, k)?;
-        if let Kind::Continuation(c) = &mut vm.heap[k as usize].kind {
-            c.flags |= ABORTED;
+        vm.heap.disarm(k);
+        let old_asyncs = match &mut vm.heap[k as usize].kind {
+            Kind::Continuation(c) => {
+                c.flags |= ABORTED;
+                c.saved = None;
+                c.trail = None;
+                c.guards.clear();
+                std::mem::take(&mut c.asyncs)
+            }
+            _ => Vec::new(),
+        };
+        for (c, _) in old_asyncs {
+            if vm
+                .coroutines
+                .get(c as usize)
+                .is_some_and(|co| co.owner == Some(k))
+            {
+                vm.free_coroutine(c);
+            }
         }
         (saved, active, gids, branch_delimited)
     };
@@ -2111,13 +2346,14 @@ fn k_abort(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
             Value::Num(0.0),
             Value::Uninit,
             saved_del_val,
+            Value::Undef,
         ],
     );
     if let Some(f) = vm.frames.last_mut() {
         f.pc = crate::native::RETURNED;
     }
     vm.handlers_mut()
-        .push(Handler::new(crate::native::THREW as u32, 7, true));
+        .push(Handler::new(crate::native::THREW as u32, 8, true));
     vm.heap.world = active_world;
     vm.delimited = branch_delimited;
     vm.restore_frame_as(&mut saved, false);
@@ -2145,6 +2381,7 @@ fn push_marker(vm: &mut Vm, hid: Id) {
         f.pc = crate::native::RETURNED;
         f.yield_pc = hid;
     }
+    vm.active_handlers += 1;
     vm.handlers_mut().push(Handler {
         pc: crate::native::THREW as u32,
         sp: 3,
@@ -2199,10 +2436,24 @@ fn resume_with_hooks(
         return Err(boundary_error(vm, "Resuming a continuation"));
     }
     // Enforce linear / affine resource guards across multi-shot resumption (shared via `shot_state`).
+    // Under `isolate: true`, inspect the trailed capture-time before-image so `resume` and `abort` stay consistent.
     if !skip_hooks && !guards.is_empty() && shot_count > 0 {
+        let isolate = flags & ISOLATE != 0;
         let mut fork_hooks = Vec::new();
         for &(gid, _) in &guards {
-            if let Some(Kind::ResourceGuard(g)) = vm.heap.get(gid as usize).map(|o| &o.kind) {
+            let guard_obj = if isolate {
+                match &vm.heap[k as usize].kind {
+                    Kind::Continuation(c) => c
+                        .trail
+                        .as_deref()
+                        .and_then(|t| t.objs.get(&gid))
+                        .or_else(|| vm.heap.get(gid as usize)),
+                    _ => vm.heap.get(gid as usize),
+                }
+            } else {
+                vm.heap.get(gid as usize)
+            };
+            if let Some(Kind::ResourceGuard(g)) = guard_obj.map(|o| &o.kind) {
                 if g.released() {
                     continue;
                 }
@@ -2405,15 +2656,63 @@ pub(crate) fn take_pending_host(vm: &mut Vm) -> Option<PendingHostEffect> {
     vm.effects.as_mut().and_then(|e| e.pending_host.take())
 }
 
-/// Native frame step for `HOST_EFFECT_WAIT`: suspends while mode == 0, or delivers a `HostContinuation` resume (1),
-/// throw (2), or abort (3) action once restored.
+/// Native retry trampoline for `HostEffect::Fn` comodels when `TranslatePromises::Await` or `READ_FOR_CALL`
+/// re-invokes the callee after awaiting argument promises or reading guest getters.
+pub(crate) fn host_effect_fn_retry(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+    let op_name = match &vm.heap[callee as usize].kind {
+        Kind::Native {
+            data: Value::Str(s),
+            ..
+        } => vm.text(*s).to_owned(),
+        _ => return Err(vm.type_error("HostEffect retry callee is malformed.")),
+    };
+    let Some(host_eff) = vm.host.lookup_host_effect(&op_name) else {
+        return Err(vm.type_error(&format!(
+            "Host effect '{op_name}' is not available in this runtime."
+        )));
+    };
+    let crate::host_function::HostEffectKind::Fn(hf) = host_eff.kind else {
+        return Err(vm.type_error(&format!(
+            "Host effect '{op_name}' is not a tail-resumptive function."
+        )));
+    };
+    crate::host::invoke_host_effect_fn(vm, &hf, arg(args, 0), &op_name)
+}
+
+/// Native frame step for `HOST_EFFECT_WAIT`: suspends while mode == 0 (rebuilding `pending_host` if restored from a
+/// suspend/round-trip snapshot before dispatch), or delivers a `HostContinuation` resume (1), throw (2), or abort (3)
+/// action once restored.
 fn host_effect_wait_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
     match input {
         Input::Start => {
             let mode = fr.index(vm, 0);
             let val = fr.get(vm, 1);
             match mode {
-                0 => Ok(Step::Suspend),
+                0 => {
+                    if vm
+                        .effects
+                        .as_ref()
+                        .and_then(|e| e.pending_host.as_ref())
+                        .is_none()
+                        && let Value::Str(op_s) = fr.get(vm, 2)
+                    {
+                        let op_name = vm.text(op_s).to_owned();
+                        let host_arg = fr.get(vm, 3);
+                        let Some(handler) = vm.host.lookup_host_effect(&op_name) else {
+                            return Err(vm.type_error(&format!(
+                                "Host effect '{op_name}' is not available in this runtime."
+                            )));
+                        };
+                        let crossed = crate::host::cross_host_effect_arg(vm, host_arg, &op_name)?;
+                        vm.effects.get_or_insert_with(Default::default).pending_host =
+                            Some(PendingHostEffect {
+                                op: op_name,
+                                arg: crossed,
+                                handler,
+                            });
+                    }
+                    Ok(Step::Suspend)
+                }
                 1 => Ok(Step::Done(val)),
                 2 => Err(val),
                 _ => {
@@ -2479,6 +2778,7 @@ pub(crate) fn install_host_action(
                     Value::Num(0.0),
                     Value::Uninit,
                     Value::Undef,
+                    Value::Undef,
                 ],
             );
             if let Some(f) = vm.frames.last_mut() {
@@ -2486,7 +2786,7 @@ pub(crate) fn install_host_action(
                 f.is_base = true;
             }
             vm.handlers_mut()
-                .push(Handler::new(crate::native::THREW as u32, 7, true));
+                .push(Handler::new(crate::native::THREW as u32, 8, true));
             vm.heap.world = active_world;
             vm.restore_frame_as(&mut saved, false);
             vm.entered = false;
@@ -2510,6 +2810,9 @@ fn sdk_define_effect(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let Value::Obj(spec_id) = spec else {
         return Err(vm.type_error("defineEffect expects an operations object."));
     };
+    if vm.is_callable(&spec) {
+        return Err(vm.type_error("defineEffect expects an operations object."));
+    }
     let lexical = match arg(args, 2) {
         opts @ Value::Obj(_) => {
             let k = vm.atoms.intern_static("lexical");
@@ -2539,13 +2842,11 @@ fn sdk_define_effect(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     for key in keys {
         let method_name = vm.atoms.text(key).to_owned();
         let full_name = format!("{ns}.{method_name}");
-        let op = make_op(vm, full_name, !lexical)?;
-        vm.define(ops, key, op);
         let spec_val = vm.get(&spec, key)?;
-        let formal_count = match spec_val {
+        let formal_count: usize = match spec_val {
             Value::Obj(fid) => match &vm.heap[fid as usize].kind {
-                Kind::Closure(c) => c.proto.nparams as f64,
-                Kind::Native { length, .. } => *length as f64,
+                Kind::Closure(c) => c.proto.nparams as usize,
+                Kind::Native { length, .. } => *length as usize,
                 Kind::Bound(b) => {
                     let base_n = match b.0 {
                         Value::Obj(tid) => match &vm.heap[tid as usize].kind {
@@ -2555,13 +2856,16 @@ fn sdk_define_effect(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
                         },
                         _ => 0,
                     };
-                    base_n.saturating_sub(b.2.len()) as f64
+                    base_n.saturating_sub(b.2.len())
                 }
-                _ => 0.0,
+                _ => 0,
             },
-            _ => 0.0,
+            _ => 0,
         };
-        vm.define(arity, key, Value::Num(formal_count));
+        let arity_u16 = formal_count.min(MAX_SDK_ARITY) as u16;
+        let op = make_op_with_arity(vm, full_name, !lexical, arity_u16)?;
+        vm.define(ops, key, op);
+        vm.define(arity, key, Value::Num(arity_u16 as f64));
         let method_fn = vm.native_fn("", 0, sdk_perform_op_method, op);
         vm.define(def, key, method_fn);
     }
@@ -2714,13 +3018,8 @@ fn sdk_finish_apply(vm: &mut Vm, fr: Slots, impl_obj: Value) -> Result<Step, Val
         false
     };
     let k_ops = vm.atoms.intern_static("$ops");
-    let k_arity = vm.atoms.intern_static("$arity");
     let ops_val = match effect_def {
         Value::Obj(_) => vm.get(&effect_def, k_ops)?,
-        _ => Value::Undef,
-    };
-    let arity_val = match effect_def {
-        Value::Obj(_) => vm.get(&effect_def, k_arity)?,
         _ => Value::Undef,
     };
     let keys: Vec<Atom> = vm.heap[impl_id as usize]
@@ -2759,15 +3058,13 @@ fn sdk_finish_apply(vm: &mut Vm, fr: Slots, impl_obj: Value) -> Result<Step, Val
         } else {
             Value::Str(vm.atoms.atom_str(key))
         };
-        let declared_arity = if let Value::Obj(aid) = arity_val
-            && vm.heap[aid as usize].props.get(key).is_some()
-        {
-            match vm.get(&arity_val, key)? {
-                Value::Num(n) if n > 0.0 => n.trunc(),
+        // Read declared arity privately from the immutable EffectOp, never from mutable guest properties.
+        let declared_arity = match op_val {
+            Value::Obj(oid) => match &vm.heap[oid as usize].kind {
+                Kind::EffectOp(op) => op.arity as f64,
                 _ => 0.0,
-            }
-        } else {
-            0.0
+            },
+            _ => 0.0,
         };
         let (clause_key, special) = handler_key(vm, &op_val)?;
         let wrapper = if is_intercept {
@@ -2787,12 +3084,23 @@ fn sdk_finish_apply(vm: &mut Vm, fr: Slots, impl_obj: Value) -> Result<Step, Val
     Ok(Step::Pushed)
 }
 
+fn cont_performed_tuple(vm: &Vm, k: Value) -> bool {
+    matches!(
+        k,
+        Value::Obj(kid) if matches!(
+            vm.heap.get(kid as usize).map(|o| &o.kind),
+            Some(Kind::Continuation(c)) if c.flags & PERFORMED_TUPLE != 0
+        )
+    )
+}
+
 fn sdk_unpack_args(
     vm: &mut Vm,
     raw_arg: Value,
     declared_arity: usize,
+    performed_tuple: bool,
 ) -> Result<Vec<Value>, Value> {
-    let mut args = if let Value::Obj(id) = raw_arg {
+    let mut args = if performed_tuple && let Value::Obj(id) = raw_arg {
         let k_tag = vm.atoms.intern_static("$effTuple");
         if matches!(vm.get_obj(id, k_tag), Value::Bool(true)) {
             let k_args = vm.atoms.intern_static("args");
@@ -2809,8 +3117,17 @@ fn sdk_unpack_args(
     } else {
         vec![raw_arg]
     };
-    while args.len() < declared_arity {
-        args.push(Value::Undef);
+    let target = args.len().max(declared_arity.min(MAX_SDK_ARITY));
+    if target >= MAX_SDK_ARITY {
+        return Err(vm.range_error("Maximum call stack size exceeded"));
+    }
+    if target > args.len() {
+        let pad = target - args.len();
+        vm.charge_heap(crate::heap::ELEMENT_BYTES * pad as u64);
+        if vm.fatal.is_some() {
+            return Err(Value::Undef);
+        }
+        args.resize(target, Value::Undef);
     }
     Ok(args)
 }
@@ -2826,7 +3143,9 @@ fn sdk_clause_handler(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> 
             Kind::Array(items) => (
                 items.first().copied().unwrap_or(Value::Undef),
                 match items.get(1).copied() {
-                    Some(Value::Num(n)) if n > 0.0 => n as usize,
+                    Some(Value::Num(n)) if n.is_finite() && n > 0.0 => {
+                        (n.trunc() as usize).min(MAX_SDK_ARITY)
+                    }
                     _ => 0,
                 },
             ),
@@ -2834,7 +3153,8 @@ fn sdk_clause_handler(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> 
         },
         _ => (Value::Undef, 0),
     };
-    let mut call_args = sdk_unpack_args(vm, raw_arg, arity)?;
+    let performed_tuple = cont_performed_tuple(vm, k);
+    let mut call_args = sdk_unpack_args(vm, raw_arg, arity, performed_tuple)?;
     call_args.push(k);
     let mut slots = Vec::with_capacity(2 + call_args.len());
     slots.push(user_fn);
@@ -2879,7 +3199,9 @@ fn sdk_clause_intercept(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -
             Kind::Array(items) => (
                 items.first().copied().unwrap_or(Value::Undef),
                 match items.get(1).copied() {
-                    Some(Value::Num(n)) if n > 0.0 => n as usize,
+                    Some(Value::Num(n)) if n.is_finite() && n > 0.0 => {
+                        (n.trunc() as usize).min(MAX_SDK_ARITY)
+                    }
                     _ => 0,
                 },
                 items.get(2).copied().unwrap_or(Value::Undef),
@@ -2888,7 +3210,8 @@ fn sdk_clause_intercept(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -
         },
         _ => (Value::Undef, 0, Value::Undef),
     };
-    let mut call_args = sdk_unpack_args(vm, raw_arg, arity)?;
+    let performed_tuple = cont_performed_tuple(vm, k);
+    let mut call_args = sdk_unpack_args(vm, raw_arg, arity, performed_tuple)?;
     let next_fn = vm.native_fn("next", 0, sdk_perform_op_method, op_val);
     call_args.push(next_fn);
     let mut slots = Vec::with_capacity(4 + call_args.len());

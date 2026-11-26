@@ -879,6 +879,8 @@ pub fn tag_of(vm: &Vm, v: &Value) -> &'static str {
             Kind::EffectOp(_) => "EffectOp",
             Kind::Continuation(_) => "Continuation",
             Kind::SharedCell(_) => "SharedCell",
+            Kind::ResourceGuard(_) => "ResourceGuard",
+            Kind::DelimitedScheduler(_) => "DelimitedScheduler",
             Kind::Error(_) => "Error",
             Kind::Promise(_) => "Promise",
             Kind::Map(_) => "Map",

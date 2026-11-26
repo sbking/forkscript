@@ -163,8 +163,9 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
     if let Some(w) = vm.heap.worlds.as_deref()
         && !w.guards.is_empty()
     {
-        // Trace unreleased guards belonging to worlds under active handler markers on the stack (or the active world)
-        // so guards created without a local binding survive GC until capture, without pinning finished worlds.
+        // Trace unreleased guards belonging to root world 0, the current active world, active handler markers on the
+        // stack, and handler environments parked on live coroutines so implicitly held guards survive GC without
+        // pinning finished child worlds.
         let mut active_roots: Vec<u32> = Vec::new();
         if vm.heap.world != 0 {
             active_roots.push(vm.heap.world);
@@ -178,16 +179,32 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
                 active_roots.push(h.world);
             }
         }
-        if !active_roots.is_empty() {
-            for (&wid, list) in &w.guards {
-                if active_roots.iter().any(|&root| w.within(wid, root)) {
-                    for &gid in list {
-                        if matches!(
-                            vm.heap.get(gid as usize).map(|o| &o.kind),
-                            Some(Kind::ResourceGuard(g)) if !g.released()
-                        ) {
-                            t.id(gid);
-                        }
+        for c in &vm.coroutines {
+            let mut cur = c.handler_env;
+            let mut guard = 0usize;
+            while let Some(eid) = cur {
+                guard += 1;
+                if guard > 4096 {
+                    break;
+                }
+                let Some(Kind::HandlerEnv(e)) = vm.heap.get(eid as usize).map(|o| &o.kind) else {
+                    break;
+                };
+                if e.world != 0 {
+                    active_roots.push(e.world);
+                }
+                cur = e.parent;
+            }
+        }
+        for (&wid, list) in &w.guards {
+            let live_world = wid == 0 || active_roots.iter().any(|&root| w.within(wid, root));
+            if live_world {
+                for &gid in list {
+                    if matches!(
+                        vm.heap.get(gid as usize).map(|o| &o.kind),
+                        Some(Kind::ResourceGuard(g)) if !g.released()
+                    ) {
+                        t.id(gid);
                     }
                 }
             }
