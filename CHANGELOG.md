@@ -25,11 +25,14 @@
   still gets its own async control flow (promises, their reactions and resolving functions, handler targets, delimited
   schedulers) and handler worlds, so an awaited helper's shots each settle, and guards keep their owners. A guard shared
   between shots is owned by the shot that is running, so after an inner resume and then an outer one, an inner
-  `k.abort()` still runs its `onAbort`. Generators are control flow too, so a forked async generator's pending
-  `return()` settles each shot's own promise. Forked async generators and `for await` over a sync iterable settle their
-  own branch's state, and a program-defined sync iterator under `for await` is copied with each isolated shot, so every
-  shot sees the same remaining sequence. Copying a shot's state no longer recurses once per link of a long chain (a
-  linked list thousands deep), so whatever `k.toBytes()` writes, `Continuation.fromBytes` restores.
+  `k.abort()` still runs its `onAbort`. A generator is the program's object like any other, so `box.it === it` holds in
+  every shot however the program reaches it; what each shot gets of its own are the requests pending when it was
+  captured (a running async body's, or a pending `return()`'s and those queued behind it), so a shot that runs its copy
+  of a body captured mid-run, or of a pending `return()`, settles the promises that shot awaits. Forked async
+  generators and `for await` over a sync iterable settle their own branch's state, and a program-defined sync iterator
+  under `for await` is copied with each isolated shot, so every shot sees the same remaining sequence. Copying a shot's
+  state no longer recurses once per link of a long chain (a linked list, or `WeakMap`s, `WeakSet`s, promise reactions
+  or bound functions, thousands deep), so whatever `k.toBytes()` writes, `Continuation.fromBytes` restores.
 - `Host.effect`: a durable call in `wait` when the continuation is captured passes to the continuation once the
   handler exports it (`k.toBytes()`) or runs it (`k.resume`, `k.throw`, `k.abort`), so the run ending then doesn't
   cancel it; a handler that returns or throws without doing either leaves the work to the run, which cancels it as it

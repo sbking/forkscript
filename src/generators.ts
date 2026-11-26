@@ -2,6 +2,7 @@ import { type AstNode, type GeneratorRequestKind, Throw, typeError } from "./run
 import {
   type Cursor,
   type CustomIterator,
+  type GeneratorEntry,
   GeneratorObj,
   get,
   iteratorResult,
@@ -164,7 +165,7 @@ export const generatorRequest = (
   generator.queue.push({ request: queued, resolving })
   if (kind === "return" && (state === "suspendedStart" || state === "completed")) {
     generator.state = "awaiting-return"
-    awaitReturn(vm, generator)
+    awaitReturn(vm, generator, undefined)
     return promise
   }
   if (state !== "suspendedStart" && state !== "suspendedYield") return promise
@@ -172,51 +173,73 @@ export const generatorRequest = (
   return new Resume(generator, queued)
 }
 
-// AsyncGeneratorCompleteStep: answer the oldest request.
-const completeStep = (vm: Vm, generator: GeneratorObj, completion: Completion, done: boolean) => {
-  const next = generator.queue.shift()!
-  if (completion.ok) next.resolving.resolve(result(vm, completion.value as Value, done))
-  else next.resolving.reject(completion.error)
+/** The request a run answers next: its own first (a shot's, see `Frame.pending`), else the generator's oldest. */
+export const nextRequest = (generator: GeneratorObj, pending: Array<GeneratorEntry> | undefined) =>
+  pending !== undefined && pending.length > 0 ? pending[0] : generator.queue[0]
+
+// AsyncGeneratorCompleteStep: answer the request in progress (see `nextRequest`), taking it off the generator's queue
+// if it is still the oldest there. Shots that share the generator each answer their own copy, settling their own
+// promise; the first takes the request off the queue, and the others find it gone.
+const completeStep = (
+  vm: Vm,
+  generator: GeneratorObj,
+  pending: Array<GeneratorEntry> | undefined,
+  completion: Completion,
+  done: boolean,
+) => {
+  const entry = pending !== undefined && pending.length > 0 ? pending.shift()! : generator.queue[0]!
+  if (generator.queue[0]?.request === entry.request) generator.queue.shift()
+  if (completion.ok) entry.resolving.resolve(result(vm, completion.value as Value, done))
+  else entry.resolving.reject(completion.error)
 }
 
 // AsyncGeneratorDrainQueue: once the body has ended, answer the remaining requests in order.
-const drainQueue = (vm: Vm, generator: GeneratorObj) => {
+const drainQueue = (vm: Vm, generator: GeneratorObj, pending: Array<GeneratorEntry> | undefined) => {
   generator.state = "draining"
   while (true) {
-    const next = generator.queue[0]
+    const next = nextRequest(generator, pending)
     if (next === undefined) {
       generator.state = "completed"
       return
     }
     if (next.request.kind === "return") {
       generator.state = "awaiting-return"
-      return awaitReturn(vm, generator)
+      return awaitReturn(vm, generator, pending)
     }
     completeStep(
       vm,
       generator,
+      pending,
       next.request.kind === "throw" ? abrupt(new Throw(next.request.value)) : normal(undefined),
       true,
     )
   }
 }
 
-// AsyncGeneratorAwaitReturn: a `return(value)` on an ended or unstarted generator settles once `value` does.
-const awaitReturn = (vm: Vm, generator: GeneratorObj) => {
+// AsyncGeneratorAwaitReturn: a `return(value)` on an ended or unstarted generator settles once `value` does. The
+// reaction carries the run's own requests, so a shot's copy of it settles the shot's promises.
+const awaitReturn = (vm: Vm, generator: GeneratorObj, pending: Array<GeneratorEntry> | undefined) => {
+  const own = pending ?? []
   try {
-    vm.scheduler.then(vm.scheduler.promiseResolve(generator.queue[0]!.request.value), {
+    vm.scheduler.then(vm.scheduler.promiseResolve(nextRequest(generator, own)!.request.value), {
       kind: "awaitReturn",
       generator,
+      pending: own,
     })
   } catch (error) {
-    finishAwaitReturn(vm, generator, abrupt(error))
+    finishAwaitReturn(vm, generator, own, abrupt(error))
   }
 }
 
 /** The `awaitReturn` reaction: answers the `return` request with how its value settled, then drains the queue. */
-export const finishAwaitReturn = (vm: Vm, generator: GeneratorObj, completion: Completion) => {
-  completeStep(vm, generator, completion, true)
-  drainQueue(vm, generator)
+export const finishAwaitReturn = (
+  vm: Vm,
+  generator: GeneratorObj,
+  pending: Array<GeneratorEntry>,
+  completion: Completion,
+) => {
+  completeStep(vm, generator, pending, completion, true)
+  drainQueue(vm, generator, pending)
 }
 
 export const execGeneratorStart = (vm: Vm, frame: Frame, pc: number, sp: number): void => {
@@ -246,14 +269,15 @@ export const execYield = (vm: Vm, frame: Frame, pc: number, sp: number): boolean
     answerCaller(vm, v, false)
     return true
   }
-  completeStep(vm, gen, normal(v), false)
-  const next = gen.queue[0]
+  completeStep(vm, gen, frame.pending, normal(v), false)
+  const next = nextRequest(gen, frame.pending)
   if (next !== undefined) {
     frame.sp = sp
     frame.pc = pc + 1
     pushRequest(frame, next.request)
     return false
   }
+  frame.pending = undefined
   gen.state = "suspendedYield"
   suspend(vm, gen, frame, pc, sp)
   vm.deliverAnswer(frame)
@@ -302,7 +326,7 @@ export const execAwait = (vm: Vm, frame: Frame, a: number, pc: number, sp: numbe
     root.mode === Mode.ASYNC || root.mode === Mode.REJECT_ONLY
       ? (root.target as Resolving).promise
       : root.mode === Mode.GENERATOR
-        ? (root.target as GeneratorObj).queue[0]?.resolving.promise
+        ? nextRequest(root.target as GeneratorObj, root.pending)?.resolving.promise
         : undefined
   const handlerEnv = captureHandlerEnv(vm, vm.frames.length, result instanceof PromiseObj ? result : undefined)
   vm.deliverAnswer(root)
@@ -370,10 +394,11 @@ export const completeGeneratorReturn = (vm: Vm, frame: Frame, v: Value): void =>
     answerCaller(vm, v, true)
     return
   }
+  const pending = frame.pending
   vm.deliverAnswer(frame)
   vm.release(frame)
-  completeStep(vm, gen, normal(v), true)
-  drainQueue(vm, gen)
+  completeStep(vm, gen, pending, normal(v), true)
+  drainQueue(vm, gen, pending)
 }
 
 export const unwindGenerator = (vm: Vm, frame: Frame, error: unknown): boolean => {
@@ -384,10 +409,11 @@ export const unwindGenerator = (vm: Vm, frame: Frame, error: unknown): boolean =
     vm.release(frame)
     return false
   }
+  const pending = frame.pending
   vm.deliverAnswer(frame)
   vm.release(frame)
-  completeStep(vm, gen, abrupt(error), true)
-  drainQueue(vm, gen)
+  completeStep(vm, gen, pending, abrupt(error), true)
+  drainQueue(vm, gen, pending)
   return true
 }
 

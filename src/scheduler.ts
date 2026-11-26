@@ -3,7 +3,7 @@ import type { DurableFn, EffectHandler, Fn } from "./runtime/contract.js"
 import type { HostTarget } from "./host.js"
 import { locate } from "./runtime/errors.js"
 import type { AstNode } from "./runtime/model.js"
-import type { Callable, Cursor, GeneratorObj, Obj, PromiseObj, Value } from "./runtime/objects.js"
+import type { Callable, Cursor, GeneratorEntry, GeneratorObj, Obj, PromiseObj, Value } from "./runtime/objects.js"
 import type { Completion } from "./runtime/signals.js"
 import type { Frame } from "./vm.js"
 import type { DelimitedSchedulerObj, HandlerEnv } from "./effects.js"
@@ -32,7 +32,8 @@ export type Combination = {
  * - `handler`: `then`/`catch` handlers; the handler's result settles `derived`.
  * - `combinator`: one member of a `Promise` combinator.
  * - `finally`, `finallyCleaned`, `finallyOutcome`: the steps of `Promise.prototype.finally` with a cleanup.
- * - `awaitReturn`: an async generator's `return(value)` once `value` settles.
+ * - `awaitReturn`: an async generator's `return(value)` once `value` settles. A shot of a continuation that shares the
+ *   generator (`isolate: false`) carries its own copies of the requests pending when it was captured (`pending`).
  * - `asyncFromSync`: an async-from-sync iterator method's result value settled: answer `made` with it, closing the
  *   synchronous iterator `close` first on a rejection when one is given.
  */
@@ -64,7 +65,12 @@ type ReactionBody =
     }
   | { readonly kind: "finallyCleaned"; readonly target: Resolving }
   | { readonly kind: "finallyOutcome"; readonly target: Resolving; readonly outcome: Completion }
-  | { readonly kind: "awaitReturn"; readonly generator: GeneratorObj }
+  | {
+      readonly kind: "awaitReturn"
+      readonly generator: GeneratorObj
+      /** The run's own requests to answer before the generator's queue: see `Frame.pending`. */
+      readonly pending: Array<GeneratorEntry>
+    }
   | {
       readonly kind: "asyncFromSync"
       readonly made: Resolving

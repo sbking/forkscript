@@ -32,6 +32,7 @@ import {
   define,
   Fn,
   frozen,
+  type GeneratorEntry,
   GeneratorObj,
   get,
   defineOwnProperty,
@@ -214,6 +215,14 @@ export class Frame {
   answer: unknown = undefined
   origin: AstNode | undefined = undefined
   counted = false
+  /**
+   * A running async generator body's own requests, answered (oldest first) before the generator's queue. Unset in an
+   * ordinary run. Shots of a continuation share a generator under `isolate: false`, so its queue holds the captured
+   * run's requests, whose promises are the template's: each shot's body gets copies of them with the shot's own
+   * resolving functions, so it settles the promises the shot awaits. Answering one also takes the request off the
+   * shared queue if it is still the oldest there; a later shot finds it gone.
+   */
+  pending: Array<GeneratorEntry> | undefined = undefined
 
   constructor(code: Code, regs: Array<unknown>) {
     this.code = code
@@ -598,6 +607,7 @@ export class Vm {
     frame.answer = undefined
     frame.origin = undefined
     frame.counted = false
+    frame.pending = undefined
     if (this.pool.length < 128) this.pool.push(frame)
   }
 

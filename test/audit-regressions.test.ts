@@ -2015,3 +2015,203 @@ describe("Sign-off hardening of ea4b166", () => {
     expect(() => sealWithNonce(key, domain, plaintext, nonce.subarray(1))).toThrow("16 bytes")
   })
 })
+
+// --- Sign-off audit of 508e1c4: under `isolate: false` a generator is one shared object however the program reaches
+// --- it, with each shot answering its own copies of the requests pending at capture; every container a clone copies
+// --- fills in bounded stack.
+
+/** A multi-shot handler for `Choose` resuming "A" and then "B", sharing program objects between the shots. */
+const sharedChoose = `{
+  async [Choose](_a: unknown, k: any) {
+    const a = await k.resume("A")
+    const b = await k.resume("B")
+    return [a, b]
+  },
+}, { isolate: false })`
+
+describe("508e1c4 sign-off: shared generators and bounded clone fills", () => {
+  it("U1. isolate: false keeps one generator however the program reaches it (box.it === it), async and sync", async () => {
+    const atRest = (star: string, step: string) =>
+      runTS(`
+        const Choose = Effect.op("Choose")
+        return await Effect.handle(async () => {
+          ${star} gen() { yield 1; yield 2; yield 3 }
+          const it = gen()
+          const box = { it }
+          ${step}it.next()
+          const tag = Effect.perform(Choose, null)
+          const same = box.it === it
+          // Advancing the generator through the box advances the one the local names: the shots share it.
+          const r = ${step}box.it.next()
+          return tag + ":" + same + ":" + r.value
+        }, ${sharedChoose}
+      `)
+    expect(await atRest("async function*", "await ")).toEqual(["A:true:2", "B:true:3"])
+    expect(await atRest("function*", "")).toEqual(["A:true:2", "B:true:3"])
+  })
+
+  it("U2. isolate: false forks a generator body captured mid-run: each shot runs its copy and settles its own requests", async () => {
+    // An effect performed inside the body, with two requests in flight (the second queued behind the first).
+    const inBody = await runTS(`
+      const Choose = Effect.op("Choose")
+      return await Effect.handle(async () => {
+        const { promise: gate, resolve } = Promise.withResolvers<null>()
+        async function* gen() { await gate; const t = Effect.perform(Choose, null); yield t + "1"; yield t + "2"; yield t + "3" }
+        const it = gen()
+        const box = { it }
+        const both = Promise.all([it.next(), it.next()])
+        resolve(null)
+        const [a, b] = await both
+        const c = await box.it.next()
+        return [a.value, b.value, c.value, box.it === it].join(",")
+      }, ${sharedChoose}
+    `)
+    expect(inBody).toEqual(["A1,A2,A3,true", "B1,B2,B3,true"])
+
+    // The second request made after the shot resumes, while its copy of the body runs.
+    const afterResume = await runTS(`
+      const Choose = Effect.op("Choose")
+      return await Effect.handle(async () => {
+        async function* gen() { const t = Effect.perform(Choose, null); yield t + "1"; yield t + "2"; yield t + "3" }
+        const it = gen()
+        const box = { it }
+        const [a, b] = await Promise.all([it.next(), it.next()])
+        const c = await box.it.next()
+        return [a.value, b.value, c.value, box.it === it].join(",")
+      }, ${sharedChoose}
+    `)
+    expect(afterResume).toEqual(["A1,A2,A3,true", "B1,B2,B3,true"])
+
+    // A synchronous body.
+    const sync = await runTS(`
+      const Choose = Effect.op("Choose")
+      return await Effect.handle(async () => {
+        function* gen() { const t = Effect.perform(Choose, null); yield t; yield t + "2" }
+        const it = gen()
+        const box = { it }
+        const r = it.next()
+        const r2 = box.it.next()
+        return r.value + "," + r2.value + "," + (box.it === it)
+      }, ${sharedChoose}
+    `)
+    expect(sync).toEqual(["A,A2,true", "B,B2,true"])
+
+    // A body parked at an \`await\` when the shot is captured.
+    const parked = await runTS(`
+      const Choose = Effect.op("Choose")
+      return await Effect.handle(async () => {
+        const { promise: gate, resolve } = Promise.withResolvers<string>()
+        async function* gen() { const g = await gate; yield g + "x"; yield "y" }
+        const it = gen()
+        const box = { it }
+        const p = it.next()
+        const tag = Effect.perform(Choose, null)
+        resolve(tag)
+        const r = await p
+        const r2 = await box.it.next()
+        return r.value + ":" + r2.value + ":" + (box.it === it)
+      }, ${sharedChoose}
+    `)
+    expect(parked).toEqual(["Ax:y:true", "Bx:y:true"])
+  })
+
+  it("U3. isolate: false forks a pending return() and the requests queued behind it, and keeps box.it === it", async () => {
+    const val = await runTS(`
+      const Choose = Effect.op("Choose")
+      return await Effect.handle(async () => {
+        async function* gen() { yield 1 }
+        const it = gen()
+        const box = { it }
+        const { promise: gate, resolve } = Promise.withResolvers<string>()
+        const ret = it.return(gate)
+        const queued = it.next()
+        const tag = Effect.perform(Choose, null)
+        resolve(tag)
+        const r = await ret
+        const q = await queued
+        const after = await box.it.next()
+        return [r.value, r.done, q.done, box.it === it, after.done].join(":")
+      }, ${sharedChoose}
+    `)
+    expect(val).toEqual(["A:true:true:true:true", "B:true:true:true:true"])
+  })
+
+  it("U4. a forked async generator body's own requests round-trip through toBytes() and fromBytes()", async () => {
+    // Captured mid-body with a second request queued: the continuation's body carries its own copies of both.
+    const program = (iso: string) =>
+      runTS(`
+        const Pause = Effect.op("Pause")
+        return await Effect.handle(async () => {
+          const { promise: gate, resolve } = Promise.withResolvers<null>()
+          async function* gen() { await gate; const t = Effect.perform(Pause, null); yield t + "1"; yield t + "2"; yield t + "3" }
+          const it = gen()
+          const box = { it }
+          const both = Promise.all([it.next(), it.next()])
+          resolve(null)
+          const [a, b] = await both
+          const c = await box.it.next()
+          return [a.value, b.value, c.value, box.it === it].join(",")
+        }, {
+          async [Pause](_a: unknown, k: any) {
+            const restored = Continuation.fromBytes(k.toBytes())
+            return [await restored.resume("x"), await restored.clone().resume("y"), await k.resume("live")]
+          },
+        }, ${iso})
+      `)
+    const expected = ["x1,x2,x3,true", "y1,y2,y3,true", "live1,live2,live3,true"]
+    expect(await program("{ isolate: false }")).toEqual(expected)
+    expect(await program("{}")).toEqual(expected)
+  })
+
+  it("U5. a deep WeakMap chain clones in bounded stack: toBytes() and fromBytes() under isolate: false, and live", async () => {
+    const chain = (depth: number) => `
+      const K = {}
+      let head: any = undefined
+      for (let i = 0; i < ${depth}; i++) {
+        const map = new WeakMap<object, any>()
+        if (head !== undefined) map.set(K, head)
+        head = map
+      }`
+    const walk = `
+      let n = 0
+      for (let c = head; c !== undefined; c = c.get(K)) n++
+      return tag + ":" + n`
+    const roundTrip = (depth: number) =>
+      runTS(`
+        const Pause = Effect.op("Pause")
+        return Effect.handle(() => {
+          ${chain(depth)}
+          const tag = Effect.perform(Pause, null)
+          ${walk}
+        }, {
+          [Pause](_a: unknown, k: any) {
+            const restored = Continuation.fromBytes(k.toBytes())
+            return [restored.resume("a"), restored.clone().resume("b"), k.resume("live")]
+          },
+        }, { isolate: false })
+      `)
+    expect(await roundTrip(5000)).toEqual(["a:5000", "b:5000", "live:5000"])
+    // Near the reader's byte budget.
+    expect(await roundTrip(15000)).toEqual(["a:15000", "b:15000", "live:15000"])
+
+    // Deeper than any byte budget allows, an isolating handler clones the chain (WeakMaps and WeakSets) per shot.
+    const live = await runTS(`
+      const Pause = Effect.op("Pause")
+      return Effect.handle(() => {
+        ${chain(100000)}
+        let set: any = undefined
+        for (let i = 0; i < 100000; i++) {
+          const next = new WeakSet<object>()
+          if (set !== undefined) next.add(set)
+          set = next
+        }
+        const tag = Effect.perform(Pause, null)
+        const sets = set instanceof WeakSet
+        ${walk} + ":" + sets
+      }, {
+        [Pause](_a: unknown, k: any) { return [k.resume("a"), k.resume("b")] },
+      })
+    `)
+    expect(live).toEqual(["a:100000:true", "b:100000:true"])
+  })
+})

@@ -121,23 +121,25 @@ export class OrderedTable {
   }
 
   /** Returns an independent copy of this table, applying `mapKey` and `mapVal` to each live entry. */
-  clone(mapKey: (k: Value) => Value, mapVal: (v: Value) => Value): OrderedTable {
-    const copy = new OrderedTable()
-    for (let i = 0; i < this.keys.length; i++) {
-      const k = this.keys[i]
+  /**
+   * Fills this empty table with `source`'s entries (tombstones and all, so positions keep their indexes), keys and
+   * values mapped. Cursors are not copied: a copied position registers itself.
+   */
+  copyFrom(source: OrderedTable, mapKey: (k: Value) => Value, mapVal: (v: Value) => Value): void {
+    for (let i = 0; i < source.keys.length; i++) {
+      const k = source.keys[i]
       if (k === deleted) {
-        copy.keys.push(deleted)
-        copy.values.push(undefined)
-        copy.tombstones++
+        this.keys.push(deleted)
+        this.values.push(undefined)
+        this.tombstones++
       } else {
         const ck = mapKey(k as Value)
-        copy.index.set(ck, i)
-        copy.keys.push(ck)
-        copy.values.push(mapVal(this.values[i]))
+        this.index.set(ck, i)
+        this.keys.push(ck)
+        this.values.push(mapVal(source.values[i]))
       }
     }
-    copy.pruneAt = this.pruneAt
-    return copy
+    this.pruneAt = source.pruneAt
   }
 
   // Drops the tombstones; a cursor moves to the count of live entries before it, which is where it now points.

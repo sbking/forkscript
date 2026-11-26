@@ -571,13 +571,20 @@ export type GeneratorState =
   | "draining"
   | "completed"
 
+/**
+ * One request in an async generator's queue, with what settles the promise its caller got. The `request` object is the
+ * request's identity: a copy of the entry made for one shot of a continuation (with that shot's own `resolving`) still
+ * names the same request, so whichever shot answers it first takes it off a generator the shots share.
+ */
+export type GeneratorEntry = { readonly request: GeneratorRequest; readonly resolving: Resolving }
+
 export class GeneratorObj extends Opaque {
   override readonly tag = "Generator"
   state: GeneratorState = "suspendedStart"
   /** The suspended body's frame, kept while it waits for the next request, which puts it back on the job stack. */
   frame: Frame | undefined = undefined
   /** An async generator's requests, oldest first, each with what settles its promise. */
-  readonly queue: Array<{ readonly request: GeneratorRequest; readonly resolving: Resolving }> = []
+  readonly queue: Array<GeneratorEntry> = []
   constructor(
     proto: Obj,
     readonly asynchronous: boolean,

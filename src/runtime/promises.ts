@@ -49,7 +49,7 @@ export const react = <R>(
     case "finallyOutcome":
       return settleWith(reaction.target, settled.ok ? reaction.outcome : settled)
     case "awaitReturn":
-      return finishAwaitReturn(ctx.vm, reaction.generator, settled)
+      return finishAwaitReturn(ctx.vm, reaction.generator, reaction.pending, settled)
   }
 }
 

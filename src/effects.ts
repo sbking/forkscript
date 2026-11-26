@@ -23,6 +23,7 @@ import {
   defineAccessor,
   ErrorObj,
   Fn,
+  type GeneratorEntry,
   GeneratorObj,
   get,
   HeadersObj,
@@ -49,7 +50,7 @@ import {
   WeakSetObj,
 } from "./runtime/objects.js"
 import { capability } from "./runtime/promises.js"
-import { Interruption, MAX_CALL_DEPTH, Push } from "./runtime/signals.js"
+import { type GeneratorRequest, Interruption, MAX_CALL_DEPTH, Push } from "./runtime/signals.js"
 import { deleted, OrderedTable } from "./runtime/table.js"
 import { type Combination, type Job, Resolving, type Reaction } from "./scheduler.js"
 import {
@@ -502,6 +503,12 @@ export const cloneWorldGraph = (
   readonly worldMap: Map<number, number>
   /** The world `oldWorld` became in the clone (allocating it if nothing reached it yet); others are unchanged. */
   readonly remap: (oldWorld: number) => number
+  /**
+   * Generators the clone shares with its source (`isolate: false`) whose body it holds mid-run, on its stack or
+   * parked at an `await`. A shot that runs the clone takes them over: whatever an earlier shot left them as, they are
+   * running that body again.
+   */
+  readonly running: ReadonlyArray<GeneratorObj>
 } => {
   const isolate = options.isolate ?? true
   const extraRoots = options.extraRoots
@@ -532,6 +539,8 @@ export const cloneWorldGraph = (
   const worldMap = new Map<number, number>([[rootWorld, newRootWorld]])
   // Map/Set positions to register once the whole graph is cloned (their tables may still be filling in).
   const cursors: Array<readonly [MapObj | SetObj, Position]> = []
+  // Generators the shots share whose body the clone holds running (see `running` in the result).
+  const runningShared = new Set<GeneratorObj>()
 
   // Lazily allocates a fresh mirrored world preserving parent-child ancestry inside `rootWorld`'s subtree. Worlds are
   // remapped whether or not objects are isolated: handler targets, guards and a shot's new objects live in its worlds.
@@ -636,26 +645,35 @@ export const cloneWorldGraph = (
         const clauses = new Map<string, Callable>()
         const copy = new HandlerSpec(clauses, undefined, undefined, undefined, val.shallow, val.isolate, val.oneShot)
         memo.set(val, copy)
-        for (const [k, c] of val.clauses) clauses.set(k, cloneValue(c))
-        ;(copy as { wildcardClause: Callable | undefined }).wildcardClause = cloneValue(val.wildcardClause)
-        ;(copy as { returnClause: Callable | undefined }).returnClause = cloneValue(val.returnClause)
-        ;(copy as { throwClause: Callable | undefined }).throwClause = cloneValue(val.throwClause)
+        fill(() => {
+          for (const [k, c] of val.clauses) clauses.set(k, cloneValue(c))
+          ;(copy as { wildcardClause: Callable | undefined }).wildcardClause = cloneValue(val.wildcardClause)
+          ;(copy as { returnClause: Callable | undefined }).returnClause = cloneValue(val.returnClause)
+          ;(copy as { throwClause: Callable | undefined }).throwClause = cloneValue(val.throwClause)
+        })
         return copy as unknown as T
       }
       if (val instanceof Resolving) {
         if (!inControl(val.promise.world)) return val
         const clonedPromise = cloneValue(val.promise)
+        // Cloning the promise may have reached these resolving functions again (through one of its reactions).
+        const again = memo.get(val)
+        if (again !== undefined) return again as T
         const copy = new Resolving(vm.scheduler, clonedPromise, val.site)
         copy.done = val.done
         memo.set(val, copy)
         return copy as unknown as T
       }
       if (val instanceof OrderedTable) {
-        const copy = val.clone(
-          (k) => cloneValue(k),
-          (v) => cloneValue(v),
-        )
+        const copy = new OrderedTable()
         memo.set(val, copy)
+        fill(() =>
+          copy.copyFrom(
+            val,
+            (k) => cloneValue(k),
+            (v) => cloneValue(v),
+          ),
+        )
         return copy as unknown as T
       }
       if (val instanceof Position) {
@@ -681,22 +699,21 @@ export const cloneWorldGraph = (
         ) {
           return val
         }
-        // A generator is control state too: its suspended frame and its queue of requests (each with the resolving
-        // functions of the promise a caller awaits) are how a shot's own awaits settle.
-        const control =
-          val instanceof PromiseObj ||
-          val instanceof Resolver ||
-          val instanceof DelimitedSchedulerObj ||
-          val instanceof GeneratorObj
+        // A generator is the program's object, shared like any other, so every reference to it (a local, a property)
+        // is still the one generator in each shot. What is a shot's own about it are the requests pending when it was
+        // captured: a running body's frame and a pending `return`'s reaction carry copies of them (`clonePending`).
+        const control = val instanceof PromiseObj || val instanceof Resolver || val instanceof DelimitedSchedulerObj
         if (!(control ? inControl(val.world) : inWorld(val.world))) return val
         return cloneObj(val) as unknown as T
       }
       if (Array.isArray(val)) {
         const copy: Array<unknown> = new Array(val.length)
         memo.set(val, copy)
-        for (let i = 0; i < val.length; i++) {
-          if (i in val) copy[i] = cloneValue(val[i])
-        }
+        fill(() => {
+          for (let i = 0; i < val.length; i++) {
+            if (i in val) copy[i] = cloneValue(val[i])
+          }
+        })
         return copy as unknown as T
       }
       return val
@@ -779,9 +796,11 @@ export const cloneWorldGraph = (
         ;(copy as unknown as { props: Map<string | symbol, Slot> }).props = new Map()
         ;(copy as { intrinsic: number }).intrinsic = 0
         ;(copy as { length: number }).length = obj.length
-        ;(copy as { target: Callable }).target = cloneValue(obj.target)
-        ;(copy as { boundThis: Value }).boundThis = cloneValue(obj.boundThis)
-        ;(copy as unknown as { boundArgs: ReadonlyArray<Value> }).boundArgs = obj.boundArgs.map((a) => cloneValue(a))
+        fill(() => {
+          ;(copy as { target: Callable }).target = cloneValue(obj.target)
+          ;(copy as { boundThis: Value }).boundThis = cloneValue(obj.boundThis)
+          ;(copy as unknown as { boundArgs: ReadonlyArray<Value> }).boundArgs = obj.boundArgs.map((a) => cloneValue(a))
+        })
         copyObjProps(obj, copy)
         return copy
       }
@@ -806,14 +825,18 @@ export const cloneWorldGraph = (
       if (obj instanceof WeakMapObj) {
         const copy = new WeakMapObj(baseProto)
         memo.set(obj, copy)
-        for (const [k, v] of obj.map) copy.map.set(cloneValue(k), cloneValue(v))
+        fill(() => {
+          for (const [k, v] of obj.map) copy.map.set(cloneValue(k), cloneValue(v))
+        })
         copyObjProps(obj, copy)
         return copy
       }
       if (obj instanceof WeakSetObj) {
         const copy = new WeakSetObj(baseProto)
         memo.set(obj, copy)
-        for (const k of obj.set) copy.set.add(cloneValue(k))
+        fill(() => {
+          for (const k of obj.set) copy.set.add(cloneValue(k))
+        })
         copyObjProps(obj, copy)
         return copy
       }
@@ -821,12 +844,20 @@ export const cloneWorldGraph = (
         const copy = new PromiseObj(baseProto, sink.nextPromiseId())
         memo.set(obj, copy)
         copy.state = obj.state
-        copy.result = cloneValue(obj.result)
         copy.handled = obj.handled
+        fill(() => {
+          copy.result = cloneValue(obj.result)
+        })
+        // Queued, the reactions' fill keeps the live-answer depth it was queued under.
         const live = obj === liveAnswer
         if (live) insideLiveAnswer++
-        copy.reactions = obj.reactions.map((r) => cloneReaction(r))
-        if (live) insideLiveAnswer--
+        try {
+          fill(() => {
+            copy.reactions = obj.reactions.map((r) => cloneReaction(r))
+          })
+        } finally {
+          if (live) insideLiveAnswer--
+        }
         if (copy.state === "pending") sink.pendingPromise()
         copyObjProps(obj, copy)
         return copy
@@ -835,13 +866,10 @@ export const cloneWorldGraph = (
         const copy = new GeneratorObj(baseProto, obj.asynchronous)
         memo.set(obj, copy)
         copy.state = obj.state
-        copy.frame = obj.frame === undefined ? undefined : cloneValue(obj.frame)
-        for (const item of obj.queue) {
-          copy.queue.push({
-            request: { kind: item.request.kind, value: cloneValue(item.request.value) },
-            resolving: cloneValue(item.resolving),
-          })
-        }
+        fill(() => {
+          copy.frame = obj.frame === undefined ? undefined : cloneValue(obj.frame)
+          for (const item of obj.queue) copy.queue.push(cloneEntry(obj, item))
+        })
         copyObjProps(obj, copy)
         return copy
       }
@@ -978,9 +1006,9 @@ export const cloneWorldGraph = (
         const copy = new DelimitedSchedulerObj(baseProto, cloneValue(obj.prevDelimited))
         copy.active = obj.active
         memo.set(obj, copy)
-        for (const job of obj.queue) {
-          copy.queue.push(cloneJob(job))
-        }
+        fill(() => {
+          for (const job of obj.queue) copy.queue.push(cloneJob(job))
+        })
         copyObjProps(obj, copy)
         return copy
       }
@@ -1118,7 +1146,11 @@ export const cloneWorldGraph = (
           }
           break
         case "awaitReturn":
-          copy = { kind: "awaitReturn", generator: cloneValue(r.generator) }
+          copy = {
+            kind: "awaitReturn",
+            generator: cloneValue(r.generator),
+            pending: clonePending(r.generator, r.pending, true) ?? [],
+          }
           break
         case "asyncFromSync":
           copy = {
@@ -1132,6 +1164,47 @@ export const cloneWorldGraph = (
       }
       memo.set(r, copy)
       if (copy !== r && r.owner !== undefined) copy.owner = cloneValue(r.owner)
+      return copy
+    }
+
+    // An async generator's queue entry, reached from the generator's queue or a run's own requests (`Frame.pending`,
+    // an `awaitReturn` reaction). A copied generator's entries are copies (one per entry, through the memo, so its
+    // queue and its runs reach the same one). A generator the shots share keeps its own; a run's copy names the same
+    // request, with this shot's resolving functions.
+    const cloneEntry = (generator: GeneratorObj, entry: GeneratorEntry): GeneratorEntry => {
+      const existing = memo.get(entry)
+      if (existing !== undefined) return existing as GeneratorEntry
+      const shared = cloneValue(generator) === generator
+      const copy = { request: entry.request, resolving: entry.resolving }
+      memo.set(entry, copy)
+      if (!shared) copy.request = cloneRequest(entry.request)
+      copy.resolving = cloneValue(entry.resolving)
+      return copy
+    }
+
+    // A run's own requests (see `Frame.pending`). A copied generator's queue is already the shot's own, so the run
+    // keeps copies of just its own. A run in progress (`inFlight`) on a generator the shots share also takes the
+    // requests queued on the generator now: their promises are the template's, so the shot answers its own copies.
+    const clonePending = (
+      generator: GeneratorObj,
+      pending: ReadonlyArray<GeneratorEntry> | undefined,
+      inFlight: boolean,
+    ): Array<GeneratorEntry> | undefined => {
+      const own = pending === undefined ? [] : [...pending]
+      if (inFlight && cloneValue(generator) === generator) {
+        const mine = new Set(own.map((entry) => entry.request))
+        for (const entry of generator.queue) if (!mine.has(entry.request)) own.push(entry)
+      }
+      if (pending === undefined && own.length === 0) return undefined
+      return own.map((entry) => cloneEntry(generator, entry))
+    }
+
+    const cloneRequest = (request: GeneratorRequest): GeneratorRequest => {
+      const existing = memo.get(request)
+      if (existing !== undefined) return existing as GeneratorRequest
+      const copy = { kind: request.kind, value: request.value }
+      memo.set(request, copy)
+      copy.value = cloneValue(request.value)
       return copy
     }
 
@@ -1200,6 +1273,14 @@ export const cloneWorldGraph = (
       copy.answer = cloneValue(frame.answer)
       copy.origin = frame.origin
       copy.counted = frame.counted
+      // A running generator body (not one suspended in its generator). An async one answers requests: see
+      // `clonePending`. One whose generator the shots share is the generator's body again when the shot runs.
+      const generator = frame.mode === Mode.GENERATOR ? frame.target : undefined
+      if (generator instanceof GeneratorObj) {
+        const running = generator.frame !== frame
+        if (generator.asynchronous) copy.pending = clonePending(generator, frame.pending, running)
+        if (running && copy.target === generator) runningShared.add(generator)
+      }
       return copy
     }
 
@@ -1207,7 +1288,7 @@ export const cloneWorldGraph = (
     const clonedExtra = extraRoots === undefined ? [] : extraRoots.map((x) => cloneValue(x))
     drainQueued()
     for (const [source, cursor] of cursors) sink.track(source instanceof MapObj ? source.map : source.set, cursor)
-    return { frames: clonedFrames, extra: clonedExtra, worldMap, remap: remapWorld }
+    return { frames: clonedFrames, extra: clonedExtra, worldMap, remap: remapWorld, running: [...runningShared] }
   } finally {
     setActiveWorld(prevWorld)
   }
@@ -1903,6 +1984,12 @@ const execResumeContinuation = (
   const clonedSlice = cloned.frames
   const clonedDelimited = cloned.extra[0] as DelimitedSchedulerObj | undefined
   const clonedGuards = cloned.extra[1] as Array<ResourceGuardObj>
+  // A generator this shot shares, captured mid-body, runs this shot's copy of the body now: an earlier shot may have
+  // left it suspended (at a later `yield`, with that shot's frame) or completed.
+  for (const generator of cloned.running) {
+    generator.state = "executing"
+    generator.frame = undefined
+  }
 
   // Register each active guard under the branch's copy of its logical owning world, so a handler inside this branch
   // still finds it when it captures. The owner is recorded on the continuation, not read off the guard: under
@@ -2624,7 +2711,21 @@ const continuationOnlySpecs = (checkOp?: (op: EffectOpObj) => void): ReadonlyArr
   {
     name: "Frame",
     ctor: Frame,
-    fields: ["fn", "code", "pc", "sp", "regs", "thisValue", "args", "mode", "target", "answer", "origin", "counted"],
+    fields: [
+      "fn",
+      "code",
+      "pc",
+      "sp",
+      "regs",
+      "thisValue",
+      "args",
+      "mode",
+      "target",
+      "answer",
+      "origin",
+      "counted",
+      "pending",
+    ],
     view: (frame: Frame) => [
       frame.fn,
       frame.code,
@@ -2638,6 +2739,7 @@ const continuationOnlySpecs = (checkOp?: (op: EffectOpObj) => void): ReadonlyArr
       frame.answer,
       frame.origin,
       frame.counted,
+      frame.pending,
     ],
     reset: frameResetProvider as ((v: never) => void) | undefined,
   },

@@ -6,6 +6,7 @@ import { nodeId, type Source } from "./runtime/source.js"
 import { type ClassSpec, codecShape, decode, encode, type Json, SnapshotError } from "./snapshot/codec.js"
 import { FORMAT, type Header, hash, hostsId, type Snapshot, validate } from "./snapshot/snapshot.js"
 import { AsyncFromSyncCloseTarget, FinallyTarget, VmScheduler } from "./async.js"
+import { Resolving } from "./scheduler.js"
 import { Code, codeFromJson, codeToJson, type CodeJson, hashCodeUnit, hashOf, validateCodeUnit } from "./code.js"
 import { effectClassSpecs, registerContinuationResetProviders } from "./effects.js"
 import { COMPILER_VERSION, compileSource } from "./compiler/compile.js"
@@ -98,7 +99,21 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
     {
       name: "Frame",
       ctor: Frame,
-      fields: ["fn", "code", "pc", "sp", "regs", "thisValue", "args", "mode", "target", "answer", "origin", "counted"],
+      fields: [
+        "fn",
+        "code",
+        "pc",
+        "sp",
+        "regs",
+        "thisValue",
+        "args",
+        "mode",
+        "target",
+        "answer",
+        "origin",
+        "counted",
+        "pending",
+      ],
       view: (frame: Frame) => [
         frame.fn,
         frame.code,
@@ -112,6 +127,7 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
         frame.answer,
         frame.origin,
         frame.counted,
+        frame.pending,
       ],
       reset: restoreFrame,
     },
@@ -415,6 +431,27 @@ function restoreFrame(frame: Frame): void {
   if (fn instanceof Fn && fn.code !== code) invalid("a frame's function does not run its code.")
   if (typeof frame.counted !== "boolean") invalid("a frame's call depth flag is not a boolean.")
   if (frame.args !== undefined && !Array.isArray(frame.args)) invalid("a frame's arguments are not a list.")
+  // A running async generator body's own requests: queue entries, each with the resolving functions it settles.
+  const pending = frame.pending as unknown
+  if (pending !== undefined) {
+    if (frame.mode !== Mode.GENERATOR || !Array.isArray(pending)) {
+      invalid("a frame's generator requests are not a list.")
+    }
+    for (const entry of pending as Array<unknown>) {
+      const { request, resolving } = (typeof entry === "object" && entry !== null ? entry : {}) as {
+        request?: { kind?: unknown } | null
+        resolving?: unknown
+      }
+      if (
+        !(resolving instanceof Resolving) ||
+        typeof request !== "object" ||
+        request === null ||
+        (request.kind !== "next" && request.kind !== "throw" && request.kind !== "return")
+      ) {
+        invalid("a frame's generator request is not one.")
+      }
+    }
+  }
   for (let at = sp, size = code.locals + code.maxStack; at < size; at++) regs.push(HOLE)
   frame.cells = fn instanceof Fn ? fn.cells : EMPTY_CELLS
 }
