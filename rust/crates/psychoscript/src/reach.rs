@@ -68,31 +68,23 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
         std.effect_op,
         std.continuation,
         std.shared_cell,
+        std.resource_guard,
+        std.delimited_scheduler,
+        std.schedule_op,
     ]
     .into_iter()
     .chain(std.typed)
     {
         t.id(id);
     }
+    if let Some(d) = vm.delimited {
+        t.id(d);
+    }
     for id in vm.template_objs_ref().iter().flatten() {
         t.id(*id);
     }
     for j in &vm.jobs {
-        match j {
-            Job::Reaction(r, o) => {
-                t.reaction(r);
-                t.outcome(o);
-            }
-            Job::Thenable {
-                promise,
-                thenable,
-                then,
-            } => {
-                t.id(*promise);
-                t.val(thenable);
-                t.val(then);
-            }
-        }
+        t.job(j);
     }
     for (p, _) in &vm.inbox {
         t.id(*p);
@@ -104,6 +96,9 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
         }
         if let Some(p) = c.promise {
             t.id(p);
+        }
+        if let Some(e) = c.handler_env {
+            t.id(e);
         }
     }
     t.vals(vm.replay.iter());
@@ -164,6 +159,39 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
     t.vals(h.namespaces.values());
     for a in h.host_namespaces.keys() {
         t.atom(*a);
+    }
+    if let Some(w) = vm.heap.worlds.as_deref()
+        && !w.guards.is_empty()
+    {
+        // Trace unreleased guards belonging to worlds under active handler markers on the stack (or the active world)
+        // so guards created without a local binding survive GC until capture, without pinning finished worlds.
+        let mut active_roots: Vec<u32> = Vec::new();
+        if vm.heap.world != 0 {
+            active_roots.push(vm.heap.world);
+        }
+        for f in &vm.frames {
+            if f.kind == FrameKind::Native(crate::native::NativeOp::Effects, crate::effects::HANDLE)
+                && f.yield_pc != crate::vm::NO_YIELD
+                && let Some(Kind::Handler(h)) = vm.heap.get(f.yield_pc as usize).map(|o| &o.kind)
+                && h.world != 0
+            {
+                active_roots.push(h.world);
+            }
+        }
+        if !active_roots.is_empty() {
+            for (&wid, list) in &w.guards {
+                if active_roots.iter().any(|&root| w.within(wid, root)) {
+                    for &gid in list {
+                        if matches!(
+                            vm.heap.get(gid as usize).map(|o| &o.kind),
+                            Some(Kind::ResourceGuard(g)) if !g.released()
+                        ) {
+                            t.id(gid);
+                        }
+                    }
+                }
+            }
+        }
     }
     if let Some(o) = &vm.outcome {
         t.outcome(o);
@@ -303,24 +331,57 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
         }
     }
 
+    fn job(&mut self, j: &Job) {
+        match j {
+            Job::Reaction(r, o) => {
+                self.reaction(r);
+                self.outcome(o);
+            }
+            Job::Thenable {
+                promise,
+                thenable,
+                then,
+                env,
+            } => {
+                self.id(*promise);
+                self.val(thenable);
+                self.val(then);
+                if let Some(e) = env {
+                    self.id(*e);
+                }
+            }
+        }
+    }
+
     fn reaction(&mut self, r: &Reaction) {
         match r {
             Reaction::Then {
                 on_ful,
                 on_rej,
                 derived,
+                env,
             } => {
                 self.val(on_ful);
                 self.val(on_rej);
                 self.id(*derived);
+                if let Some(e) = env {
+                    self.id(*e);
+                }
             }
             Reaction::Await(_) | Reaction::Program => {}
             Reaction::Cross(id) => self.id(*id),
             Reaction::Resolve(t) => self.id(*t),
             Reaction::Comb { comb, .. } => self.id(*comb),
-            Reaction::Finally { cleanup, derived } => {
+            Reaction::Finally {
+                cleanup,
+                derived,
+                env,
+            } => {
                 self.val(cleanup);
                 self.id(*derived);
+                if let Some(e) = env {
+                    self.id(*e);
+                }
             }
             Reaction::Restore { derived, outcome } => {
                 self.id(*derived);
@@ -396,8 +457,11 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                     PromiseState::Pending => {}
                     PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => self.val(v),
                 }
-                for r in &p.reactions {
-                    self.reaction(r);
+                for sr in &p.reactions {
+                    self.reaction(&sr.reaction);
+                    if let Some(s) = sr.sched {
+                        self.id(s);
+                    }
                 }
             }
             Kind::Generator(g) => self.gen_state(g),
@@ -456,14 +520,53 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                 self.atom(op.key);
             }
             Kind::SharedCell(v) => self.val(v),
-            Kind::Handler(h) => {
-                for (k, f) in &h.clauses {
+            Kind::HandlerSpec(s) => {
+                for (k, f) in &s.clauses {
                     self.atom(*k);
                     self.val(f);
                 }
-                self.val(&h.wildcard);
-                self.val(&h.ret);
-                self.val(&h.throw);
+                self.val(&s.wildcard);
+                self.val(&s.ret);
+                self.val(&s.throw);
+            }
+            Kind::Handler(h) => {
+                self.id(h.spec);
+                if let Some(d) = h.saved_delimited {
+                    self.id(d);
+                }
+                if let Some(p) = h.async_settling {
+                    self.id(p);
+                }
+                if let Some(p) = h.async_inner {
+                    self.id(p);
+                }
+            }
+            Kind::HandlerEnv(e) => {
+                self.id(e.spec);
+                if let Some(p) = e.parent {
+                    self.id(p);
+                }
+                if let Some(p) = e.async_settling {
+                    self.id(p);
+                }
+                if let Some(p) = e.async_inner {
+                    self.id(p);
+                }
+            }
+            Kind::DelimitedScheduler(d) => {
+                for j in &d.queue {
+                    self.job(j);
+                }
+                if let Some(p) = d.prev {
+                    self.id(p);
+                }
+            }
+            Kind::Abort(v) => self.val(v),
+            Kind::ResourceGuard(g) => {
+                self.atom(g.name);
+                self.val(&g.on_fork);
+                self.val(&g.on_suspend);
+                self.val(&g.on_abort);
             }
             Kind::Continuation(c) => {
                 if let Some(s) = &c.saved {
@@ -471,11 +574,21 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                 }
                 self.id(c.handler);
                 self.atom(c.op);
-                if let Some(t) = c.token {
-                    self.id(t);
+                self.id(c.shot_state);
+                if let Some(d) = c.saved_delimited {
+                    self.id(d);
+                }
+                if let Some(p) = c.async_settling {
+                    self.id(p);
+                }
+                if let Some(p) = c.async_inner {
+                    self.id(p);
                 }
                 for (_, p) in &c.asyncs {
                     self.id(*p);
+                }
+                for (g, _) in &c.guards {
+                    self.id(*g);
                 }
                 // What the trail keeps of the continuation's worlds as captured: each before-image's references,
                 // and the cells it overwrote. The objects it keeps images of live as long as it does, so their ids
@@ -488,6 +601,17 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                     for (cell, s) in &t.cells {
                         (self.0)(Ref::Cell(*cell));
                         self.val(&s.get());
+                    }
+                    for (s, p, e) in t.coroutines.values() {
+                        if let Some(s) = s {
+                            self.saved(s);
+                        }
+                        if let Some(p) = p {
+                            self.id(*p);
+                        }
+                        if let Some(e) = e {
+                            self.id(*e);
+                        }
                     }
                 }
             }

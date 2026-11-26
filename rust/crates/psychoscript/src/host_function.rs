@@ -1077,3 +1077,181 @@ impl fmt::Debug for Namespace {
         f.write_str("[Namespace]")
     }
 }
+
+/// First-class delimited continuation passed to a [`HostEffect`] handler when an unhandled named algebraic effect
+/// reaches the host. `Clone + Send + Sync` so it can be resumed 0, 1, or N times (even concurrently from async Rust
+/// handlers), thrown into, or cleanly aborted (`finally` unwinding + `ResourceGuard.onAbort`).
+#[derive(Clone)]
+pub struct HostContinuation {
+    pub(crate) op: Arc<str>,
+    pub(crate) snapshot: crate::Snapshot,
+    pub(crate) setup: crate::runtime::Setup,
+    pub(crate) used: Arc<std::sync::atomic::AtomicU32>,
+    pub(crate) aborted: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl HostContinuation {
+    /// The performed effect operation name (e.g. `"Approval.request"`).
+    pub fn op(&self) -> &str {
+        &self.op
+    }
+
+    /// How many times this continuation handle has been resumed or thrown into.
+    pub fn used(&self) -> u32 {
+        self.used.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether [`HostContinuation::abort`] has been called on this handle.
+    pub fn aborted(&self) -> bool {
+        self.aborted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The underlying snapshot captured at the `Effect.perform` boundary.
+    pub fn snapshot(&self) -> &crate::Snapshot {
+        &self.snapshot
+    }
+
+    /// Resumes the continuation synchronously with `value`, running a fresh isolated branch to completion.
+    pub fn resume(&self, value: impl Into<HostValue>) -> crate::Outcome {
+        self.used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::program::run_host_continuation(
+            self.setup.clone(),
+            self.snapshot.clone(),
+            crate::program::HostContAction::Resume(value.into()),
+        )
+    }
+
+    /// Resumes the continuation asynchronously with `value` on any executor.
+    pub fn resume_async(&self, value: impl Into<HostValue>) -> BoxFuture<'static, crate::Outcome> {
+        self.used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let setup = self.setup.clone();
+        let snapshot = self.snapshot.clone();
+        let hv = value.into();
+        Box::pin(crate::program::run_host_continuation_async(
+            setup,
+            snapshot,
+            crate::program::HostContAction::Resume(hv),
+        ))
+    }
+
+    /// Throws `error` into the continuation synchronously, running a fresh isolated branch to completion.
+    pub fn throw(&self, error: impl Into<HostError>) -> crate::Outcome {
+        self.used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::program::run_host_continuation(
+            self.setup.clone(),
+            self.snapshot.clone(),
+            crate::program::HostContAction::Throw(error.into()),
+        )
+    }
+
+    /// Throws `error` into the continuation asynchronously.
+    pub fn throw_async(&self, error: impl Into<HostError>) -> BoxFuture<'static, crate::Outcome> {
+        self.used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let setup = self.setup.clone();
+        let snapshot = self.snapshot.clone();
+        let err = error.into();
+        Box::pin(crate::program::run_host_continuation_async(
+            setup,
+            snapshot,
+            crate::program::HostContAction::Throw(err),
+        ))
+    }
+
+    /// Aborts the continuation synchronously: unwinds pending `finally` blocks (skipping `catch`) and runs unreleased
+    /// `ResourceGuard` `onAbort` hooks.
+    pub fn abort(&self, reason: impl Into<HostValue>) -> crate::Outcome {
+        self.aborted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::program::run_host_continuation(
+            self.setup.clone(),
+            self.snapshot.clone(),
+            crate::program::HostContAction::Abort(reason.into()),
+        )
+    }
+
+    /// Aborts the continuation asynchronously.
+    pub fn abort_async(&self, reason: impl Into<HostValue>) -> BoxFuture<'static, crate::Outcome> {
+        self.aborted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let setup = self.setup.clone();
+        let snapshot = self.snapshot.clone();
+        let r = reason.into();
+        Box::pin(crate::program::run_host_continuation_async(
+            setup,
+            snapshot,
+            crate::program::HostContAction::Abort(r),
+        ))
+    }
+}
+
+impl fmt::Debug for HostContinuation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostContinuation")
+            .field("op", &self.op)
+            .field("used", &self.used())
+            .field("aborted", &self.aborted())
+            .finish()
+    }
+}
+
+type SyncEffectFn =
+    dyn Fn(HostValue, HostContinuation, &Call) -> HostResult + Send + Sync + 'static;
+type AsyncEffectFn = dyn Fn(HostValue, HostContinuation, Call) -> BoxFuture<'static, HostResult>
+    + Send
+    + Sync
+    + 'static;
+
+#[derive(Clone)]
+pub(crate) enum HostEffectKind {
+    /// Tail-resumptive host comodel (`HostFunction`, sync or async).
+    Fn(HostFunction),
+    /// Synchronous full continuation handler.
+    Sync(Arc<SyncEffectFn>),
+    /// Asynchronous full continuation handler.
+    Async(Arc<AsyncEffectFn>),
+}
+
+/// A host handler registered via [`Runtime::effects`](crate::Runtime::effects) for an unhandled named algebraic effect.
+/// Either a tail-resumptive [`HostFunction`] comodel (`HostEffect::from(HostFunction::new(...))`), or a full
+/// continuation handler receiving `(arg, k, call)` via [`HostEffect::new`] / [`HostEffect::new_async`].
+#[derive(Clone)]
+pub struct HostEffect {
+    pub(crate) kind: HostEffectKind,
+}
+
+impl HostEffect {
+    /// A synchronous full continuation handler receiving `(arg, k, call)`.
+    pub fn new(
+        f: impl Fn(HostValue, HostContinuation, &Call) -> HostResult + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            kind: HostEffectKind::Sync(Arc::new(f)),
+        }
+    }
+
+    /// An asynchronous full continuation handler receiving `(arg, k, call)` and returning a future.
+    pub fn new_async<F>(
+        f: impl Fn(HostValue, HostContinuation, Call) -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = HostResult> + Send + 'static,
+    {
+        Self {
+            kind: HostEffectKind::Async(Arc::new(move |arg, k, call| Box::pin(f(arg, k, call)))),
+        }
+    }
+}
+
+impl From<HostFunction> for HostEffect {
+    fn from(f: HostFunction) -> Self {
+        Self {
+            kind: HostEffectKind::Fn(f),
+        }
+    }
+}
+
+impl fmt::Debug for HostEffect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[HostEffect]")
+    }
+}

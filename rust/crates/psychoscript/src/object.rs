@@ -226,7 +226,7 @@ pub enum PromiseState {
 #[derive(Clone)]
 pub struct PromiseData {
     pub state: PromiseState,
-    pub reactions: Vec<crate::vm::Reaction>,
+    pub reactions: Vec<crate::vm::ScheduledReaction>,
 }
 
 /// Key for Map and Set under SameValueZero; strings compare by their interned atom.
@@ -618,6 +618,16 @@ pub enum Kind {
     SharedCell(Value),
     /// The handler an `Effect.handle` marker frame installs, never reachable as a value; see `effects.rs`.
     Handler(Box<crate::effects::HandlerData>),
+    /// Immutable clauses and options of an `Effect.handle` handler, shared across async wakes; see `effects.rs`.
+    HandlerSpec(Box<crate::effects::HandlerSpec>),
+    /// Immutable linked list of active handlers captured across `await` and `.then` reactions; see `effects.rs`.
+    HandlerEnv(Box<crate::effects::HandlerEnv>),
+    /// Delimited microtask sub-scheduler (`Effect.runDelimited`, `Effect.explorePromises`); see `effects.rs`.
+    DelimitedScheduler(Box<crate::effects::DelimitedScheduler>),
+    /// Uncatchable unwind sentinel raised by `k.abort(reason?)`; skips `catch` and runs `finally` until `ABORT_BARRIER`.
+    Abort(Value),
+    /// Linear / affine resource lifecycle guard (`Effect.guard`); see `effects.rs`.
+    ResourceGuard(Box<crate::effects::ResourceGuard>),
 }
 
 #[derive(Clone)]

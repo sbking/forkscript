@@ -211,7 +211,7 @@ impl Data {
     }
 
     /// The data as a host value, for what saves it.
-    pub(crate) fn to_host(&self) -> crate::HostValue {
+    pub fn to_host(&self) -> crate::HostValue {
         use crate::HostValue;
         match self {
             Data::Null => HostValue::Null,

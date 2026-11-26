@@ -282,10 +282,15 @@ impl SuspendWatch for Unwatched {
 /// The host globals a run gets, made by the runtime's `globals(run)` when it starts or resumes.
 pub type Globals = Arc<[(String, HostValue)]>;
 
+/// The host effect handlers a run gets, made by the runtime's `effects(run)` when it starts or resumes.
+pub type HostEffects = Arc<[(String, crate::HostEffect)]>;
+
 /// The host state of one run.
 pub struct RunHost {
     /// The run's host globals.
     pub(crate) globals: Globals,
+    /// Host handlers for unhandled named algebraic effects.
+    pub(crate) effects: HostEffects,
     /// Module names that load a global, beyond its own name.
     pub(crate) modules: Arc<[(String, String)]>,
     pub(crate) translate: Translate,
@@ -381,12 +386,14 @@ impl RunHost {
 
     pub(crate) fn new(
         globals: Globals,
+        effects: HostEffects,
         modules: Arc<[(String, String)]>,
         translate: Translate,
         run: Run,
     ) -> Self {
         Self {
             globals,
+            effects,
             modules,
             translate,
             run,
@@ -418,9 +425,19 @@ impl RunHost {
         }
     }
 
+    /// Looks up a registered host effect handler by operation name.
+    pub(crate) fn lookup_host_effect(&self, name: &str) -> Option<crate::HostEffect> {
+        self.effects
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, h)| h.clone())
+    }
+
     /// A run with no host globals, for what the snapshot's tables need.
     pub(crate) fn bare() -> Self {
         Self::new(
+            Arc::from([]),
             Arc::from([]),
             Arc::from([]),
             Translate::default(),
@@ -800,6 +817,58 @@ pub fn call_namespace(vm: &mut Vm, id: Id, args: &[Value], callee: Value) -> Res
         owner: None,
     };
     call_host(vm, &f, args, target, callee)
+}
+
+/// Invokes a tail-resumptive `HostFunction` registered via `Runtime::effects` for an unhandled named effect.
+pub(crate) fn invoke_host_effect_fn(
+    vm: &mut Vm,
+    f: &HostFunction,
+    arg: Value,
+    op_name: &str,
+) -> Res {
+    let target = Target {
+        label: format!("effect:{op_name}"),
+        path: None,
+        owner: None,
+    };
+    call_host(vm, &Callee::Fn(f.clone()), &[arg], target, Value::Undef)
+}
+
+/// Converts a performed effect's payload into a `HostValue` for a full `HostEffect` continuation handler.
+pub(crate) fn cross_host_effect_arg(
+    vm: &mut Vm,
+    arg: Value,
+    op_name: &str,
+) -> Result<HostValue, Value> {
+    let label = format!("effect:{op_name}");
+    let mut waiting = Vec::new();
+    let mut seen = Vec::new();
+    let mut cx = ToHost {
+        callee: &label,
+        arg: 0,
+        seen: &mut seen,
+        waiting: &mut waiting,
+        back: None,
+        max: vm.value_depth(),
+    };
+    let v = to_host(vm, &arg, 0, &mut cx)?;
+    if !waiting.is_empty() {
+        return Err(vm.type_error(&format!(
+            "{label} argument contains a pending promise, which cannot cross to a HostEffect handler."
+        )));
+    }
+    Ok(v.unwrap_or(HostValue::Undefined))
+}
+
+/// Converts a `HostValue` back into a guest VM `Value` (for `HostContinuation::resume` / `throw` / `abort` / `HostEffect` results).
+pub(crate) fn value_from_host(vm: &mut Vm, hv: &HostValue, label: &str) -> Result<Value, Value> {
+    let place = Place::default();
+    from_host(vm, hv, label, &place, 0)
+}
+
+/// Converts a `HostError` into a guest VM error `Value`.
+pub(crate) fn error_value_from_host(vm: &mut Vm, err: HostError, label: &str) -> Value {
+    error_from_host(vm, &err, label, 0).unwrap_or_else(|e| e)
 }
 
 /// Where a host function is, and how its calls are named and saved: the reference's `HostTarget`.
@@ -1289,20 +1358,24 @@ fn promise_like_method(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> 
     // `Promise.prototype`: it only registers its reactions.
     let derived = vm.new_promise();
     let (first, second) = (crate::builtins::arg(args, 0), crate::builtins::arg(args, 1));
+    let env = crate::effects::capture_handler_env(vm, vm.frames.len(), None);
     let reaction = match vm.text(name) {
         "then" => crate::vm::Reaction::Then {
             on_ful: first,
             on_rej: second,
             derived,
+            env,
         },
         "catch" => crate::vm::Reaction::Then {
             on_ful: Value::Undef,
             on_rej: first,
             derived,
+            env,
         },
         _ if vm.is_callable(&first) => crate::vm::Reaction::Finally {
             cleanup: first,
             derived,
+            env,
         },
         _ => crate::vm::Reaction::Resolve(derived),
     };

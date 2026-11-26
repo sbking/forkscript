@@ -142,6 +142,8 @@ pub enum Step {
     CallSettling(usize),
     /// The built-in's result: the frame is popped and its caller receives this.
     Done(Value),
+    /// Pause execution immediately leaving this native frame at `START` on top of the stack (for `HostEffect`).
+    Suspend,
 }
 
 /// The code of every native frame, which never runs: one instruction for each place it continues from.

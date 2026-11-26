@@ -63,8 +63,9 @@ pub use exec::BoxFuture;
 #[doc(hidden)]
 pub use gc::HeapStats;
 pub use host_function::{
-    Call, CallType, DurableCall, DurableFunction, Failure, HostError, HostFunction, HostResult,
-    HostString, HostValue, Namespace, Resolved, Returned, SnapshotHooks, TypedArray, TypedKind,
+    Call, CallType, DurableCall, DurableFunction, Failure, HostContinuation, HostEffect, HostError,
+    HostFunction, HostResult, HostString, HostValue, Namespace, Resolved, Returned, SnapshotHooks,
+    TypedArray, TypedKind,
 };
 pub use program::{Program, RunOutcome, RunningCall, SuspendError, Suspended, Suspender};
 pub use run::{Code, Compiled};

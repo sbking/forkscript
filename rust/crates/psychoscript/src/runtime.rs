@@ -175,11 +175,13 @@ impl ProgramOptions {
 }
 
 type GlobalsFn = dyn Fn(&Run) -> Vec<(String, HostValue)> + Send + Sync;
+type EffectsFn = dyn Fn(&Run) -> Vec<(String, crate::HostEffect)> + Send + Sync;
 
 /// What a runtime shares with every run it starts.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Setup {
-    pub globals: Option<Box<GlobalsFn>>,
+    pub globals: Option<Arc<GlobalsFn>>,
+    pub effects: Option<Arc<EffectsFn>>,
     pub modules: Arc<[(String, String)]>,
     pub limits: Limits,
     pub translate: Translate,
@@ -193,15 +195,27 @@ impl Setup {
             None => std::sync::Arc::from([]),
         }
     }
+
+    /// The host effect handlers for a run, made when it starts or resumes.
+    pub(crate) fn effects_for(&self, run: &Run) -> crate::host::HostEffects {
+        match &self.effects {
+            Some(effects) => effects(run).into(),
+            None => std::sync::Arc::from([]),
+        }
+    }
 }
 
 /// A reusable confined runtime over host globals: each run of a program is independent.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Runtime {
     setup: Setup,
 }
 
 impl Runtime {
+    pub(crate) fn from_setup(setup: Setup) -> Self {
+        Self { setup }
+    }
+
     /// A runtime with no host globals, no limits, and the default translation; the reference's `Runtime.make()`.
     pub fn make() -> Self {
         Self::default()
@@ -218,8 +232,27 @@ impl Runtime {
         K: Into<String>,
         V: Into<HostValue>,
     {
-        self.setup.globals = Some(Box::new(move |run| {
+        self.setup.globals = Some(Arc::new(move |run| {
             globals(run)
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect()
+        }));
+        self
+    }
+
+    /// Host handlers for unhandled named algebraic effects (`Effect.perform("Op.name", arg)` or `defineEffect`),
+    /// made for each run when it starts and again when it resumes: tail-resumptive [`HostFunction`](crate::HostFunction)
+    /// comodels or full [`HostEffect`](crate::HostEffect) continuation handlers.
+    pub fn effects<F, I, K, V>(mut self, effects: F) -> Self
+    where
+        F: Fn(&Run) -> I + Send + Sync + 'static,
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<crate::HostEffect>,
+    {
+        self.setup.effects = Some(Arc::new(move |run| {
+            effects(run)
                 .into_iter()
                 .map(|(k, v)| (k.into(), v.into()))
                 .collect()

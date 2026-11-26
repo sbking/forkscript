@@ -35,7 +35,31 @@ pub(crate) const NATIVE_FUEL: i32 = 50;
 #[derive(Clone, Copy)]
 pub struct Handler {
     pub(crate) pc: u32,
+    /// Relative stack height in bits 0..30; bit 31 (`FINALLY`) marks a `finally` or `ABORT_BARRIER` handler that
+    /// `k.abort()` unwinds into while skipping `catch` handlers.
     pub(crate) sp: u32,
+}
+
+impl Handler {
+    pub(crate) const FINALLY: u32 = 1 << 31;
+
+    #[inline(always)]
+    pub(crate) fn new(pc: u32, sp: u32, finally: bool) -> Self {
+        Self {
+            pc,
+            sp: if finally { sp | Self::FINALLY } else { sp },
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn sp_offset(self) -> usize {
+        (self.sp & !Self::FINALLY) as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_finally(self) -> bool {
+        self.sp & Self::FINALLY != 0
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -130,6 +154,16 @@ pub struct Coroutine {
     /// The continuation that parked its async frame and owns it (see `effects.rs`): not a root, but traced and freed
     /// with that continuation.
     pub owner: Option<Id>,
+    /// Active algebraic effect handler environment captured at `await` (a `Kind::HandlerEnv`); restored on wake.
+    pub handler_env: Option<Id>,
+}
+
+/// A reaction registered on a pending promise, tagged with the delimited scheduler active at registration time so
+/// settlement routes to the scheduler that owned the reaction even if settled later from outside it.
+#[derive(Clone)]
+pub struct ScheduledReaction {
+    pub reaction: Reaction,
+    pub sched: Option<Id>,
 }
 
 #[derive(Clone)]
@@ -138,6 +172,7 @@ pub enum Reaction {
         on_ful: Value,
         on_rej: Value,
         derived: Id,
+        env: Option<Id>,
     },
     Await(u32),
     /// Settle the target the same way, if it is still pending.
@@ -149,6 +184,7 @@ pub enum Reaction {
     Finally {
         cleanup: Value,
         derived: Id,
+        env: Option<Id>,
     },
     Restore {
         derived: Id,
@@ -169,12 +205,14 @@ pub enum Reaction {
     },
 }
 
+#[derive(Clone)]
 pub enum Job {
     Reaction(Reaction, Result<Value, Value>),
     Thenable {
         promise: Id,
         thenable: Value,
         then: Value,
+        env: Option<Id>,
     },
 }
 
@@ -363,6 +401,8 @@ pub struct Vm {
     /// Set while a native function runs called from Rust (`call`), not from the dispatch loop: a Rust frame waits on
     /// it, so it must not capture or reinstate a continuation.
     pub(crate) rust_native: bool,
+    /// Active delimited microtask sub-scheduler (`Kind::DelimitedScheduler`), if inside `Effect.runDelimited`.
+    pub(crate) delimited: Option<Id>,
     /// Algebraic effects' own state, once a program uses `Effect`. Last, away from the hot fields.
     pub(crate) effects: Option<Box<crate::effects::EffectState>>,
 }
@@ -474,6 +514,7 @@ impl Vm {
             slice: None,
             console: None,
             rust_native: false,
+            delimited: None,
             effects: None,
         }
     }
@@ -2075,7 +2116,10 @@ impl Vm {
                 }
                 Ok(None)
             }
-            crate::native::Step::Pushed => Ok(None),
+            crate::native::Step::Pushed => {
+                self.entered = false;
+                Ok(None)
+            }
             crate::native::Step::DoneEmpty => {
                 let frame = self.frames.pop().expect("frame");
                 self.stack.truncate(frame.base - 2);
@@ -2092,6 +2136,11 @@ impl Vm {
             crate::native::Step::CallSettling(argc) => {
                 self.call_op_settling(argc)?;
                 Ok(None)
+            }
+            crate::native::Step::Suspend => {
+                self.frames[fi].pc = crate::native::START;
+                self.suspended = true;
+                Ok(Some(Slot::UNDEF))
             }
             crate::native::Step::Done(v) => {
                 let frame = self.frames.pop().expect("frame");
@@ -2231,38 +2280,89 @@ impl Vm {
         self.locate(e, &func, pc);
     }
 
+    /// Whether `v` is the internal uncatchable abort sentinel raised by `k.abort()`.
+    #[inline(always)]
+    pub(crate) fn is_abort(&self, v: Value) -> bool {
+        matches!(v, Value::Obj(id) if matches!(self.heap.get(id as usize).map(|o| &o.kind), Some(Kind::Abort(_))))
+    }
+
     /// Unwinds to the nearest handler. `Err` carries what `run` must return when the base frame is left.
     #[inline(never)]
     fn handle_throw(&mut self, e: Value) -> Result<(), Result<Exit, Value>> {
         // The reference unwinds a throw in its driver loop, which starts the host calls queued so far.
         self.handover();
         let fatal = self.fatal.is_some();
+        let aborting = !fatal && self.is_abort(e);
         loop {
             let Some(f) = self.frames.last() else {
                 return Err(Err(e));
             };
             if !fatal && self.handlers.len() > f.hbase as usize {
-                self.stack_caught(&e, self.frames.len() - 1);
-                // A handler in bytecode receives it (the reference's prelude too); a native frame's passes it on.
-                if !matches!(
-                    self.frames.last().expect("frame").kind,
-                    FrameKind::Native(..)
-                ) {
-                    self.receive_host_failure(&e);
+                if !aborting {
+                    self.stack_caught(&e, self.frames.len() - 1);
+                    // A handler in bytecode receives it (the reference's prelude too); a native frame's passes it on.
+                    if !matches!(
+                        self.frames.last().expect("frame").kind,
+                        FrameKind::Native(..)
+                    ) {
+                        self.receive_host_failure(&e);
+                    }
+                    let f = self.frames.last_mut().expect("frame");
+                    let h = self.handlers.pop().expect("handler");
+                    let sp = f.base + h.sp_offset();
+                    f.pc = h.pc as usize;
+                    self.stack.truncate(sp);
+                    self.push(e);
+                    return Ok(());
                 }
-                let f = self.frames.last_mut().expect("frame");
-                let h = self.handlers.pop().expect("handler");
-                let sp = f.base + h.sp as usize;
-                f.pc = h.pc as usize;
-                self.stack.truncate(sp);
-                self.push(e);
-                return Ok(());
+                // `k.abort()` unwinds only `finally` blocks and stops at `ABORT_BARRIER`: it skips user `catch`
+                // blocks and `Effect.handle` `throw` clauses (restoring each handler's world as its marker pops).
+                let fkind = f.kind;
+                let hbase = f.hbase as usize;
+                if fkind
+                    == FrameKind::Native(crate::native::NativeOp::Effects, crate::effects::HANDLE)
+                {
+                    self.handlers.truncate(hbase);
+                } else {
+                    while self.handlers.len() > hbase {
+                        let h = self.handlers.pop().expect("handler");
+                        if h.is_finally() {
+                            let f = self.frames.last_mut().expect("frame");
+                            let sp = f.base + h.sp_offset();
+                            f.pc = h.pc as usize;
+                            self.stack.truncate(sp);
+                            self.push(e);
+                            return Ok(());
+                        }
+                    }
+                }
             }
             let frame = self.frames.pop().expect("frame");
             self.handlers.truncate(frame.hbase as usize);
             self.stack.truncate(frame.base - 2);
             match frame.kind {
+                FrameKind::Native(crate::native::NativeOp::Effects, crate::effects::HANDLE)
+                    if frame.yield_pc != NO_YIELD =>
+                {
+                    if let Some(Kind::Handler(h)) =
+                        self.heap.get(frame.yield_pc as usize).map(|o| &o.kind)
+                    {
+                        let (parent, saved_delimited) = (h.parent, h.saved_delimited);
+                        self.heap.world = parent;
+                        self.delimited = saved_delimited;
+                    }
+                    if frame.is_base {
+                        return Err(Err(e));
+                    }
+                }
                 FrameKind::Async(c) if !fatal => {
+                    if aborting {
+                        self.free_coroutine(c);
+                        if frame.is_base {
+                            return Err(Err(e));
+                        }
+                        continue;
+                    }
                     let result = match self.coroutines[c as usize].promise {
                         Some(p) => {
                             self.free_coroutine(c);
@@ -2282,7 +2382,7 @@ impl Vm {
                 }
                 FrameKind::Generator(g, _) => {
                     self.leave_generator(g, None);
-                    if self.is_async_generator(g) && !fatal {
+                    if self.is_async_generator(g) && !fatal && !aborting {
                         self.async_generator_finish(g, Err(e));
                         return Err(Ok(Exit::Return(Slot::pack(Value::Undef))));
                     }
@@ -2330,11 +2430,7 @@ impl Vm {
         (saved, is_base)
     }
 
-    fn restore_frame(&mut self, saved: &mut SavedFrame) -> bool {
-        self.restore_frame_as(saved, true)
-    }
-
-    /// `restore_frame`, with the first frame made the base of the run that continues it (`base`), as a coroutine's
+    /// `restore_frame_as`, with the first frame made the base of the run that continues it (`base`), as a coroutine's
     /// is, or left as it was parked, as a continuation's frames are reinstated above the frame resuming them.
     pub(crate) fn restore_frame_as(&mut self, saved: &mut SavedFrame, base: bool) -> bool {
         if !saved.splits.is_empty() {
@@ -2645,6 +2741,7 @@ impl Vm {
             Some(c) => {
                 self.coroutines[c as usize].promise = promise;
                 self.coroutines[c as usize].owner = None;
+                self.coroutines[c as usize].handler_env = None;
                 c
             }
             None => {
@@ -2652,6 +2749,7 @@ impl Vm {
                     saved: None,
                     promise,
                     owner: None,
+                    handler_env: None,
                 });
                 self.coroutines.len() as u32 - 1
             }
@@ -2661,9 +2759,13 @@ impl Vm {
     /// Frees a coroutine record nothing refers to any more. Its saved frame, emptied when it was restored, stays for
     /// the next one to reuse.
     pub(crate) fn free_coroutine(&mut self, c: u32) {
+        if self.heap.barrier & crate::collector::TRAILING != 0 {
+            self.trail_coroutine(c);
+        }
         let co = &mut self.coroutines[c as usize];
         co.promise = None;
         co.owner = None;
+        co.handler_env = None;
         if co
             .saved
             .as_ref()
@@ -2675,10 +2777,22 @@ impl Vm {
     }
 
     pub fn resume_coroutine(&mut self, c: u32, outcome: Result<Value, Value>) -> Result<(), Value> {
+        if self.heap.barrier & crate::collector::TRAILING != 0 {
+            self.trail_coroutine(c);
+        }
+        let env = self.coroutines[c as usize].handler_env.take();
         let Some(mut saved) = self.coroutines[c as usize].saved.take() else {
             return Ok(());
         };
-        let restored = self.restore_frame(&mut saved);
+        if saved.frame.is_none() {
+            self.coroutines[c as usize].saved = Some(saved);
+            return Ok(());
+        }
+        let pushed_markers = match env {
+            Some(e) => crate::effects::restore_handler_env_on_wake(self, e, None, true),
+            None => false,
+        };
+        let restored = self.restore_frame_as(&mut saved, !pushed_markers);
         self.coroutines[c as usize].saved = Some(saved);
         if !restored {
             return Ok(());
@@ -3140,7 +3254,12 @@ impl Vm {
                 let (base, mode) = (self.frames[fi].base, self.frames[fi].pc);
                 match self.native_op(fi, op, sub, base, mode) {
                     Ok(None) => continue 'outer,
-                    Ok(Some(v)) => return Ok(Exit::Return(v)),
+                    Ok(Some(v)) => {
+                        if self.suspended {
+                            return Ok(Exit::Suspend);
+                        }
+                        return Ok(Exit::Return(v));
+                    }
                     Err(e) => {
                         self.locate_native(&e, fi);
                         match self.handle_throw(e) {
@@ -4451,9 +4570,15 @@ impl Vm {
                                 throw!(self.syntax_error("await is only valid in async functions"))
                             }
                         };
+                        if self.heap.barrier & crate::collector::TRAILING != 0 {
+                            self.trail_coroutine(c);
+                        }
+                        let inner_p = self.coroutines[c as usize].promise;
+                        let env = crate::effects::capture_handler_env(self, fi, inner_p);
                         let reuse = self.coroutines[c as usize].saved.take();
                         let (saved, is_base) = self.save_top_frame(pc, true, reuse);
                         self.coroutines[c as usize].saved = Some(saved);
+                        self.coroutines[c as usize].handler_env = env;
                         self.await_value(v, c);
                         let result = match self.coroutines[c as usize].promise {
                             Some(p) => Value::Obj(p),
@@ -4541,9 +4666,13 @@ impl Vm {
                         let v = self.pop();
                         throw!(v);
                     }
-                    Op::PushCatch(t) | Op::PushFinally(t) => {
+                    Op::PushCatch(t) => {
                         let sp = (self.stack.len() - base) as u32;
-                        self.handlers.push(Handler { pc: t, sp });
+                        self.handlers.push(Handler::new(t, sp, false));
+                    }
+                    Op::PushFinally(t) => {
+                        let sp = (self.stack.len() - base) as u32;
+                        self.handlers.push(Handler::new(t, sp, true));
                     }
                     Op::PopTry => {
                         if self.handlers.len() > self.frames[fi].hbase as usize {

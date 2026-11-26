@@ -690,12 +690,14 @@ fn promise_then(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let on_ful = reaction_handler(vm, arg(args, 0), "then")?;
     let on_rej = reaction_handler(vm, arg(args, 1), "then")?;
     let derived = vm.new_promise();
+    let env = crate::effects::capture_handler_env(vm, vm.frames.len(), None);
     vm.perform_then(
         p,
         Reaction::Then {
             on_ful,
             on_rej,
             derived,
+            env,
         },
     );
     Ok(Value::Obj(derived))
@@ -705,12 +707,14 @@ fn promise_catch(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let p = this_promise(vm, &this, "catch")?;
     let on_rej = reaction_handler(vm, arg(args, 0), "catch")?;
     let derived = vm.new_promise();
+    let env = crate::effects::capture_handler_env(vm, vm.frames.len(), None);
     vm.perform_then(
         p,
         Reaction::Then {
             on_ful: Value::Undef,
             on_rej,
             derived,
+            env,
         },
     );
     Ok(Value::Obj(derived))
@@ -739,7 +743,15 @@ fn promise_finally(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let cleanup = reaction_handler(vm, arg(args, 0), "finally")?;
     let derived = vm.new_promise();
     if vm.is_callable(&cleanup) {
-        vm.perform_then(p, Reaction::Finally { cleanup, derived });
+        let env = crate::effects::capture_handler_env(vm, vm.frames.len(), None);
+        vm.perform_then(
+            p,
+            Reaction::Finally {
+                cleanup,
+                derived,
+                env,
+            },
+        );
     } else {
         vm.perform_then(p, Reaction::Resolve(derived));
     }

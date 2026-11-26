@@ -20,10 +20,13 @@
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
-use crate::effects::{Cont, HandlerData, ISOLATE, OPS_OFF};
+use crate::effects::{
+    ASYNC_CHAINED, Cont, DelimitedScheduler, H_CHAINED, H_FROM_ASYNC_WAKE, H_OPS_OFF, HandlerData,
+    HandlerEnv, HandlerSpec, ISOLATE,
+};
 use crate::object::*;
 use crate::value::{Id, Slot, Value};
-use crate::vm::{Frame, FrameKind, NO_YIELD, Reaction, SavedFrame, Vm};
+use crate::vm::{Frame, FrameKind, Job, NO_YIELD, Reaction, SavedFrame, Vm};
 
 /// How a saved frame's stack is laid out: a park's segment starts two slots below its first frame's locals and keeps
 /// the other frames' bases relative to it; a suspended generator's stack is its own, its frame's base absolute.
@@ -44,12 +47,14 @@ struct Cloner {
     worlds: FxHashMap<u32, u32>,
     objs: FxHashMap<Id, Id>,
     cells: FxHashMap<u32, u32>,
+    /// Old coroutine id -> cloned coroutine id within this fork.
+    coroutines_map: FxHashMap<u32, u32>,
     /// Copies allocated but not filled yet, with the contents to relocate into them.
     work: Vec<(Id, Obj)>,
     cell_work: Vec<(u32, Slot)>,
     /// Continuations copied with an armed trail, armed once the copy is complete.
     arm: Vec<Id>,
-    /// Coroutines made for copied async frames, freed again if the copy fails.
+    /// Coroutines made for copied async frames or cloned await reactions, freed again if the copy fails.
     coroutines: Vec<u32>,
 }
 
@@ -117,6 +122,58 @@ impl Cloner {
             return *s;
         }
         vm.cells.get(c as usize).copied().unwrap_or(Slot::UNDEF)
+    }
+
+    fn coroutine_image(
+        &self,
+        vm: &Vm,
+        c: u32,
+    ) -> (Option<Box<SavedFrame>>, Option<Id>, Option<Id>) {
+        if let Some(k) = self.src
+            && let Kind::Continuation(cont) = &vm.heap[k as usize].kind
+            && let Some(t) = &cont.trail
+            && let Some(snap) = t.coroutines.get(&c)
+        {
+            return snap.clone();
+        }
+        match vm.coroutines.get(c as usize) {
+            Some(co) => (co.saved.clone(), co.promise, co.handler_env),
+            None => (None, None, None),
+        }
+    }
+
+    /// Clones a pending coroutine reached from a `Reaction::Await(c)` if its promise belongs to `self.set`.
+    fn clone_coroutine(&mut self, vm: &mut Vm, c: u32) -> Result<u32, Value> {
+        if let Some(&nc) = self.coroutines_map.get(&c) {
+            return Ok(nc);
+        }
+        let (saved, promise, handler_env) = self.coroutine_image(vm, c);
+        let Some(p) = promise else {
+            return Err(unsupported(vm, "pending async work"));
+        };
+        if !self.in_set(vm.obj_world(p)) {
+            return Ok(c);
+        }
+        let nc = vm.new_coroutine(None);
+        self.coroutines.push(nc);
+        self.coroutines_map.insert(c, nc);
+        let np = self.obj(vm, p)?;
+        vm.coroutines[nc as usize].promise = Some(np);
+        let nenv = match handler_env {
+            Some(e) => Some(self.obj(vm, e)?),
+            None => None,
+        };
+        let nsaved = match saved {
+            Some(mut s) => {
+                let mut ignored = Vec::new();
+                self.saved(vm, &mut s, Layout::Park, &[(c, p)], Some(&mut ignored))?;
+                Some(s)
+            }
+            None => None,
+        };
+        vm.coroutines[nc as usize].saved = nsaved;
+        vm.coroutines[nc as usize].handler_env = nenv;
+        Ok(nc)
     }
 
     /// The copy of object `id`, allocated now and filled later; `id` itself when it is not copied.
@@ -218,15 +275,25 @@ impl Cloner {
                 f.kind = FrameKind::Generator(g, r);
             }
             FrameKind::Async(c) => {
-                let promise = match asyncs.iter().find(|(r, _)| *r == c) {
-                    Some((_, p)) => self.obj(vm, *p)?,
-                    None => return Err(unsupported(vm, "the program's own body")),
-                };
-                if let Some(made) = made {
-                    let n = vm.new_coroutine(Some(promise));
-                    self.coroutines.push(n);
-                    made.push((n, promise));
-                    f.kind = FrameKind::Async(n);
+                if let Some(&nc) = self.coroutines_map.get(&c) {
+                    if let Some(made) = made
+                        && let Some(p) = vm.coroutines[nc as usize].promise
+                    {
+                        made.push((nc, p));
+                    }
+                    f.kind = FrameKind::Async(nc);
+                } else {
+                    let promise = match asyncs.iter().find(|(r, _)| *r == c) {
+                        Some((_, p)) => self.obj(vm, *p)?,
+                        None => return Err(unsupported(vm, "the program's own body")),
+                    };
+                    if let Some(made) = made {
+                        let n = vm.new_coroutine(Some(promise));
+                        self.coroutines.push(n);
+                        self.coroutines_map.insert(c, n);
+                        made.push((n, promise));
+                        f.kind = FrameKind::Async(n);
+                    }
                 }
             }
             FrameKind::Native(crate::native::NativeOp::Effects, crate::effects::HANDLE)
@@ -294,25 +361,64 @@ impl Cloner {
         }
     }
 
+    fn job(&mut self, vm: &mut Vm, j: &mut Job) -> Result<(), Value> {
+        match j {
+            Job::Reaction(r, o) => {
+                self.reaction(vm, r)?;
+                match o {
+                    Ok(v) | Err(v) => *v = self.val(vm, *v)?,
+                }
+            }
+            Job::Thenable {
+                promise,
+                thenable,
+                then,
+                env,
+            } => {
+                *promise = self.obj(vm, *promise)?;
+                *thenable = self.val(vm, *thenable)?;
+                *then = self.val(vm, *then)?;
+                if let Some(e) = env {
+                    *e = self.obj(vm, *e)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn reaction(&mut self, vm: &mut Vm, r: &mut Reaction) -> Result<(), Value> {
         match r {
             Reaction::Then {
                 on_ful,
                 on_rej,
                 derived,
+                env,
             } => {
                 *on_ful = self.val(vm, *on_ful)?;
                 *on_rej = self.val(vm, *on_rej)?;
                 *derived = self.obj(vm, *derived)?;
+                if let Some(e) = env {
+                    *e = self.obj(vm, *e)?;
+                }
             }
-            Reaction::Await(_) | Reaction::Program | Reaction::Cross(_) => {
+            Reaction::Await(c) => {
+                *c = self.clone_coroutine(vm, *c)?;
+            }
+            Reaction::Program | Reaction::Cross(_) => {
                 return Err(unsupported(vm, "pending async work"));
             }
             Reaction::Resolve(t) => *t = self.obj(vm, *t)?,
             Reaction::Comb { comb, .. } => *comb = self.obj(vm, *comb)?,
-            Reaction::Finally { cleanup, derived } => {
+            Reaction::Finally {
+                cleanup,
+                derived,
+                env,
+            } => {
                 *cleanup = self.val(vm, *cleanup)?;
                 *derived = self.obj(vm, *derived)?;
+                if let Some(e) = env {
+                    *e = self.obj(vm, *e)?;
+                }
             }
             Reaction::Restore { derived, outcome } => {
                 *derived = self.obj(vm, *derived)?;
@@ -385,10 +491,23 @@ impl Cloner {
                 kept
             }
         };
-        // A one-shot continuation's token is shared, never copied: whichever copy resumes first uses them all.
+        // A continuation's shot counter is shared, never copied: whichever copy resumes increments them all.
         c.handler = self.obj(vm, c.handler)?;
         c.world = self.world(vm, c.world);
         c.active = self.world(vm, c.active);
+        if let Some(d) = c.saved_delimited {
+            c.saved_delimited = Some(self.obj(vm, d)?);
+        }
+        if let Some(p) = c.async_settling {
+            c.async_settling = Some(self.obj(vm, p)?);
+        }
+        if let Some(p) = c.async_inner {
+            c.async_inner = Some(self.obj(vm, p)?);
+        }
+        for (g, owner) in c.guards.iter_mut() {
+            *g = self.obj(vm, *g)?;
+            *owner = self.world(vm, *owner);
+        }
         let mut worlds: Vec<u32> = c.worlds.to_vec();
         for w in worlds.iter_mut() {
             *w = self.world(vm, *w);
@@ -414,6 +533,27 @@ impl Cloner {
                 let n = self.cell(vm, cell)?;
                 let s = self.slot(vm, s)?;
                 t.cells.insert(n, s);
+            }
+            let coroutines = std::mem::take(&mut t.coroutines);
+            for (cid, (mut s, p, e)) in coroutines {
+                let nc = if let Some(&mapped) = self.coroutines_map.get(&cid) {
+                    mapped
+                } else {
+                    cid
+                };
+                let np = match p {
+                    Some(pid) => Some(self.obj(vm, pid)?),
+                    None => None,
+                };
+                let ne = match e {
+                    Some(eid) => Some(self.obj(vm, eid)?),
+                    None => None,
+                };
+                if let Some(sv) = s.as_deref_mut() {
+                    let list: Vec<(u32, Id)> = p.into_iter().map(|pid| (cid, pid)).collect();
+                    self.saved(vm, sv, Layout::Park, &list, None)?;
+                }
+                t.coroutines.insert(nc, (s, np, ne));
             }
             if let Some(n) = copy {
                 self.arm.push(n);
@@ -532,8 +672,11 @@ impl Cloner {
                         *v = self.val(vm, *v)?
                     }
                 }
-                for r in p.reactions.iter_mut() {
-                    self.reaction(vm, r)?;
+                for sr in p.reactions.iter_mut() {
+                    self.reaction(vm, &mut sr.reaction)?;
+                    if let Some(s) = sr.sched {
+                        sr.sched = Some(self.obj(vm, s)?);
+                    }
                 }
             }
             Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => self.map(vm, m)?,
@@ -597,20 +740,72 @@ impl Cloner {
                 a.set = self.val(vm, a.set)?;
             }
             Kind::Continuation(c) => return self.cont(vm, copy, c),
+            Kind::HandlerSpec(s) => self.handler_spec(vm, s)?,
             Kind::Handler(h) => self.handler(vm, h)?,
+            Kind::HandlerEnv(e) => self.handler_env(vm, e)?,
+            Kind::DelimitedScheduler(d) => self.delimited_scheduler(vm, d)?,
+            Kind::Abort(v) => *v = self.val(vm, *v)?,
+            Kind::ResourceGuard(g) => {
+                g.on_fork = self.val(vm, g.on_fork)?;
+                g.on_suspend = self.val(vm, g.on_suspend)?;
+                g.on_abort = self.val(vm, g.on_abort)?;
+            }
         }
         Ok(None)
     }
 
-    fn handler(&mut self, vm: &mut Vm, h: &mut HandlerData) -> Result<(), Value> {
-        for (_, f) in h.clauses.iter_mut() {
+    fn handler_spec(&mut self, vm: &mut Vm, s: &mut HandlerSpec) -> Result<(), Value> {
+        for (_, f) in s.clauses.iter_mut() {
             *f = self.val(vm, *f)?;
         }
-        h.wildcard = self.val(vm, h.wildcard)?;
-        h.ret = self.val(vm, h.ret)?;
-        h.throw = self.val(vm, h.throw)?;
+        s.wildcard = self.val(vm, s.wildcard)?;
+        s.ret = self.val(vm, s.ret)?;
+        s.throw = self.val(vm, s.throw)?;
+        Ok(())
+    }
+
+    fn handler(&mut self, vm: &mut Vm, h: &mut HandlerData) -> Result<(), Value> {
+        h.spec = self.obj(vm, h.spec)?;
         h.world = self.world(vm, h.world);
         h.parent = self.world(vm, h.parent);
+        if let Some(d) = h.saved_delimited {
+            h.saved_delimited = Some(self.obj(vm, d)?);
+        }
+        if let Some(p) = h.async_settling {
+            h.async_settling = Some(self.obj(vm, p)?);
+        }
+        if let Some(p) = h.async_inner {
+            h.async_inner = Some(self.obj(vm, p)?);
+        }
+        Ok(())
+    }
+
+    fn handler_env(&mut self, vm: &mut Vm, e: &mut HandlerEnv) -> Result<(), Value> {
+        e.spec = self.obj(vm, e.spec)?;
+        e.world = self.world(vm, e.world);
+        if let Some(p) = e.parent {
+            e.parent = Some(self.obj(vm, p)?);
+        }
+        if let Some(p) = e.async_settling {
+            e.async_settling = Some(self.obj(vm, p)?);
+        }
+        if let Some(p) = e.async_inner {
+            e.async_inner = Some(self.obj(vm, p)?);
+        }
+        Ok(())
+    }
+
+    fn delimited_scheduler(
+        &mut self,
+        vm: &mut Vm,
+        d: &mut DelimitedScheduler,
+    ) -> Result<(), Value> {
+        for j in d.queue.iter_mut() {
+            self.job(vm, j)?;
+        }
+        if let Some(p) = d.prev {
+            d.prev = Some(self.obj(vm, p)?);
+        }
         Ok(())
     }
 
@@ -647,7 +842,8 @@ impl Cloner {
     }
 }
 
-/// Reads what a copy of continuation `k` starts from: its frames, handler, worlds and options.
+/// Reads what a copy of continuation `k` starts from: its frames, handler, worlds, options, shot counter, guards and
+/// async/scheduler context.
 struct Source {
     saved: Box<SavedFrame>,
     handler: HandlerData,
@@ -656,7 +852,12 @@ struct Source {
     active: u32,
     op: Atom,
     flags: u8,
+    shot_state: Id,
     asyncs: Vec<(u32, Id)>,
+    guards: Vec<(Id, u32)>,
+    saved_delimited: Option<Id>,
+    async_settling: Option<Id>,
+    async_inner: Option<Id>,
 }
 
 fn source(vm: &Vm, k: Id) -> Option<Source> {
@@ -675,17 +876,39 @@ fn source(vm: &Vm, k: Id) -> Option<Source> {
         active: c.active,
         op: c.op,
         flags: c.flags,
+        shot_state: c.shot_state,
         asyncs: c.asyncs.clone(),
+        guards: c.guards.clone(),
+        saved_delimited: c.saved_delimited,
+        async_settling: c.async_settling,
+        async_inner: c.async_inner,
     })
 }
 
 /// A copy of a continuation: its frames, the handler for its marker, its root world, the world the performing code
-/// ran in, and the coroutine records made for its async frames.
-type Copy = (Box<SavedFrame>, HandlerData, u32, u32, Vec<(u32, Id)>);
+/// ran in, the coroutine records made for its async frames, its relocated guards, and its relocated delimited
+/// scheduler / async promises.
+type Copy = (
+    Box<SavedFrame>,
+    HandlerData,
+    u32,
+    u32,
+    Vec<(u32, Id)>,
+    Vec<(Id, u32)>,
+    Option<Id>,
+    Option<Id>,
+    Option<Id>,
+);
 
 /// Copies continuation `k` into a fresh world under the running one: its frames, its handler (as a shallow one, its op
 /// clauses off, if `shallow`) and the world the performing code ran in, each the copy's.
-fn copy(vm: &mut Vm, k: Id, src: Source, shallow: bool) -> Result<Copy, Value> {
+fn copy(
+    vm: &mut Vm,
+    k: Id,
+    src: Source,
+    shallow: bool,
+    sub_outer: Option<(Id, Id)>,
+) -> Result<Copy, Value> {
     let root = vm.alloc_world(vm.heap.world);
     let mut c = Cloner {
         src: Some(k),
@@ -695,29 +918,45 @@ fn copy(vm: &mut Vm, k: Id, src: Source, shallow: bool) -> Result<Copy, Value> {
         worlds: FxHashMap::default(),
         objs: FxHashMap::default(),
         cells: FxHashMap::default(),
+        coroutines_map: FxHashMap::default(),
         work: Vec::new(),
         cell_work: Vec::new(),
         arm: Vec::new(),
         coroutines: Vec::new(),
     };
     c.worlds.insert(src.world, root);
+    if let Some((orig_outer, shot_outer)) = sub_outer {
+        c.objs.insert(orig_outer, shot_outer);
+    }
     let mut saved = src.saved;
     let mut h = src.handler;
     let mut made = Vec::new();
+    let mut guards = src.guards;
     let r = (|| {
         c.saved(vm, &mut saved, Layout::Park, &src.asyncs, Some(&mut made))?;
-        for (_, f) in h.clauses.iter_mut() {
-            *f = c.val(vm, *f)?;
+        h.spec = c.obj(vm, h.spec)?;
+        for (g, owner) in guards.iter_mut() {
+            *g = c.obj(vm, *g)?;
+            *owner = c.world(vm, *owner);
         }
-        h.wildcard = c.val(vm, h.wildcard)?;
-        h.ret = c.val(vm, h.ret)?;
-        h.throw = c.val(vm, h.throw)?;
+        let branch_delimited = match src.saved_delimited {
+            Some(d) => Some(c.obj(vm, d)?),
+            None => None,
+        };
+        let branch_settling = match src.async_settling {
+            Some(p) => Some(c.obj(vm, p)?),
+            None => None,
+        };
+        let branch_inner = match src.async_inner {
+            Some(p) => Some(c.obj(vm, p)?),
+            None => None,
+        };
         let active = c.world(vm, src.active);
         c.finish(vm)?;
-        Ok(active)
+        Ok((active, branch_delimited, branch_settling, branch_inner))
     })();
-    let active = match r {
-        Ok(a) => a,
+    let (active, branch_delimited, branch_settling, branch_inner) = match r {
+        Ok(res) => res,
         Err(e) => {
             c.abandon(vm);
             return Err(e);
@@ -726,33 +965,82 @@ fn copy(vm: &mut Vm, k: Id, src: Source, shallow: bool) -> Result<Copy, Value> {
     h.world = root;
     h.parent = vm.heap.world;
     if shallow {
-        h.flags |= OPS_OFF;
+        h.flags |= H_OPS_OFF;
     }
-    Ok((saved, h, root, active, made))
+    Ok((
+        saved,
+        h,
+        root,
+        active,
+        made,
+        guards,
+        branch_delimited,
+        branch_settling,
+        branch_inner,
+    ))
 }
 
-/// A multi-shot resume's copy of continuation `k`: its frames, the handler for its marker, and the world to run in.
-pub(crate) fn shot(vm: &mut Vm, k: Id, shallow: bool) -> Result<(Box<SavedFrame>, Id, u32), Value> {
+/// A multi-shot resume's copy of continuation `k`: its frames, the handler for its marker, the world to run in,
+/// its branch-local guards paired with their owning worlds, and its branch-local delimited scheduler.
+pub(crate) type Shot = (Box<SavedFrame>, Id, u32, Vec<(Id, u32)>, Option<Id>);
+
+pub(crate) fn shot(vm: &mut Vm, k: Id, shallow: bool) -> Result<Shot, Value> {
     let Some(src) = source(vm, k) else {
         return Err(vm.type_error("The continuation has no frames to resume."));
     };
+    let prev_delimited = vm.delimited;
+    let shot_state = src.shot_state;
+    let chained = src.flags & ASYNC_CHAINED != 0 && src.async_settling.is_some();
+    let sub_outer = if chained {
+        let shot_outer = vm.new_promise();
+        Some((src.async_settling.unwrap(), shot_outer))
+    } else {
+        None
+    };
+    let had_async_settling = src.async_settling.is_some();
     // The shot's async frames run now: their records are the run's.
-    let (saved, h, root, active, _) = copy(vm, k, src, shallow)?;
+    let (saved, mut h, root, active, _, guards, branch_delimited, _, _) =
+        copy(vm, k, src, shallow, sub_outer)?;
     if let Kind::Continuation(c) = &mut vm.heap[k as usize].kind {
         c.used += 1;
     }
+    crate::effects::inc_shot_state(vm, shot_state);
+    h.saved_delimited = prev_delimited;
+    h.flags &= !(H_FROM_ASYNC_WAKE | H_CHAINED);
+    if let Some((_, shot_outer)) = sub_outer {
+        h.flags |= H_CHAINED;
+        h.async_settling = Some(shot_outer);
+    } else if had_async_settling {
+        h.async_settling = Some(vm.new_promise());
+    } else {
+        h.async_settling = None;
+    }
     let hid = vm.alloc(Obj::new(None, Kind::Handler(Box::new(h))));
     vm.tag_obj(hid, root);
-    Ok((saved, hid, active))
+    Ok((saved, hid, active, guards, branch_delimited))
 }
 
-/// `k.clone()`: a new continuation over a copy of `k`'s worlds, as captured.
+/// An abort's copy of multi-shot continuation `k`: its frames, the active world to unwind in, the branch's guards,
+/// and the branch's delimited scheduler.
+pub(crate) type AbortCopy = (Box<SavedFrame>, u32, Vec<Id>, Option<Id>);
+
+pub(crate) fn abort_copy(vm: &mut Vm, k: Id) -> Result<AbortCopy, Value> {
+    let Some(src) = source(vm, k) else {
+        return Err(vm.type_error("The continuation has no frames to abort."));
+    };
+    let (saved, _, _, active, _, guards, branch_delimited, _, _) = copy(vm, k, src, false, None)?;
+    let gids = guards.into_iter().map(|(g, _)| g).collect();
+    Ok((saved, active, gids, branch_delimited))
+}
+
+/// `k.clone()`: a new continuation over a copy of `k`'s worlds, as captured, sharing `k`'s `shot_state`.
 pub(crate) fn template(vm: &mut Vm, k: Id) -> Result<Id, Value> {
     let Some(src) = source(vm, k) else {
         return Err(vm.type_error("The continuation has no frames to clone."));
     };
-    let (op, flags) = (src.op, src.flags);
-    let (saved, h, root, active, asyncs) = copy(vm, k, src, false)?;
+    let (op, flags, shot_state) = (src.op, src.flags, src.shot_state);
+    let (saved, h, root, active, asyncs, guards, saved_delimited, async_settling, async_inner) =
+        copy(vm, k, src, false, None)?;
     vm.charge_heap(crate::heap::saved_bytes(&saved));
     let hid = vm.alloc(Obj::new(None, Kind::Handler(Box::new(h))));
     vm.tag_obj(hid, root);
@@ -767,10 +1055,14 @@ pub(crate) fn template(vm: &mut Vm, k: Id) -> Result<Id, Value> {
         active,
         op,
         used: 0,
-        flags,
+        flags: flags & !crate::effects::ABORTED,
         trail: (!one_shot).then(Default::default),
-        token: one_shot.then(|| crate::effects::new_token(vm)),
+        shot_state,
         asyncs,
+        guards,
+        saved_delimited,
+        async_settling,
+        async_inner,
     };
     let n = vm.alloc(Obj::new(Some(proto), Kind::Continuation(Box::new(cont))));
     vm.own_coroutines(n);

@@ -271,12 +271,12 @@ fn object_bytes(vm: &Vm, o: &Obj) -> u64 {
     }
 }
 
-/// What a continuation keeps directly beside its object (apart from its trail): its parked frames, worlds and asyncs.
+/// What a continuation keeps directly beside its object (apart from its trail): its parked frames, worlds, asyncs
+/// and resource guards.
 fn cont_own_bytes(c: &crate::effects::Cont) -> u64 {
-    c.saved
-        .as_deref()
-        .map_or(0, saved_bytes)
-        .saturating_add(ELEMENT_BYTES * (c.worlds.len() as u64 + c.asyncs.len() as u64))
+    c.saved.as_deref().map_or(0, saved_bytes).saturating_add(
+        ELEMENT_BYTES * (c.worlds.len() as u64 + c.asyncs.len() as u64 + c.guards.len() as u64),
+    )
 }
 
 /// The size of a before-image a continuation's trail keeps of an object: the object itself in the size model above,
@@ -302,6 +302,12 @@ pub(crate) fn image_bytes(o: &Obj) -> u64 {
                 total = total.saturating_add(cont_own_bytes(c));
                 if let Some(t) = &c.trail {
                     total = total.saturating_add(ELEMENT_BYTES * t.cells.len() as u64);
+                    for (s, _, _) in t.coroutines.values() {
+                        total = total.saturating_add(OBJECT_BYTES);
+                        if let Some(s) = s {
+                            total = total.saturating_add(saved_bytes(s));
+                        }
+                    }
                     work.extend(t.objs.values());
                 }
             }
@@ -328,6 +334,12 @@ pub(crate) fn cont_bytes(c: &crate::effects::Cont) -> u64 {
     let mut bytes = cont_own_bytes(c);
     if let Some(t) = &c.trail {
         bytes = bytes.saturating_add(ELEMENT_BYTES * t.cells.len() as u64);
+        for (s, _, _) in t.coroutines.values() {
+            bytes = bytes.saturating_add(OBJECT_BYTES);
+            if let Some(s) = s {
+                bytes = bytes.saturating_add(saved_bytes(s));
+            }
+        }
         for o in t.objs.values() {
             bytes = bytes.saturating_add(image_bytes(o));
         }

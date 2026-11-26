@@ -28,6 +28,8 @@
 //! The rest of the reference (async handler environments, `k.abort`, guards, delimited schedulers, serialized
 //! continuations and host effects) is not here yet.
 
+use std::collections::VecDeque;
+
 use rustc_hash::FxHashMap;
 
 use crate::builtins::arg;
@@ -44,8 +46,17 @@ pub const LEXICAL_PREFIX: &str = "\0eff-cap:";
 pub const HANDLE: u16 = 0;
 pub const CLAUSE: u16 = 1;
 pub const DELIVER: u16 = 2;
+pub const ABORT_BARRIER: u16 = 3;
+pub const FORK_RESUME: u16 = 4;
+pub const DELIMITED_RUN: u16 = 5;
+pub const EXPLORE_SCHEDULE: u16 = 6;
+pub const SDK_APPLY: u16 = 7;
+pub const SDK_CALL: u16 = 8;
+pub const SDK_INTERCEPT: u16 = 9;
+pub const SDK_PIPELINE: u16 = 10;
+pub const HOST_EFFECT_WAIT: u16 = 11;
 
-/// `HandlerData::flags` and `Cont::flags`.
+/// `HandlerSpec::flags` and `Cont::flags`.
 pub const SHALLOW: u8 = 1;
 pub const ISOLATE: u8 = 2;
 pub const ONE_SHOT: u8 = 4;
@@ -53,11 +64,90 @@ pub const ONE_SHOT: u8 = 4;
 pub const OPS_OFF: u8 = 8;
 /// The body is an async function, whose promise the `return` and `throw` clauses apply to once it settles.
 pub const ASYNC: u8 = 16;
+/// `Cont::flags`: this continuation has been aborted by `k.abort()` and can no longer be resumed or cloned.
+pub const ABORTED: u8 = 32;
+/// `Cont::flags`: captured after an `await` or inside a `.then`/`.finally`/thenable callback; resuming clones the
+/// pending promise chain onto a fresh per-shot answer promise.
+pub const ASYNC_CHAINED: u8 = 64;
+
+/// `HandlerData::flags` (per-activation flags, distinct from immutable `HandlerSpec::flags`).
+pub const H_FROM_ASYNC_WAKE: u8 = 1;
+pub const H_CHAINED: u8 = 2;
+pub const H_OPS_OFF: u8 = 4;
+
+/// `ResourceGuard::flags`.
+pub const GUARD_ONE_SHOT: u8 = 1;
+pub const GUARD_ALLOW_SERIALIZE: u8 = 2;
+pub const GUARD_RELEASED: u8 = 4;
 
 /// Slots of a `HANDLE` frame.
 const H_HANDLER: usize = 0;
 const H_BODY: usize = 1;
 const H_PHASE: usize = 2;
+
+/// Slots of an `ABORT_BARRIER` frame.
+const AB_PARENT_WORLD: usize = 0;
+const AB_GUARDS: usize = 1;
+const AB_REASON: usize = 2;
+const AB_PHASE: usize = 3;
+const AB_IDX: usize = 4;
+const AB_ERR: usize = 5;
+const AB_SAVED_DELIMITED: usize = 6;
+
+/// Slots of a `FORK_RESUME` frame.
+const FR_HOOKS: usize = 0;
+const FR_INFO: usize = 1;
+const FR_IDX: usize = 2;
+const FR_K: usize = 3;
+const FR_VAL: usize = 4;
+const FR_FLAGS: usize = 5;
+const FR_DONE: usize = 6;
+
+/// Slots of a `DELIMITED_RUN` frame.
+const DR_SCHED: usize = 0;
+const DR_FN: usize = 1;
+const DR_PROMISE: usize = 2;
+const DR_PHASE: usize = 3;
+
+/// Slots of an `EXPLORE_SCHEDULE` frame.
+const ES_COUNT: usize = 0;
+const ES_K: usize = 1;
+const ES_SEEN: usize = 2;
+const ES_MAX: usize = 3;
+const ES_OUT: usize = 4;
+const ES_IDX: usize = 5;
+
+/// Linear / affine resource lifecycle guard (`Effect.guard`).
+#[derive(Clone)]
+pub struct ResourceGuard {
+    pub name: Atom,
+    pub flags: u8,
+    pub on_fork: Value,
+    pub on_suspend: Value,
+    pub on_abort: Value,
+}
+
+impl ResourceGuard {
+    #[inline]
+    pub fn one_shot_only(&self) -> bool {
+        self.flags & GUARD_ONE_SHOT != 0
+    }
+
+    #[inline]
+    pub fn allow_serialize(&self) -> bool {
+        self.flags & GUARD_ALLOW_SERIALIZE != 0
+    }
+
+    #[inline]
+    pub fn released(&self) -> bool {
+        self.flags & GUARD_RELEASED != 0
+    }
+
+    #[inline]
+    pub fn release(&mut self) {
+        self.flags |= GUARD_RELEASED;
+    }
+}
 
 /// An effect operation. A lexical op's key is its capability: `LEXICAL_PREFIX` and a random nonce, never shown.
 #[derive(Clone)]
@@ -67,24 +157,22 @@ pub struct EffectOp {
     pub named: bool,
 }
 
-/// A handler's clauses and options, and the world its body runs in.
+/// Immutable handler clauses and options, shared by a `HandlerData` activation and any `HandlerEnv` captured across
+/// `await` / `.then` boundaries.
 #[derive(Clone, Default)]
-pub struct HandlerData {
+pub struct HandlerSpec {
     /// Op clauses by the op's key.
     pub clauses: Vec<(Atom, Value)>,
     pub wildcard: Value,
     pub ret: Value,
     pub throw: Value,
     pub flags: u8,
-    /// The world the body runs in, and the one the handler was entered from.
-    pub world: u32,
-    pub parent: u32,
 }
 
-impl HandlerData {
+impl HandlerSpec {
     /// The clause for an op with this key, and whether it is the wildcard. A lexical op matches only its own clause.
-    fn clause(&self, key: Atom, lexical: bool) -> Option<(Value, bool)> {
-        if self.flags & OPS_OFF != 0 {
+    pub(crate) fn clause(&self, key: Atom, lexical: bool, ops_off: bool) -> Option<(Value, bool)> {
+        if ops_off || self.flags & OPS_OFF != 0 {
             return None;
         }
         if let Some((_, f)) = self.clauses.iter().find(|(k, _)| *k == key) {
@@ -97,13 +185,51 @@ impl HandlerData {
     }
 }
 
+/// One live handler activation on the stack, pairing an immutable `HandlerSpec` with its worlds, saved delimited
+/// scheduler, and async settlement target.
+#[derive(Clone, Default)]
+pub struct HandlerData {
+    pub spec: Id,
+    /// The world the body runs in, and the one the handler was entered from.
+    pub world: u32,
+    pub parent: u32,
+    pub saved_delimited: Option<Id>,
+    pub async_settling: Option<Id>,
+    pub async_inner: Option<Id>,
+    pub flags: u8,
+}
+
+/// Immutable linked chain of enclosing handlers captured at an `await`, `.then()`, `.finally()`, or thenable boundary
+/// so async continuations keep their dynamic handler scope when they wake.
+#[derive(Clone, Default)]
+pub struct HandlerEnv {
+    pub spec: Id,
+    pub world: u32,
+    pub parent: Option<Id>,
+    pub async_settling: Option<Id>,
+    pub async_inner: Option<Id>,
+}
+
+/// First-class delimited microtask scheduler (`Effect.runDelimited` / `Effect.explorePromises`).
+#[derive(Clone, Default)]
+pub struct DelimitedScheduler {
+    pub queue: VecDeque<crate::vm::Job>,
+    pub prev: Option<Id>,
+    pub active: bool,
+}
+
+/// Trailed before-image of a coroutine: `(saved, promise, handler_env)`.
+pub(crate) type TrailedCoroutine = (Option<Box<SavedFrame>>, Option<Id>, Option<Id>);
+
 /// What a multi-shot continuation's worlds were as it was captured, where it differs from the heap now: each
-/// object's and cell's state before its first write since. Under `isolate: false` only control state (handlers,
-/// promises and their resolving functions) is kept, since the shots share everything else.
+/// object's, cell's, and coroutine's state before its first write since. Under `isolate: false` only control state
+/// (handlers, promises and their resolving functions) is kept, since the shots share everything else.
 #[derive(Clone, Default)]
 pub struct Trail {
     pub objs: FxHashMap<Id, Obj>,
     pub cells: FxHashMap<u32, Slot>,
+    /// Coroutines in covered worlds whose saved frames / handler_env were mutated after capture.
+    pub coroutines: FxHashMap<u32, TrailedCoroutine>,
     /// Whether the write barrier knows of it (`Heap::arm`): a copy's trail is armed only once the copy is complete,
     /// and disarming one that never was changes nothing.
     pub armed: bool,
@@ -112,7 +238,7 @@ pub struct Trail {
 /// A captured delimited continuation.
 #[derive(Clone)]
 pub struct Cont {
-    /// The body's frames, above the handler's marker; `None` once a one-shot continuation resumed.
+    /// The body's frames, above the handler's marker; `None` once a one-shot continuation resumed or aborted.
     pub saved: Option<Box<SavedFrame>>,
     /// The handler (a `Kind::Handler`) as it was captured.
     pub handler: Id,
@@ -127,25 +253,70 @@ pub struct Cont {
     pub flags: u8,
     /// Every multi-shot continuation's: what its worlds were as it was captured.
     pub trail: Option<Box<Trail>>,
-    /// A one-shot continuation's consumption token (a `Kind::SharedCell` no world owns, `true` once resumed): every copy
-    /// of it an outer fork makes shares it, so resuming any one of them uses them all.
-    pub token: Option<Id>,
+    /// Shared shot counter (a `Kind::SharedCell(Value::Num(count))` no world owns): shared across `k.clone()` and
+    /// outer multi-shot forks so one-shot consumption and linear/affine resource guard fork limits hold across every
+    /// copy of a continuation.
+    pub shot_state: Id,
     /// The coroutine records of the async frames among `saved`, with their promises: the continuation owns them until
     /// its frames run again, and the collector frees them with it (see `Vm::forget_effect_obj`).
     pub asyncs: Vec<(u32, Id)>,
+    /// Unreleased `ResourceGuard`s active in `worlds` at capture, paired with each guard's logical owning world.
+    pub guards: Vec<(Id, u32)>,
+    /// Active delimited scheduler at the moment of `Effect.perform`, restored on resume / abort.
+    pub saved_delimited: Option<Id>,
+    /// Outer answer promise for async handlers / `.then` callbacks (`ASYNC_CHAINED` substitutes this per shot).
+    pub async_settling: Option<Id>,
+    /// Inner async function promise captured across an `await`.
+    pub async_inner: Option<Id>,
 }
 
 impl Cont {
+    /// How many times this logical continuation (or any clone / outer fork copy of it) has been resumed.
+    pub(crate) fn shot_count(&self, vm: &Vm) -> u32 {
+        match vm.heap.get(self.shot_state as usize).map(|o| &o.kind) {
+            Some(Kind::SharedCell(Value::Num(n))) if *n > 0.0 => *n as u32,
+            _ => 0,
+        }
+    }
+
     /// Whether a one-shot continuation was resumed already, through this copy or another.
     pub(crate) fn consumed(&self, vm: &Vm) -> bool {
-        self.saved.is_none()
-            || self.token.is_some_and(|t| {
-                matches!(
-                    vm.heap.get(t as usize).map(|o| &o.kind),
-                    Some(Kind::SharedCell(Value::Bool(true)))
-                )
-            })
+        self.saved.is_none() || self.shot_count(vm) > 0
     }
+
+    /// Whether this continuation has been aborted by `k.abort()`.
+    pub(crate) fn aborted(&self) -> bool {
+        self.flags & ABORTED != 0
+    }
+}
+
+/// Allocates a fresh shared shot counter in world 0 (`Kind::SharedCell(Value::Num(0.0))`).
+pub(crate) fn new_shot_state(vm: &mut Vm) -> Id {
+    let world = std::mem::take(&mut vm.heap.world);
+    let t = vm.alloc(Obj::new(None, Kind::SharedCell(Value::Num(0.0))));
+    vm.heap.world = world;
+    t
+}
+
+/// Increments a continuation's shared shot counter.
+pub(crate) fn inc_shot_state(vm: &mut Vm, shot_state: Id) {
+    if let Some(Kind::SharedCell(v)) = vm.heap.get(shot_state as usize).map(|o| &o.kind) {
+        let next = match v {
+            Value::Num(n) => *n + 1.0,
+            _ => 1.0,
+        };
+        if let Kind::SharedCell(slot) = &mut vm.heap[shot_state as usize].kind {
+            *slot = Value::Num(next);
+        }
+    }
+}
+
+/// A pending full host-effect invocation waiting for the driver (`program.rs`) to capture a `HostContinuation`
+/// snapshot and run the registered `HostEffect` handler.
+pub(crate) struct PendingHostEffect {
+    pub op: String,
+    pub arg: crate::HostValue,
+    pub handler: crate::HostEffect,
 }
 
 /// Algebraic effects' own state in the VM.
@@ -153,6 +324,8 @@ impl Cont {
 pub struct EffectState {
     /// Lexical ops made, mixed into each one's nonce.
     pub(crate) ops: u64,
+    /// Set when an unhandled named effect reaches a full `HostEffect` continuation handler.
+    pub(crate) pending_host: Option<PendingHostEffect>,
 }
 
 // ---------- setup ----------
@@ -175,6 +348,7 @@ pub fn setup(vm: &mut Vm) {
             ("resume", 1, k_resume),
             ("resumeShallow", 1, k_resume_shallow),
             ("throw", 1, k_throw),
+            ("abort", 1, k_abort),
             ("clone", 0, k_clone),
         ],
     );
@@ -185,6 +359,18 @@ pub fn setup(vm: &mut Vm) {
     vm.methods(cell_proto, &[("get", 0, cell_get), ("set", 1, cell_set)]);
     crate::builtins::accessors(vm, cell_proto, &["value"]);
 
+    let guard_proto = vm.plain(op);
+    vm.realm.std.resource_guard = guard_proto;
+    vm.methods(guard_proto, &[("release", 0, guard_release)]);
+    crate::builtins::accessors(
+        vm,
+        guard_proto,
+        &["released", "name", "oneShotOnly", "allowSerialize"],
+    );
+
+    let sched_proto = vm.plain(op);
+    vm.realm.std.delimited_scheduler = sched_proto;
+
     let effect = vm.new_object();
     vm.methods(
         effect,
@@ -192,9 +378,16 @@ pub fn setup(vm: &mut Vm) {
             ("op", 1, effect_op),
             ("named", 1, effect_named),
             ("perform", 2, effect_perform),
+            ("_performTuple", 2, effect_perform_tuple),
             ("handle", 3, effect_handle),
             ("shallow", 2, effect_shallow),
             ("shared", 1, effect_shared),
+            ("guard", 1, effect_guard),
+            ("runDelimited", 1, effect_run_delimited),
+            ("explorePromises", 2, effect_explore_promises),
+            ("intercept", 3, sdk_effect_intercept),
+            ("handler", 3, sdk_effect_handler),
+            ("collector", 3, sdk_effect_collector),
         ],
     );
     let star = vm.str_val("*");
@@ -208,8 +401,49 @@ pub fn setup(vm: &mut Vm) {
             named: true,
         })),
     ));
+    vm.realm.std.schedule_op = schedule;
     vm.constant(effect, "Schedule", Value::Obj(schedule));
     vm.global("Effect", Value::Obj(effect));
+
+    let ret_fn = vm.native_fn("returns", 0, sdk_returns, Value::Undef);
+    vm.global("returns", ret_fn);
+    let def_fn = vm.native_fn("defineEffect", 3, sdk_define_effect, Value::Undef);
+    vm.global("defineEffect", def_fn);
+    let handlers_obj = vm.new_object();
+    vm.methods(
+        handlers_obj,
+        &[
+            ("use", 1, sdk_handlers_use),
+            ("provide", 2, sdk_handlers_provide),
+            ("stack", 0, sdk_handlers_stack),
+            ("run", 1, sdk_handlers_run),
+            ("runWith", 1, sdk_handlers_run_with),
+        ],
+    );
+    vm.global("Handlers", Value::Obj(handlers_obj));
+}
+
+/// Internal native functions created at run time by `Effect.explorePromises`, `Effect.runDelimited`, and the
+/// 3-level progressive SDK (`defineEffect`, `Effect.intercept`/`handler`/`collector`, `Handlers`).
+pub(crate) fn snapshot_natives() -> [crate::vm::NativeFn; 16] {
+    [
+        explore_body,
+        explore_return,
+        explore_schedule,
+        effect_perform,
+        effect_perform_tuple,
+        sdk_perform_op_method,
+        sdk_handler_apply,
+        sdk_clause_handler,
+        sdk_clause_intercept,
+        sdk_collector_return,
+        sdk_pipeline_use,
+        sdk_pipeline_provide,
+        sdk_pipeline_concat,
+        sdk_pipeline_run,
+        sdk_pipeline_run_with,
+        sdk_pipeline_step_thunk,
+    ]
 }
 
 // ---------- effect ops ----------
@@ -359,6 +593,89 @@ fn cell_set(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     Ok(Value::Undef)
 }
 
+// ---------- resource guards ----------
+
+fn effect_guard(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    let opts = arg(args, 0);
+    let mut name = "resource".to_owned();
+    let mut one_shot_only = false;
+    let mut allow_serialize_raw = None;
+    let mut on_fork = Value::Undef;
+    let mut on_suspend = Value::Undef;
+    let mut on_abort = Value::Undef;
+
+    if let Value::Obj(_) = opts {
+        let k_name = vm.atoms.intern_static("name");
+        if let Value::Str(s) = vm.get(&opts, k_name)? {
+            name = vm.text(s).to_owned();
+        }
+        let k_one_shot = vm.atoms.intern_static("oneShotOnly");
+        let v_one_shot = vm.get(&opts, k_one_shot)?;
+        one_shot_only = vm.truthy(&v_one_shot);
+        let k_allow = vm.atoms.intern_static("allowSerialize");
+        let v_allow = vm.get(&opts, k_allow)?;
+        if !matches!(v_allow, Value::Undef) {
+            allow_serialize_raw = Some(vm.truthy(&v_allow));
+        }
+        for (key, dst) in [
+            ("onFork", &mut on_fork),
+            ("onSuspend", &mut on_suspend),
+            ("onAbort", &mut on_abort),
+        ] {
+            let k = vm.atoms.intern_static(key);
+            let v = vm.get(&opts, k)?;
+            if matches!(v, Value::Undef | Value::Null) {
+                continue;
+            }
+            if !vm.is_callable(&v) {
+                return Err(
+                    vm.type_error(&format!("Effect.guard '{key}' hook must be a function."))
+                );
+            }
+            *dst = v;
+        }
+    }
+    let allow_serialize = allow_serialize_raw.unwrap_or(!one_shot_only);
+    let mut flags = 0u8;
+    if one_shot_only {
+        flags |= GUARD_ONE_SHOT;
+    }
+    if allow_serialize {
+        flags |= GUARD_ALLOW_SERIALIZE;
+    }
+    let name = vm.atoms.intern(&name);
+    let proto = vm.realm.std.resource_guard;
+    let world = vm.heap.world;
+    let id = vm.alloc(Obj::new(
+        Some(proto),
+        Kind::ResourceGuard(Box::new(ResourceGuard {
+            name,
+            flags,
+            on_fork,
+            on_suspend,
+            on_abort,
+        })),
+    ));
+    vm.register_guard(world, id);
+    Ok(Value::Obj(id))
+}
+
+fn guard_release(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
+    if let Value::Obj(id) = this
+        && matches!(vm.heap[id as usize].kind, Kind::ResourceGuard(_))
+    {
+        if let Kind::ResourceGuard(g) = &mut vm.heap[id as usize].kind {
+            g.release();
+        }
+        return Ok(Value::Undef);
+    }
+    Err(crate::builtins::incompatible(
+        vm,
+        "ResourceGuard.prototype.release",
+        &this,
+    ))
+}
+
 // ---------- properties ----------
 
 /// An effect kind's own accessor named `key`, if it has one (see `exotic.rs`).
@@ -380,7 +697,7 @@ pub(crate) fn get_prop(vm: &mut Vm, id: Id, key: Atom) -> Option<Value> {
         }
         Kind::Continuation(c) => match text {
             "used" => Some(Value::Num(c.used as f64)),
-            "aborted" => Some(Value::Bool(false)),
+            "aborted" => Some(Value::Bool(c.aborted())),
             "op" => {
                 let op = c.op;
                 Some(Value::Str(vm.atoms.atom_str(op)))
@@ -389,6 +706,16 @@ pub(crate) fn get_prop(vm: &mut Vm, id: Id, key: Atom) -> Option<Value> {
             _ => None,
         },
         Kind::SharedCell(v) if text == "value" => Some(*v),
+        Kind::ResourceGuard(g) => match text {
+            "released" => Some(Value::Bool(g.released())),
+            "name" => {
+                let name = g.name;
+                Some(Value::Str(vm.atoms.atom_str(name)))
+            }
+            "oneShotOnly" => Some(Value::Bool(g.one_shot_only())),
+            "allowSerialize" => Some(Value::Bool(g.allow_serialize())),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -410,6 +737,11 @@ pub(crate) fn set_prop(vm: &mut Vm, id: Id, key: Atom, val: Value) -> Option<Res
         Kind::Continuation(_) if matches!(text, "used" | "aborted" | "op" | "oneShot") => {
             Some(Err(vm.only_getter(&Value::Obj(id), key)))
         }
+        Kind::ResourceGuard(_)
+            if matches!(text, "released" | "name" | "oneShotOnly" | "allowSerialize") =>
+        {
+            Some(Err(vm.only_getter(&Value::Obj(id), key)))
+        }
         _ => None,
     }
 }
@@ -426,11 +758,16 @@ pub(crate) fn inspect(vm: &Vm, id: Id) -> Option<String> {
             }
         }
         Kind::Continuation(c) => format!(
-            "Continuation({}, used={}, aborted=false)",
+            "Continuation({}, used={}, aborted={})",
             vm.atoms.text(c.op),
-            c.used
+            c.used,
+            c.aborted(),
         ),
         Kind::SharedCell(_) => "[SharedCell]".to_owned(),
+        Kind::ResourceGuard(g) => {
+            let name = serde_json::to_string(vm.atoms.text(g.name)).unwrap_or_default();
+            format!("ResourceGuard({name}, released={})", g.released())
+        }
         _ => return None,
     })
 }
@@ -454,7 +791,7 @@ fn handler_key(vm: &mut Vm, k: &Value) -> Result<(Atom, bool), Value> {
 
 /// Files clause `f` under `key`: `return`, `throw` or the wildcard when the key is a string naming one (`special`),
 /// else an op's. A later clause for the same key replaces the earlier one, in its place, as a JS `Map` would.
-fn add_clause(vm: &Vm, d: &mut HandlerData, key: Atom, special: bool, f: Value) {
+fn add_clause(vm: &Vm, d: &mut HandlerSpec, key: Atom, special: bool, f: Value) {
     let named = match vm.atoms.text(key) {
         "return" if special => Some(&mut d.ret),
         "throw" if special => Some(&mut d.throw),
@@ -481,15 +818,15 @@ fn clause_label(vm: &Vm, key: Atom) -> String {
     }
 }
 
-fn parse_handlers(vm: &mut Vm, handlers: &Value, options: &Value) -> Result<HandlerData, Value> {
+fn parse_handlers(vm: &mut Vm, handlers: &Value, options: &Value) -> Result<HandlerSpec, Value> {
     let Value::Obj(hid) = *handlers else {
         return Err(
             vm.type_error("Effect.handle expects a handler object or Map as its second argument.")
         );
     };
-    let mut d = HandlerData {
+    let mut d = HandlerSpec {
         flags: ISOLATE,
-        ..HandlerData::default()
+        ..HandlerSpec::default()
     };
     if let Kind::Map(m) = &vm.heap[hid as usize].kind {
         let entries: Vec<(Value, Value)> = m.iter().copied().collect();
@@ -556,36 +893,63 @@ fn enter_handle(vm: &mut Vm, args: &[Value], callee: Id, shallow: bool) -> Res {
     if !vm.is_callable(&body) {
         return Err(vm.type_error("Effect.handle expects a function as its first argument."));
     }
-    let mut d = parse_handlers(vm, &arg(args, 1), &arg(args, 2))?;
+    let mut spec = parse_handlers(vm, &arg(args, 1), &arg(args, 2))?;
     if shallow {
-        d.flags |= SHALLOW;
+        spec.flags |= SHALLOW;
     }
-    if let Value::Obj(b) = body
+    let is_async_body = if let Value::Obj(b) = body
         && let Kind::Closure(c) = &vm.heap[b as usize].kind
         && c.proto.is_async
         && !c.proto.is_generator
     {
-        d.flags |= ASYNC;
-    }
+        spec.flags |= ASYNC;
+        true
+    } else {
+        false
+    };
+    enter_handle_spec(vm, body, spec, is_async_body, Value::Obj(callee))
+}
+
+fn enter_handle_spec(
+    vm: &mut Vm,
+    body: Value,
+    spec: HandlerSpec,
+    is_async_body: bool,
+    callee: Value,
+) -> Res {
     if vm.frames.len() >= 3 * crate::vm::MAX_DEPTH {
         return Err(vm.range_error("Maximum call stack size exceeded"));
     }
     let parent = vm.heap.world;
+    let saved_delimited = vm.delimited;
+    let async_settling = is_async_body.then(|| vm.new_promise());
+    let spec_id = vm.alloc(Obj::new(None, Kind::HandlerSpec(Box::new(spec))));
+    if parent != 0 {
+        vm.tag_obj(spec_id, parent);
+    }
     let world = vm.alloc_world(parent);
-    d.world = world;
-    d.parent = parent;
-    let hid = vm.alloc(Obj::new(None, Kind::Handler(Box::new(d))));
+    let data = HandlerData {
+        spec: spec_id,
+        world,
+        parent,
+        saved_delimited,
+        async_settling,
+        async_inner: None,
+        flags: 0,
+    };
+    let hid = vm.alloc(Obj::new(None, Kind::Handler(Box::new(data))));
     vm.tag_obj(hid, world);
     vm.heap.world = world;
     let phase = Value::Num(0.0);
     if let Err(e) = vm.enter_native_with(
         NativeOp::Effects,
         HANDLE,
-        Value::Obj(callee),
+        callee,
         Value::Undef,
         &[Value::Obj(hid), body, phase],
     ) {
         vm.heap.world = parent;
+        vm.delimited = saved_delimited;
         return Err(e);
     }
     if let Some(f) = vm.frames.last_mut() {
@@ -594,19 +958,133 @@ fn enter_handle(vm: &mut Vm, args: &[Value], callee: Id, shallow: bool) -> Res {
     Ok(Value::Undef)
 }
 
-fn handler_data(vm: &Vm, hid: Id) -> HandlerData {
-    match &vm.heap[hid as usize].kind {
-        Kind::Handler(h) => (**h).clone(),
+pub(crate) fn handler_data(vm: &Vm, hid: Id) -> HandlerData {
+    match vm.heap.get(hid as usize).map(|o| &o.kind) {
+        Some(Kind::Handler(h)) => (**h).clone(),
         _ => HandlerData::default(),
     }
 }
 
-/// A marker's body ended: perform no longer finds it, and the run is back in the world it was entered from.
+pub(crate) fn handler_spec(vm: &Vm, sid: Id) -> HandlerSpec {
+    match vm.heap.get(sid as usize).map(|o| &o.kind) {
+        Some(Kind::HandlerSpec(s)) => (**s).clone(),
+        _ => HandlerSpec::default(),
+    }
+}
+
+/// Captures the enclosing active `HANDLE` frames in `vm.frames[0..end_exclusive]` as an immutable `HandlerEnv` chain
+/// so async continuations (`await`, `.then`, `.finally`, thenables) keep their dynamic handler scope when they wake.
+pub(crate) fn capture_handler_env(
+    vm: &mut Vm,
+    end_exclusive: usize,
+    inner_promise: Option<Id>,
+) -> Option<Id> {
+    vm.heap.worlds.as_ref()?;
+    let end = end_exclusive.min(vm.frames.len());
+    let mut active: Vec<HandlerData> = Vec::new();
+    for f in &vm.frames[..end] {
+        if f.kind == FrameKind::Native(NativeOp::Effects, HANDLE) && f.yield_pc != NO_YIELD {
+            active.push(handler_data(vm, f.yield_pc));
+        }
+    }
+    if active.is_empty() {
+        return None;
+    }
+    let mut env: Option<Id> = None;
+    let saved_world = vm.heap.world;
+    for h in active {
+        vm.heap.world = h.world;
+        let eid = vm.alloc(Obj::new(
+            None,
+            Kind::HandlerEnv(Box::new(HandlerEnv {
+                spec: h.spec,
+                world: h.world,
+                parent: env,
+                async_settling: h.async_settling,
+                async_inner: h.async_inner.or(inner_promise),
+            })),
+        ));
+        env = Some(eid);
+    }
+    vm.heap.world = saved_world;
+    env
+}
+
+/// Re-installs `HandlerEnv` marker frames onto `vm.frames` when an async job wakes up. Returns whether at least one
+/// marker frame was pushed (when `as_base` is true, the outermost pushed marker becomes `is_base = true`).
+pub(crate) fn restore_handler_env_on_wake(
+    vm: &mut Vm,
+    env_id: Id,
+    override_settling: Option<Id>,
+    as_base: bool,
+) -> bool {
+    let mut chain: Vec<HandlerEnv> = Vec::new();
+    let mut cur = Some(env_id);
+    let mut guard = 0usize;
+    while let Some(id) = cur {
+        guard += 1;
+        if guard > 4096 {
+            break;
+        }
+        let Some(Kind::HandlerEnv(e)) = vm.heap.get(id as usize).map(|o| &o.kind) else {
+            break;
+        };
+        chain.push((**e).clone());
+        cur = e.parent;
+    }
+    chain.reverse();
+    let mut pushed = false;
+    for item in chain {
+        // Avoid duplicating a handler spec that is already active on the current stack.
+        let already_active = vm.frames.iter().any(|f| {
+            f.kind == FrameKind::Native(NativeOp::Effects, HANDLE)
+                && f.yield_pc != NO_YIELD
+                && matches!(
+                    vm.heap.get(f.yield_pc as usize).map(|o| &o.kind),
+                    Some(Kind::Handler(h)) if h.spec == item.spec
+                )
+        });
+        if already_active {
+            continue;
+        }
+        let prev_world = vm.heap.world;
+        let saved_delimited = vm.delimited;
+        let data = HandlerData {
+            spec: item.spec,
+            world: item.world,
+            parent: prev_world,
+            saved_delimited,
+            async_settling: override_settling.or(item.async_settling),
+            async_inner: if override_settling.is_some() {
+                None
+            } else {
+                item.async_inner
+            },
+            flags: H_FROM_ASYNC_WAKE,
+        };
+        let hid = vm.alloc(Obj::new(None, Kind::Handler(Box::new(data))));
+        vm.tag_obj(hid, item.world);
+        push_marker(vm, hid);
+        vm.entered = false;
+        if !pushed
+            && as_base
+            && let Some(f) = vm.frames.last_mut()
+        {
+            f.is_base = true;
+        }
+        pushed = true;
+        vm.heap.world = item.world;
+    }
+    pushed
+}
+
+/// A marker's body ended: perform no longer finds it, and the run is back in the world and scheduler it was entered from.
 fn body_done(vm: &mut Vm, h: &HandlerData) {
     if let Some(f) = vm.frames.last_mut() {
         f.yield_pc = NO_YIELD;
     }
     vm.heap.world = h.parent;
+    vm.delimited = h.saved_delimited;
 }
 
 /// The steps of `NativeOp::Effects` frames.
@@ -615,6 +1093,15 @@ pub(crate) fn step(vm: &mut Vm, sub: u16, fr: Slots, input: Input) -> Result<Ste
         HANDLE => handle_step(vm, fr, input),
         CLAUSE => clause_step(vm, fr, input),
         DELIVER => deliver_step(vm, fr, input),
+        ABORT_BARRIER => abort_barrier_step(vm, fr, input),
+        FORK_RESUME => fork_resume_step(vm, fr, input),
+        DELIMITED_RUN => delimited_run_step(vm, fr, input),
+        EXPLORE_SCHEDULE => explore_schedule_step(vm, fr, input),
+        SDK_APPLY => sdk_apply_step(vm, fr, input),
+        SDK_CALL => sdk_call_step(vm, fr, input),
+        SDK_INTERCEPT => sdk_intercept_step(vm, fr, input),
+        SDK_PIPELINE => sdk_pipeline_step(vm, fr, input),
+        HOST_EFFECT_WAIT => host_effect_wait_step(vm, fr, input),
         _ => Ok(Step::Done(Value::Undef)),
     }
 }
@@ -626,53 +1113,95 @@ fn handle_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
             fr.catching(vm, body, Slot::UNDEF, [])
         }
         Input::Returned(r) => {
-            if fr.index(vm, H_PHASE) != 0 {
+            let phase = fr.index(vm, H_PHASE);
+            if phase == 3 {
+                // `spec.throw` ran inside an async-wake handler; settle the outer promise.
+                if let Value::Obj(hid) = fr.get(vm, H_HANDLER) {
+                    let h = handler_data(vm, hid);
+                    if let Some(outer) = h.async_settling.or(h.async_inner) {
+                        vm.resolve_promise(outer, r.get());
+                    }
+                }
+                return Ok(Step::Done(Value::Undef));
+            }
+            if phase != 0 {
                 return Ok(Step::Done(r.get()));
             }
             let Value::Obj(hid) = fr.get(vm, H_HANDLER) else {
                 return Ok(Step::Done(r.get()));
             };
             let h = handler_data(vm, hid);
+            let spec = handler_spec(vm, h.spec);
             body_done(vm, &h);
+            // A chained async shot: its cloned promise chain settles `shot_outer`; hand it back to the clause.
+            if h.flags & H_CHAINED != 0 {
+                return Ok(Step::Done(h.async_settling.map_or(r.get(), Value::Obj)));
+            }
+            // Woken async marker: the inner async frame or Settle frame already settled its promise.
+            if h.flags & H_FROM_ASYNC_WAKE != 0 {
+                return Ok(Step::Done(Value::Undef));
+            }
             let v = r.get();
-            let has_ret = vm.is_callable(&h.ret);
-            if h.flags & ASYNC != 0
-                && let Some(p) = vm.as_promise(&v)
+            let has_ret = vm.is_callable(&spec.ret);
+            if let Some(outer) = h.async_settling
+                && let Some(inner) = vm.as_promise(&v)
             {
-                // An async body's promise: the clauses apply to how it settles.
-                if !has_ret && !vm.is_callable(&h.throw) {
-                    return Ok(Step::Done(v));
+                if has_ret || vm.is_callable(&spec.throw) {
+                    vm.perform_then(
+                        inner,
+                        crate::vm::Reaction::Then {
+                            on_ful: spec.ret,
+                            on_rej: spec.throw,
+                            derived: outer,
+                            env: None,
+                        },
+                    );
+                } else {
+                    vm.perform_then(inner, crate::vm::Reaction::Resolve(outer));
                 }
-                let derived = vm.new_promise();
-                vm.perform_then(
-                    p,
-                    crate::vm::Reaction::Then {
-                        on_ful: h.ret,
-                        on_rej: h.throw,
-                        derived,
-                    },
-                );
-                return Ok(Step::Done(Value::Obj(derived)));
+                return Ok(Step::Done(Value::Obj(outer)));
             }
             if has_ret {
                 fr.set_index(vm, H_PHASE, 1);
-                return fr.call_slots(vm, Slot::pack(h.ret), Slot::UNDEF, [r]);
+                return fr.call_slots(vm, Slot::pack(spec.ret), Slot::UNDEF, [r]);
             }
             Ok(Step::Done(v))
         }
         Input::Threw(e) => {
+            let phase = fr.index(vm, H_PHASE);
+            if phase == 3 {
+                if let Value::Obj(hid) = fr.get(vm, H_HANDLER) {
+                    let h = handler_data(vm, hid);
+                    if let Some(outer) = h.async_settling.or(h.async_inner) {
+                        vm.reject(outer, e);
+                    }
+                }
+                return Ok(Step::Done(Value::Undef));
+            }
             let Value::Obj(hid) = fr.get(vm, H_HANDLER) else {
                 return Err(e);
             };
-            if fr.index(vm, H_PHASE) != 0 {
+            if phase != 0 {
                 return Err(e);
             }
             let h = handler_data(vm, hid);
+            let spec = handler_spec(vm, h.spec);
             body_done(vm, &h);
-            if vm.is_callable(&h.throw) {
+            if vm.is_callable(&spec.throw) {
                 vm.receive_host_failure(&e);
+                if h.flags & H_FROM_ASYNC_WAKE != 0 && h.async_settling.or(h.async_inner).is_some()
+                {
+                    fr.set_index(vm, H_PHASE, 3);
+                    return fr.catching(vm, Slot::pack(spec.throw), Slot::UNDEF, [Slot::pack(e)]);
+                }
                 fr.set_index(vm, H_PHASE, 2);
-                return fr.call_slots(vm, Slot::pack(h.throw), Slot::UNDEF, [Slot::pack(e)]);
+                return fr.call_slots(vm, Slot::pack(spec.throw), Slot::UNDEF, [Slot::pack(e)]);
+            }
+            if h.flags & H_FROM_ASYNC_WAKE != 0
+                && let Some(outer) = h.async_settling.or(h.async_inner)
+            {
+                vm.reject(outer, e);
+                return Ok(Step::Done(Value::Undef));
             }
             Err(e)
         }
@@ -680,8 +1209,10 @@ fn handle_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
     }
 }
 
-/// Slots: `[clause, arg, k, op]`, `op` uninitialized unless the wildcard matched.
+/// Slots: `[clause, arg, k, op, settling]`, `op` uninitialized unless the wildcard matched, `settling` an outer
+/// promise when captured from a woken async handler marker (else `Undef`).
 fn clause_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
+    let settling = fr.get(vm, 4).as_obj();
     match input {
         Input::Start => {
             let (f, a, k, op) = (
@@ -690,10 +1221,50 @@ fn clause_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
                 fr.slot(vm, 2),
                 fr.slot(vm, 3),
             );
-            if op == Slot::UNINIT {
+            if settling.is_some() {
+                if op == Slot::UNINIT {
+                    fr.catching(vm, f, Slot::UNDEF, [a, k])
+                } else {
+                    fr.catching(vm, f, Slot::UNDEF, [a, k, op])
+                }
+            } else if op == Slot::UNINIT {
                 fr.call_slots(vm, f, Slot::UNDEF, [a, k])
             } else {
                 fr.call_slots(vm, f, Slot::UNDEF, [a, k, op])
+            }
+        }
+        Input::Returned(r) | Input::Finished(r) => {
+            if let Some(outer) = settling {
+                vm.resolve_promise(outer, r.get());
+                return Ok(Step::Done(Value::Undef));
+            }
+            Ok(Step::Done(r.get()))
+        }
+        Input::Threw(e) => {
+            if let Some(outer) = settling {
+                vm.reject(outer, e);
+                return Ok(Step::Done(Value::Undef));
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Slots: `[value, mode]`: hands `value` to the frame below as its call's result (mode 0), throws it there (1),
+/// or raises an uncatchable `Kind::Abort(value)` sentinel for `k.abort()` (2).
+fn deliver_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
+    match input {
+        Input::Start => {
+            let v = fr.get(vm, 0);
+            match fr.index(vm, 1) {
+                0 => Ok(Step::Done(v)),
+                1 => Err(v),
+                _ => {
+                    let world = std::mem::take(&mut vm.heap.world);
+                    let id = vm.alloc(Obj::new(None, Kind::Abort(v)));
+                    vm.heap.world = world;
+                    Err(Value::Obj(id))
+                }
             }
         }
         Input::Returned(r) | Input::Finished(r) => Ok(Step::Done(r.get())),
@@ -701,18 +1272,435 @@ fn clause_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
     }
 }
 
-/// Slots: `[value, mode]`: hands `value` to the frame below as its call's result (mode 0), or throws it there (1).
-fn deliver_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
-    match input {
-        Input::Start => {
-            let v = fr.get(vm, 0);
-            if fr.index(vm, 1) == 0 {
-                Ok(Step::Done(v))
-            } else {
-                Err(v)
+/// Runs the next unreleased guard's `onAbort` hook in an `ABORT_BARRIER` frame, releasing guards without one inline.
+fn run_next_abort_guard(vm: &mut Vm, fr: Slots) -> Result<Step, Value> {
+    let guards_id = fr.get(vm, AB_GUARDS).as_obj();
+    let mut idx = fr.index(vm, AB_IDX);
+    let reason = fr.slot(vm, AB_REASON);
+    if let Some(arr_id) = guards_id {
+        loop {
+            let gid = match &vm.heap[arr_id as usize].kind {
+                Kind::Array(items) => items.get(idx).and_then(Value::as_obj),
+                _ => None,
+            };
+            let Some(gid) = gid else {
+                break;
+            };
+            idx += 1;
+            let on_abort = match &mut vm.heap[gid as usize].kind {
+                Kind::ResourceGuard(g) if !g.released() => {
+                    g.release();
+                    Some(g.on_abort)
+                }
+                _ => None,
+            };
+            if let Some(hook) = on_abort
+                && vm.is_callable(&hook)
+            {
+                fr.set_index(vm, AB_IDX, idx);
+                return fr.catching(vm, Slot::pack(hook), Slot::UNDEF, [reason]);
             }
         }
-        Input::Returned(r) | Input::Finished(r) => Ok(Step::Done(r.get())),
+    }
+    fr.set_index(vm, AB_IDX, idx);
+    let err = fr.get(vm, AB_ERR);
+    if !matches!(err, Value::Uninit) {
+        return Err(err);
+    }
+    Ok(Step::Done(Value::Undef))
+}
+
+/// Barrier frame installed by `k.abort()`: stops `Kind::Abort` unwinds, catches real user errors thrown by `finally`
+/// blocks, restores the caller's world and delimited scheduler, runs every remaining unreleased guard's `onAbort`
+/// hook, and rethrows any real error after all hooks have run.
+fn abort_barrier_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
+    let phase = fr.index(vm, AB_PHASE);
+    match input {
+        Input::Start => Ok(Step::Done(Value::Undef)),
+        Input::Returned(_) | Input::Finished(_) => {
+            if phase == 0 {
+                vm.heap.world = fr.index(vm, AB_PARENT_WORLD) as u32;
+                vm.delimited = fr.get(vm, AB_SAVED_DELIMITED).as_obj();
+                fr.set_index(vm, AB_PHASE, 1);
+                fr.set_index(vm, AB_IDX, 0);
+            }
+            run_next_abort_guard(vm, fr)
+        }
+        Input::Threw(e) => {
+            if phase == 0 {
+                vm.heap.world = fr.index(vm, AB_PARENT_WORLD) as u32;
+                vm.delimited = fr.get(vm, AB_SAVED_DELIMITED).as_obj();
+                if !vm.is_abort(e) {
+                    fr.set_slot(vm, AB_ERR, Slot::pack(e));
+                }
+                fr.set_index(vm, AB_PHASE, 1);
+                fr.set_index(vm, AB_IDX, 0);
+            } else if matches!(fr.get(vm, AB_ERR), Value::Uninit) {
+                fr.set_slot(vm, AB_ERR, Slot::pack(e));
+            }
+            run_next_abort_guard(vm, fr)
+        }
+    }
+}
+
+// ---------- delimited scheduler & promise exploration ----------
+
+fn close_delimited(vm: &mut Vm, sched: Id) {
+    let prev = match &mut vm.heap[sched as usize].kind {
+        Kind::DelimitedScheduler(s) => {
+            s.active = false;
+            s.prev
+        }
+        _ => None,
+    };
+    if vm.delimited == Some(sched) {
+        vm.delimited = prev;
+    }
+}
+
+fn enter_delimited_run(vm: &mut Vm, async_fn: Value, callee: Value) -> Res {
+    if !vm.is_callable(&async_fn) {
+        return Err(vm.type_error("Effect.runDelimited expects a function as its first argument."));
+    }
+    let proto = vm.realm.std.delimited_scheduler;
+    let prev = vm.delimited;
+    let sched = vm.alloc(Obj::new(
+        Some(proto),
+        Kind::DelimitedScheduler(Box::new(DelimitedScheduler {
+            queue: VecDeque::new(),
+            prev,
+            active: true,
+        })),
+    ));
+    vm.delimited = Some(sched);
+    if let Err(e) = vm.enter_native_with(
+        NativeOp::Effects,
+        DELIMITED_RUN,
+        callee,
+        Value::Undef,
+        &[Value::Obj(sched), async_fn, Value::Undef, Value::Num(0.0)],
+    ) {
+        close_delimited(vm, sched);
+        return Err(e);
+    }
+    Ok(Value::Undef)
+}
+
+fn effect_run_delimited(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+    enter_delimited_run(vm, arg(args, 0), Value::Obj(callee))
+}
+
+fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
+    let Some(sched) = fr.get(vm, DR_SCHED).as_obj() else {
+        return Ok(Step::Done(Value::Undef));
+    };
+    let phase = fr.index(vm, DR_PHASE);
+    match input {
+        Input::Start => {
+            fr.set_index(vm, DR_PHASE, 1);
+            let f = fr.slot(vm, DR_FN);
+            fr.catching(vm, f, Slot::UNDEF, [])
+        }
+        Input::Threw(e) => {
+            close_delimited(vm, sched);
+            Err(e)
+        }
+        Input::Finished(r) => {
+            close_delimited(vm, sched);
+            Ok(Step::Done(r.get()))
+        }
+        Input::Returned(r) => {
+            if phase == 1 {
+                fr.set_slot(vm, DR_PROMISE, r);
+                fr.set_index(vm, DR_PHASE, 2);
+            } else if phase == 3 {
+                // Returned from `Effect.perform(Effect.Schedule, count)` with the chosen job index.
+                let count = match &vm.heap[sched as usize].kind {
+                    Kind::DelimitedScheduler(s) => s.queue.len(),
+                    _ => 0,
+                };
+                let idx = match r.get() {
+                    Value::Num(n) if n.is_finite() && n.fract() == 0.0 => n as isize,
+                    _ => 0,
+                };
+                if idx < 0 || (idx as usize) >= count {
+                    close_delimited(vm, sched);
+                    return Err(vm.range_error(&format!(
+                        "Delimited scheduler index {idx} out of range (0..{}).",
+                        count.saturating_sub(1)
+                    )));
+                }
+                vm.delimited = Some(sched);
+                let job = match &mut vm.heap[sched as usize].kind {
+                    Kind::DelimitedScheduler(s) => s.queue.remove(idx as usize),
+                    _ => None,
+                };
+                fr.set_index(vm, DR_PHASE, 2);
+                if let Some(job) = job {
+                    match vm.begin_job_inline(job) {
+                        Ok(true) => return Ok(Step::Pushed),
+                        Ok(false) => {}
+                        Err(e) => {
+                            close_delimited(vm, sched);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            // Drain loop (phase 2).
+            loop {
+                let (active, count) = match &vm.heap[sched as usize].kind {
+                    Kind::DelimitedScheduler(s) => (s.active, s.queue.len()),
+                    _ => (false, 0),
+                };
+                if active {
+                    vm.delimited = Some(sched);
+                }
+                if count == 0 {
+                    close_delimited(vm, sched);
+                    let promise = fr.get(vm, DR_PROMISE);
+                    let Some(pid) = vm.as_promise(&promise) else {
+                        return Ok(Step::Done(promise));
+                    };
+                    let state = match &vm.heap[pid as usize].kind {
+                        Kind::Promise(p) => p.state.clone(),
+                        _ => return Ok(Step::Done(promise)),
+                    };
+                    return match state {
+                        PromiseState::Fulfilled(v) => Ok(Step::Done(v)),
+                        PromiseState::Rejected(e) => Err(e),
+                        PromiseState::Pending => {
+                            let proto = vm.realm.error_proto;
+                            Err(vm.make_error(
+                                proto,
+                                "Delimited async computation did not settle (0 pending jobs remaining).",
+                            ))
+                        }
+                    };
+                }
+                if count == 1 {
+                    let job = match &mut vm.heap[sched as usize].kind {
+                        Kind::DelimitedScheduler(s) => s.queue.pop_front(),
+                        _ => None,
+                    };
+                    if let Some(job) = job {
+                        match vm.begin_job_inline(job) {
+                            Ok(true) => return Ok(Step::Pushed),
+                            Ok(false) => continue,
+                            Err(e) => {
+                                close_delimited(vm, sched);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // More than one ready job: perform `Effect.Schedule(count)` so handlers can pick or fork!
+                fr.set_index(vm, DR_PHASE, 3);
+                let schedule_op = vm.realm.std.schedule_op;
+                let world = std::mem::take(&mut vm.heap.world);
+                let perform_fn = vm.native_fn("perform", 2, effect_perform, Value::Undef);
+                vm.heap.world = world;
+                return fr.catching(
+                    vm,
+                    Slot::pack(perform_fn),
+                    Slot::UNDEF,
+                    [Slot::pack(Value::Obj(schedule_op)), Slot::num(count as f64)],
+                );
+            }
+        }
+    }
+}
+
+fn effect_explore_promises(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+    let async_fn = arg(args, 0);
+    if !vm.is_callable(&async_fn) {
+        return Err(
+            vm.type_error("Effect.explorePromises expects a function as its first argument.")
+        );
+    }
+    let mut max_branches = 1024.0;
+    let opts = arg(args, 1);
+    if let Value::Obj(_) = opts {
+        let k = vm.atoms.intern_static("maxBranches");
+        if let Value::Num(n) = vm.get(&opts, k)?
+            && !n.is_nan()
+        {
+            max_branches = n;
+        }
+    }
+    let world = std::mem::take(&mut vm.heap.world);
+    let cell_proto = vm.realm.std.shared_cell;
+    let seen = vm.alloc(Obj::new(
+        Some(cell_proto),
+        Kind::SharedCell(Value::Num(0.0)),
+    ));
+    let state = vm.new_array(vec![Value::Obj(seen), Value::Num(max_branches)]);
+    let body = vm.native_fn("", 0, explore_body, async_fn);
+    let ret = vm.native_fn("return", 1, explore_return, Value::Undef);
+    let sched_clause = vm.native_fn("Effect.Schedule", 2, explore_schedule, state);
+    vm.heap.world = world;
+    let sched_key = vm.atoms.intern("Effect.Schedule");
+    let spec = HandlerSpec {
+        clauses: vec![(sched_key, sched_clause)],
+        wildcard: Value::Undef,
+        ret,
+        throw: Value::Undef,
+        flags: ISOLATE,
+    };
+    enter_handle_spec(vm, body, spec, false, Value::Obj(callee))
+}
+
+fn explore_body(vm: &mut Vm, _this: Value, _args: &[Value], callee: Id) -> Res {
+    let async_fn = match &vm.heap[callee as usize].kind {
+        Kind::Native { data, .. } => *data,
+        _ => Value::Undef,
+    };
+    enter_delimited_run(vm, async_fn, Value::Obj(callee))
+}
+
+fn explore_return(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    let value = arg(args, 0);
+    let obj = vm.new_object();
+    let vk = vm.names.value;
+    let sk = vm.atoms.intern_static("schedule");
+    let sched = vm.new_array(Vec::new());
+    vm.define(obj, vk, value);
+    vm.define(obj, sk, sched);
+    Ok(vm.new_array(vec![Value::Obj(obj)]))
+}
+
+fn explore_schedule(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+    let ready_count = match arg(args, 0) {
+        Value::Num(n) if n > 0.0 => n.trunc() as usize,
+        _ => 0,
+    };
+    let k = arg(args, 1);
+    let (seen, max_branches) = match &vm.heap[callee as usize].kind {
+        Kind::Native {
+            data: Value::Obj(arr_id),
+            ..
+        } => match &vm.heap[*arr_id as usize].kind {
+            Kind::Array(items) => (
+                items.first().copied().unwrap_or(Value::Undef),
+                items.get(1).copied().unwrap_or(Value::Num(1024.0)),
+            ),
+            _ => (Value::Undef, Value::Num(1024.0)),
+        },
+        _ => (Value::Undef, Value::Num(1024.0)),
+    };
+    let out = vm.new_array(Vec::new());
+    vm.enter_native_with(
+        NativeOp::Effects,
+        EXPLORE_SCHEDULE,
+        Value::Obj(callee),
+        Value::Undef,
+        &[
+            Value::Num(ready_count as f64),
+            k,
+            seen,
+            max_branches,
+            out,
+            Value::Num(0.0),
+        ],
+    )?;
+    Ok(Value::Undef)
+}
+
+fn explore_schedule_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
+    let count = fr.index(vm, ES_COUNT);
+    let out = fr.get(vm, ES_OUT);
+    let idx = fr.index(vm, ES_IDX);
+    match input {
+        Input::Start => {}
+        Input::Returned(r) => {
+            let choice = idx.saturating_sub(1);
+            if let Value::Obj(res_id) = r.get()
+                && let Kind::Array(items) = &vm.heap[res_id as usize].kind
+            {
+                let items = items.clone();
+                let vk = vm.names.value;
+                let sk = vm.atoms.intern_static("schedule");
+                for item in items {
+                    let val = vm.get(&item, vk)?;
+                    let sched = vm.get(&item, sk)?;
+                    let mut new_sched = vec![Value::Num(choice as f64)];
+                    if let Value::Obj(sid) = sched
+                        && let Kind::Array(prev) = &vm.heap[sid as usize].kind
+                    {
+                        new_sched.extend_from_slice(prev);
+                    }
+                    let sched_arr = vm.new_array(new_sched);
+                    let entry = vm.new_object();
+                    vm.define(entry, vk, val);
+                    vm.define(entry, sk, sched_arr);
+                    if let Value::Obj(out_id) = out
+                        && let Kind::Array(out_items) = &mut vm.heap[out_id as usize].kind
+                    {
+                        out_items.push(Value::Obj(entry));
+                    }
+                }
+            }
+        }
+        Input::Finished(r) => return Ok(Step::Done(r.get())),
+        Input::Threw(e) => return Err(e),
+    }
+    if idx >= count {
+        return Ok(Step::Done(out));
+    }
+    let max_branches = match fr.get(vm, ES_MAX) {
+        Value::Num(n) => n,
+        _ => 1024.0,
+    };
+    if let Some(seen_id) = fr.get(vm, ES_SEEN).as_obj() {
+        let cur = match &vm.heap[seen_id as usize].kind {
+            Kind::SharedCell(Value::Num(n)) => *n,
+            _ => 0.0,
+        };
+        if cur >= max_branches {
+            return Ok(Step::Done(out));
+        }
+        if idx > 0
+            && let Kind::SharedCell(v) = &mut vm.heap[seen_id as usize].kind
+        {
+            *v = Value::Num(cur + 1.0);
+        }
+    }
+    fr.set_index(vm, ES_IDX, idx + 1);
+    let k = fr.slot(vm, ES_K);
+    fr.call_slots(vm, k, Slot::UNDEF, [Slot::num(idx as f64)])
+}
+
+/// Runs `ResourceGuard` `onFork` hooks sequentially before performing the actual multi-shot resume.
+fn fork_resume_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
+    match input {
+        Input::Start | Input::Returned(_) => {
+            if fr.index(vm, FR_DONE) != 0 {
+                return Ok(Step::Done(match input {
+                    Input::Returned(r) => r.get(),
+                    _ => Value::Undef,
+                }));
+            }
+            let idx = fr.index(vm, FR_IDX);
+            let hooks_id = fr.get(vm, FR_HOOKS).as_obj();
+            let next_hook = hooks_id.and_then(|arr_id| match &vm.heap[arr_id as usize].kind {
+                Kind::Array(items) => items.get(idx).copied(),
+                _ => None,
+            });
+            if let Some(hook) = next_hook {
+                fr.set_index(vm, FR_IDX, idx + 1);
+                return fr.call_slots(vm, Slot::pack(hook), Slot::UNDEF, [fr.slot(vm, FR_INFO)]);
+            }
+            fr.set_index(vm, FR_DONE, 1);
+            let k = fr.get(vm, FR_K).as_obj().unwrap_or(0);
+            let val = fr.get(vm, FR_VAL);
+            let flags = fr.index(vm, FR_FLAGS);
+            let shallow = flags & 1 != 0;
+            let throw = flags & 2 != 0;
+            resume_with_hooks(vm, k, val, shallow, throw, true)?;
+            Ok(Step::Pushed)
+        }
+        Input::Finished(r) => Ok(Step::Done(r.get())),
         Input::Threw(e) => Err(e),
     }
 }
@@ -750,7 +1738,47 @@ fn unhandled(vm: &mut Vm, name: Atom) -> Value {
 }
 
 fn effect_perform(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
-    let opv = arg(args, 0);
+    effect_perform_impl(vm, arg(args, 0), arg(args, 1), false)
+}
+
+fn effect_perform_tuple(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    effect_perform_impl(vm, arg(args, 0), arg(args, 1), true)
+}
+
+fn unwrap_host_arg(vm: &Vm, payload: Value, is_tuple: bool) -> Value {
+    if !is_tuple {
+        return payload;
+    }
+    if let Value::Obj(id) = payload
+        && let Kind::Array(items) = &vm.heap[id as usize].kind
+    {
+        return match items.len() {
+            0 => Value::Undef,
+            1 => items[0],
+            _ => payload,
+        };
+    }
+    payload
+}
+
+fn wrap_guest_arg(vm: &mut Vm, payload: Value, is_tuple: bool) -> Value {
+    if !is_tuple {
+        return payload;
+    }
+    if let Value::Obj(id) = payload
+        && matches!(vm.heap[id as usize].kind, Kind::Array(_))
+    {
+        let box_id = vm.new_object();
+        let k_tag = vm.atoms.intern_static("$effTuple");
+        let k_args = vm.atoms.intern_static("args");
+        vm.define(box_id, k_tag, Value::Bool(true));
+        vm.define(box_id, k_args, payload);
+        return Value::Obj(box_id);
+    }
+    payload
+}
+
+fn effect_perform_impl(vm: &mut Vm, opv: Value, raw_payload: Value, is_tuple: bool) -> Res {
     let (key, name, lexical) = match opv {
         Value::Obj(id) => match &vm.heap[id as usize].kind {
             Kind::EffectOp(op) => (op.key, op.name, !op.named),
@@ -781,7 +1809,9 @@ fn effect_perform(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
             }
             let hid = f.yield_pc;
             if let Kind::Handler(h) = &vm.heap[hid as usize].kind
-                && let Some((clause, wildcard)) = h.clause(key, lexical)
+                && let Some(Kind::HandlerSpec(spec)) = vm.heap.get(h.spec as usize).map(|o| &o.kind)
+                && let Some((clause, wildcard)) =
+                    spec.clause(key, lexical, h.flags & H_OPS_OFF != 0)
             {
                 found = Some((fi, hid, clause, wildcard));
                 break;
@@ -789,6 +1819,39 @@ fn effect_perform(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         }
     }
     let Some((fi, hid, clause, wildcard)) = found else {
+        // No guest handler matched: check registered host effects for named operations!
+        if !lexical && !forged {
+            let op_name = vm.atoms.text(name).to_owned();
+            if let Some(host_eff) = vm.host.lookup_host_effect(&op_name) {
+                let host_arg = unwrap_host_arg(vm, raw_payload, is_tuple);
+                match host_eff.kind {
+                    crate::host_function::HostEffectKind::Fn(hf) => {
+                        return crate::host::invoke_host_effect_fn(vm, &hf, host_arg, &op_name);
+                    }
+                    crate::host_function::HostEffectKind::Sync(_)
+                    | crate::host_function::HostEffectKind::Async(_) => {
+                        if at_boundary(vm) {
+                            return Err(boundary_error(vm, "Effect.perform"));
+                        }
+                        let crossed = crate::host::cross_host_effect_arg(vm, host_arg, &op_name)?;
+                        vm.effects.get_or_insert_with(Default::default).pending_host =
+                            Some(PendingHostEffect {
+                                op: op_name,
+                                arg: crossed,
+                                handler: host_eff,
+                            });
+                        vm.enter_native_with(
+                            NativeOp::Effects,
+                            HOST_EFFECT_WAIT,
+                            Value::Undef,
+                            Value::Undef,
+                            &[Value::Num(0.0), Value::Undef],
+                        )?;
+                        return Ok(Value::Undef);
+                    }
+                }
+            }
+        }
         return Err(unhandled(vm, name));
     };
     if at_boundary(vm)
@@ -798,7 +1861,7 @@ fn effect_perform(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     {
         return Err(boundary_error(vm, "Effect.perform"));
     }
-    let payload = arg(args, 1);
+    let payload = wrap_guest_arg(vm, raw_payload, is_tuple);
     let op_arg = if wildcard { opv } else { Value::Uninit };
     capture(vm, fi, hid, clause, payload, op_arg, name);
     Ok(Value::Undef)
@@ -828,6 +1891,9 @@ fn capture(
 ) {
     let active = vm.heap.world;
     let h = handler_data(vm, hid);
+    let spec = handler_spec(vm, h.spec);
+    let guards = vm.collect_active_guards(h.world, active);
+    let captured_delimited = vm.delimited;
     let saved = if fi + 1 < vm.frames.len() {
         vm.park_range(fi + 1, None).0
     } else {
@@ -835,11 +1901,23 @@ fn capture(
     };
     let is_base = vm.drop_top_frame();
     vm.heap.world = h.parent;
+    vm.delimited = h.saved_delimited;
     let worlds = vm.worlds_mut().subtree(h.world);
-    let one_shot = h.flags & ONE_SHOT != 0;
+    let one_shot = spec.flags & ONE_SHOT != 0;
     let asyncs = vm.parked_coroutines(&saved);
     vm.charge_heap(crate::heap::saved_bytes(&saved));
-    let token = one_shot.then(|| new_token(vm));
+    let shot_state = new_shot_state(vm);
+    let wake_target = h.async_settling.or(h.async_inner);
+    let async_chained = (h.flags & (H_FROM_ASYNC_WAKE | H_CHAINED) != 0) && wake_target.is_some();
+    let clause_settling = if h.flags & H_FROM_ASYNC_WAKE != 0 {
+        wake_target
+    } else {
+        None
+    };
+    let mut cflags = spec.flags & (ONE_SHOT | ISOLATE | SHALLOW);
+    if async_chained {
+        cflags |= ASYNC_CHAINED;
+    }
     let proto = vm.realm.std.continuation;
     let cont = Cont {
         saved: Some(saved),
@@ -849,36 +1927,36 @@ fn capture(
         active,
         op: name,
         used: 0,
-        flags: h.flags & (ONE_SHOT | ISOLATE | SHALLOW),
+        flags: cflags,
         trail: (!one_shot).then(Default::default),
-        token,
+        shot_state,
         asyncs,
+        guards,
+        saved_delimited: captured_delimited,
+        async_settling: if async_chained {
+            wake_target
+        } else {
+            h.async_settling
+        },
+        async_inner: h.async_inner,
     };
     let k = vm.alloc(Obj::new(Some(proto), Kind::Continuation(Box::new(cont))));
     vm.own_coroutines(k);
     vm.heap.arm(k);
+    let settling_val = clause_settling.map_or(Value::Undef, Value::Obj);
     let _ = vm.enter_native_with(
         NativeOp::Effects,
         CLAUSE,
         Value::Undef,
         Value::Undef,
-        &[clause, payload, Value::Obj(k), op_arg],
+        &[clause, payload, Value::Obj(k), op_arg, settling_val],
     );
     if let Some(f) = vm.frames.last_mut() {
         f.is_base = is_base;
     }
 }
 
-/// A one-shot continuation's consumption token: a shared cell no world owns, so no trail keeps a write to it and no
-/// fork copies it.
-pub(crate) fn new_token(vm: &mut Vm) -> Id {
-    let world = std::mem::take(&mut vm.heap.world);
-    let t = vm.alloc(Obj::new(None, Kind::SharedCell(Value::Bool(false))));
-    vm.heap.world = world;
-    t
-}
-
-// ---------- resume ----------
+// ---------- resume & abort ----------
 
 fn this_cont(vm: &mut Vm, this: &Value, method: &str) -> Result<Id, Value> {
     if let Value::Obj(id) = this
@@ -916,15 +1994,141 @@ pub(crate) fn resume_value(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
 
 fn k_clone(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     let k = this_cont(vm, &this, "clone")?;
-    let (one_shot, op) = match &vm.heap[k as usize].kind {
-        Kind::Continuation(c) => (c.flags & ONE_SHOT != 0, c.op),
-        _ => (false, 0),
+    let (one_shot, aborted, op, guards) = match &vm.heap[k as usize].kind {
+        Kind::Continuation(c) => (c.flags & ONE_SHOT != 0, c.aborted(), c.op, c.guards.clone()),
+        _ => (false, false, 0, Vec::new()),
     };
+    if aborted {
+        let name = vm.atoms.text(op).to_owned();
+        return Err(vm.type_error(&format!("Cannot clone aborted continuation for '{name}'.")));
+    }
     if one_shot {
         let name = vm.atoms.text(op).to_owned();
         return Err(vm.type_error(&format!("Cannot clone one-shot continuation for '{name}'.")));
     }
+    for (gid, _) in guards {
+        if let Some(Kind::ResourceGuard(g)) = vm.heap.get(gid as usize).map(|o| &o.kind)
+            && !g.released()
+            && g.one_shot_only()
+            && !vm.is_callable(&g.on_fork)
+        {
+            let name = vm.atoms.text(g.name).to_owned();
+            return Err(vm.type_error(&format!(
+                "Cannot clone continuation holding one-shot resource '{name}'."
+            )));
+        }
+    }
     crate::relocate::template(vm, k).map(Value::Obj)
+}
+
+fn k_abort(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
+    let k = this_cont(vm, &this, "abort")?;
+    let reason = arg(args, 0);
+    let (aborted, one_shot, consumed, frames, counted) = match &vm.heap[k as usize].kind {
+        Kind::Continuation(c) => {
+            let (frames, counted) = c.saved.as_deref().map_or((0, 0), saved_depth);
+            (
+                c.aborted(),
+                c.flags & ONE_SHOT != 0,
+                c.consumed(vm),
+                frames,
+                counted,
+            )
+        }
+        _ => return Ok(Value::Undef),
+    };
+    if aborted {
+        return Ok(Value::Undef);
+    }
+    if at_boundary(vm) {
+        return Err(boundary_error(vm, "Aborting a continuation"));
+    }
+    if vm.frames.len() + frames + 2 >= 3 * crate::vm::MAX_DEPTH
+        || (vm.frames.len() + counted > crate::vm::MAX_DEPTH
+            && vm.counted_depth() + counted > crate::vm::MAX_DEPTH + 1)
+    {
+        return Err(vm.range_error("Maximum call stack size exceeded"));
+    }
+    if one_shot && consumed {
+        if let Kind::Continuation(c) = &mut vm.heap[k as usize].kind {
+            c.flags |= ABORTED;
+        }
+        return Ok(Value::Undef);
+    }
+    let parent_world = vm.heap.world;
+    let prev_delimited = vm.delimited;
+    let (mut saved, active_world, branch_guards, branch_delimited) = if one_shot {
+        let (saved, active, guards, asyncs, saved_delimited) = match &mut vm.heap[k as usize].kind {
+            Kind::Continuation(c) => {
+                c.flags |= ABORTED;
+                (
+                    c.saved.take(),
+                    c.active,
+                    std::mem::take(&mut c.guards),
+                    std::mem::take(&mut c.asyncs),
+                    c.saved_delimited.take(),
+                )
+            }
+            _ => (None, parent_world, Vec::new(), Vec::new(), None),
+        };
+        for (c, _) in asyncs {
+            if let Some(co) = vm.coroutines.get_mut(c as usize)
+                && co.owner == Some(k)
+            {
+                co.owner = None;
+            }
+        }
+        let gids: Vec<Id> = guards.into_iter().map(|(g, _)| g).collect();
+        (
+            saved.unwrap_or_else(empty_saved),
+            active,
+            gids,
+            saved_delimited,
+        )
+    } else {
+        let (saved, active, gids, branch_delimited) = crate::relocate::abort_copy(vm, k)?;
+        if let Kind::Continuation(c) = &mut vm.heap[k as usize].kind {
+            c.flags |= ABORTED;
+        }
+        (saved, active, gids, branch_delimited)
+    };
+    take_over_generators(vm, &saved);
+    let world = std::mem::take(&mut vm.heap.world);
+    let guard_vals: Vec<Value> = branch_guards.into_iter().map(Value::Obj).collect();
+    let guards_arr = vm.new_array(guard_vals);
+    vm.heap.world = world;
+    let saved_del_val = prev_delimited.map_or(Value::Undef, Value::Obj);
+    let _ = vm.enter_native_with(
+        NativeOp::Effects,
+        ABORT_BARRIER,
+        Value::Undef,
+        Value::Undef,
+        &[
+            Value::Num(parent_world as f64),
+            guards_arr,
+            reason,
+            Value::Num(0.0),
+            Value::Num(0.0),
+            Value::Uninit,
+            saved_del_val,
+        ],
+    );
+    if let Some(f) = vm.frames.last_mut() {
+        f.pc = crate::native::RETURNED;
+    }
+    vm.handlers_mut()
+        .push(Handler::new(crate::native::THREW as u32, 7, true));
+    vm.heap.world = active_world;
+    vm.delimited = branch_delimited;
+    vm.restore_frame_as(&mut saved, false);
+    let _ = vm.enter_native_with(
+        NativeOp::Effects,
+        DELIVER,
+        Value::Undef,
+        Value::Undef,
+        &[reason, Value::Num(2.0)],
+    );
+    Ok(Value::Undef)
 }
 
 /// Pushes a marker for handler `hid` whose body is running (as the one a capture popped was).
@@ -950,13 +2154,40 @@ fn push_marker(vm: &mut Vm, hid: Id) {
 /// Resumes continuation `k` with `value`, or throws it into `k` (`throw`); `shallow` resumes it as a shallow
 /// handler's, whose op clauses no longer match.
 fn resume(vm: &mut Vm, k: Id, value: Value, shallow: bool, throw: bool) -> Res {
-    let (flags, op, frames, counted, consumed) = match &vm.heap[k as usize].kind {
-        Kind::Continuation(c) => {
-            let (frames, counted) = c.saved.as_deref().map_or((0, 0), saved_depth);
-            (c.flags, c.op, frames, counted, c.consumed(vm))
-        }
-        _ => return Ok(Value::Undef),
-    };
+    resume_with_hooks(vm, k, value, shallow, throw, false)
+}
+
+fn resume_with_hooks(
+    vm: &mut Vm,
+    k: Id,
+    value: Value,
+    shallow: bool,
+    throw: bool,
+    skip_hooks: bool,
+) -> Res {
+    let (flags, op, frames, counted, consumed, aborted, shot_count, guards) =
+        match &vm.heap[k as usize].kind {
+            Kind::Continuation(c) => {
+                let (frames, counted) = c.saved.as_deref().map_or((0, 0), saved_depth);
+                (
+                    c.flags,
+                    c.op,
+                    frames,
+                    counted,
+                    c.consumed(vm),
+                    c.aborted(),
+                    c.shot_count(vm),
+                    c.guards.clone(),
+                )
+            }
+            _ => return Ok(Value::Undef),
+        };
+    if aborted {
+        let name = vm.atoms.text(op).to_owned();
+        return Err(vm.type_error(&format!(
+            "Continuation for effect '{name}' has been aborted and cannot be resumed."
+        )));
+    }
     let one_shot = flags & ONE_SHOT != 0;
     if one_shot && consumed {
         let name = vm.atoms.text(op).to_owned();
@@ -966,6 +2197,52 @@ fn resume(vm: &mut Vm, k: Id, value: Value, shallow: bool, throw: bool) -> Res {
     }
     if at_boundary(vm) {
         return Err(boundary_error(vm, "Resuming a continuation"));
+    }
+    // Enforce linear / affine resource guards across multi-shot resumption (shared via `shot_state`).
+    if !skip_hooks && !guards.is_empty() && shot_count > 0 {
+        let mut fork_hooks = Vec::new();
+        for &(gid, _) in &guards {
+            if let Some(Kind::ResourceGuard(g)) = vm.heap.get(gid as usize).map(|o| &o.kind) {
+                if g.released() {
+                    continue;
+                }
+                if g.one_shot_only() && !vm.is_callable(&g.on_fork) {
+                    let name = vm.atoms.text(g.name).to_owned();
+                    return Err(vm.type_error(&format!(
+                        "Resource '{name}' is one-shot only and cannot be forked across multi-shot resumption."
+                    )));
+                }
+                if vm.is_callable(&g.on_fork) {
+                    fork_hooks.push(g.on_fork);
+                }
+            }
+        }
+        if !fork_hooks.is_empty() {
+            let hooks_arr = vm.new_array(fork_hooks);
+            let info = vm.new_object();
+            let op_k = vm.atoms.intern_static("op");
+            let op_v = Value::Str(vm.atoms.atom_str(op));
+            vm.define(info, op_k, op_v);
+            let shot_k = vm.atoms.intern_static("shot");
+            vm.define(info, shot_k, Value::Num((shot_count + 1) as f64));
+            let mode_flags = (shallow as u8) | ((throw as u8) << 1);
+            let _ = vm.enter_native_with(
+                NativeOp::Effects,
+                FORK_RESUME,
+                Value::Undef,
+                Value::Undef,
+                &[
+                    hooks_arr,
+                    Value::Obj(info),
+                    Value::Num(0.0),
+                    Value::Obj(k),
+                    value,
+                    Value::Num(mode_flags as f64),
+                    Value::Num(0.0),
+                ],
+            );
+            return Ok(Value::Undef);
+        }
     }
     // The program's call depth, as a call checks it, before anything is copied or used: the frames that count
     // (all but native ones) may be `MAX_DEPTH` above the program's. Three times that in frames of any kind is the
@@ -977,16 +2254,47 @@ fn resume(vm: &mut Vm, k: Id, value: Value, shallow: bool, throw: bool) -> Res {
         return Err(vm.range_error("Maximum call stack size exceeded"));
     }
     let shallow = shallow || flags & SHALLOW != 0;
-    let (mut saved, hid, active) = if one_shot {
+    let async_chained = flags & ASYNC_CHAINED != 0;
+    let (mut saved, hid, active, branch_guards, branch_delimited) = if one_shot && !async_chained {
         in_place(vm, k, shallow)
     } else {
-        crate::relocate::shot(vm, k, shallow)?
+        let shot = crate::relocate::shot(vm, k, shallow)?;
+        if one_shot {
+            // Consume the one-shot continuation and free its original owned coroutine records.
+            let old_asyncs = match &mut vm.heap[k as usize].kind {
+                Kind::Continuation(c) => {
+                    c.saved = None;
+                    c.guards.clear();
+                    std::mem::take(&mut c.asyncs)
+                }
+                _ => Vec::new(),
+            };
+            for (c, _) in old_asyncs {
+                if vm
+                    .coroutines
+                    .get(c as usize)
+                    .is_some_and(|co| co.owner == Some(k))
+                {
+                    vm.free_coroutine(c);
+                }
+            }
+        }
+        shot
     };
+    for (gid, owner) in branch_guards {
+        if matches!(
+            vm.heap.get(gid as usize).map(|o| &o.kind),
+            Some(Kind::ResourceGuard(g)) if !g.released()
+        ) {
+            vm.register_guard(owner, gid);
+        }
+    }
     // A generator the copy shares (one made outside its worlds, or any under `isolate: false`) may have been left
     // suspended or done by an earlier shot: it runs its body here again, and must keep this caller's stack.
     take_over_generators(vm, &saved);
     push_marker(vm, hid);
     vm.heap.world = active;
+    vm.delimited = branch_delimited;
     vm.restore_frame_as(&mut saved, false);
     let mode = Value::Num(if throw { 1.0 } else { 0.0 });
     let _ = vm.enter_native_with(
@@ -1010,27 +2318,27 @@ fn saved_depth(s: &SavedFrame) -> (usize, usize) {
 }
 
 /// A one-shot continuation gives its own frames back, its worlds now under the world resuming it.
-fn in_place(vm: &mut Vm, k: Id, shallow: bool) -> (Box<SavedFrame>, Id, u32) {
+fn in_place(vm: &mut Vm, k: Id, shallow: bool) -> crate::relocate::Shot {
     let parent = vm.heap.world;
-    let (saved, handler, world, active, token, asyncs) = match &mut vm.heap[k as usize].kind {
-        Kind::Continuation(c) => {
-            c.used += 1;
-            (
-                c.saved.take(),
-                c.handler,
-                c.world,
-                c.active,
-                c.token,
-                std::mem::take(&mut c.asyncs),
-            )
-        }
-        _ => (None, 0, 0, 0, None, Vec::new()),
-    };
-    if let Some(t) = token
-        && let Kind::SharedCell(v) = &mut vm.heap[t as usize].kind
-    {
-        *v = Value::Bool(true);
-    }
+    let prev_delimited = vm.delimited;
+    let (saved, handler, world, active, shot_state, asyncs, guards, saved_delimited) =
+        match &mut vm.heap[k as usize].kind {
+            Kind::Continuation(c) => {
+                c.used += 1;
+                (
+                    c.saved.take(),
+                    c.handler,
+                    c.world,
+                    c.active,
+                    c.shot_state,
+                    std::mem::take(&mut c.asyncs),
+                    std::mem::take(&mut c.guards),
+                    c.saved_delimited.take(),
+                )
+            }
+            _ => (None, 0, 0, 0, 0, Vec::new(), Vec::new(), None),
+        };
+    inc_shot_state(vm, shot_state);
     // Its async frames run again: their records are the run's once more.
     for (c, _) in asyncs {
         if let Some(co) = vm.coroutines.get_mut(c as usize)
@@ -1043,12 +2351,23 @@ fn in_place(vm: &mut Vm, k: Id, shallow: bool) -> (Box<SavedFrame>, Id, u32) {
     let mut h = handler_data(vm, handler);
     h.parent = parent;
     h.world = world;
+    h.saved_delimited = prev_delimited;
+    h.flags &= !(H_FROM_ASYNC_WAKE | H_CHAINED);
+    if h.async_settling.is_some() {
+        h.async_settling = Some(vm.new_promise());
+    }
     if shallow {
-        h.flags |= OPS_OFF;
+        h.flags |= H_OPS_OFF;
     }
     let hid = vm.alloc(Obj::new(None, Kind::Handler(Box::new(h))));
     vm.tag_obj(hid, world);
-    (saved.unwrap_or_else(empty_saved), hid, active)
+    (
+        saved.unwrap_or_else(empty_saved),
+        hid,
+        active,
+        guards,
+        saved_delimited,
+    )
 }
 
 /// A shot shares the generators it does not copy (every one under `isolate: false`, and under `isolate: true` those
@@ -1079,4 +2398,792 @@ fn take_over_generators(vm: &mut Vm, saved: &SavedFrame) {
 /// A fresh saved frame with nothing in it.
 pub(crate) fn blank_saved() -> Box<SavedFrame> {
     empty_saved()
+}
+
+/// Takes any pending `HostEffect` invocation captured during the last VM step.
+pub(crate) fn take_pending_host(vm: &mut Vm) -> Option<PendingHostEffect> {
+    vm.effects.as_mut().and_then(|e| e.pending_host.take())
+}
+
+/// Native frame step for `HOST_EFFECT_WAIT`: suspends while mode == 0, or delivers a `HostContinuation` resume (1),
+/// throw (2), or abort (3) action once restored.
+fn host_effect_wait_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
+    match input {
+        Input::Start => {
+            let mode = fr.index(vm, 0);
+            let val = fr.get(vm, 1);
+            match mode {
+                0 => Ok(Step::Suspend),
+                1 => Ok(Step::Done(val)),
+                2 => Err(val),
+                _ => {
+                    let world = std::mem::take(&mut vm.heap.world);
+                    let id = vm.alloc(Obj::new(None, Kind::Abort(val)));
+                    vm.heap.world = world;
+                    Err(Value::Obj(id))
+                }
+            }
+        }
+        Input::Returned(r) | Input::Finished(r) => Ok(Step::Done(r.get())),
+        Input::Threw(e) => Err(e),
+    }
+}
+
+/// Configures a restored VM (whose top frame is `HOST_EFFECT_WAIT`) to perform a `HostContinuation` action.
+pub(crate) fn install_host_action(
+    vm: &mut Vm,
+    action: crate::program::HostContAction,
+) -> Result<(), Value> {
+    let Some(top) = vm.frames.last() else {
+        return Err(vm.type_error("HostContinuation has no suspended frame to resume."));
+    };
+    if top.kind != FrameKind::Native(NativeOp::Effects, HOST_EFFECT_WAIT) {
+        return Err(vm.type_error("HostContinuation snapshot is not paused at a host effect."));
+    }
+    let base = top.base;
+    match action {
+        crate::program::HostContAction::Resume(hv) => {
+            let val = crate::host::value_from_host(vm, &hv, "HostContinuation.resume")?;
+            vm.stack[base] = Slot::num(1.0);
+            vm.stack[base + 1] = Slot::pack(val);
+        }
+        crate::program::HostContAction::Throw(err) => {
+            let ev = crate::host::error_value_from_host(vm, err, "HostContinuation.throw");
+            vm.stack[base] = Slot::num(2.0);
+            vm.stack[base + 1] = Slot::pack(ev);
+        }
+        crate::program::HostContAction::Abort(reason) => {
+            let rv = crate::host::value_from_host(vm, &reason, "HostContinuation.abort")?;
+            vm.stack[base] = Slot::num(3.0);
+            vm.stack[base + 1] = Slot::pack(rv);
+            let active_world = vm.heap.world;
+            let guards = vm.collect_active_guards(0, active_world);
+            let guard_vals: Vec<Value> = guards.into_iter().map(|(g, _)| Value::Obj(g)).collect();
+            let world = std::mem::take(&mut vm.heap.world);
+            let guards_arr = vm.new_array(guard_vals);
+            vm.heap.world = world;
+            let (mut saved, _) = vm.park_range(0, None);
+            if let Some(f) = saved.frame.as_deref_mut() {
+                f.is_base = false;
+            }
+            let _ = vm.enter_native_with(
+                NativeOp::Effects,
+                ABORT_BARRIER,
+                Value::Undef,
+                Value::Undef,
+                &[
+                    Value::Num(0.0),
+                    guards_arr,
+                    rv,
+                    Value::Num(0.0),
+                    Value::Num(0.0),
+                    Value::Uninit,
+                    Value::Undef,
+                ],
+            );
+            if let Some(f) = vm.frames.last_mut() {
+                f.pc = crate::native::RETURNED;
+                f.is_base = true;
+            }
+            vm.handlers_mut()
+                .push(Handler::new(crate::native::THREW as u32, 7, true));
+            vm.heap.world = active_world;
+            vm.restore_frame_as(&mut saved, false);
+            vm.entered = false;
+        }
+    }
+    Ok(())
+}
+
+// ---------- Guest 3-level progressive SDK ----------
+
+fn sdk_returns(_vm: &mut Vm, _this: Value, _args: &[Value], _: Id) -> Res {
+    Ok(Value::Undef)
+}
+
+fn sdk_define_effect(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    let ns = match arg(args, 0) {
+        Value::Str(s) if !vm.text(s).is_empty() => vm.text(s).to_owned(),
+        _ => return Err(vm.type_error("defineEffect expects a non-empty string namespace.")),
+    };
+    let spec = arg(args, 1);
+    let Value::Obj(spec_id) = spec else {
+        return Err(vm.type_error("defineEffect expects an operations object."));
+    };
+    let lexical = match arg(args, 2) {
+        opts @ Value::Obj(_) => {
+            let k = vm.atoms.intern_static("lexical");
+            let v = vm.get(&opts, k)?;
+            vm.truthy(&v)
+        }
+        _ => false,
+    };
+    let ops = vm.new_object();
+    let arity = vm.new_object();
+    let def = vm.new_object();
+    let k_name = vm.atoms.intern_static("$name");
+    let k_ops = vm.atoms.intern_static("$ops");
+    let k_arity = vm.atoms.intern_static("$arity");
+    let ns_val = vm.string_val(ns.clone());
+    vm.define(def, k_name, ns_val);
+    vm.define(def, k_ops, Value::Obj(ops));
+    vm.define(def, k_arity, Value::Obj(arity));
+
+    let keys: Vec<Atom> = vm.heap[spec_id as usize]
+        .props
+        .items
+        .iter()
+        .filter(|p| p.flags & ENUMERABLE != 0 && p.key > SYM_LAST)
+        .map(|p| p.key)
+        .collect();
+    for key in keys {
+        let method_name = vm.atoms.text(key).to_owned();
+        let full_name = format!("{ns}.{method_name}");
+        let op = make_op(vm, full_name, !lexical)?;
+        vm.define(ops, key, op);
+        let spec_val = vm.get(&spec, key)?;
+        let formal_count = match spec_val {
+            Value::Obj(fid) => match &vm.heap[fid as usize].kind {
+                Kind::Closure(c) => c.proto.nparams as f64,
+                Kind::Native { length, .. } => *length as f64,
+                Kind::Bound(b) => {
+                    let base_n = match b.0 {
+                        Value::Obj(tid) => match &vm.heap[tid as usize].kind {
+                            Kind::Closure(c) => c.proto.nparams as usize,
+                            Kind::Native { length, .. } => *length as usize,
+                            _ => 0,
+                        },
+                        _ => 0,
+                    };
+                    base_n.saturating_sub(b.2.len()) as f64
+                }
+                _ => 0.0,
+            },
+            _ => 0.0,
+        };
+        vm.define(arity, key, Value::Num(formal_count));
+        let method_fn = vm.native_fn("", 0, sdk_perform_op_method, op);
+        vm.define(def, key, method_fn);
+    }
+    Ok(Value::Obj(def))
+}
+
+fn sdk_perform_op_method(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+    let op = match &vm.heap[callee as usize].kind {
+        Kind::Native { data, .. } => *data,
+        _ => Value::Undef,
+    };
+    let arr = vm.new_array(args.to_vec());
+    effect_perform_impl(vm, op, arr, true)
+}
+
+fn make_sdk_handler(vm: &mut Vm, args: &[Value], mode: u8) -> Res {
+    let effect_def = arg(args, 0);
+    let impl_or_factory = arg(args, 1);
+    let options = arg(args, 2);
+    let data = vm.new_array(vec![
+        effect_def,
+        impl_or_factory,
+        options,
+        Value::Num(mode as f64),
+    ]);
+    let apply_fn = vm.native_fn("apply", 1, sdk_handler_apply, data);
+    let obj = vm.new_object();
+    let k_tag = vm.atoms.intern_static("$effHandler");
+    let k_eff = vm.atoms.intern_static("effect");
+    let k_apply = vm.atoms.intern_static("apply");
+    vm.define(obj, k_tag, Value::Bool(true));
+    vm.define(obj, k_eff, effect_def);
+    vm.define(obj, k_apply, apply_fn);
+    Ok(Value::Obj(obj))
+}
+
+fn sdk_effect_intercept(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    make_sdk_handler(vm, args, 1)
+}
+
+fn sdk_effect_handler(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    make_sdk_handler(vm, args, 0)
+}
+
+fn sdk_effect_collector(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    make_sdk_handler(vm, args, 2)
+}
+
+fn sdk_handler_apply(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+    let body_fn = arg(args, 0);
+    let (effect_def, impl_or_factory, options, mode) = match &vm.heap[callee as usize].kind {
+        Kind::Native {
+            data: Value::Obj(arr_id),
+            ..
+        } => match &vm.heap[*arr_id as usize].kind {
+            Kind::Array(items) => (
+                items.first().copied().unwrap_or(Value::Undef),
+                items.get(1).copied().unwrap_or(Value::Undef),
+                items.get(2).copied().unwrap_or(Value::Undef),
+                items.get(3).copied().unwrap_or(Value::Num(0.0)),
+            ),
+            _ => (Value::Undef, Value::Undef, Value::Undef, Value::Num(0.0)),
+        },
+        _ => (Value::Undef, Value::Undef, Value::Undef, Value::Num(0.0)),
+    };
+    vm.enter_native_with(
+        NativeOp::Effects,
+        SDK_APPLY,
+        Value::Obj(callee),
+        Value::Undef,
+        &[
+            Value::Num(0.0),
+            body_fn,
+            effect_def,
+            impl_or_factory,
+            options,
+            mode,
+        ],
+    )?;
+    Ok(Value::Undef)
+}
+
+/// Slots: `[phase, body_fn, effect_def, impl_or_factory, options, mode]`.
+fn sdk_apply_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
+    let phase = fr.index(vm, 0);
+    match input {
+        Input::Start => {
+            let impl_or_factory = fr.get(vm, 3);
+            if vm.is_callable(&impl_or_factory) {
+                fr.set_index(vm, 0, 1);
+                return fr.call_slots(vm, Slot::pack(impl_or_factory), Slot::UNDEF, []);
+            }
+            sdk_finish_apply(vm, fr, impl_or_factory)
+        }
+        Input::Returned(r) => {
+            if phase == 1 {
+                sdk_finish_apply(vm, fr, r.get())
+            } else {
+                Ok(Step::Done(r.get()))
+            }
+        }
+        Input::Finished(r) => Ok(Step::Done(r.get())),
+        Input::Threw(e) => Err(e),
+    }
+}
+
+fn sdk_finish_apply(vm: &mut Vm, fr: Slots, impl_obj: Value) -> Result<Step, Value> {
+    let body_fn = fr.get(vm, 1);
+    if !vm.is_callable(&body_fn) {
+        return Err(vm.type_error("Effect.handle expects a function as its first argument."));
+    }
+    let effect_def = fr.get(vm, 2);
+    let options = fr.get(vm, 4);
+    let mode = fr.index(vm, 5);
+    let is_intercept = mode == 1;
+    let is_collector = mode == 2;
+    let Value::Obj(impl_id) = impl_obj else {
+        return Err(vm.type_error("Effect handler implementation must be an object."));
+    };
+    let mut spec = HandlerSpec {
+        flags: ISOLATE,
+        ..HandlerSpec::default()
+    };
+    if let Value::Obj(_) = options {
+        for (name, flag) in [
+            ("shallow", SHALLOW),
+            ("isolate", ISOLATE),
+            ("oneShot", ONE_SHOT),
+        ] {
+            let k = vm.atoms.intern_static(name);
+            let v = vm.get(&options, k)?;
+            if matches!(v, Value::Undef) {
+                continue;
+            }
+            if vm.truthy(&v) {
+                spec.flags |= flag;
+            } else {
+                spec.flags &= !flag;
+            }
+        }
+    }
+    let is_async_body = if let Value::Obj(b) = body_fn
+        && let Kind::Closure(c) = &vm.heap[b as usize].kind
+        && c.proto.is_async
+        && !c.proto.is_generator
+    {
+        spec.flags |= ASYNC;
+        true
+    } else {
+        false
+    };
+    let k_ops = vm.atoms.intern_static("$ops");
+    let k_arity = vm.atoms.intern_static("$arity");
+    let ops_val = match effect_def {
+        Value::Obj(_) => vm.get(&effect_def, k_ops)?,
+        _ => Value::Undef,
+    };
+    let arity_val = match effect_def {
+        Value::Obj(_) => vm.get(&effect_def, k_arity)?,
+        _ => Value::Undef,
+    };
+    let keys: Vec<Atom> = vm.heap[impl_id as usize]
+        .props
+        .items
+        .iter()
+        .filter(|p| p.flags & ENUMERABLE != 0 && p.key > SYM_LAST)
+        .map(|p| p.key)
+        .collect();
+    let mut has_return = false;
+    for key in keys {
+        let user_fn = vm.get(&impl_obj, key)?;
+        if matches!(user_fn, Value::Undef) {
+            continue;
+        }
+        if !vm.is_callable(&user_fn) {
+            let label = clause_label(vm, key);
+            return Err(vm.type_error(&format!(
+                "Effect handler clause '{label}' must be a function."
+            )));
+        }
+        let name_str = vm.atoms.text(key).to_owned();
+        if name_str == "return" {
+            has_return = true;
+            spec.ret = user_fn;
+            continue;
+        }
+        if name_str == "throw" {
+            spec.throw = user_fn;
+            continue;
+        }
+        let op_val = if let Value::Obj(oid) = ops_val
+            && vm.heap[oid as usize].props.get(key).is_some()
+        {
+            vm.get(&ops_val, key)?
+        } else {
+            Value::Str(vm.atoms.atom_str(key))
+        };
+        let declared_arity = if let Value::Obj(aid) = arity_val
+            && vm.heap[aid as usize].props.get(key).is_some()
+        {
+            match vm.get(&arity_val, key)? {
+                Value::Num(n) if n > 0.0 => n.trunc(),
+                _ => 0.0,
+            }
+        } else {
+            0.0
+        };
+        let (clause_key, special) = handler_key(vm, &op_val)?;
+        let wrapper = if is_intercept {
+            let data = vm.new_array(vec![user_fn, Value::Num(declared_arity), op_val]);
+            vm.native_fn("", 2, sdk_clause_intercept, data)
+        } else {
+            let data = vm.new_array(vec![user_fn, Value::Num(declared_arity)]);
+            vm.native_fn("", 2, sdk_clause_handler, data)
+        };
+        add_clause(vm, &mut spec, clause_key, special, wrapper);
+    }
+    if is_collector && !has_return {
+        spec.ret = vm.native_fn("return", 1, sdk_collector_return, Value::Undef);
+    }
+    fr.set_index(vm, 0, 2);
+    enter_handle_spec(vm, body_fn, spec, is_async_body, Value::Undef)?;
+    Ok(Step::Pushed)
+}
+
+fn sdk_unpack_args(
+    vm: &mut Vm,
+    raw_arg: Value,
+    declared_arity: usize,
+) -> Result<Vec<Value>, Value> {
+    let mut args = if let Value::Obj(id) = raw_arg {
+        let k_tag = vm.atoms.intern_static("$effTuple");
+        if matches!(vm.get_obj(id, k_tag), Value::Bool(true)) {
+            let k_args = vm.atoms.intern_static("args");
+            match vm.get_obj(id, k_args) {
+                Value::Obj(aid) => match &vm.heap[aid as usize].kind {
+                    Kind::Array(items) => items.clone(),
+                    _ => vec![raw_arg],
+                },
+                _ => vec![raw_arg],
+            }
+        } else {
+            vec![raw_arg]
+        }
+    } else {
+        vec![raw_arg]
+    };
+    while args.len() < declared_arity {
+        args.push(Value::Undef);
+    }
+    Ok(args)
+}
+
+fn sdk_clause_handler(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+    let raw_arg = arg(args, 0);
+    let k = arg(args, 1);
+    let (user_fn, arity) = match &vm.heap[callee as usize].kind {
+        Kind::Native {
+            data: Value::Obj(arr_id),
+            ..
+        } => match &vm.heap[*arr_id as usize].kind {
+            Kind::Array(items) => (
+                items.first().copied().unwrap_or(Value::Undef),
+                match items.get(1).copied() {
+                    Some(Value::Num(n)) if n > 0.0 => n as usize,
+                    _ => 0,
+                },
+            ),
+            _ => (Value::Undef, 0),
+        },
+        _ => (Value::Undef, 0),
+    };
+    let mut call_args = sdk_unpack_args(vm, raw_arg, arity)?;
+    call_args.push(k);
+    let mut slots = Vec::with_capacity(2 + call_args.len());
+    slots.push(user_fn);
+    slots.push(Value::Num(call_args.len() as f64));
+    slots.extend(call_args);
+    vm.enter_native_with(
+        NativeOp::Effects,
+        SDK_CALL,
+        Value::Obj(callee),
+        Value::Undef,
+        &slots,
+    )?;
+    Ok(Value::Undef)
+}
+
+/// Slots: `[callee, argc, arg0, ...]`.
+fn sdk_call_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
+    match input {
+        Input::Start => {
+            let f = fr.slot(vm, 0);
+            let argc = fr.index(vm, 1);
+            let at = fr.base() + 2;
+            let args: Vec<Slot> = vm.stack[at..at + argc].to_vec();
+            vm.stack.push(f);
+            vm.stack.push(Slot::UNDEF);
+            vm.stack.extend_from_slice(&args);
+            Ok(Step::Call(argc))
+        }
+        Input::Returned(r) | Input::Finished(r) => Ok(Step::Done(r.get())),
+        Input::Threw(e) => Err(e),
+    }
+}
+
+fn sdk_clause_intercept(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+    let raw_arg = arg(args, 0);
+    let k = arg(args, 1);
+    let (user_fn, arity, op_val) = match &vm.heap[callee as usize].kind {
+        Kind::Native {
+            data: Value::Obj(arr_id),
+            ..
+        } => match &vm.heap[*arr_id as usize].kind {
+            Kind::Array(items) => (
+                items.first().copied().unwrap_or(Value::Undef),
+                match items.get(1).copied() {
+                    Some(Value::Num(n)) if n > 0.0 => n as usize,
+                    _ => 0,
+                },
+                items.get(2).copied().unwrap_or(Value::Undef),
+            ),
+            _ => (Value::Undef, 0, Value::Undef),
+        },
+        _ => (Value::Undef, 0, Value::Undef),
+    };
+    let mut call_args = sdk_unpack_args(vm, raw_arg, arity)?;
+    let next_fn = vm.native_fn("next", 0, sdk_perform_op_method, op_val);
+    call_args.push(next_fn);
+    let mut slots = Vec::with_capacity(4 + call_args.len());
+    slots.push(Value::Num(0.0));
+    slots.push(k);
+    slots.push(user_fn);
+    slots.push(Value::Num(call_args.len() as f64));
+    slots.extend(call_args);
+    vm.enter_native_with(
+        NativeOp::Effects,
+        SDK_INTERCEPT,
+        Value::Obj(callee),
+        Value::Undef,
+        &slots,
+    )?;
+    Ok(Value::Undef)
+}
+
+/// Slots: `[phase, k, user_fn, argc, arg0, ...]`.
+fn sdk_intercept_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
+    let phase = fr.index(vm, 0);
+    match input {
+        Input::Start => {
+            fr.set_index(vm, 0, 1);
+            let f = fr.slot(vm, 2);
+            let argc = fr.index(vm, 3);
+            let at = fr.base() + 4;
+            let args: Vec<Slot> = vm.stack[at..at + argc].to_vec();
+            vm.stack.push(f);
+            vm.stack.push(Slot::UNDEF);
+            vm.stack.extend_from_slice(&args);
+            Ok(Step::Call(argc))
+        }
+        Input::Returned(r) => {
+            if phase == 1 {
+                fr.set_index(vm, 0, 2);
+                let k = fr.slot(vm, 1);
+                return fr.call_slots(vm, k, Slot::UNDEF, [r]);
+            }
+            Ok(Step::Done(r.get()))
+        }
+        Input::Finished(r) => Ok(Step::Done(r.get())),
+        Input::Threw(e) => Err(e),
+    }
+}
+
+fn sdk_collector_return(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    Ok(vm.new_array(vec![arg(args, 0)]))
+}
+
+fn make_pipeline_entry(vm: &mut Vm, handler: Value, cap_key: Value) -> Value {
+    let obj = vm.new_object();
+    let k_h = vm.atoms.intern_static("handler");
+    let k_c = vm.atoms.intern_static("capKey");
+    vm.define(obj, k_h, handler);
+    vm.define(obj, k_c, cap_key);
+    Value::Obj(obj)
+}
+
+fn extract_pipeline_entries(vm: &mut Vm, item: Value) -> Result<Vec<Value>, Value> {
+    if let Value::Obj(id) = item {
+        let k_tag = vm.atoms.intern_static("$effPipeline");
+        if matches!(vm.get_obj(id, k_tag), Value::Bool(true)) {
+            let k_entries = vm.atoms.intern_static("$entries");
+            if let Value::Obj(eid) = vm.get_obj(id, k_entries)
+                && let Kind::Array(items) = &vm.heap[eid as usize].kind
+            {
+                return Ok(items.clone());
+            }
+        }
+    }
+    Ok(vec![make_pipeline_entry(vm, item, Value::Undef)])
+}
+
+fn make_pipeline(vm: &mut Vm, entries: Vec<Value>) -> Value {
+    let entries_arr = vm.new_array(entries);
+    let obj = vm.new_object();
+    let k_tag = vm.atoms.intern_static("$effPipeline");
+    let k_entries = vm.atoms.intern_static("$entries");
+    vm.define(obj, k_tag, Value::Bool(true));
+    vm.define(obj, k_entries, entries_arr);
+    for (name, len, f) in [
+        ("use", 1u8, sdk_pipeline_use as crate::vm::NativeFn),
+        ("provide", 2, sdk_pipeline_provide),
+        ("concat", 1, sdk_pipeline_concat),
+        ("run", 1, sdk_pipeline_run),
+        ("runWith", 1, sdk_pipeline_run_with),
+    ] {
+        let k = vm.atoms.intern_static(name);
+        let m = vm.native_fn(name, len, f, entries_arr);
+        vm.define(obj, k, m);
+    }
+    Value::Obj(obj)
+}
+
+fn pipeline_entries_of(vm: &Vm, callee: Id) -> Vec<Value> {
+    match &vm.heap[callee as usize].kind {
+        Kind::Native {
+            data: Value::Obj(arr_id),
+            ..
+        } => match &vm.heap[*arr_id as usize].kind {
+            Kind::Array(items) => items.clone(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+fn sdk_pipeline_use(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+    let mut entries = pipeline_entries_of(vm, callee);
+    entries.extend(extract_pipeline_entries(vm, arg(args, 0))?);
+    Ok(make_pipeline(vm, entries))
+}
+
+fn sdk_pipeline_provide(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+    let mut entries = pipeline_entries_of(vm, callee);
+    entries.push(make_pipeline_entry(vm, arg(args, 1), arg(args, 0)));
+    Ok(make_pipeline(vm, entries))
+}
+
+fn sdk_pipeline_concat(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+    let mut entries = pipeline_entries_of(vm, callee);
+    entries.extend(extract_pipeline_entries(vm, arg(args, 0))?);
+    Ok(make_pipeline(vm, entries))
+}
+
+fn enter_pipeline_run(
+    vm: &mut Vm,
+    entries: Vec<Value>,
+    fn_val: Value,
+    extra_args: &[Value],
+    with_caps: bool,
+) -> Res {
+    let mut call_args = Vec::with_capacity(extra_args.len() + usize::from(with_caps));
+    if with_caps {
+        let caps = vm.new_object();
+        let k_h = vm.atoms.intern_static("handler");
+        let k_c = vm.atoms.intern_static("capKey");
+        let k_eff = vm.atoms.intern_static("effect");
+        let k_name = vm.atoms.intern_static("$name");
+        for entry in &entries {
+            let h = vm.get(entry, k_h)?;
+            let cap_key = vm.get(entry, k_c)?;
+            let eff = match h {
+                Value::Obj(_) => vm.get(&h, k_eff)?,
+                _ => Value::Undef,
+            };
+            if !matches!(cap_key, Value::Undef) && !matches!(eff, Value::Undef) {
+                let s = crate::builtins::builtin_string(vm, &cap_key)?;
+                let key = vm.atoms.intern(&s);
+                vm.define(caps, key, eff);
+            }
+            if let Value::Obj(_) = eff
+                && let Value::Str(s) = vm.get(&eff, k_name)?
+                && !vm.text(s).is_empty()
+            {
+                let key = vm.atoms.intern_id(s);
+                vm.define(caps, key, eff);
+            }
+        }
+        call_args.push(Value::Obj(caps));
+    }
+    call_args.extend_from_slice(extra_args);
+    let entries_arr = vm.new_array(entries);
+    let args_arr = vm.new_array(call_args);
+    vm.enter_native_with(
+        NativeOp::Effects,
+        SDK_PIPELINE,
+        Value::Undef,
+        Value::Undef,
+        &[entries_arr, Value::Num(0.0), fn_val, args_arr],
+    )?;
+    Ok(Value::Undef)
+}
+
+fn sdk_pipeline_run(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+    let entries = pipeline_entries_of(vm, callee);
+    let fn_val = arg(args, 0);
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    enter_pipeline_run(vm, entries, fn_val, rest, false)
+}
+
+fn sdk_pipeline_run_with(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+    let entries = pipeline_entries_of(vm, callee);
+    let fn_val = arg(args, 0);
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    enter_pipeline_run(vm, entries, fn_val, rest, true)
+}
+
+fn sdk_pipeline_step_thunk(vm: &mut Vm, _this: Value, _args: &[Value], callee: Id) -> Res {
+    let (entries_arr, idx, fn_val, args_arr) = match &vm.heap[callee as usize].kind {
+        Kind::Native {
+            data: Value::Obj(arr_id),
+            ..
+        } => match &vm.heap[*arr_id as usize].kind {
+            Kind::Array(items) => (
+                items.first().copied().unwrap_or(Value::Undef),
+                items.get(1).copied().unwrap_or(Value::Num(0.0)),
+                items.get(2).copied().unwrap_or(Value::Undef),
+                items.get(3).copied().unwrap_or(Value::Undef),
+            ),
+            _ => (Value::Undef, Value::Num(0.0), Value::Undef, Value::Undef),
+        },
+        _ => (Value::Undef, Value::Num(0.0), Value::Undef, Value::Undef),
+    };
+    vm.enter_native_with(
+        NativeOp::Effects,
+        SDK_PIPELINE,
+        Value::Obj(callee),
+        Value::Undef,
+        &[entries_arr, idx, fn_val, args_arr],
+    )?;
+    Ok(Value::Undef)
+}
+
+/// Slots: `[entries_arr, idx, fn_val, args_arr]`.
+fn sdk_pipeline_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
+    match input {
+        Input::Start => {
+            let entries_arr = fr.get(vm, 0);
+            let idx = fr.index(vm, 1);
+            let fn_val = fr.get(vm, 2);
+            let args_arr = fr.get(vm, 3);
+            let entry = match entries_arr {
+                Value::Obj(eid) => match &vm.heap[eid as usize].kind {
+                    Kind::Array(items) => items.get(idx).copied(),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(entry) = entry {
+                let k_h = vm.atoms.intern_static("handler");
+                let h = vm.get(&entry, k_h)?;
+                let k_apply = vm.atoms.intern_static("apply");
+                let apply_fn = vm.get(&h, k_apply)?;
+                let next_data = vm.new_array(vec![
+                    entries_arr,
+                    Value::Num((idx + 1) as f64),
+                    fn_val,
+                    args_arr,
+                ]);
+                let next_thunk = vm.native_fn("", 0, sdk_pipeline_step_thunk, next_data);
+                return fr.call_slots(
+                    vm,
+                    Slot::pack(apply_fn),
+                    Slot::pack(h),
+                    [Slot::pack(next_thunk)],
+                );
+            }
+            let call_args: Vec<Value> = match args_arr {
+                Value::Obj(aid) => match &vm.heap[aid as usize].kind {
+                    Kind::Array(items) => items.clone(),
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            let argc = call_args.len();
+            vm.stack.push(Slot::pack(fn_val));
+            vm.stack.push(Slot::UNDEF);
+            for a in call_args {
+                vm.stack.push(Slot::pack(a));
+            }
+            Ok(Step::Call(argc))
+        }
+        Input::Returned(r) | Input::Finished(r) => Ok(Step::Done(r.get())),
+        Input::Threw(e) => Err(e),
+    }
+}
+
+fn sdk_handlers_use(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    let entries = extract_pipeline_entries(vm, arg(args, 0))?;
+    Ok(make_pipeline(vm, entries))
+}
+
+fn sdk_handlers_provide(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    let entry = make_pipeline_entry(vm, arg(args, 1), arg(args, 0));
+    Ok(make_pipeline(vm, vec![entry]))
+}
+
+fn sdk_handlers_stack(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    let mut entries = Vec::new();
+    for item in args {
+        entries.extend(extract_pipeline_entries(vm, *item)?);
+    }
+    Ok(make_pipeline(vm, entries))
+}
+
+fn sdk_handlers_run(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    let fn_val = arg(args, 0);
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    enter_pipeline_run(vm, Vec::new(), fn_val, rest, false)
+}
+
+fn sdk_handlers_run_with(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    let fn_val = arg(args, 0);
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    enter_pipeline_run(vm, Vec::new(), fn_val, rest, true)
 }

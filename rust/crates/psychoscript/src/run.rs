@@ -176,7 +176,14 @@ pub fn start(
     let setup = rt.setup();
     let run = Run::new(options.run_id.clone(), Data::Null);
     let globals = setup.globals_for(&run);
-    let host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
+    let effects = setup.effects_for(&run);
+    let host = RunHost::new(
+        globals,
+        effects,
+        setup.modules.clone(),
+        setup.translate,
+        run,
+    );
     let mut vm = Vm::new(host, setup.limits, atoms);
     vm.start_cpu_meter();
     vm.setup();
@@ -225,7 +232,14 @@ pub fn start_for_resume(
             "This state was saved by a runtime with other host globals; resume it with the same ones.",
         ));
     }
-    let host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
+    let effects = setup.effects_for(&run);
+    let host = RunHost::new(
+        globals,
+        effects,
+        setup.modules.clone(),
+        setup.translate,
+        run,
+    );
     let mut vm = Vm::new(host, restored.limits, atoms);
     vm.start_cpu_meter();
     vm.setup();
@@ -257,6 +271,46 @@ pub fn failed_suspended() -> Outcome {
         DiagnosticKind::ExecutionFailure,
         "The run was suspended; run it with run_resumable to get its state.".into(),
     ))
+}
+
+/// What a host continuation resume reports if restoring its snapshot failed.
+pub fn failed_snapshot(e: crate::SnapshotError) -> Outcome {
+    failed(diagnostic(DiagnosticKind::ExecutionFailure, e.to_string()))
+}
+
+/// Converts a `HostEffect` handler's `HostResult` into a run `Outcome`.
+pub fn finish_host_effect(r: Running, res: crate::HostResult) -> Outcome {
+    let Running { mut vm, code, .. } = r;
+    vm.host.tasks.clear();
+    let result = match res {
+        Ok(hv) => match crate::host::value_from_host(&mut vm, &hv, "effect handler") {
+            Ok(v) => match convert::to_json(&mut vm, &v) {
+                Ok(j) => Ok(Data::from_run_json(j)),
+                Err(e) => Err(diagnose(&mut vm, &e, &code)),
+            },
+            Err(e) => Err(diagnose(&mut vm, &e, &code)),
+        },
+        Err(he) => {
+            let e =
+                crate::host::value_from_host(&mut vm, &he, "effect handler").unwrap_or_else(|e| e);
+            Err(diagnose(&mut vm, &e, &code))
+        }
+    };
+    let logs = std::mem::take(&mut vm.logs)
+        .iter()
+        .map(|l| HostString::from_run_text(l))
+        .collect();
+    let metadata = vm.host.run.metadata();
+    bound_output(
+        Outcome {
+            result,
+            warnings: Vec::new(),
+            logs,
+            truncated: false,
+            metadata,
+        },
+        vm.limits.max_output_bytes,
+    )
 }
 
 /// Runs the program's body to its first suspension.

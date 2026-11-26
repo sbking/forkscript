@@ -131,6 +131,7 @@ fn natives() -> &'static Natives {
         list.extend(host::snapshot_natives());
         list.extend(crate::builtins::array::snapshot_natives());
         list.extend(crate::promise::snapshot_natives());
+        list.extend(crate::effects::snapshot_natives());
         for o in vm.heap.iter() {
             if let Kind::Native { f, .. } = &o.kind {
                 list.push(*f);
@@ -482,9 +483,11 @@ impl Enc<'_> {
             "std": [std.regexp, std.date, std.uint8, std.buffer, std.text_encoder, std.text_decoder,
                     std.weak_map, std.weak_set, std.iterator_helper, std.uri_error, std.url, std.params,
                     std.headers, std.loaded, std.array_buffer, std.typed, std.bigint, std.effect_op,
-                    std.continuation, std.shared_cell],
+                    std.continuation, std.shared_cell, std.resource_guard, std.delimited_scheduler,
+                    std.schedule_op],
             "world": vm.heap.world,
             "worlds": worlds_json(vm),
+            "delimited": opt_id(vm.delimited),
             "host": host,
         }))
     }
@@ -631,7 +634,14 @@ impl Enc<'_> {
                     PromiseState::Fulfilled(v) => json!(["ok", val(v)]),
                     PromiseState::Rejected(e) => json!(["err", val(e)]),
                 };
-                let reactions: Vec<J> = d.reactions.iter().map(reaction).collect();
+                let reactions: Vec<J> = d
+                    .reactions
+                    .iter()
+                    .map(|sr| match sr.sched {
+                        Some(s) => json!([reaction(&sr.reaction), s]),
+                        None => reaction(&sr.reaction),
+                    })
+                    .collect();
                 json!(["p", state, reactions])
             }
             Kind::Map(m) => json!(["m", map(m)]),
@@ -718,18 +728,49 @@ impl Enc<'_> {
             Kind::Accessor(a) => json!(["acc", val(&a.get), val(&a.set)]),
             Kind::EffectOp(op) => json!(["eo", op.name, op.key, op.named]),
             Kind::SharedCell(v) => json!(["sc", val(v)]),
-            Kind::Handler(h) => json!([
-                "hd",
-                h.clauses
+            Kind::HandlerSpec(s) => json!([
+                "hs",
+                s.clauses
                     .iter()
                     .map(|(k, f)| json!([k, val(f)]))
                     .collect::<Vec<_>>(),
-                val(&h.wildcard),
-                val(&h.ret),
-                val(&h.throw),
-                h.flags,
+                val(&s.wildcard),
+                val(&s.ret),
+                val(&s.throw),
+                s.flags
+            ]),
+            Kind::Handler(h) => json!([
+                "hd",
+                h.spec,
                 h.world,
-                h.parent
+                h.parent,
+                opt_id(h.saved_delimited),
+                opt_id(h.async_settling),
+                opt_id(h.async_inner),
+                h.flags
+            ]),
+            Kind::HandlerEnv(e) => json!([
+                "he",
+                e.spec,
+                e.world,
+                opt_id(e.parent),
+                opt_id(e.async_settling),
+                opt_id(e.async_inner)
+            ]),
+            Kind::DelimitedScheduler(d) => json!([
+                "ds",
+                d.queue.iter().map(|j| self.job(j)).collect::<Vec<_>>(),
+                opt_id(d.prev),
+                d.active
+            ]),
+            Kind::Abort(v) => json!(["ab", val(v)]),
+            Kind::ResourceGuard(g) => json!([
+                "rg",
+                g.name,
+                g.flags,
+                val(&g.on_fork),
+                val(&g.on_suspend),
+                val(&g.on_abort)
             ]),
             Kind::Continuation(c) => {
                 let saved = match &c.saved {
@@ -747,13 +788,24 @@ impl Enc<'_> {
                         }
                         let mut cells: Vec<(&u32, &Slot)> = t.cells.iter().collect();
                         cells.sort_by_key(|(c, _)| **c);
+                        let mut coros: Vec<(&u32, _)> = t.coroutines.iter().collect();
+                        coros.sort_by_key(|(cid, _)| **cid);
+                        let mut coro_list = Vec::with_capacity(coros.len());
+                        for (cid, (s, p, e)) in coros {
+                            let sv = match s {
+                                Some(s) => self.saved(s)?,
+                                None => J::Null,
+                            };
+                            coro_list.push(json!([cid, sv, opt_id(*p), opt_id(*e)]));
+                        }
                         json!([
                             images,
                             cells
                                 .iter()
                                 .map(|(c, s)| json!([c, slot(s)]))
                                 .collect::<Vec<_>>(),
-                            t.armed
+                            t.armed,
+                            coro_list
                         ])
                     }
                 };
@@ -768,11 +820,18 @@ impl Enc<'_> {
                     c.used,
                     c.flags,
                     trail,
-                    opt_id(c.token),
+                    c.shot_state,
                     c.asyncs
                         .iter()
                         .map(|(r, p)| json!([r, p]))
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>(),
+                    c.guards
+                        .iter()
+                        .map(|(g, w)| json!([g, w]))
+                        .collect::<Vec<_>>(),
+                    opt_id(c.saved_delimited),
+                    opt_id(c.async_settling),
+                    opt_id(c.async_inner)
                 ])
             }
         })
@@ -862,7 +921,12 @@ impl Enc<'_> {
             Some(s) => self.saved(s)?,
             None => J::Null,
         };
-        Ok(json!([saved, opt_id(c.promise), opt_id(c.owner)]))
+        Ok(json!([
+            saved,
+            opt_id(c.promise),
+            opt_id(c.owner),
+            opt_id(c.handler_env)
+        ]))
     }
 
     fn job(&self, j: &Job) -> J {
@@ -872,7 +936,8 @@ impl Enc<'_> {
                 promise,
                 thenable,
                 then,
-            } => json!(["t", promise, val(thenable), val(then)]),
+                env,
+            } => json!(["t", promise, val(thenable), val(then), opt_id(*env)]),
         }
     }
 
@@ -970,11 +1035,16 @@ fn reaction(r: &Reaction) -> J {
             on_ful,
             on_rej,
             derived,
-        } => json!(["then", val(on_ful), val(on_rej), derived]),
+            env,
+        } => json!(["then", val(on_ful), val(on_rej), derived, opt_id(*env)]),
         Reaction::Await(c) => json!(["await", c]),
         Reaction::Resolve(t) => json!(["resolve", t]),
         Reaction::Comb { comb, index } => json!(["comb", comb, index]),
-        Reaction::Finally { cleanup, derived } => json!(["finally", val(cleanup), derived]),
+        Reaction::Finally {
+            cleanup,
+            derived,
+            env,
+        } => json!(["finally", val(cleanup), derived, opt_id(*env)]),
         Reaction::Restore {
             derived,
             outcome: o,
@@ -1015,6 +1085,7 @@ fn baseline(vm: &Vm, code: &str) -> R<Vec<J>> {
     let h = &vm.host;
     let host = host::RunHost::new(
         h.globals.clone(),
+        h.effects.clone(),
         h.modules.clone(),
         h.translate,
         h.run.clone(),
@@ -1638,6 +1709,10 @@ impl Dec<'_> {
                 on_ful: self.val(at(j, 1)?)?,
                 on_rej: self.val(at(j, 2)?)?,
                 derived: self.id(at(j, 3)?)?,
+                env: match j.get(4) {
+                    Some(e) => self.opt_id(e)?,
+                    None => None,
+                },
             },
             "await" => Reaction::Await(u32_(at(j, 1)?)?),
             "resolve" => Reaction::Resolve(self.id(at(j, 1)?)?),
@@ -1648,6 +1723,10 @@ impl Dec<'_> {
             "finally" => Reaction::Finally {
                 cleanup: self.val(at(j, 1)?)?,
                 derived: self.id(at(j, 2)?)?,
+                env: match j.get(3) {
+                    Some(e) => self.opt_id(e)?,
+                    None => None,
+                },
             },
             "restore" => Reaction::Restore {
                 derived: self.id(at(j, 1)?)?,
@@ -1961,7 +2040,22 @@ impl Dec<'_> {
                     .as_array()
                     .ok_or_else(|| invalid("reactions are not a list."))?
                     .iter()
-                    .map(|r| self.reaction(r))
+                    .map(|r| {
+                        if r.as_array()
+                            .and_then(|a| a.first())
+                            .is_some_and(J::is_array)
+                        {
+                            Ok(crate::vm::ScheduledReaction {
+                                reaction: self.reaction(at(r, 0)?)?,
+                                sched: Some(self.id(at(r, 1)?)?),
+                            })
+                        } else {
+                            Ok(crate::vm::ScheduledReaction {
+                                reaction: self.reaction(r)?,
+                                sched: None,
+                            })
+                        }
+                    })
                     .collect::<R<_>>()?;
                 Kind::Promise(Box::new(PromiseData { state, reactions }))
             }
@@ -2154,7 +2248,7 @@ impl Dec<'_> {
                 named: boolean(f(3)?)?,
             })),
             "sc" => Kind::SharedCell(self.val(f(1)?)?),
-            "hd" => {
+            "hs" => {
                 let mut clauses = Vec::new();
                 for c in f(1)?
                     .as_array()
@@ -2162,16 +2256,51 @@ impl Dec<'_> {
                 {
                     clauses.push((u32_(at(c, 0)?)?, self.val(at(c, 1)?)?));
                 }
-                Kind::Handler(Box::new(crate::effects::HandlerData {
+                Kind::HandlerSpec(Box::new(crate::effects::HandlerSpec {
                     clauses,
                     wildcard: self.val(f(2)?)?,
                     ret: self.val(f(3)?)?,
                     throw: self.val(f(4)?)?,
                     flags: u32_(f(5)?)? as u8,
-                    world: u32_(f(6)?)?,
-                    parent: u32_(f(7)?)?,
                 }))
             }
+            "hd" => Kind::Handler(Box::new(crate::effects::HandlerData {
+                spec: self.id(f(1)?)?,
+                world: u32_(f(2)?)?,
+                parent: u32_(f(3)?)?,
+                saved_delimited: self.opt_id(f(4)?)?,
+                async_settling: self.opt_id(f(5)?)?,
+                async_inner: self.opt_id(f(6)?)?,
+                flags: u32_(f(7)?)? as u8,
+            })),
+            "he" => Kind::HandlerEnv(Box::new(crate::effects::HandlerEnv {
+                spec: self.id(f(1)?)?,
+                world: u32_(f(2)?)?,
+                parent: self.opt_id(f(3)?)?,
+                async_settling: self.opt_id(f(4)?)?,
+                async_inner: self.opt_id(f(5)?)?,
+            })),
+            "ds" => {
+                let queue = f(1)?
+                    .as_array()
+                    .ok_or_else(|| invalid("a delimited scheduler's queue is not a list."))?
+                    .iter()
+                    .map(|j| self.job(j))
+                    .collect::<R<VecDeque<_>>>()?;
+                Kind::DelimitedScheduler(Box::new(crate::effects::DelimitedScheduler {
+                    queue,
+                    prev: self.opt_id(f(2)?)?,
+                    active: boolean(f(3)?)?,
+                }))
+            }
+            "ab" => Kind::Abort(self.val(f(1)?)?),
+            "rg" => Kind::ResourceGuard(Box::new(crate::effects::ResourceGuard {
+                name: u32_(f(1)?)?,
+                flags: u32_(f(2)?)? as u8,
+                on_fork: self.val(f(3)?)?,
+                on_suspend: self.val(f(4)?)?,
+                on_abort: self.val(f(5)?)?,
+            })),
             "k" => {
                 let saved = match f(1)? {
                     J::Null => None,
@@ -2205,13 +2334,24 @@ impl Dec<'_> {
                             Some(a) => boolean(a)?,
                             None => true,
                         };
+                        if let Some(coros) = t.get(3) {
+                            for entry in coros.as_array().ok_or_else(|| {
+                                invalid("a continuation's trailed coroutines are not a list.")
+                            })? {
+                                let cid = u32_(at(entry, 0)?)?;
+                                let sv = match at(entry, 1)? {
+                                    J::Null => None,
+                                    s => Some(self.saved(vm, s)?),
+                                };
+                                let p = self.opt_id(at(entry, 2)?)?;
+                                let e = self.opt_id(at(entry, 3)?)?;
+                                trail.coroutines.insert(cid, (sv, p, e));
+                            }
+                        }
                         Some(Box::new(trail))
                     }
                 };
-                let token = match j.get(10) {
-                    Some(t) => self.opt_id(t)?,
-                    None => None,
-                };
+                let shot_state = self.id(f(10)?)?;
                 let asyncs = match j.get(11) {
                     Some(list) => list
                         .as_array()
@@ -2220,6 +2360,27 @@ impl Dec<'_> {
                         .map(|a| Ok((u32_(at(a, 0)?)?, self.id(at(a, 1)?)?)))
                         .collect::<R<Vec<_>>>()?,
                     None => Vec::new(),
+                };
+                let guards = match j.get(12) {
+                    Some(list) => list
+                        .as_array()
+                        .ok_or_else(|| invalid("a continuation's guards are not a list."))?
+                        .iter()
+                        .map(|g| Ok((self.id(at(g, 0)?)?, u32_(at(g, 1)?)?)))
+                        .collect::<R<Vec<_>>>()?,
+                    None => Vec::new(),
+                };
+                let saved_delimited = match j.get(13) {
+                    Some(d) => self.opt_id(d)?,
+                    None => None,
+                };
+                let async_settling = match j.get(14) {
+                    Some(p) => self.opt_id(p)?,
+                    None => None,
+                };
+                let async_inner = match j.get(15) {
+                    Some(p) => self.opt_id(p)?,
+                    None => None,
                 };
                 Kind::Continuation(Box::new(crate::effects::Cont {
                     saved,
@@ -2231,8 +2392,12 @@ impl Dec<'_> {
                     used: u32_(f(7)?)?,
                     flags: u32_(f(8)?)? as u8,
                     trail,
-                    token,
+                    shot_state,
                     asyncs,
+                    guards,
+                    saved_delimited,
+                    async_settling,
+                    async_inner,
                 }))
             }
             _ => return Err(invalid(format!("an object kind {tag} is unknown."))),
@@ -2246,6 +2411,10 @@ impl Dec<'_> {
                 promise: self.id(at(j, 1)?)?,
                 thenable: self.val(at(j, 2)?)?,
                 then: self.val(at(j, 3)?)?,
+                env: match j.get(4) {
+                    Some(e) => self.opt_id(e)?,
+                    None => None,
+                },
             },
             _ => return Err(invalid("a job is unknown.")),
         })
@@ -2458,6 +2627,10 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                     Some(o) => dec.opt_id(o)?,
                     None => None,
                 },
+                handler_env: match c.get(3) {
+                    Some(e) => dec.opt_id(e)?,
+                    None => None,
+                },
             })
         })
         .collect::<R<_>>()?;
@@ -2538,6 +2711,13 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     realm.effect_op = opt(17)?;
     realm.continuation = opt(18)?;
     realm.shared_cell = opt(19)?;
+    realm.resource_guard = opt(20)?;
+    realm.delimited_scheduler = opt(21)?;
+    realm.schedule_op = opt(22)?;
+    vm.delimited = match st.get("delimited") {
+        Some(d) => dec.opt_id(d)?,
+        None => None,
+    };
     restore_worlds(vm, st)?;
     if !vm.intern_restored(base.heap) {
         return Err(invalid("a BigInt is saved twice."));
@@ -2565,10 +2745,17 @@ fn worlds_json(vm: &Vm) -> J {
             .map(|(i, t)| json!([i, t]))
             .collect()
     };
+    let mut guards: Vec<(&u32, &Vec<Id>)> = w.guards.iter().collect();
+    guards.sort_by_key(|(wid, _)| **wid);
+    let guards: Vec<J> = guards
+        .into_iter()
+        .map(|(wid, list)| json!([wid, list]))
+        .collect();
     json!({
         "parent": w.parent,
         "obj": tagged(&w.obj),
         "cell": tagged(&w.cell),
+        "guards": guards,
     })
 }
 
@@ -2711,6 +2898,12 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
     if !live(vm.heap.world) {
         return Err(bad("the run's world"));
     }
+    if vm
+        .delimited
+        .is_some_and(|d| !matches!(kind(d), Some(Kind::DelimitedScheduler(_))))
+    {
+        return Err(bad("the active delimited scheduler"));
+    }
     if !vm
         .frames
         .iter()
@@ -2746,8 +2939,45 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
     let mut embedded: Vec<&Obj> = Vec::new();
     for (id, o) in vm.heap.iter().enumerate() {
         match &o.kind {
-            Kind::Handler(h) if !live(h.world) || !live(h.parent) => {
-                return Err(bad("a handler's world"));
+            Kind::Handler(h) => {
+                if !live(h.world) || !live(h.parent) {
+                    return Err(bad("a handler's world"));
+                }
+                if reached.get_or_insert_with(|| reachable(vm))[id]
+                    && (!matches!(kind(h.spec), Some(Kind::HandlerSpec(_)))
+                        || h.saved_delimited
+                            .is_some_and(|d| !matches!(kind(d), Some(Kind::DelimitedScheduler(_))))
+                        || h.async_settling
+                            .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
+                        || h.async_inner
+                            .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_)))))
+                {
+                    return Err(bad("a handler's spec or async state"));
+                }
+            }
+            Kind::HandlerEnv(e) => {
+                if !live(e.world) {
+                    return Err(bad("a handler environment's world"));
+                }
+                if reached.get_or_insert_with(|| reachable(vm))[id]
+                    && (!matches!(kind(e.spec), Some(Kind::HandlerSpec(_)))
+                        || e.parent
+                            .is_some_and(|p| !matches!(kind(p), Some(Kind::HandlerEnv(_))))
+                        || e.async_settling
+                            .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
+                        || e.async_inner
+                            .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_)))))
+                {
+                    return Err(bad("a handler environment"));
+                }
+            }
+            Kind::DelimitedScheduler(d) => {
+                if reached.get_or_insert_with(|| reachable(vm))[id]
+                    && d.prev
+                        .is_some_and(|p| !matches!(kind(p), Some(Kind::DelimitedScheduler(_))))
+                {
+                    return Err(bad("a delimited scheduler"));
+                }
             }
             Kind::Generator(GenState::Suspended(s) | GenState::Running(s)) => {
                 let needs_check = s
@@ -2798,12 +3028,12 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                     return Err(bad("a continuation's coroutines"));
                 }
                 if c.trail.is_some() == one_shot
-                    || c.token.is_some() != one_shot
+                    || c.guards.iter().any(|(_, w)| !live(*w))
                     || c.trail.as_ref().is_some_and(|t| {
                         t.cells.keys().any(|cell| *cell as usize >= vm.cells.len())
                     })
                 {
-                    return Err(bad("a continuation's trail or token"));
+                    return Err(bad("a continuation's trail or guards"));
                 }
                 let is_reached = reached.get_or_insert_with(|| reachable(vm))[id];
                 if !c.saved.as_deref().is_none_or(|s| markers_ok(s, is_reached)) {
@@ -2811,11 +3041,17 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                 }
                 if is_reached {
                     if !handler(c.handler)
-                        || (one_shot
-                            && !c
-                                .token
-                                .is_some_and(|t| matches!(kind(t), Some(Kind::SharedCell(_)))))
+                        || !matches!(kind(c.shot_state), Some(Kind::SharedCell(_)))
                         || (!one_shot && !c.trail.as_ref().is_some_and(|t| t.armed))
+                        || c.saved_delimited
+                            .is_some_and(|d| !matches!(kind(d), Some(Kind::DelimitedScheduler(_))))
+                        || c.async_settling
+                            .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
+                        || c.async_inner
+                            .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
+                        || c.guards
+                            .iter()
+                            .any(|(g, _)| !matches!(kind(*g), Some(Kind::ResourceGuard(_))))
                         || c.asyncs.iter().any(|(r, p)| {
                             !matches!(kind(*p), Some(Kind::Promise(_)))
                                 || vm.coroutines[*r as usize].owner != Some(id as Id)
@@ -2825,8 +3061,21 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                             .saved
                             .as_deref()
                             .is_none_or(|s| saved_asyncs_in_list(s, &c.asyncs))
+                        || c.trail.as_deref().is_some_and(|t| {
+                            t.coroutines.values().any(|(sv, p, e)| {
+                                !sv.as_deref().is_none_or(|s| markers_ok(s, true))
+                                    || p.is_some_and(|pid| {
+                                        !matches!(kind(pid), Some(Kind::Promise(_)))
+                                    })
+                                    || e.is_some_and(|eid| {
+                                        !matches!(kind(eid), Some(Kind::HandlerEnv(_)))
+                                    })
+                            })
+                        })
                     {
-                        return Err(bad("a continuation's handler, token or coroutines"));
+                        return Err(bad(
+                            "a continuation's handler, shot state, guards or coroutines",
+                        ));
                     }
                     if let Some(t) = c.trail.as_deref() {
                         embedded.extend(t.objs.values());
@@ -2840,8 +3089,39 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
     // handlers or generators that a multi-shot fork will relocate and later execute).
     while let Some(o) = embedded.pop() {
         match &o.kind {
-            Kind::Handler(h) if !live(h.world) || !live(h.parent) => {
-                return Err(bad("a trailed handler's world"));
+            Kind::Handler(h) => {
+                if !live(h.world)
+                    || !live(h.parent)
+                    || !matches!(kind(h.spec), Some(Kind::HandlerSpec(_)))
+                    || h.saved_delimited
+                        .is_some_and(|d| !matches!(kind(d), Some(Kind::DelimitedScheduler(_))))
+                    || h.async_settling
+                        .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
+                    || h.async_inner
+                        .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
+                {
+                    return Err(bad("a trailed handler"));
+                }
+            }
+            Kind::HandlerEnv(e) => {
+                if !live(e.world)
+                    || !matches!(kind(e.spec), Some(Kind::HandlerSpec(_)))
+                    || e.parent
+                        .is_some_and(|p| !matches!(kind(p), Some(Kind::HandlerEnv(_))))
+                    || e.async_settling
+                        .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
+                    || e.async_inner
+                        .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
+                {
+                    return Err(bad("a trailed handler environment"));
+                }
+            }
+            Kind::DelimitedScheduler(d) => {
+                if d.prev
+                    .is_some_and(|p| !matches!(kind(p), Some(Kind::DelimitedScheduler(_))))
+                {
+                    return Err(bad("a trailed delimited scheduler"));
+                }
             }
             Kind::Generator(GenState::Suspended(s) | GenState::Running(s)) => {
                 if !markers_ok(s, true) || !async_ids_in_bounds(s) {
@@ -2866,18 +3146,18 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                     return Err(bad("a trailed continuation's worlds"));
                 }
                 if c.trail.is_some() == one_shot
-                    || c.token.is_some() != one_shot
+                    || c.guards.iter().any(|(_, w)| !live(*w))
                     || c.trail.as_ref().is_some_and(|t| {
                         t.cells.keys().any(|cell| *cell as usize >= vm.cells.len())
                     })
                 {
-                    return Err(bad("a trailed continuation's trail or token"));
+                    return Err(bad("a trailed continuation's trail or guards"));
                 }
                 if !handler(c.handler)
-                    || (one_shot
-                        && !c
-                            .token
-                            .is_some_and(|t| matches!(kind(t), Some(Kind::SharedCell(_)))))
+                    || !matches!(kind(c.shot_state), Some(Kind::SharedCell(_)))
+                    || c.guards
+                        .iter()
+                        .any(|(g, _)| !matches!(kind(*g), Some(Kind::ResourceGuard(_))))
                     || !c.saved.as_deref().is_none_or(|s| markers_ok(s, true))
                     || c.asyncs
                         .iter()
@@ -2887,7 +3167,9 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                         .as_deref()
                         .is_none_or(|s| saved_asyncs_in_list(s, &c.asyncs))
                 {
-                    return Err(bad("a trailed continuation's handler, token or coroutines"));
+                    return Err(bad(
+                        "a trailed continuation's handler, shot state, guards or coroutines",
+                    ));
                 }
                 if let Some(t) = c.trail.as_deref() {
                     embedded.extend(t.objs.values());
@@ -2970,6 +3252,28 @@ fn restore_worlds(vm: &mut Vm, st: &J) -> R<()> {
                 w.set_cell(i, t);
             } else {
                 w.set_obj(i, t);
+            }
+        }
+    }
+    if let Some(guards) = j.get("guards").and_then(J::as_array) {
+        for entry in guards {
+            let wid = u32_(at(entry, 0)?)?;
+            if wid as usize >= n {
+                return Err(invalid("a guard's world is out of range."));
+            }
+            let list = at(entry, 1)?
+                .as_array()
+                .ok_or_else(|| invalid("a world's guards are not a list."))?;
+            let mut ids = Vec::with_capacity(list.len());
+            for g in list {
+                let gid = u32_(g)?;
+                if gid as usize >= vm.heap.len() {
+                    return Err(invalid("a world's guard id is out of range."));
+                }
+                ids.push(gid);
+            }
+            if !ids.is_empty() {
+                w.guards.insert(wid, ids);
             }
         }
     }

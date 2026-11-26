@@ -11,7 +11,9 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
-use psychoscript::{HostFunction, HostValue, ProgramOptions, RunOutcome, Runtime};
+use psychoscript::{
+    HostEffect, HostError, HostFunction, HostValue, ProgramOptions, RunOutcome, Runtime,
+};
 use serde_json::{Value as Json, json};
 
 fn case(name: &str, code: &str, expected: Json) {
@@ -1021,7 +1023,21 @@ fn copies_of_a_one_shot_continuation_stay_used_across_a_suspend() {
 /// disarm anyone else's: a live continuation's trail still keeps the object written after its capture.
 #[test]
 fn case_a_failed_fork_leaves_other_trails_armed() {
-    case(
+    let rt = Runtime::make()
+        .translate(psychoscript::Translate {
+            promises: psychoscript::TranslatePromises::Await,
+            ..Default::default()
+        })
+        .globals(|_| {
+            [(
+                "touch",
+                HostValue::from(HostFunction::new_async(|_, _| async {
+                    Ok(HostValue::Undefined)
+                })),
+            )]
+        });
+    support::check(
+        &rt,
         "failed fork",
         r#"
           const Op = Effect.op("Op")
@@ -1033,12 +1049,12 @@ fn case_a_failed_fork_leaves_other_trails_armed() {
             const v = Effect.perform(Op, 0)
             return box.n * 10 + v
           }, { [Op](v, k) { return k } })
-          // Each fork copies a nested continuation (with a trail) and then fails on a promise an async function
-          // awaits, which no fork can copy.
+          // Each fork copies a nested continuation (with a trail) and then fails on a host crossing waiting on a
+          // pending promise, which no fork can copy.
           const fail = () => Effect.handle(() => {
             const nested = Effect.handle(() => {
               const q = new Promise(() => {})
-              ;(async () => { await q })()
+              touch(q)
               return Effect.perform(Op, q)
             }, { [Op](v, k) { return k } })
             Effect.perform(Fork, 0)
@@ -1054,11 +1070,12 @@ fn case_a_failed_fork_leaves_other_trails_armed() {
           leak.n = 5
           return { failures: failures.join(), shots: [kept.resume(1), kept.resume(2)], now: leak.n }
         "#,
-        json!({
+        Ok(json!({
             "failures": "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError",
             "shots": [11, 12],
             "now": 5,
-        }),
+        })),
+        &[],
     );
 }
 
@@ -1067,7 +1084,21 @@ fn case_a_failed_fork_leaves_other_trails_armed() {
 /// one a live continuation took over since.
 #[test]
 fn case_a_failed_fork_frees_only_its_own_coroutine_records() {
-    case(
+    let rt = Runtime::make()
+        .translate(psychoscript::Translate {
+            promises: psychoscript::TranslatePromises::Await,
+            ..Default::default()
+        })
+        .globals(|_| {
+            [(
+                "touch",
+                HostValue::from(HostFunction::new_async(|_, _| async {
+                    Ok(HostValue::Undefined)
+                })),
+            )]
+        });
+    support::check(
+        &rt,
         "failed fork records",
         r#"
           const Op = Effect.op("Op")
@@ -1075,7 +1106,7 @@ fn case_a_failed_fork_frees_only_its_own_coroutine_records() {
           const fail = () => Effect.handle(() => {
             const nested = Effect.handle(async () => {
               const q = new Promise(() => {})
-              ;(async () => { await q })()
+              touch(q)
               return Effect.perform(Op, q)
             }, { [Op](v, k) { return k } })
             Effect.perform(Fork, 0)
@@ -1098,10 +1129,11 @@ fn case_a_failed_fork_frees_only_its_own_coroutine_records() {
           for (let i = 0; i < kept.length; i++) results.push(await kept[i].resume(i))
           return { failures: failures.join(), results }
         "#,
-        json!({
+        Ok(json!({
             "failures": "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError",
             "results": [0, 2, 4, 6, 8, 10, 12, 14],
-        }),
+        })),
+        &[],
     );
 }
 
@@ -1619,5 +1651,819 @@ fn handler_throw_clause_receives_host_failure_as_program_error() {
         "#,
         Err(psychoscript::DiagnosticKind::ExecutionFailure),
         &[],
+    );
+}
+
+// ---------- Wave R2a: k.abort(), finally unwinding, ResourceGuard & shared shotState ----------
+
+/// `k.abort(reason)` skips user `catch` blocks, runs inner and outer `finally` blocks (and `for...of` iterator
+/// cleanup), restores nested `Effect.handle` worlds without firing their `throw` clauses, and runs remaining
+/// unreleased resource guards' `onAbort` hooks.
+#[test]
+fn case_k_abort_unwinds_finally_skips_catch_and_runs_guard_on_abort() {
+    case(
+        "k.abort unwind",
+        r#"
+          const Pause = Effect.op("Pause")
+          const events = []
+
+          // 1. Nested try/catch/finally + nested Effect.handle + for..of iterator close + Effect.guard onAbort
+          const iter = {
+            [Symbol.iterator]() { return this },
+            next() { return { value: 1, done: false } },
+            return() { events.push("iter:return"); return { value: undefined, done: true } },
+          }
+          const abortOutcome = Effect.handle(() => {
+            const g = Effect.guard({
+              name: "db-conn",
+              onAbort(reason) { events.push("guard:abort:" + String(reason)) },
+            })
+            try {
+              try {
+                for (const _x of iter) {
+                  Effect.handle(() => {
+                    events.push("body:before")
+                    Effect.perform(Pause, "wait")
+                    events.push("body:unreachable")
+                  }, {
+                    throw(e) { events.push("inner-handle-throw:SHOULD_NOT_RUN:" + String(e)) },
+                  })
+                }
+              } catch (e) {
+                events.push("catch:SHOULD_NOT_RUN:" + String(e))
+              } finally {
+                // Inner try/catch inside finally must still work normally for user errors!
+                try { throw new Error("ok") } catch (_e) { events.push("finally:inner") }
+              }
+            } finally {
+              events.push("finally:outer")
+            }
+            g.release()
+            return "done"
+          }, {
+            [Pause](_arg, k) {
+              k.abort("timeout")
+              // Second abort is a clean idempotent no-op.
+              k.abort("ignored")
+              let resumeErr = ""
+              try { k.resume("late") } catch (e) { resumeErr = e.name }
+              let cloneErr = ""
+              try { k.clone() } catch (e) { cloneErr = e.name }
+              return { aborted: k.aborted, resumeErr, cloneErr }
+            },
+          })
+
+          // 2. A finally block releasing a guard prevents its onAbort hook from running.
+          const releasedEvents = []
+          Effect.handle(() => {
+            const g = Effect.guard({
+              name: "file",
+              onAbort() { releasedEvents.push("SHOULD_NOT_RUN") },
+            })
+            try {
+              Effect.perform(Pause, 0)
+            } finally {
+              g.release()
+              releasedEvents.push("released:" + g.released)
+            }
+          }, { [Pause](_arg, k) { k.abort("stop") } })
+
+          // 3. A finally block that executes `return` still stops at ABORT_BARRIER and runs onAbort hooks.
+          const returnEvents = []
+          const returnRes = Effect.handle(() => {
+            Effect.guard({
+              name: "ret-guard",
+              onAbort(r) { returnEvents.push("onAbort:" + r) },
+            })
+            try {
+              Effect.perform(Pause, 0)
+            } finally {
+              returnEvents.push("finally:return")
+              return "swallowed"
+            }
+          }, { [Pause](_arg, k) { return [k.abort("bye"), k.aborted] } })
+
+          // 4. A finally block that throws a real error still runs remaining onAbort hooks, then rethrows the error.
+          const throwEvents = []
+          const throwRes = Effect.handle(() => {
+            Effect.guard({
+              name: "err-guard",
+              onAbort(r) { throwEvents.push("onAbort:" + r) },
+            })
+            try {
+              Effect.perform(Pause, 0)
+            } finally {
+              throwEvents.push("finally:throw")
+              throw new Error("cleanup-boom")
+            }
+          }, {
+            [Pause](_arg, k) {
+              try { k.abort("cancel"); return "no-err" } catch (e) { return e.message }
+            },
+          })
+
+          return { events, abortOutcome, releasedEvents, returnEvents, returnRes, throwEvents, throwRes }
+        "#,
+        json!({
+            "events": ["body:before", "iter:return", "finally:inner", "finally:outer", "guard:abort:timeout"],
+            "abortOutcome": { "aborted": true, "resumeErr": "TypeError", "cloneErr": "TypeError" },
+            "releasedEvents": ["released:true"],
+            "returnEvents": ["finally:return", "onAbort:bye"],
+            "returnRes": [Json::Null, true],
+            "throwEvents": ["finally:throw", "onAbort:cancel"],
+            "throwRes": "cleanup-boom",
+        }),
+    );
+}
+
+/// Linear/affine `Effect.guard` enforcement across multi-shot resumption, `k.clone()`, outer forks (via shared
+/// `shot_state`), and `isolate: false`.
+#[test]
+fn case_resource_guards_and_shared_shot_state() {
+    case(
+        "resource guards",
+        r##"
+          const Pause = Effect.op("Pause")
+
+          // 1. oneShotOnly guard allows 1st shot, blocks 2nd shot and k.clone().
+          const oneShot = Effect.handle(() => {
+            const tx = Effect.guard({ name: "linear-tx", oneShotOnly: true })
+            const meta = [tx.name, tx.oneShotOnly, tx.allowSerialize, tx.released]
+            const x = Effect.perform(Pause, 1)
+            tx.release()
+            return { x, meta, releasedAfter: tx.released }
+          }, {
+            [Pause](_arg, k) {
+              let cloneErr = ""
+              try { k.clone() } catch (e) { cloneErr = e.message }
+              const first = k.resume("ok-once")
+              let forkErr = ""
+              try { k.resume("forbidden-twice") } catch (e) { forkErr = e.message }
+              return { first, cloneErr, forkErr }
+            },
+          })
+
+          // 2. Custom onFork hook runs on 2nd+ shots, sharing shot count across k.clone()!
+          const forkLog = []
+          const withHooks = Effect.handle(() => {
+            const g = Effect.guard({
+              name: "custom-res",
+              oneShotOnly: true,
+              allowSerialize: true,
+              onFork(info) { forkLog.push(info.op + "#" + info.shot) },
+            })
+            const v = Effect.perform(Pause, 0)
+            g.release()
+            return v
+          }, {
+            [Pause](_arg, k) {
+              const copy = k.clone()
+              return [k.resume("A"), copy.resume("B"), k.resume("C")]
+            },
+          })
+
+          // 3. Releasing a guard in branch 1 does not release it in branch 2 (transactional isolation).
+          const isoAbortLog = []
+          const iso = Effect.handle(() => {
+            const g = Effect.guard({
+              name: "branch-res",
+              onAbort(r) { isoAbortLog.push("aborted:" + r) },
+            })
+            const v = Effect.perform(Pause, 0)
+            if (v === "release") g.release()
+            return [v, g.released]
+          }, {
+            [Pause](_arg, k) {
+              const r1 = k.resume("release")
+              k.abort("after-r1")
+              return r1
+            },
+          })
+
+          return { oneShot, forkLog, withHooks, iso, isoAbortLog }
+        "##,
+        json!({
+            "oneShot": {
+                "first": { "x": "ok-once", "meta": ["linear-tx", true, false, false], "releasedAfter": true },
+                "cloneErr": "Cannot clone continuation holding one-shot resource 'linear-tx'.",
+                "forkErr": "Resource 'linear-tx' is one-shot only and cannot be forked across multi-shot resumption.",
+            },
+            "forkLog": ["Pause#2", "Pause#3"],
+            "withHooks": ["A", "B", "C"],
+            "iso": ["release", true],
+            "isoAbortLog": ["aborted:after-r1"],
+        }),
+    );
+}
+
+/// Resource guards and shared shotState survive a suspend and restore across runtimes.
+#[test]
+fn guards_and_abort_survive_a_suspend() {
+    let code = r##"
+      const Pause = Effect.op("Pause")
+      const log = []
+      const k = Effect.handle(() => {
+        const g = Effect.guard({
+          name: "surviving",
+          onFork(info) { log.push("fork#" + info.shot) },
+          onAbort(r) { log.push("abort:" + r) },
+        })
+        try {
+          const v = Effect.perform(Pause, 0)
+          g.release()
+          return v * 10
+        } finally {
+          log.push("fin")
+        }
+      }, { [Pause](_v, kk) { return kk } })
+      const first = k.resume(2)
+      const n = await wait()
+      const second = k.resume(n)
+      k.abort("done")
+      return { first, second, aborted: k.aborted, log }
+    "##;
+    assert_eq!(
+        across_a_suspend(code),
+        json!({
+            "first": 20,
+            "second": 70,
+            "aborted": true,
+            "log": ["fin", "fork#2", "fin", "fin", "abort:done"],
+        })
+    );
+}
+
+// ---------- Wave R2b: async HandlerEnv, .then/thenable propagation, DelimitedScheduler & explorePromises ----------
+
+/// `Effect.perform` after `await` keeps its enclosing dynamic handlers for both one-shot and multi-shot resumes,
+/// including multi-shot cloning across nested async helper chains and isolated per-shot state.
+#[test]
+fn case_async_handler_env_after_await_one_shot_and_multi_shot() {
+    case(
+        "async handler env",
+        r#"
+          const Ask = Effect.op("Ask")
+          const Choose = Effect.op("Choose")
+
+          // 1. One-shot perform after await with clause transforming resumed promise.
+          const oneShotRes = await Effect.handle(async () => {
+            await Promise.resolve()
+            const x = Effect.perform(Ask, "q")
+            await Promise.resolve()
+            return x * 2
+          }, {
+            [Ask](_q, k) {
+              return k.resume(21).then((v) => v + 1)
+            },
+          }, { oneShot: true })
+
+          // 2. Multi-shot perform inside an async helper awaited by the handled async body.
+          const helperChain = await Effect.handle(async () => {
+            const trace = [3]
+            async function helper() {
+              await Promise.resolve()
+              const pick = Effect.perform(Choose, [1, 5])
+              if (pick === 5) trace.push(5)
+              return pick
+            }
+            const a = await helper()
+            return [a + 15, trace]
+          }, {
+            async [Choose](opts, k) {
+              const out = []
+              for (const o of opts) out.push(await k.resume(o))
+              return out
+            },
+          })
+
+          // 3. Throw clause catches errors thrown after await, and clause throw rejects outer promise.
+          const caughtAfterAwait = await Effect.handle(async () => {
+            await Promise.resolve()
+            throw new Error("after-await")
+          }, {
+            throw(e) { return "recovered:" + e.message },
+          })
+
+          let clauseRejectMsg = ""
+          try {
+            await Effect.handle(async () => {
+              await Promise.resolve()
+              return Effect.perform(Ask, 0)
+            }, {
+              [Ask]() { throw new Error("clause-fail") },
+            })
+          } catch (e) {
+            clauseRejectMsg = e.message
+          }
+
+          // 4. Sync Effect.handle returning an async helper's promise still propagates handlers across await.
+          const syncWrapper = await Effect.handle(() => {
+            async function work() {
+              await Promise.resolve()
+              return Effect.perform(Ask, 7) + 3
+            }
+            return work()
+          }, {
+            [Ask](n, k) { return k.resume(n * 10) },
+          })
+
+          return { oneShotRes, helperChain, caughtAfterAwait, clauseRejectMsg, syncWrapper }
+        "#,
+        json!({
+            "oneShotRes": 43,
+            "helperChain": [[16, [3]], [20, [3, 5]]],
+            "caughtAfterAwait": "recovered:after-await",
+            "clauseRejectMsg": "clause-fail",
+            "syncWrapper": 73,
+        }),
+    );
+}
+
+/// `.then()`, `.catch()`, `.finally()`, and custom thenables inherit the dynamic handler stack active when they were
+/// registered.
+#[test]
+fn case_promise_then_catch_finally_and_thenable_handler_propagation() {
+    case(
+        "promise handler propagation",
+        r#"
+          const Ask = Effect.op("Ask")
+          const Log = Effect.op("Log")
+          const logs = []
+
+          const thenRes = await Effect.handle(() => {
+            return Promise.resolve(5)
+              .then((v) => v + Effect.perform(Ask, "a"))
+              .then((v) => v * 2)
+          }, {
+            [Ask](_q, k) { return k.resume(10) },
+          })
+
+          const catchRes = await Effect.handle(() => {
+            return Promise.reject(new Error("boom"))
+              .catch((e) => e.message + ":" + Effect.perform(Ask, "b"))
+          }, {
+            [Ask](_q, k) { return k.resume("fixed") },
+          })
+
+          const finallyRes = await Effect.handle(() => {
+            return Promise.resolve("ok").finally(() => {
+              Effect.perform(Log, "in-finally")
+            })
+          }, {
+            [Log](msg, k) { logs.push(msg); return k.resume(undefined) },
+          })
+
+          const thenableRes = await Effect.handle(() => {
+            const custom = {
+              then(resolve) {
+                const v = Effect.perform(Ask, "thenable")
+                resolve("t:" + v)
+              },
+            }
+            return Promise.resolve(custom)
+          }, {
+            [Ask](tag, k) { return k.resume(tag.toUpperCase()) },
+          })
+
+          const abortInThen = await Effect.handle(() => {
+            return Promise.resolve(1).then(() => Effect.perform(Ask, "stop") + 999)
+          }, {
+            [Ask]() { return "short-circuited" },
+          })
+
+          return { thenRes, catchRes, finallyRes, logs, thenableRes, abortInThen }
+        "#,
+        json!({
+            "thenRes": 30,
+            "catchRes": "boom:fixed",
+            "finallyRes": "ok",
+            "logs": ["in-finally"],
+            "thenableRes": "t:THENABLE",
+            "abortInThen": "short-circuited",
+        }),
+    );
+}
+
+/// `Effect.runDelimited` captures all microtasks spawned inside its async body so `Effect.Schedule` can control
+/// ordering, and `Effect.explorePromises` exhaustively explores every Promise/await interleaving (finding all 20
+/// trajectories and `[110, 125, 135]` on the classic lost-update race).
+#[test]
+fn case_delimited_scheduler_and_explore_promises() {
+    case(
+        "delimited scheduler",
+        r#"
+          // 1. Custom deterministic LIFO schedule via Effect.runDelimited + Effect.Schedule.
+          const order = []
+          const lifo = Effect.handle(() => Effect.runDelimited(async () => {
+            async function task(name) {
+              order.push(name + "1")
+              await Promise.resolve()
+              order.push(name + "2")
+              return name
+            }
+            return await Promise.all([task("A"), task("B")])
+          }), {
+            [Effect.Schedule](count, k) { return k.resume(count - 1) },
+          })
+
+          // 2. Abandoning a delimited computation without resuming k restores the outer scheduler cleanly.
+          const Stop = Effect.op("Stop")
+          const abandoned = Effect.handle(() => Effect.runDelimited(async () => {
+            await Promise.resolve()
+            Effect.perform(Stop, "abort-delimited")
+            return "unreachable"
+          }), {
+            [Stop](msg) { return msg },
+          })
+          // Outer promises still settle normally after abandoning the inner delimited scheduler.
+          const afterAbandon = await Promise.resolve("outer-ok")
+
+          // 3. Classic lost-update race: Promise.all([deposit(10), deposit(25)]) from balance = 100.
+          const explored = Effect.explorePromises(async () => {
+            let balance = 100
+            async function deposit(amount) {
+              await Promise.resolve()
+              const cur = balance
+              await Promise.resolve()
+              balance = cur + amount
+            }
+            await Promise.all([deposit(10), deposit(25)])
+            return balance
+          })
+          const uniqueBalances = [...new Set(explored.map((r) => r.value))].sort((a, b) => a - b)
+
+          // 4. maxBranches cap limits exploration cleanly.
+          const cappedExplore = Effect.explorePromises(async () => {
+            let x = 0
+            async function step(d) {
+              const c = x
+              await Promise.resolve()
+              x = c + d
+              await Promise.resolve()
+            }
+            await Promise.all([step(1), step(2)])
+            return x
+          }, { maxBranches: 4 })
+
+          return {
+            lifo,
+            order,
+            abandoned,
+            afterAbandon,
+            interleavings: explored.length,
+            uniqueBalances,
+            cappedWithinLimit: cappedExplore.length < explored.length && cappedExplore.length > 0,
+          }
+        "#,
+        json!({
+            "lifo": ["A", "B"],
+            "order": ["A1", "B1", "B2", "A2"],
+            "abandoned": "abort-delimited",
+            "afterAbandon": "outer-ok",
+            "interleavings": 20,
+            "uniqueBalances": [110, 125, 135],
+            "cappedWithinLimit": true,
+        }),
+    );
+}
+
+/// Async handler environments and `Effect.explorePromises` survive a suspend and restore across runtimes.
+#[test]
+fn async_effects_and_delimited_scheduler_survive_a_suspend() {
+    let code = r#"
+      const Ask = Effect.op("Ask")
+      const p = Effect.handle(async () => {
+        const hostVal = await wait()
+        const extra = Effect.perform(Ask, hostVal)
+        return hostVal + extra
+      }, {
+        [Ask](v, k) { return k.resume(v * 10) },
+      })
+      const asyncRes = await p
+      const explored = Effect.explorePromises(async () => {
+        let b = 10
+        async function add(d) {
+          await Promise.resolve()
+          const cur = b
+          await Promise.resolve()
+          b = cur + d
+        }
+        await Promise.all([add(1), add(2)])
+        return b
+      })
+      const vals = [...new Set(explored.map((r) => r.value))].sort((a, b) => a - b)
+      return { asyncRes, vals, count: explored.length }
+    "#;
+    assert_eq!(
+        across_a_suspend(code),
+        json!({ "asyncRes": 77, "vals": [11, 12, 13], "count": 20 })
+    );
+}
+
+// ---------- Wave R2c: Guest 3-level progressive SDK & HostEffect / HostContinuation ----------
+
+/// Full 3-level progressive SDK (`defineEffect`, `returns`, `Effect.intercept`, `Effect.handler`, `Effect.collector`,
+/// `Handlers.use/provide/stack/run/runWith`), including defaulted-parameter arity padding, factories, middleware `next`,
+/// multi-shot collectors, and lexical capabilities.
+#[test]
+fn case_three_level_progressive_sdk_and_handlers_pipelines() {
+    case(
+        "3-level sdk",
+        r#"
+          // Define multi-arg effect with defaulted parameter to verify formal parameter count padding!
+          const KV = defineEffect("KV", {
+            get: (key, fallback = "none") => returns(),
+            set: (key, val) => returns(),
+          })
+          const Choose = defineEffect("Choose", {
+            pick: (options) => returns(),
+          })
+          const Vault = defineEffect("Vault", {
+            sign: (msg) => returns(),
+          }, { lexical: true })
+
+          // Level 1: Effect.intercept with middleware delegation via `next` and per-run factory state.
+          const baseStore = Effect.intercept(KV, () => {
+            const db = new Map([["a", "alpha"]])
+            return {
+              get(key, fallback) {
+                return db.has(key) ? db.get(key) : "fb:" + String(fallback)
+              },
+              set(key, val) {
+                db.set(key, val)
+                return true
+              },
+            }
+          })
+          const upperMiddleware = Effect.intercept(KV, {
+            get(key, fallback, next) {
+              return String(next(key, fallback)).toUpperCase()
+            },
+            set(key, val, next) {
+              return next(key, "wrapped:" + val)
+            },
+          })
+
+          // Level 2: Effect.collector for multi-shot branching (auto wraps return into [v]).
+          const branchAll = Effect.collector(Choose, {
+            pick(options, k) {
+              const out = []
+              for (const opt of options) out.push(...k.resume(opt))
+              return out
+            },
+          })
+
+          // Lexical capability provided through Handlers.provide + runWith.
+          const vaultHandler = Effect.handler(Vault, {
+            sign(msg, k) { return k.resume("sig:" + msg) },
+          })
+
+          const pipeline = Handlers.use(branchAll)
+            .use(baseStore)
+            .use(upperMiddleware)
+            .provide("vault", vaultHandler)
+
+          const results = pipeline.runWith((caps, tag) => {
+            const choice = Choose.pick(["x", "y"])
+            KV.set("k", choice)
+            // Missing second arg must still pad so `next` lands in slot 2!
+            const missing = KV.get("missing")
+            const stored = KV.get("k")
+            const signed = caps.vault.sign(tag + ":" + stored)
+            return { choice, missing, stored, signed, hasByName: caps.Vault === Vault }
+          }, "run1")
+
+          // Lexical Vault cannot be forged by a named effect or string!
+          const forged = Effect.handle(() => {
+            return vaultHandler.apply(() => Vault.sign("secret"))
+          }, {
+            ["Vault.sign"]() { return "FORGED" },
+            [Effect.wildcard]() { return "WILDCARD" },
+          })
+
+          // Handlers.stack composes cleanly too.
+          const stacked = Handlers.stack(baseStore, upperMiddleware).run((k) => KV.get(k), "a")
+
+          return { results, forged, stacked }
+        "#,
+        json!({
+            "results": [
+                {
+                    "choice": "x",
+                    "missing": "FB:UNDEFINED",
+                    "stored": "WRAPPED:X",
+                    "signed": "sig:run1:WRAPPED:X",
+                    "hasByName": true,
+                },
+                {
+                    "choice": "y",
+                    "missing": "FB:UNDEFINED",
+                    "stored": "WRAPPED:Y",
+                    "signed": "sig:run1:WRAPPED:Y",
+                    "hasByName": true,
+                },
+            ],
+            "forged": "sig:secret",
+            "stacked": "ALPHA",
+        }),
+    );
+}
+
+/// `Runtime::effects` supports tail-resumptive sync & async `HostFunction` comodels, guest handler shadowing,
+/// and full sync & async `HostEffect` continuation handlers (`k.resume` multi-shot branching, `k.throw`, `k.abort`).
+#[test]
+fn host_effects_comodels_and_continuations() {
+    use std::sync::{Arc, Mutex};
+
+    let abort_log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let abort_log_cb = abort_log.clone();
+
+    let rt = Runtime::make()
+        .globals(move |_| {
+            let log = abort_log_cb.clone();
+            [(
+                "record",
+                HostValue::from(HostFunction::new(move |args, _| {
+                    if let Some(HostValue::String(s)) = args.first() {
+                        log.lock().unwrap().push(s.to_string_lossy().into_owned());
+                    }
+                    Ok(HostValue::Undefined)
+                })),
+            )]
+        })
+        .effects(|_| {
+            [
+                // 1. Tail-resumptive sync HostFunction comodel
+                (
+                    "Math.double",
+                    HostEffect::from(HostFunction::new(|args, _| {
+                        let n = match args.first() {
+                            Some(HostValue::Number(n)) => *n,
+                            _ => 0.0,
+                        };
+                        Ok(HostValue::Number(n * 2.0))
+                    })),
+                ),
+                // 2. Tail-resumptive async HostFunction comodel
+                (
+                    "Net.fetch",
+                    HostEffect::from(HostFunction::new_async(|args, _| async move {
+                        let path = match args.first() {
+                            Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+                            _ => String::new(),
+                        };
+                        Ok(HostValue::String(format!("body:{path}").into()))
+                    })),
+                ),
+                // 3. Full sync HostEffect handler doing multi-shot branching + throw + abort
+                (
+                    "HostBranch.choose",
+                    HostEffect::new(|arg, k, _| {
+                        let choices = match arg {
+                            HostValue::Array(items) => items,
+                            _ => Vec::new(),
+                        };
+                        let mut results = Vec::new();
+                        for item in choices.into_iter().flatten() {
+                            let out = k.resume(item);
+                            let v = out.result.expect("branch ok").to_host();
+                            results.push(Some(v));
+                        }
+                        Ok(HostValue::Object(vec![
+                            ("op".into(), HostValue::String(k.op().into())),
+                            ("used".into(), HostValue::Number(k.used() as f64)),
+                            ("results".into(), HostValue::Array(results)),
+                        ]))
+                    }),
+                ),
+                // 4. Full async HostEffect handler supporting k.throw and k.abort
+                (
+                    "Approval.request",
+                    HostEffect::new_async(|arg, k, _| async move {
+                        let mode = match arg {
+                            HostValue::String(s) => s.to_string_lossy().into_owned(),
+                            _ => String::new(),
+                        };
+                        match mode.as_str() {
+                            "approve" => {
+                                let out = k
+                                    .resume_async(HostValue::String("approved-by-bob".into()))
+                                    .await;
+                                Ok(out.result.expect("approved ok").to_host())
+                            }
+                            "throw" => {
+                                let out = k.throw_async(HostError::new("denied-by-policy")).await;
+                                Ok(out.result.expect("caught ok").to_host())
+                            }
+                            "abort" => {
+                                let out =
+                                    k.abort_async(HostValue::String("cancelled".into())).await;
+                                assert!(out.result.is_ok());
+                                Ok(HostValue::Object(vec![
+                                    ("aborted".into(), HostValue::Bool(k.aborted())),
+                                    ("status".into(), HostValue::String("aborted-cleanly".into())),
+                                ]))
+                            }
+                            _ => Ok(HostValue::String("short-circuit".into())),
+                        }
+                    }),
+                ),
+            ]
+        });
+
+    // Test 1 & 2: sync + async tail-resumptive comodels + guest handler shadowing.
+    let comodel_code = r#"
+      const M = defineEffect("Math", { double: (n) => returns() })
+      const N = defineEffect("Net", { fetch: (p) => returns() })
+      const a = M.double(21)
+      const b = await N.fetch("/ok")
+      const shadowed = Effect.handler(M, {
+        double(n, k) { return k.resume(n * 100) },
+      }).apply(() => M.double(5))
+      const rawShadowed = Effect.handle(() => Effect.perform("Math.double", 5), {
+        ["Math.double"](n, k) { return k.resume(n * 100) },
+      })
+      return { a, b, shadowed, rawShadowed }
+    "#;
+    assert_eq!(
+        rt.execute(comodel_code).json().unwrap(),
+        json!({ "a": 42, "b": "body:/ok", "shadowed": 500, "rawShadowed": 500 })
+    );
+
+    // Test 3: multi-shot branching directly from Rust HostEffect::new with isolated per-branch guest state!
+    let branch_code = r#"
+      const B = defineEffect("HostBranch", { choose: (opts) => returns() })
+      const log = ["start"]
+      const pick = B.choose([10, 20, 30])
+      log.push(pick)
+      return { total: pick + 1, log }
+    "#;
+    assert_eq!(
+        rt.execute(branch_code).json().unwrap(),
+        json!({
+            "op": "HostBranch.choose",
+            "used": 3,
+            "results": [
+                { "total": 11, "log": ["start", 10] },
+                { "total": 21, "log": ["start", 20] },
+                { "total": 31, "log": ["start", 30] },
+            ],
+        })
+    );
+
+    // Test 4: async HostEffect::new_async with approve (resume), throw (caught in guest), and abort (finally + guard)!
+    let approve_code = r#"
+      const Approval = defineEffect("Approval", { request: (m) => returns() })
+      const ans = Approval.request("approve")
+      return "got:" + ans
+    "#;
+    assert_eq!(
+        rt.execute(approve_code).json().unwrap(),
+        json!("got:approved-by-bob")
+    );
+
+    let throw_code = r#"
+      const Approval = defineEffect("Approval", { request: (m) => returns() })
+      try {
+        Approval.request("throw")
+        return "unreachable"
+      } catch (e) {
+        return "caught:" + e.message
+      }
+    "#;
+    assert_eq!(
+        rt.execute(throw_code).json().unwrap(),
+        json!("caught:denied-by-policy")
+    );
+
+    abort_log.lock().unwrap().clear();
+    let abort_code = r#"
+      const Approval = defineEffect("Approval", { request: (m) => returns() })
+      Effect.handle(() => {
+        Effect.guard({
+          name: "host-lock",
+          onAbort(r) { record("guard:" + r) },
+        })
+        try {
+          try {
+            Approval.request("abort")
+            record("unreachable")
+          } catch (e) {
+            record("catch:SHOULD_NOT_RUN")
+          } finally {
+            record("finally:ran")
+          }
+        } finally {
+          record("finally:outer")
+        }
+      }, {})
+    "#;
+    assert_eq!(
+        rt.execute(abort_code).json().unwrap(),
+        json!({ "aborted": true, "status": "aborted-cleanly" })
+    );
+    assert_eq!(
+        *abort_log.lock().unwrap(),
+        vec!["finally:ran", "finally:outer", "guard:cancelled"]
     );
 }

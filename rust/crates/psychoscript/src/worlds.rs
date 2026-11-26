@@ -53,6 +53,8 @@ pub struct Worlds {
     pub(crate) obj_epoch: Vec<u32>,
     /// Last `epoch` at which each cell was checked/trailed by `trail_cell`.
     pub(crate) cell_epoch: Vec<u32>,
+    /// Linear / affine `ResourceGuard` objects registered per owning world (see `effects.rs`).
+    pub(crate) guards: FxHashMap<u32, Vec<Id>>,
     /// The size of the before-images trails took since the heap meter last looked (see `heap.rs`).
     pub(crate) debt: u64,
 }
@@ -190,11 +192,17 @@ impl Worlds {
     }
 }
 
-/// Whether object `o` is control state, which every shot copies even under `isolate: false`: a handler, a promise,
-/// its resolving functions and their state, a combinator's.
+/// Whether object `o` is control state, which every shot copies even under `isolate: false`: a handler, a handler
+/// spec or environment, a delimited scheduler, a promise, its resolving functions and their state, a combinator's.
 pub(crate) fn is_control(objs: &[crate::object::Obj], o: &crate::object::Obj) -> bool {
     match &o.kind {
-        Kind::Handler(_) | Kind::Promise(_) | Kind::Resolvers { .. } | Kind::Combinator(_) => true,
+        Kind::Handler(_)
+        | Kind::HandlerSpec(_)
+        | Kind::HandlerEnv(_)
+        | Kind::DelimitedScheduler(_)
+        | Kind::Promise(_)
+        | Kind::Resolvers { .. }
+        | Kind::Combinator(_) => true,
         Kind::Native {
             data: Value::Obj(d),
             ..
@@ -310,8 +318,19 @@ impl Heap {
     /// The sweep freed object `i`: it has no world any more, and a continuation freed with it no trail.
     pub(crate) fn forget_world_obj(&mut self, i: usize) {
         self.disarm(i as Id);
+        let is_guard = matches!(self.get(i).map(|o| &o.kind), Some(Kind::ResourceGuard(_)));
         if let Some(w) = self.worlds.as_deref_mut() {
-            if let Some(t) = w.obj.get_mut(i) {
+            let old = w.obj.get(i).copied().unwrap_or(0);
+            if is_guard && !w.guards.is_empty() {
+                // Under `isolate: false` a guard may also be registered under a shot's world besides its birth world.
+                w.guards.retain(|_, list| {
+                    list.retain(|&g| g as usize != i);
+                    !list.is_empty()
+                });
+            }
+            if old != 0
+                && let Some(t) = w.obj.get_mut(i)
+            {
                 *t = 0;
             }
             if let Some(e) = w.obj_epoch.get_mut(i) {
@@ -461,6 +480,75 @@ impl Vm {
         self.worlds_mut().alloc(parent)
     }
 
+    /// Registers `gid` as a resource guard owned by `world`.
+    pub(crate) fn register_guard(&mut self, world: u32, gid: Id) {
+        let list = self.worlds_mut().guards.entry(world).or_default();
+        if !list.contains(&gid) {
+            list.push(gid);
+        }
+    }
+
+    /// Collects all active (unreleased) resource guards in `root_world`'s subtree, paired with each guard's deepest
+    /// logical owning world on `performer_world`'s ancestor path (so shared guards under `isolate: false` belong to
+    /// the running shot's world rather than an earlier shot's).
+    pub(crate) fn collect_active_guards(
+        &self,
+        root_world: u32,
+        performer_world: u32,
+    ) -> Vec<(Id, u32)> {
+        let Some(w) = self.heap.worlds.as_deref() else {
+            return Vec::new();
+        };
+        if w.guards.is_empty() {
+            return Vec::new();
+        }
+        let depth = |mut x: u32| -> usize {
+            let mut d = 0usize;
+            while x != 0 && d < w.parent.len() {
+                let p = w.parent_of(x);
+                if p == FREE_WORLD || p == x {
+                    break;
+                }
+                x = p;
+                d += 1;
+            }
+            d
+        };
+        let mut guards: Vec<(Id, u32, bool)> = Vec::new();
+        // Iterate worlds in ascending order for deterministic guard ordering across runs and snapshots.
+        let mut worlds: Vec<u32> = w
+            .guards
+            .keys()
+            .copied()
+            .filter(|&wid| w.within(wid, root_world))
+            .collect();
+        worlds.sort_unstable();
+        for wid in worlds {
+            let on_path = w.within(performer_world, wid);
+            let Some(list) = w.guards.get(&wid) else {
+                continue;
+            };
+            for &gid in list {
+                let unreleased = matches!(
+                    self.heap.get(gid as usize).map(|o| &o.kind),
+                    Some(Kind::ResourceGuard(g)) if !g.released()
+                );
+                if !unreleased {
+                    continue;
+                }
+                if let Some(entry) = guards.iter_mut().find(|(g, _, _)| *g == gid) {
+                    if on_path && (!entry.2 || depth(wid) > depth(entry.1)) {
+                        entry.1 = wid;
+                        entry.2 = true;
+                    }
+                } else {
+                    guards.push((gid, wid, on_path));
+                }
+            }
+        }
+        guards.into_iter().map(|(g, owner, _)| (g, owner)).collect()
+    }
+
     /// The barrier of a write to closure cell `c` (`SetCell`, `SetUpval`): marking shades what it overwrites, and an
     /// armed trail keeps it.
     #[cold]
@@ -472,6 +560,63 @@ impl Vm {
         if self.heap.barrier & TRAILING != 0 {
             let old = self.cells.get(c).copied().unwrap_or(Slot::UNDEF);
             self.heap.trail_cell(c, old);
+        }
+    }
+
+    /// Trails coroutine `c`'s before-image into every armed continuation whose worlds include `c`'s promise's world,
+    /// before `c` is mutated by `Op::Await`, `resume_coroutine`, or `free_coroutine`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn trail_coroutine(&mut self, c: u32) {
+        let Some(co) = self.coroutines.get(c as usize) else {
+            return;
+        };
+        let Some(promise) = co.promise else {
+            return;
+        };
+        let world = self.obj_world(promise);
+        if world == 0 {
+            return;
+        }
+        let ks: Vec<Id> = match self
+            .heap
+            .worlds
+            .as_deref()
+            .and_then(|w| w.cover.get(&world))
+        {
+            Some(ks) => ks.clone(),
+            None => return,
+        };
+        let mut added = 0u64;
+        for k in ks {
+            let wants = match self.heap.get(k as usize).map(|o| &o.kind) {
+                Some(Kind::Continuation(cont)) => cont
+                    .trail
+                    .as_ref()
+                    .is_some_and(|t| t.armed && !t.coroutines.contains_key(&c)),
+                _ => false,
+            };
+            if !wants {
+                continue;
+            }
+            let co = &self.coroutines[c as usize];
+            let snapshot = (co.saved.clone(), co.promise, co.handler_env);
+            let bytes = snapshot
+                .0
+                .as_deref()
+                .map_or(0, crate::heap::saved_bytes)
+                .saturating_add(crate::heap::OBJECT_BYTES);
+            if let Kind::Continuation(cont) = &mut self.heap.raw_mut(k as usize).kind
+                && let Some(t) = &mut cont.trail
+            {
+                t.coroutines.insert(c, snapshot);
+            }
+            added = added.saturating_add(bytes);
+        }
+        if added != 0
+            && let Some(w) = self.heap.worlds.as_deref_mut()
+        {
+            w.debt = w.debt.saturating_add(added);
         }
     }
 
@@ -510,6 +655,9 @@ impl Vm {
                 Kind::Handler(h) if self.heap.marked(id) => {
                     mark(&mut live, h.world);
                     mark(&mut live, h.parent);
+                }
+                Kind::HandlerEnv(e) if self.heap.marked(id) => {
+                    mark(&mut live, e.world);
                 }
                 Kind::Continuation(c) => {
                     if self.heap.marked(id) {
@@ -554,6 +702,7 @@ impl Vm {
             w.parent[x] = FREE_WORLD;
             w.kids[x].clear();
             w.cover.remove(&(x as u32));
+            w.guards.remove(&(x as u32));
             w.free.push(x as u32);
             freed_any = true;
         }
