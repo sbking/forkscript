@@ -41,6 +41,7 @@ mod reach;
 mod relocate;
 mod run;
 mod runtime;
+mod seal;
 mod snapshot;
 mod stack;
 mod streaming;

@@ -2909,3 +2909,434 @@ fn wave_r2_council_regressions_host_effects() {
     };
     assert_eq!(offload_out.json().unwrap(), json!(140_000));
 }
+
+// ---------- Wave R3: EFFSEAL2 authenticated continuations (guest & host) ----------
+
+/// Guest `k.toBytes()` / `Continuation.fromBytes(bytes)` (and `Effect.serialize` / `Effect.deserialize`) preserve
+/// capture-time trail isolation, nested handler markers, async frames, BigInts, typed arrays, lexical ops, and
+/// `ResourceGuard` `allowSerialize` / `onSuspend` contracts.
+#[test]
+fn case_wave_r3_guest_continuation_to_bytes_and_from_bytes() {
+    case(
+        "wave r3 guest serialization",
+        r#"
+          const Pause = Effect.op("Pause")
+          const Inner = Effect.op("Inner")
+          const Lex = Effect.op("Secret")
+
+          // 1. Multi-shot continuation with post-capture mutations, nested handler, BigInt, Map, Uint8Array, lexical op.
+          let leakBox, bumpCell
+          const savedBytes = Effect.handle(() => {
+            const box = { n: 10 }
+            let count = 5
+            const big = 9007199254740993n
+            const buf = new Uint8Array([1, 2, 3])
+            const m = new Map([["a", 1]])
+            leakBox = box
+            bumpCell = () => { count += 100 }
+            return Effect.handle(() => {
+              const x = Effect.perform(Pause, "go")
+              const y = Effect.perform(Inner, x)
+              const z = Effect.perform(Lex, 7)
+              box.n += x
+              buf[0] += x
+              return [box.n, count, String(big + BigInt(x)), buf[0], m.get("a"), y, z]
+            }, {
+              [Inner](v, k) { return k.resume(v * 2) },
+            })
+          }, {
+            [Lex](v, k) { return k.resume(v + 1) },
+            [Pause](_arg, k) {
+              // Mutate BEFORE calling toBytes(): trail must preserve capture-time values (box.n=10, count=5).
+              leakBox.n = 999
+              bumpCell()
+              return k.toBytes()
+            },
+          })
+
+          // Check EFFSEAL2 header magic ("EFFSEAL2" = [69,70,70,83,69,65,76,50]).
+          const magic = Array.from(savedBytes.slice(0, 8)).map((c) => String.fromCharCode(c)).join("")
+
+          // Restore and resume twice (isolated multi-shot!).
+          const restored = Continuation.fromBytes(savedBytes)
+          const shot1 = restored.resume(3)
+          const shot2 = restored.resume(4)
+
+          // Also check Effect.deserialize alias and 1-bit tamper rejection.
+          const tampered = new Uint8Array(savedBytes)
+          tampered[tampered.length - 1] ^= 1
+          let tamperErr = ""
+          try {
+            Effect.deserialize(tampered)
+          } catch (e) {
+            tamperErr = e.name
+          }
+
+          // 2. Async continuation serialization across await.
+          const asyncRes = await Effect.handle(async () => {
+            const a = await Promise.resolve(10)
+            const b = Effect.perform(Pause, a)
+            const c = await Promise.resolve(b + 5)
+            return a + b + c
+          }, {
+            [Pause](v, k) {
+              const bytes = Effect.serialize(k)
+              const k2 = Continuation.fromBytes(bytes)
+              return k2.resume(v * 2)
+            },
+          })
+
+          // 3. ResourceGuard allowSerialize: false refusal vs allowSerialize: true + onSuspend hook.
+          let guardRefused = ""
+          Effect.handle(() => {
+            Effect.guard({ name: "socket", allowSerialize: false })
+            return Effect.perform(Pause, 0)
+          }, {
+            [Pause](_v, k) {
+              try {
+                k.toBytes()
+              } catch (e) {
+                guardRefused = e.name + ":" + e.message
+              }
+            },
+          })
+
+          const suspendLog = []
+          const guardOk = Effect.handle(() => {
+            const g = Effect.guard({
+              name: "tx",
+              allowSerialize: true,
+              onSuspend(info) { suspendLog.push("suspend:" + info.op) },
+            })
+            const v = Effect.perform(Pause, 0)
+            g.release()
+            return v + 1
+          }, {
+            [Pause](_v, k) {
+              const b = k.toBytes()
+              return Continuation.fromBytes(b).resume(41)
+            },
+          })
+
+          // 4. Aborted continuation & consumed one-shot continuation refuse toBytes().
+          let abortedSer = ""
+          let consumedSer = ""
+          Effect.handle(() => Effect.perform(Pause, 0), {
+            [Pause](_v, k) {
+              k.abort("done")
+              try { k.toBytes() } catch (e) { abortedSer = e.name }
+            },
+          })
+          Effect.handle(() => Effect.perform(Pause, 0), {
+            [Pause](_v, k) {
+              k.resume(1)
+              try { k.toBytes() } catch (e) { consumedSer = e.name }
+            },
+          }, { oneShot: true })
+
+          return {
+            magic,
+            shot1,
+            shot2,
+            tamperErr,
+            asyncRes,
+            guardRefused: guardRefused.includes("does not allow serialization"),
+            suspendLog,
+            guardOk,
+            abortedSer,
+            consumedSer,
+          }
+        "#,
+        json!({
+            "magic": "EFFSEAL2",
+            "shot1": [13, 5, "9007199254740996", 4, 1, 6, 8],
+            "shot2": [14, 5, "9007199254740997", 5, 1, 8, 8],
+            "tamperErr": "SnapshotError",
+            "asyncRes": 55,
+            "guardRefused": true,
+            "suspendLog": ["suspend:Pause"],
+            "guardOk": 42,
+            "abortedSer": "TypeError",
+            "consumedSer": "TypeError",
+        }),
+    );
+}
+
+/// Guest continuation bytes migrate across separate `Runtime` instances sharing `continuation_key`, while rejecting
+/// mismatched keys, mismatched bytecode, host-function captures, and cross-domain envelopes.
+#[test]
+fn wave_r3_guest_continuation_cross_run_and_security() {
+    use psychoscript::Data;
+    let key = b"shared-effscript-continuation-key-32b!";
+    let program = r#"
+      const Pause = Effect.op("Pause")
+      if (mode === "save") {
+        const bytes = Effect.handle(() => {
+          const base = 100
+          const x = Effect.perform(Pause, "need")
+          return base + x * 3
+        }, {
+          [Pause](_arg, k) { return Array.from(k.toBytes()) },
+        })
+        return bytes
+      }
+      const k = Continuation.fromBytes(new Uint8Array(saved))
+      return [k.resume(7), k.resume(10)]
+    "#;
+
+    let rt1 = Runtime::make().continuation_key(key);
+    let save_opts =
+        psychoscript::ProgramOptions::default().bindings([("mode", Data::from("save"))]);
+    let saved = rt1.execute_with(program, &save_opts).json().unwrap();
+    let saved_arr = saved.as_array().expect("byte array");
+    let raw_bytes: Vec<u8> = saved_arr
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u8)
+        .collect();
+    assert_eq!(&raw_bytes[..8], b"EFFSEAL2");
+
+    // 1. Fresh runtime with SAME key restores and resumes multi-shot!
+    let rt2 = Runtime::make().continuation_key(key);
+    let load_opts = psychoscript::ProgramOptions::default().bindings([
+        ("mode", Data::from("load")),
+        ("saved", Data::from_json(&saved)),
+    ]);
+    let loaded = rt2.execute_with(program, &load_opts).json().unwrap();
+    assert_eq!(loaded, json!([121, 130]));
+
+    // 2. Fresh runtime with DIFFERENT key rejects with SnapshotError.
+    let rt_wrong_key = Runtime::make().continuation_key(b"other-key-that-must-fail-auth-check");
+    let wrong_key_out = rt_wrong_key.execute_with(program, &load_opts);
+    assert!(wrong_key_out.result.is_err());
+
+    // 3. Same key, DIFFERENT program bytecode rejects with SnapshotError.
+    let other_prog = r#"
+      try {
+        Continuation.fromBytes(new Uint8Array(saved))
+        return "SHOULD_FAIL"
+      } catch (e) {
+        return e.name + ":" + e.message
+      }
+    "#;
+    let diff_bc = rt2.execute_with(other_prog, &load_opts).json().unwrap();
+    assert!(
+        diff_bc.as_str().unwrap().starts_with("SnapshotError:"),
+        "got {diff_bc}"
+    );
+
+    // 4. Cross-domain: passing guest `k.toBytes()` to `Runtime::resume_continuation` MUST fail!
+    assert!(rt2.resume_continuation(&raw_bytes, 1.0).is_err());
+
+    // 5. Continuation capturing a HostFunction refuses `toBytes()` with TypeError.
+    let rt_host = Runtime::make().continuation_key(key).globals(|_| {
+        [(
+            "hostFn",
+            HostValue::from(HostFunction::new(|_, _| Ok(HostValue::from(1.0)))),
+        )]
+    });
+    let host_cap = rt_host
+        .execute(
+            r#"
+              const P = Effect.op("P")
+              return Effect.handle(() => {
+                const fnRef = hostFn
+                const x = Effect.perform(P, 0)
+                return fnRef() + x
+              }, {
+                [P](_v, k) {
+                  try { k.toBytes(); return "BAD" } catch (e) { return e.name }
+                },
+              })
+            "#,
+        )
+        .json()
+        .unwrap();
+    assert_eq!(host_cap, json!("TypeError"));
+}
+
+/// Durable `HostContinuation::to_bytes()` -> `Runtime::resume_continuation` / `throw_continuation` /
+/// `abort_continuation` (sync & async) with hot-swapped `HostEffect` handlers on Runtime V2, wrong-key/tamper
+/// rejection, and cross-domain rejection.
+#[test]
+fn wave_r3_host_continuation_to_bytes_and_hot_swap() {
+    use psychoscript::Data;
+    use std::sync::Arc;
+    let key = b"durable-host-cont-key-32-bytes!!";
+    let saved_bytes: Arc<std::sync::Mutex<Option<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(None));
+    let saved_capture = saved_bytes.clone();
+
+    let events: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let events_rec = events.clone();
+
+    let make_globals = move || {
+        let ev = events_rec.clone();
+        move |_: &psychoscript::Run| {
+            let ev = ev.clone();
+            [(
+                "log",
+                HostValue::from(HostFunction::new(move |args, _| {
+                    if let Some(HostValue::String(s)) = args.first() {
+                        ev.lock().unwrap().push(s.to_string_lossy().into_owned());
+                    }
+                    Ok(HostValue::Undefined)
+                })),
+            )]
+        }
+    };
+
+    let code = r#"
+      const g = Effect.guard({
+        name: "lock",
+        onAbort(r) { log("guard:" + r) },
+      })
+      try {
+        const draft = Effect.perform("LLM.gen", "hello")
+        const approved = Effect.perform("Gate.approve", draft)
+        const polished = Effect.perform("LLM.gen", approved)
+        g.release()
+        return { draft, approved, polished }
+      } catch (e) {
+        log("caught:" + e.message)
+        return { caught: e.message }
+      } finally {
+        log("finally")
+      }
+    "#;
+
+    // Runtime V1: LLM.gen returns "v1:<prompt>", Gate.approve pauses & exports EFFSEAL2 bytes!
+    let rt1 = Runtime::make()
+        .continuation_key(key)
+        .globals(make_globals())
+        .effects(move |_| {
+            let cap = saved_capture.clone();
+            [
+                (
+                    "LLM.gen",
+                    HostEffect::from(HostFunction::new(|args, _| {
+                        let s = match args.first() {
+                            Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+                            _ => String::new(),
+                        };
+                        Ok(HostValue::from(format!("v1:{s}")))
+                    })),
+                ),
+                (
+                    "Gate.approve",
+                    HostEffect::new(move |arg, k, _| {
+                        *cap.lock().unwrap() = Some(k.to_bytes());
+                        Ok(HostValue::Object(vec![
+                            ("status".into(), HostValue::from("paused")),
+                            ("draft".into(), arg),
+                        ]))
+                    }),
+                ),
+            ]
+        });
+
+    let paused = rt1.execute(code).json().unwrap();
+    assert_eq!(paused, json!({ "status": "paused", "draft": "v1:hello" }));
+    let bytes = saved_bytes.lock().unwrap().clone().expect("saved bytes");
+    assert_eq!(&bytes[..8], b"EFFSEAL2");
+
+    // Runtime V2: HOT-SWAPPED LLM.gen ("v2:<prompt>") and NO Gate.approve handler needed!
+    let rt2 = Runtime::make()
+        .continuation_key(key)
+        .globals(make_globals())
+        .effects(|_| {
+            [(
+                "LLM.gen",
+                HostEffect::from(HostFunction::new(|args, _| {
+                    let s = match args.first() {
+                        Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+                        _ => String::new(),
+                    };
+                    Ok(HostValue::from(format!("v2:{s}")))
+                })),
+            )]
+        });
+
+    // 1. Resume on Runtime V2 -> uses hot-swapped v2 LLM!
+    events.lock().unwrap().clear();
+    let resumed = rt2
+        .resume_continuation(&bytes, "approved-draft")
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(
+        resumed,
+        json!({
+            "draft": "v1:hello",
+            "approved": "approved-draft",
+            "polished": "v2:approved-draft",
+        })
+    );
+    assert_eq!(*events.lock().unwrap(), vec!["finally"]);
+
+    // 2. Throw on Runtime V2 -> caught by guest catch + runs finally.
+    events.lock().unwrap().clear();
+    let thrown = rt2
+        .throw_continuation(&bytes, psychoscript::HostError::new("rejected"))
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(thrown, json!({ "caught": "rejected" }));
+    assert_eq!(*events.lock().unwrap(), vec!["caught:rejected", "finally"]);
+
+    // 3. Abort on Runtime V2 -> skips catch, runs finally AND ResourceGuard onAbort!
+    events.lock().unwrap().clear();
+    let aborted = rt2.abort_continuation(&bytes, "expired").unwrap();
+    assert!(aborted.result.is_ok());
+    assert_eq!(*events.lock().unwrap(), vec!["finally", "guard:expired"]);
+
+    // 4. Async resume variant on Runtime V2.
+    struct ThreadWake(std::thread::Thread);
+    impl std::task::Wake for ThreadWake {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    use std::future::Future;
+    let mut fut = Box::pin(rt2.resume_continuation_async(&bytes, "async-ok"));
+    let waker = std::task::Waker::from(Arc::new(ThreadWake(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let async_resumed = loop {
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(res) => break res.unwrap().json().unwrap(),
+            std::task::Poll::Pending => std::thread::park(),
+        }
+    };
+    assert_eq!(
+        async_resumed,
+        json!({
+            "draft": "v1:hello",
+            "approved": "async-ok",
+            "polished": "v2:async-ok",
+        })
+    );
+
+    // 5. Wrong key, 1-bit tamper, and cross-domain (guest Continuation.fromBytes) MUST fail!
+    let rt_bad_key = Runtime::make().continuation_key(b"wrong-key-for-host-continuation!");
+    assert!(rt_bad_key.resume_continuation(&bytes, "x").is_err());
+
+    let mut bad_bytes = bytes.clone();
+    let last = bad_bytes.len() - 1;
+    bad_bytes[last] ^= 0x80;
+    assert!(rt2.resume_continuation(&bad_bytes, "x").is_err());
+
+    let cross_domain = rt2
+        .execute_with(
+            r#"
+              try {
+                Continuation.fromBytes(new Uint8Array(hostBytes))
+                return "BAD"
+              } catch (e) {
+                return e.name
+              }
+            "#,
+            &psychoscript::ProgramOptions::default()
+                .bindings([("hostBytes", Data::from_json(&json!(bytes)))]),
+        )
+        .json()
+        .unwrap();
+    assert_eq!(cross_domain, json!("SnapshotError"));
+}

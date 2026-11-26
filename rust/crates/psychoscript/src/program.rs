@@ -285,7 +285,7 @@ impl<'a> Program<'a> {
         rt: &'a Runtime,
         state: &Snapshot,
     ) -> Result<Self, snapshot::SnapshotError> {
-        let running = restore(rt, state)?;
+        let running = restore(rt, state, false)?;
         Ok(Self::with(rt, State::Running(running)))
     }
 
@@ -295,7 +295,7 @@ impl<'a> Program<'a> {
         state: &Snapshot,
         action: HostContAction,
     ) -> Result<Self, snapshot::SnapshotError> {
-        let mut running = restore(rt, state)?;
+        let mut running = restore(rt, state, true)?;
         let is_abort = matches!(action, HostContAction::Abort(_));
         if let Err(e) = crate::effects::install_host_action(&mut running.vm, action) {
             running.vm.outcome = Some(Err(e));
@@ -706,7 +706,7 @@ impl<'a> Program<'a> {
                 let saved = r.vm.heap.len().saturating_sub(r.vm.snapshot_base.heap);
                 let skip = (saved / 800 + bytes.len() / 400_000) as u32;
                 let state = snapshot::from_bytes(&bytes).ok()?;
-                match restore(self.rt, &state) {
+                match restore(self.rt, &state, false) {
                     Ok(mut fresh) => {
                         fresh.vm.host.shared = self.shared.clone();
                         // A round trip is not a pause: the run's clock keeps its start, which the header would
@@ -949,16 +949,74 @@ fn done_or_suspended(o: RunOutcome) -> Outcome {
 }
 
 /// Rebuilds a suspended run in a fresh VM of this runtime.
-fn restore(rt: &Runtime, state: &Snapshot) -> Result<Box<Running>, snapshot::SnapshotError> {
+fn restore(
+    rt: &Runtime,
+    state: &Snapshot,
+    allow_effect_swap: bool,
+) -> Result<Box<Running>, snapshot::SnapshotError> {
     let restored = snapshot::header(state)?;
     let active_ms = restored.active_ms;
-    let mut started = run::start_for_resume(rt, restored)?;
+    let mut started = run::start_for_resume(rt, restored, allow_effect_swap)?;
     snapshot::restore(&mut started.running.vm, state, &started.bytecode)?;
     let mut r = started.running;
     r.active_before = Duration::from_millis(active_ms);
     // The program's body already started: what runs next comes from the saved frames and jobs.
     r.mark_resumed();
     Ok(r)
+}
+
+/// Seals a [`HostContinuation`](crate::HostContinuation) snapshot into an authenticated `EFFSEAL2` envelope.
+pub(crate) fn encode_host_continuation(key: &[u8], op: &str, snapshot: &Snapshot) -> Vec<u8> {
+    let payload = serde_json::json!({
+        "format": crate::seal::HOST_CONTINUATION_DOMAIN,
+        "op": op,
+        "snapshot": snapshot.0,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    crate::seal::seal(key, crate::seal::HOST_CONTINUATION_DOMAIN, &bytes)
+}
+
+/// Maximum accepted sealed host continuation envelope size (64 MiB).
+const MAX_HOST_CONTINUATION_BYTES: usize = 64 * 1024 * 1024;
+
+/// Authenticates and decrypts an `EFFSEAL2` host continuation envelope back into its [`Snapshot`].
+pub(crate) fn decode_host_continuation(
+    key: &[u8],
+    bytes: &[u8],
+) -> Result<Snapshot, snapshot::SnapshotError> {
+    if bytes.len() > MAX_HOST_CONTINUATION_BYTES {
+        return Err(snapshot::SnapshotError::new(
+            "Invalid host continuation: payload exceeds maximum size limit.",
+        ));
+    }
+    let plain = crate::seal::open_sealed(key, crate::seal::HOST_CONTINUATION_DOMAIN, bytes)
+        .map_err(|msg| snapshot::SnapshotError::new(format!("Invalid host continuation: {msg}")))?;
+    let mut parsed: serde_json::Value = serde_json::from_slice(&plain).map_err(|e| {
+        snapshot::SnapshotError::new(format!(
+            "Invalid host continuation: not valid UTF-8 JSON ({e})."
+        ))
+    })?;
+    let Some(obj) = parsed.as_object_mut() else {
+        return Err(snapshot::SnapshotError::new(
+            "Invalid host continuation: payload is not an object.",
+        ));
+    };
+    if obj.get("format").and_then(|v| v.as_str()) != Some(crate::seal::HOST_CONTINUATION_DOMAIN) {
+        return Err(snapshot::SnapshotError::new(
+            "Invalid host continuation: unsupported or malformed format.",
+        ));
+    }
+    if obj.get("op").and_then(|v| v.as_str()).is_none() {
+        return Err(snapshot::SnapshotError::new(
+            "Invalid host continuation: missing effect operation name.",
+        ));
+    }
+    let Some(snap) = obj.remove("snapshot").filter(|v| v.is_object()) else {
+        return Err(snapshot::SnapshotError::new(
+            "Invalid host continuation: missing snapshot payload.",
+        ));
+    };
+    Ok(Snapshot(snap))
 }
 
 impl Running {

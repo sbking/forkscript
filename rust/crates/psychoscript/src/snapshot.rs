@@ -110,6 +110,10 @@ impl Base {
 struct Natives {
     list: Vec<NativeFn>,
     index: FxHashMap<usize, u32>,
+    /// Heap length right after `Vm::setup()` (core realm objects always at fixed indices).
+    core_heap: usize,
+    /// Native function pointers belonging to host bridges (forbidden inside portable continuations).
+    host_natives: Vec<usize>,
     /// Identifies what a fresh VM makes, for the build id.
     shape: u64,
 }
@@ -127,8 +131,10 @@ fn natives() -> &'static Natives {
         for bit in 0..16 {
             crate::builtins::ensure(&mut vm, 1 << bit);
         }
+        let host_list = host::snapshot_natives();
+        let host_natives: Vec<usize> = host_list.iter().map(|f| *f as usize).collect();
         let mut list: Vec<NativeFn> = Vec::new();
-        list.extend(host::snapshot_natives());
+        list.extend(host_list);
         list.extend(crate::builtins::array::snapshot_natives());
         list.extend(crate::promise::snapshot_natives());
         list.extend(crate::effects::snapshot_natives());
@@ -157,6 +163,8 @@ fn natives() -> &'static Natives {
         Natives {
             list: unique,
             index,
+            core_heap: base,
+            host_natives,
             shape,
         }
     })
@@ -415,6 +423,7 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     let mut header = json!({
         "build": build_id(),
         "hosts": hosts_id(&vm.host.globals, &vm.host.effects),
+        "globalsHosts": hosts_id(&vm.host.globals, &[]),
         "runId": vm.host.run.id.get().cloned(),
         "metadata": metadata.to_json(),
         "metadataData": (!well_formed(&metadata)).then(|| host_value(&metadata.to_host())),
@@ -1106,6 +1115,7 @@ fn baseline(vm: &Vm, code: &str) -> R<Vec<J>> {
         h.modules.clone(),
         h.translate,
         h.run.clone(),
+        h.continuation_key.clone(),
     );
     let mut fresh = Vm::new(host, *vm.limits, atoms);
     fresh.setup();
@@ -2453,8 +2463,10 @@ pub struct Restored {
     pub code: String,
     pub run_id: Option<String>,
     pub metadata: crate::Data,
-    /// The shape of the host globals it was saved with (`hosts_id`).
+    /// The shape of the host globals and host effects it was saved with (`hosts_id`).
     pub hosts: String,
+    /// The shape of host globals only (without host effects), checked when hot-swapping `HostEffect` handlers.
+    pub globals_hosts: String,
     pub limits: Limits,
     pub active_ms: u64,
 }
@@ -2485,6 +2497,12 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
     let limits = field(header, "limits")?;
     let opt = |name: &str| field(limits, name).map(J::as_u64);
     let budget = field(header, "budget")?;
+    let hosts = string(field(header, "hosts")?)?;
+    let globals_hosts = header
+        .get("globalsHosts")
+        .and_then(J::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| hosts.clone());
     Ok(Restored {
         code,
         run_id: field(header, "runId")?.as_str().map(str::to_owned),
@@ -2492,7 +2510,8 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
             Some(saved) if !saved.is_null() => crate::Data::from_host(&host_value_from(saved)?),
             _ => crate::Data::from_json(header.get("metadata").unwrap_or(&J::Null)),
         },
-        hosts: string(field(header, "hosts")?)?,
+        hosts,
+        globals_hosts,
         limits: Limits {
             timeout_ms: opt("timeoutMs")?,
             max_output_bytes: opt("maxOutputBytes")?.map(|n| n as usize),
@@ -3585,6 +3604,2368 @@ pub fn restart_calls(vm: &mut Vm) {
     for r in std::mem::take(&mut vm.host.restarts) {
         host::restart(vm, r);
     }
+}
+
+// ---------- portable guest continuations (`k.toBytes()` / `Continuation.fromBytes()`) ----------
+
+const MAX_CONTINUATION_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CONTINUATION_RECORDS: usize = 200_000;
+const MAX_CONTINUATION_AUX: usize = 200_000;
+const MAX_CONTINUATION_COROS: usize = 50_000;
+const MAX_CONTINUATION_WORLDS: usize = 50_000;
+const STD_SLOT_COUNT: usize = 26;
+
+/// Error returned by [`serialize_continuation`]: distinguishes `TypeError` from `RangeError`.
+pub(crate) enum ContSerErr {
+    Type(String),
+    Range(String),
+}
+
+fn vm_bytecode_hash(vm: &Vm) -> String {
+    let mut text = String::new();
+    for p in &vm.protos {
+        text.push_str(&format!("{:?}|{:?}|{}\n", p.code, p.pos, p.nlocals));
+    }
+    text.push_str(&format!("{}", vm.consts.len()));
+    hex(hash(text.as_bytes()))
+}
+
+fn std_slot_of(vm: &Vm, id: Id) -> Option<usize> {
+    if id == 0 {
+        return None;
+    }
+    let s = &vm.realm.std;
+    let slots = [
+        s.regexp,
+        s.date,
+        s.uint8,
+        s.buffer,
+        s.text_encoder,
+        s.text_decoder,
+        s.weak_map,
+        s.weak_set,
+        s.iterator_helper,
+        s.uri_error,
+        s.url,
+        s.params,
+        s.headers,
+        s.array_buffer,
+        s.typed[0],
+        s.typed[1],
+        s.typed[2],
+        s.typed[3],
+        s.typed[4],
+        s.bigint,
+        s.effect_op,
+        s.continuation,
+        s.shared_cell,
+        s.resource_guard,
+        s.delimited_scheduler,
+        s.schedule_op,
+    ];
+    slots.iter().position(|&x| x == id)
+}
+
+fn std_slot_get(vm: &Vm, slot: usize) -> Id {
+    let s = &vm.realm.std;
+    match slot {
+        0 => s.regexp,
+        1 => s.date,
+        2 => s.uint8,
+        3 => s.buffer,
+        4 => s.text_encoder,
+        5 => s.text_decoder,
+        6 => s.weak_map,
+        7 => s.weak_set,
+        8 => s.iterator_helper,
+        9 => s.uri_error,
+        10 => s.url,
+        11 => s.params,
+        12 => s.headers,
+        13 => s.array_buffer,
+        14 => s.typed[0],
+        15 => s.typed[1],
+        16 => s.typed[2],
+        17 => s.typed[3],
+        18 => s.typed[4],
+        19 => s.bigint,
+        20 => s.effect_op,
+        21 => s.continuation,
+        22 => s.shared_cell,
+        23 => s.resource_guard,
+        24 => s.delimited_scheduler,
+        25 => s.schedule_op,
+        _ => 0,
+    }
+}
+
+fn std_slot_lazy_bit(slot: usize) -> u16 {
+    use crate::builtins::*;
+    match slot {
+        0 => LAZY_REGEXP,
+        1 => LAZY_DATE,
+        2..=5 => LAZY_BYTES,
+        6..=8 => LAZY_COLLECTIONS,
+        9 => 16,
+        10..=12 => LAZY_WEB,
+        13..=18 => LAZY_TYPED,
+        19 => LAZY_BIGINT,
+        20..=25 => LAZY_EFFECTS,
+        _ => 0,
+    }
+}
+
+fn is_handle_marker(f: &Frame) -> bool {
+    f.kind == FrameKind::Native(crate::native::NativeOp::Effects, crate::effects::HANDLE)
+        && f.yield_pc != crate::vm::NO_YIELD
+}
+
+struct ContEnc<'v> {
+    vm: &'v Vm,
+    natives: &'static Natives,
+    protos: FxHashMap<usize, usize>,
+    root_k: Id,
+    root_trail: Option<&'v crate::effects::Trail>,
+    op_name: String,
+    str_map: FxHashMap<u32, usize>,
+    strings: Vec<String>,
+    atom_map: FxHashMap<Atom, u32>,
+    atoms: Vec<String>,
+    big_map: FxHashMap<Id, usize>,
+    bigints: Vec<String>,
+    obj_map: FxHashMap<Id, usize>,
+    objs: Vec<J>,
+    obj_worlds: Vec<u32>,
+    work_objs: Vec<(usize, Id)>,
+    cell_map: FxHashMap<u32, usize>,
+    cells: Vec<J>,
+    cell_worlds: Vec<u32>,
+    work_cells: Vec<(usize, u32)>,
+    coro_map: FxHashMap<u32, usize>,
+    coros: Vec<J>,
+    work_coros: Vec<(usize, u32)>,
+    owned_worlds: rustc_hash::FxHashSet<u32>,
+}
+
+impl<'v> ContEnc<'v> {
+    fn refuse(&self, msg: impl fmt::Display) -> ContSerErr {
+        ContSerErr::Type(format!(
+            "Continuation for '{}' cannot be serialized: {msg}",
+            self.op_name
+        ))
+    }
+
+    fn range(&self, msg: impl fmt::Display) -> ContSerErr {
+        ContSerErr::Range(format!(
+            "Continuation for '{}' cannot be serialized: {msg}",
+            self.op_name
+        ))
+    }
+
+    fn str_ref(&mut self, s: u32) -> Result<usize, ContSerErr> {
+        if let Some(&i) = self.str_map.get(&s) {
+            return Ok(i);
+        }
+        if self.strings.len() >= MAX_CONTINUATION_AUX {
+            return Err(self.range("too many strings in continuation payload."));
+        }
+        let i = self.strings.len();
+        self.strings.push(self.vm.atoms.get(s).to_owned());
+        self.str_map.insert(s, i);
+        Ok(i)
+    }
+
+    fn atom_ref(&mut self, a: Atom) -> Result<u32, ContSerErr> {
+        if a <= SYM_LAST {
+            return Ok(a);
+        }
+        if let Some(&code) = self.atom_map.get(&a) {
+            return Ok(code);
+        }
+        if self.atoms.len() >= MAX_CONTINUATION_AUX {
+            return Err(self.range("too many property keys in continuation payload."));
+        }
+        let code = SYM_LAST + 1 + self.atoms.len() as u32;
+        self.atoms.push(self.vm.atoms.text(a).to_owned());
+        self.atom_map.insert(a, code);
+        Ok(code)
+    }
+
+    fn big_ref(&mut self, id: Id) -> Result<usize, ContSerErr> {
+        if let Some(&i) = self.big_map.get(&id) {
+            return Ok(i);
+        }
+        if self.bigints.len() >= MAX_CONTINUATION_AUX {
+            return Err(self.range("too many BigInts in continuation payload."));
+        }
+        let Some(Kind::BigInt(n)) = self.vm.heap.get(id as usize).map(|o| &o.kind) else {
+            return Err(self.refuse("invalid BigInt reference."));
+        };
+        let i = self.bigints.len();
+        self.bigints.push(n.to_str_radix(16));
+        self.big_map.insert(id, i);
+        Ok(i)
+    }
+
+    fn obj_slot(&mut self, id: Id) -> Result<ObjRefCode, ContSerErr> {
+        if id != self.root_k {
+            if (id as usize) < self.natives.core_heap {
+                return Ok(ObjRefCode::Base(id));
+            }
+            if let Some(slot) = std_slot_of(self.vm, id) {
+                return Ok(ObjRefCode::Std(slot));
+            }
+        }
+        if let Some(&idx) = self.obj_map.get(&id) {
+            return Ok(ObjRefCode::Local(idx));
+        }
+        if self.objs.len() >= MAX_CONTINUATION_RECORDS {
+            return Err(self.range(format!(
+                "holds more than {MAX_CONTINUATION_RECORDS} objects."
+            )));
+        }
+        let idx = self.objs.len();
+        self.objs.push(J::Null);
+        self.obj_worlds.push(self.vm.obj_world(id));
+        self.obj_map.insert(id, idx);
+        self.work_objs.push((idx, id));
+        Ok(ObjRefCode::Local(idx))
+    }
+
+    fn id_ref(&mut self, id: Id) -> Result<J, ContSerErr> {
+        Ok(match self.obj_slot(id)? {
+            ObjRefCode::Base(b) => json!(["b", b]),
+            ObjRefCode::Std(s) => json!(["s", s]),
+            ObjRefCode::Local(i) => json!(i),
+        })
+    }
+
+    fn opt_id_ref(&mut self, id: Option<Id>) -> Result<J, ContSerErr> {
+        match id {
+            None => Ok(J::Null),
+            Some(id) => self.id_ref(id),
+        }
+    }
+
+    fn val_ref(&mut self, v: &Value) -> Result<J, ContSerErr> {
+        Ok(match *v {
+            Value::Undef => J::from("u"),
+            Value::Null => J::Null,
+            Value::Bool(b) => J::Bool(b),
+            Value::Num(n) => num(n),
+            Value::Uninit => J::from("i"),
+            Value::Sym(s) => J::from(format!("y{s}")),
+            Value::Str(s) => J::from(format!("s{}", self.str_ref(s)?)),
+            Value::Big(b) => J::from(format!("n{}", self.big_ref(b)?)),
+            Value::Obj(id) => match self.obj_slot(id)? {
+                ObjRefCode::Base(b) => J::from(format!("B{b}")),
+                ObjRefCode::Std(s) => J::from(format!("S{s}")),
+                ObjRefCode::Local(i) => J::from(format!("o{i}")),
+            },
+        })
+    }
+
+    fn vals_ref(&mut self, items: &[Value]) -> Result<J, ContSerErr> {
+        let mut out = Vec::with_capacity(items.len());
+        for v in items {
+            out.push(self.val_ref(v)?);
+        }
+        Ok(J::Array(out))
+    }
+
+    fn slot_ref(&mut self, s: &Slot) -> Result<J, ContSerErr> {
+        self.val_ref(&s.get())
+    }
+
+    fn cell_ref(&mut self, c: u32) -> Result<usize, ContSerErr> {
+        if let Some(&idx) = self.cell_map.get(&c) {
+            return Ok(idx);
+        }
+        if self.cells.len() >= MAX_CONTINUATION_AUX {
+            return Err(self.range("too many closure cells in continuation payload."));
+        }
+        let idx = self.cells.len();
+        self.cells.push(J::Null);
+        self.cell_worlds.push(self.vm.cell_world(c));
+        self.cell_map.insert(c, idx);
+        self.work_cells.push((idx, c));
+        Ok(idx)
+    }
+
+    fn coro_ref(&mut self, cid: u32) -> Result<u32, ContSerErr> {
+        if let Some(&idx) = self.coro_map.get(&cid) {
+            return Ok(idx as u32);
+        }
+        if self.coros.len() >= MAX_CONTINUATION_COROS {
+            return Err(self.range("too many async coroutines in continuation payload."));
+        }
+        let idx = self.coros.len();
+        self.coros.push(J::Null);
+        self.coro_map.insert(cid, idx);
+        self.work_coros.push((idx, cid));
+        Ok(idx as u32)
+    }
+
+    fn proto_ref(&self, p: &Arc<crate::bytecode::FuncProto>) -> Result<usize, ContSerErr> {
+        self.protos
+            .get(&(Arc::as_ptr(p) as usize))
+            .copied()
+            .ok_or_else(|| self.refuse("a function is not from this run's program."))
+    }
+
+    fn outcome_ref(&mut self, o: &Result<Value, Value>) -> Result<J, ContSerErr> {
+        Ok(match o {
+            Ok(v) => json!(["ok", self.val_ref(v)?]),
+            Err(e) => json!(["err", self.val_ref(e)?]),
+        })
+    }
+
+    fn reaction_ref(&mut self, r: &Reaction) -> Result<J, ContSerErr> {
+        Ok(match r {
+            Reaction::Then {
+                on_ful,
+                on_rej,
+                derived,
+                env,
+            } => json!([
+                "then",
+                self.val_ref(on_ful)?,
+                self.val_ref(on_rej)?,
+                self.id_ref(*derived)?,
+                self.opt_id_ref(*env)?
+            ]),
+            Reaction::Await(c) => json!(["await", self.coro_ref(*c)?]),
+            Reaction::Resolve(t) => json!(["resolve", self.id_ref(*t)?]),
+            Reaction::Comb { comb, index } => json!(["comb", self.id_ref(*comb)?, index]),
+            Reaction::Finally {
+                cleanup,
+                derived,
+                env,
+            } => json!([
+                "finally",
+                self.val_ref(cleanup)?,
+                self.id_ref(*derived)?,
+                self.opt_id_ref(*env)?
+            ]),
+            Reaction::Restore {
+                derived,
+                outcome: o,
+            } => json!(["restore", self.id_ref(*derived)?, self.outcome_ref(o)?]),
+            Reaction::Program => {
+                return Err(self.refuse("contains a live program-level promise reaction."));
+            }
+            Reaction::Cross(_) => {
+                return Err(self.refuse("contains a live host-crossing promise reaction."));
+            }
+            Reaction::AwaitGen(g) => json!(["awaitgen", self.id_ref(*g)?]),
+            Reaction::GenReturn(g) => json!(["genreturn", self.id_ref(*g)?]),
+            Reaction::FromSync { made, done, close } => {
+                json!([
+                    "fromsync",
+                    self.id_ref(*made)?,
+                    done,
+                    self.opt_id_ref(*close)?
+                ])
+            }
+        })
+    }
+
+    fn job_ref(&mut self, j: &Job) -> Result<J, ContSerErr> {
+        Ok(match j {
+            Job::Reaction(r, o) => json!(["r", self.reaction_ref(r)?, self.outcome_ref(o)?]),
+            Job::Thenable {
+                promise,
+                thenable,
+                then,
+                env,
+            } => json!([
+                "t",
+                self.id_ref(*promise)?,
+                self.val_ref(thenable)?,
+                self.val_ref(then)?,
+                self.opt_id_ref(*env)?
+            ]),
+        })
+    }
+
+    fn map_ref(&mut self, m: &OrderedMap) -> Result<J, ContSerErr> {
+        let mut entries = Vec::new();
+        for (p, k, v) in m.positioned() {
+            entries.push(json!([p, self.val_ref(&k)?, self.val_ref(&v)?]));
+        }
+        Ok(json!([m.end(), entries]))
+    }
+
+    fn frame_ref(&mut self, f: &Frame) -> Result<J, ContSerErr> {
+        let kind = match f.kind {
+            FrameKind::Normal => json!(["n"]),
+            FrameKind::Native(op, sub) => json!(["x", op.code(), sub]),
+            FrameKind::Async(c) => json!(["a", self.coro_ref(c)?]),
+            FrameKind::Generator(g, r) => {
+                let r = match r {
+                    Resume::Iter => json!("i"),
+                    Resume::Delegate => json!("d"),
+                    Resume::Collect(a) => json!(["c", self.id_ref(a)?]),
+                    Resume::Result => json!("r"),
+                    Resume::Native => json!("x"),
+                };
+                json!(["g", self.id_ref(g)?, r])
+            }
+        };
+        let proto = match f.kind {
+            FrameKind::Native(..) => 0,
+            _ => self.proto_ref(&f.func)?,
+        };
+        let mut upvals = Vec::with_capacity(f.upvals.len());
+        for &c in f.upvals.iter() {
+            upvals.push(self.cell_ref(c)?);
+        }
+        let yield_pc = if is_handle_marker(f) {
+            self.id_ref(f.yield_pc)?
+        } else {
+            json!(f.yield_pc)
+        };
+        Ok(json!([
+            proto,
+            f.pc,
+            f.base,
+            upvals,
+            f.hbase,
+            self.vals_ref(&f.extra)?,
+            f.argc,
+            kind,
+            f.is_base,
+            yield_pc
+        ]))
+    }
+
+    fn saved_ref(&mut self, s: &SavedFrame) -> Result<J, ContSerErr> {
+        let frame = match &s.frame {
+            Some(f) => self.frame_ref(f)?,
+            None => J::Null,
+        };
+        let mut stack = Vec::with_capacity(s.stack.len());
+        for sl in &s.stack {
+            stack.push(self.slot_ref(sl)?);
+        }
+        let handlers: Vec<J> = s.handlers.iter().map(handler).collect();
+        let mut out = json!([frame, stack, handlers, s.started]);
+        if !s.above.is_empty()
+            && let J::Array(items) = &mut out
+        {
+            let mut above = Vec::with_capacity(s.above.len());
+            for f in &s.above {
+                above.push(self.frame_ref(f)?);
+            }
+            items.push(J::Array(above));
+            if !s.splits.is_empty() {
+                items.push(json!(s.splits));
+            }
+        }
+        Ok(out)
+    }
+
+    fn gen_state_ref(&mut self, g: &GenState) -> Result<J, ContSerErr> {
+        Ok(match g {
+            GenState::Done => json!(["done"]),
+            GenState::Suspended(s) => json!(["susp", self.saved_ref(s)?]),
+            GenState::Running(s) => json!(["run", self.saved_ref(s)?]),
+        })
+    }
+
+    fn encode_obj(&mut self, o: &Obj, is_root: bool) -> Result<J, ContSerErr> {
+        let mut props = Vec::with_capacity(o.props.items.len());
+        for p in &o.props.items {
+            props.push(json!([
+                self.atom_ref(p.key)?,
+                self.val_ref(&p.value)?,
+                p.flags
+            ]));
+        }
+        let proto = self.opt_id_ref(o.proto)?;
+        let kind = self.encode_kind(&o.kind, is_root)?;
+        Ok(json!([proto, o.flags, props, kind]))
+    }
+
+    fn encode_kind(&mut self, k: &Kind, is_root: bool) -> Result<J, ContSerErr> {
+        Ok(match k {
+            Kind::Ordinary => J::from("o"),
+            Kind::Array(items) => json!(["a", self.vals_ref(items)?]),
+            Kind::Arguments(items) => json!(["g", self.vals_ref(items)?]),
+            Kind::Closure(c) => {
+                let proto = self.proto_ref(&c.proto)?;
+                let mut upvals = Vec::with_capacity(c.upvals.len());
+                for &cell in c.upvals.iter() {
+                    upvals.push(self.cell_ref(cell)?);
+                }
+                json!([
+                    "c",
+                    proto,
+                    upvals,
+                    self.val_ref(&c.this)?,
+                    self.val_ref(&c.home)?,
+                    self.val_ref(&c.fields)?
+                ])
+            }
+            Kind::Native {
+                f,
+                data,
+                name,
+                length,
+                ctor,
+            } => {
+                let ptr = *f as usize;
+                if self.natives.host_natives.contains(&ptr) {
+                    return Err(self.refuse("holds a host function, which cannot be serialized."));
+                }
+                let Some(&i) = self.natives.index.get(&ptr) else {
+                    return Err(self.refuse("holds an unknown native function."));
+                };
+                json!([
+                    "n",
+                    i,
+                    self.val_ref(data)?,
+                    self.atom_ref(*name)?,
+                    length,
+                    ctor
+                ])
+            }
+            Kind::Bound(b) => {
+                json!([
+                    "b",
+                    self.val_ref(&b.0)?,
+                    self.val_ref(&b.1)?,
+                    self.vals_ref(&b.2)?
+                ])
+            }
+            Kind::Error(f) => match f {
+                None => json!(["e", J::Null]),
+                Some(f) if f.host => json!(["e", [f.kind.name(), f.message, f.offset, true]]),
+                Some(f) => json!(["e", [f.kind.name(), f.message, f.offset]]),
+            },
+            Kind::Promise(d) => {
+                let state = match &d.state {
+                    PromiseState::Pending => json!(["pending"]),
+                    PromiseState::Fulfilled(v) => json!(["ok", self.val_ref(v)?]),
+                    PromiseState::Rejected(e) => json!(["err", self.val_ref(e)?]),
+                };
+                let mut reactions = Vec::with_capacity(d.reactions.len());
+                for sr in &d.reactions {
+                    let rj = self.reaction_ref(&sr.reaction)?;
+                    match sr.sched {
+                        Some(s) => reactions.push(json!([rj, self.id_ref(s)?])),
+                        None => reactions.push(rj),
+                    }
+                }
+                json!(["p", state, reactions])
+            }
+            Kind::Map(m) => json!(["m", self.map_ref(m)?]),
+            Kind::Set(m) => json!(["s", self.map_ref(m)?]),
+            Kind::WeakMap(m) => json!(["wm", self.map_ref(m)?]),
+            Kind::WeakSet(m) => json!(["ws", self.map_ref(m)?]),
+            Kind::Generator(g) => json!(["gen", self.gen_state_ref(g)?]),
+            Kind::ArrayIter { target, pos, kind } => {
+                json!(["ai", self.id_ref(*target)?, pos, iter_kind(*kind)])
+            }
+            Kind::MapIter { target, pos, kind } => {
+                json!(["mi", self.id_ref(*target)?, pos, iter_kind(*kind)])
+            }
+            Kind::ExoticIter { target, pos, kind } => {
+                json!(["xi", self.id_ref(*target)?, pos, iter_kind(*kind)])
+            }
+            Kind::StrIter { s, pos } => json!(["si", self.str_ref(*s)?, pos]),
+            Kind::Cross(_) => {
+                return Err(self.refuse("holds an active host crossing."));
+            }
+            Kind::ListIter { items, pos } => json!(["li", self.vals_ref(items)?, pos]),
+            Kind::Namespace(_) => {
+                return Err(self.refuse("holds a host namespace."));
+            }
+            Kind::Resolvers { promise, done } => json!(["r", self.id_ref(*promise)?, done]),
+            Kind::Combinator(c) => {
+                let kind = match c.kind {
+                    CombKind::All => 0,
+                    CombKind::AllSettled => 1,
+                    CombKind::Any => 2,
+                };
+                json!([
+                    "cb",
+                    kind,
+                    self.id_ref(c.promise)?,
+                    self.vals_ref(&c.values)?,
+                    c.remaining
+                ])
+            }
+            Kind::RegExp(r) => json!(["re", r.source, r.flags, num(r.last_index)]),
+            Kind::Date(t) => json!(["d", num(*t)]),
+            Kind::Bytes(b) => json!([
+                "y",
+                self.id_ref(b.store)?,
+                b.start,
+                b.len,
+                b.buffer,
+                b.elem.code()
+            ]),
+            Kind::Storage(data) => json!(["st", bytes_hex(data)]),
+            Kind::BigInt(n) => json!(["bi", n.to_str_radix(16)]),
+            Kind::TextDecoder(d) => {
+                json!(["td", d.fatal, d.ignore_bom, bytes_hex(&d.queued), d.seen])
+            }
+            Kind::IterHelper(h) => {
+                use crate::builtins::iterator::{HelperOp, HelperState};
+                let op = match &h.op {
+                    HelperOp::Wrap => json!(["wrap"]),
+                    HelperOp::Map(f) => json!(["map", self.val_ref(f)?]),
+                    HelperOp::Filter(f) => json!(["filter", self.val_ref(f)?]),
+                    HelperOp::Take(n) => json!(["take", num(*n)]),
+                    HelperOp::Drop(n) => json!(["drop", num(*n)]),
+                    HelperOp::FlatMap(f, inner) => json!([
+                        "flatmap",
+                        self.val_ref(f)?,
+                        match inner {
+                            None => J::Null,
+                            Some((a, b)) => json!([self.val_ref(a)?, self.val_ref(b)?]),
+                        }
+                    ]),
+                };
+                let state = match h.state {
+                    HelperState::Start => 0,
+                    HelperState::Suspended => 1,
+                    HelperState::Running => 2,
+                    HelperState::Done => 3,
+                };
+                json!([
+                    "ih",
+                    self.val_ref(&h.iter)?,
+                    self.val_ref(&h.next)?,
+                    op,
+                    num(h.counter),
+                    state,
+                    self.val_ref(&h.site)?
+                ])
+            }
+            Kind::Url(u) => json!(["url", u.url.as_str(), self.id_ref(u.params)?]),
+            Kind::SearchParams(p) => json!(["sp", p.list, self.opt_id_ref(p.url)?]),
+            Kind::Headers(h) => json!(["h", h.list]),
+            Kind::AsyncGenerator(a) => {
+                let phase = match a.phase {
+                    AsyncPhase::Start => 0,
+                    AsyncPhase::Yield => 1,
+                    AsyncPhase::Executing => 2,
+                    AsyncPhase::AwaitingReturn => 3,
+                    AsyncPhase::Completed => 4,
+                };
+                let mut queue = Vec::with_capacity(a.queue.len());
+                for r in &a.queue {
+                    queue.push(json!([
+                        r.kind,
+                        self.val_ref(&r.value)?,
+                        self.id_ref(r.promise)?
+                    ]));
+                }
+                json!(["ag", self.gen_state_ref(&a.state)?, phase, queue])
+            }
+            Kind::AsyncFromSync { sync, next } => {
+                json!(["afs", self.id_ref(*sync)?, self.val_ref(next)?])
+            }
+            Kind::Accessor(a) => json!(["acc", self.val_ref(&a.get)?, self.val_ref(&a.set)?]),
+            Kind::EffectOp(op) => json!([
+                "eo",
+                self.atom_ref(op.name)?,
+                self.atom_ref(op.key)?,
+                op.named,
+                op.arity
+            ]),
+            Kind::SharedCell(v) => json!(["sc", self.val_ref(v)?]),
+            Kind::HandlerSpec(s) => {
+                let mut clauses = Vec::with_capacity(s.clauses.len());
+                for &(key, f) in &s.clauses {
+                    clauses.push(json!([self.atom_ref(key)?, self.val_ref(&f)?]));
+                }
+                json!([
+                    "hs",
+                    clauses,
+                    self.val_ref(&s.wildcard)?,
+                    self.val_ref(&s.ret)?,
+                    self.val_ref(&s.throw)?,
+                    s.flags
+                ])
+            }
+            Kind::Handler(h) => {
+                if h.world != 0 {
+                    self.owned_worlds.insert(h.world);
+                }
+                json!([
+                    "hd",
+                    self.id_ref(h.spec)?,
+                    h.world,
+                    h.parent,
+                    self.opt_id_ref(h.saved_delimited)?,
+                    self.opt_id_ref(h.async_settling)?,
+                    self.opt_id_ref(h.async_inner)?,
+                    h.flags
+                ])
+            }
+            Kind::HandlerEnv(e) => {
+                if e.world != 0 {
+                    self.owned_worlds.insert(e.world);
+                }
+                json!([
+                    "he",
+                    self.id_ref(e.spec)?,
+                    e.world,
+                    self.opt_id_ref(e.parent)?,
+                    self.opt_id_ref(e.async_settling)?,
+                    self.opt_id_ref(e.async_inner)?,
+                    e.ops_off
+                ])
+            }
+            Kind::DelimitedScheduler(d) => {
+                let mut queue = Vec::with_capacity(d.queue.len());
+                for j in &d.queue {
+                    queue.push(self.job_ref(j)?);
+                }
+                json!(["ds", queue, self.opt_id_ref(d.prev)?, d.active])
+            }
+            Kind::Abort(v) => json!(["ab", self.val_ref(v)?]),
+            Kind::ResourceGuard(g) => json!([
+                "rg",
+                self.atom_ref(g.name)?,
+                g.flags,
+                self.val_ref(&g.on_fork)?,
+                self.val_ref(&g.on_suspend)?,
+                self.val_ref(&g.on_abort)?
+            ]),
+            Kind::Continuation(c) => {
+                if c.world != 0 {
+                    self.owned_worlds.insert(c.world);
+                }
+                if c.active != 0 {
+                    self.owned_worlds.insert(c.active);
+                }
+                for &w in c.worlds.iter() {
+                    if w != 0 {
+                        self.owned_worlds.insert(w);
+                    }
+                }
+                for &(_, w) in &c.guards {
+                    if w != 0 {
+                        self.owned_worlds.insert(w);
+                    }
+                }
+                let saved = match &c.saved {
+                    Some(s) => self.saved_ref(s)?,
+                    None => J::Null,
+                };
+                // For the root continuation, capture-time before-images in `root_trail` are already baked into the
+                // serialized objects, cells, and coroutines; fresh shot_state and trail are created on restore.
+                let trail = if is_root {
+                    J::Null
+                } else {
+                    match &c.trail {
+                        None => J::Null,
+                        Some(t) => {
+                            let mut objs_t: Vec<(&Id, &Obj)> = t.objs.iter().collect();
+                            objs_t.sort_by_key(|(id, _)| **id);
+                            let mut images = Vec::with_capacity(objs_t.len());
+                            for (id, o) in objs_t {
+                                images.push(json!([self.id_ref(*id)?, self.encode_obj(o, false)?]));
+                            }
+                            let mut cells_t: Vec<(&u32, &Slot)> = t.cells.iter().collect();
+                            cells_t.sort_by_key(|(cid, _)| **cid);
+                            let mut cell_imgs = Vec::with_capacity(cells_t.len());
+                            for (cid, sl) in cells_t {
+                                cell_imgs.push(json!([self.cell_ref(*cid)?, self.slot_ref(sl)?]));
+                            }
+                            let mut coros_t: Vec<(&u32, _)> = t.coroutines.iter().collect();
+                            coros_t.sort_by_key(|(cid, _)| **cid);
+                            let mut coro_imgs = Vec::with_capacity(coros_t.len());
+                            for (cid, (sv, p, e)) in coros_t {
+                                let svj = match sv {
+                                    Some(s) => self.saved_ref(s)?,
+                                    None => J::Null,
+                                };
+                                coro_imgs.push(json!([
+                                    self.coro_ref(*cid)?,
+                                    svj,
+                                    self.opt_id_ref(*p)?,
+                                    self.opt_id_ref(*e)?
+                                ]));
+                            }
+                            json!([images, cell_imgs, t.armed, coro_imgs])
+                        }
+                    }
+                };
+                let shot_state = if is_root {
+                    J::Null
+                } else {
+                    self.id_ref(c.shot_state)?
+                };
+                let mut asyncs = Vec::with_capacity(c.asyncs.len());
+                for &(cid, pid) in &c.asyncs {
+                    asyncs.push(json!([self.coro_ref(cid)?, self.id_ref(pid)?]));
+                }
+                let mut guards = Vec::with_capacity(c.guards.len());
+                for &(gid, w) in &c.guards {
+                    guards.push(json!([self.id_ref(gid)?, w]));
+                }
+                json!([
+                    "k",
+                    saved,
+                    self.id_ref(c.handler)?,
+                    c.world,
+                    c.worlds.to_vec(),
+                    c.active,
+                    self.atom_ref(c.op)?,
+                    if is_root { 0 } else { c.used },
+                    c.flags,
+                    trail,
+                    shot_state,
+                    asyncs,
+                    guards,
+                    self.opt_id_ref(c.saved_delimited)?,
+                    self.opt_id_ref(c.async_settling)?,
+                    self.opt_id_ref(c.async_inner)?
+                ])
+            }
+        })
+    }
+}
+
+enum ObjRefCode {
+    Base(Id),
+    Std(usize),
+    Local(usize),
+}
+
+/// Serializes guest continuation `root_k` (including its capture-time trail view, worlds, closures, async coroutines,
+/// and guards) into an authenticated, encrypted `EFFSEAL2` envelope sealed with `vm.host.continuation_key`.
+pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, ContSerErr> {
+    let (op_name, root_trail) = match vm.heap.get(root_k as usize).map(|o| &o.kind) {
+        Some(Kind::Continuation(c)) => {
+            let op_name = vm.atoms.text(c.op).to_owned();
+            let Some(saved) = c.saved.as_deref() else {
+                return Err(ContSerErr::Type(format!(
+                    "Cannot serialize consumed continuation for '{op_name}'."
+                )));
+            };
+            let frames = saved.frame.iter().count() + saved.above.len();
+            if frames == 0 || frames > 3 * crate::vm::MAX_DEPTH {
+                return Err(ContSerErr::Range(format!(
+                    "Continuation for '{op_name}' has {frames} frames, which cannot be restored."
+                )));
+            }
+            (op_name, c.trail.as_deref())
+        }
+        _ => {
+            return Err(ContSerErr::Type(
+                "Effect.serialize expects a Continuation.".into(),
+            ));
+        }
+    };
+
+    let mut enc = ContEnc {
+        vm,
+        natives: natives(),
+        protos: vm
+            .protos
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (Arc::as_ptr(p) as usize, i))
+            .collect(),
+        root_k,
+        root_trail,
+        op_name,
+        str_map: FxHashMap::default(),
+        strings: Vec::new(),
+        atom_map: FxHashMap::default(),
+        atoms: Vec::new(),
+        big_map: FxHashMap::default(),
+        bigints: Vec::new(),
+        obj_map: FxHashMap::default(),
+        objs: Vec::new(),
+        obj_worlds: Vec::new(),
+        work_objs: Vec::new(),
+        cell_map: FxHashMap::default(),
+        cells: Vec::new(),
+        cell_worlds: Vec::new(),
+        work_cells: Vec::new(),
+        coro_map: FxHashMap::default(),
+        coros: Vec::new(),
+        work_coros: Vec::new(),
+        owned_worlds: rustc_hash::FxHashSet::default(),
+    };
+
+    let root_idx = match enc.obj_slot(root_k)? {
+        ObjRefCode::Local(i) => i,
+        _ => return Err(enc.refuse("root is not a continuation object.")),
+    };
+
+    while !enc.work_objs.is_empty() || !enc.work_cells.is_empty() || !enc.work_coros.is_empty() {
+        while let Some((idx, id)) = enc.work_objs.pop() {
+            let is_root = id == root_k;
+            let obj = if is_root {
+                &vm.heap[id as usize]
+            } else {
+                enc.root_trail
+                    .and_then(|t| t.objs.get(&id))
+                    .unwrap_or(&vm.heap[id as usize])
+            };
+            enc.objs[idx] = enc.encode_obj(obj, is_root)?;
+        }
+        while let Some((idx, cell_id)) = enc.work_cells.pop() {
+            let sl = enc
+                .root_trail
+                .and_then(|t| t.cells.get(&cell_id))
+                .copied()
+                .unwrap_or(vm.cells[cell_id as usize]);
+            enc.cells[idx] = enc.slot_ref(&sl)?;
+        }
+        while let Some((idx, cid)) = enc.work_coros.pop() {
+            let co = &vm.coroutines[cid as usize];
+            let (sv_ref, prom, env) = match enc.root_trail.and_then(|t| t.coroutines.get(&cid)) {
+                Some((sv, p, e)) => (sv.as_deref(), *p, *e),
+                None => (co.saved.as_deref(), co.promise, co.handler_env),
+            };
+            let sv_json = match sv_ref {
+                Some(s) => enc.saved_ref(s)?,
+                None => J::Null,
+            };
+            let owner = co
+                .owner
+                .filter(|&o| o == root_k || enc.obj_map.contains_key(&o));
+            enc.coros[idx] = json!([
+                sv_json,
+                enc.opt_id_ref(prom)?,
+                enc.opt_id_ref(owner)?,
+                enc.opt_id_ref(env)?
+            ]);
+        }
+    }
+
+    // Build topologically sorted world table for `owned_worlds` (parents before children; outside parents become 0).
+    let mut world_entries: Vec<[u32; 2]> = Vec::new();
+    let mut visited = rustc_hash::FxHashSet::default();
+    let mut sorted_owned: Vec<u32> = enc.owned_worlds.iter().copied().collect();
+    sorted_owned.sort_unstable();
+    let parent_of = |w: u32| -> u32 {
+        vm.heap
+            .worlds
+            .as_deref()
+            .and_then(|wt| wt.parent.get(w as usize).copied())
+            .filter(|&p| p != crate::worlds::FREE_WORLD && enc.owned_worlds.contains(&p))
+            .unwrap_or(0)
+    };
+    for &start in &sorted_owned {
+        if visited.contains(&start) {
+            continue;
+        }
+        let mut chain = Vec::new();
+        let mut cur = start;
+        let mut guard = 0usize;
+        while cur != 0 && !visited.contains(&cur) {
+            guard += 1;
+            if guard > MAX_CONTINUATION_WORLDS {
+                return Err(enc.refuse("world ancestry has a cycle."));
+            }
+            chain.push(cur);
+            cur = parent_of(cur);
+        }
+        for &w in chain.iter().rev() {
+            if visited.insert(w) {
+                world_entries.push([w, parent_of(w)]);
+            }
+        }
+    }
+
+    let tagged_objs: Vec<J> = enc
+        .objs
+        .into_iter()
+        .zip(enc.obj_worlds)
+        .map(|(o, w)| json!([if enc.owned_worlds.contains(&w) { w } else { 0 }, o]))
+        .collect();
+    let tagged_cells: Vec<J> = enc
+        .cells
+        .into_iter()
+        .zip(enc.cell_worlds)
+        .map(|(c, w)| json!([if enc.owned_worlds.contains(&w) { w } else { 0 }, c]))
+        .collect();
+
+    let payload = json!({
+        "format": crate::seal::GUEST_CONTINUATION_DOMAIN,
+        "build": build_id(),
+        "bytecode": vm_bytecode_hash(vm),
+        "code": vm.protos.len(),
+        "loaded": vm.realm.std.loaded,
+        "strings": enc.strings,
+        "atoms": enc.atoms,
+        "bigints": enc.bigints,
+        "worlds": world_entries,
+        "cells": tagged_cells,
+        "coroutines": enc.coros,
+        "objs": tagged_objs,
+        "root": root_idx,
+    });
+    let json_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| ContSerErr::Type(format!("Continuation encoding failed: {e}")))?;
+    if json_bytes.len() > MAX_CONTINUATION_BYTES {
+        return Err(ContSerErr::Range(format!(
+            "Continuation for '{}' serializes to {} bytes; at most {MAX_CONTINUATION_BYTES} can be restored.",
+            enc.op_name,
+            json_bytes.len()
+        )));
+    }
+    Ok(crate::seal::seal(
+        &vm.host.continuation_key,
+        crate::seal::GUEST_CONTINUATION_DOMAIN,
+        &json_bytes,
+    ))
+}
+
+/// Maps local references in a decoded continuation payload into receiver VM arena indices.
+struct ContDec<'a> {
+    natives: &'static Natives,
+    protos: &'a [Arc<crate::bytecode::FuncProto>],
+    native_proto: &'a Arc<crate::bytecode::FuncProto>,
+    str_ids: &'a [u32],
+    atom_ids: &'a [Atom],
+    big_vals: &'a [Value],
+    obj_ids: &'a [Id],
+    cell_ids: &'a [u32],
+    coro_ids: &'a [u32],
+    world_map: &'a FxHashMap<u32, u32>,
+    caller_world: u32,
+    std_ids: [Id; STD_SLOT_COUNT],
+}
+
+impl ContDec<'_> {
+    fn id(&self, j: &J) -> R<Id> {
+        match j {
+            J::Number(_) => {
+                let idx = usize_(j)?;
+                self.obj_ids
+                    .get(idx)
+                    .copied()
+                    .ok_or_else(|| invalid("a continuation object id is out of range."))
+            }
+            J::Array(a) => match a.first().and_then(J::as_str) {
+                Some("b") => {
+                    let b = u32_(at(j, 1)?)?;
+                    if (b as usize) >= self.natives.core_heap {
+                        return Err(invalid("a core built-in id is out of range."));
+                    }
+                    Ok(b)
+                }
+                Some("s") => {
+                    let slot = usize_(at(j, 1)?)?;
+                    let id = self
+                        .std_ids
+                        .get(slot)
+                        .copied()
+                        .ok_or_else(|| invalid("a built-in prototype slot is out of range."))?;
+                    if id == 0 {
+                        return Err(invalid("a built-in prototype slot is unavailable."));
+                    }
+                    Ok(id)
+                }
+                _ => Err(invalid("a continuation object reference is malformed.")),
+            },
+            _ => Err(invalid("a continuation object reference is malformed.")),
+        }
+    }
+
+    fn opt_id(&self, j: &J) -> R<Option<Id>> {
+        match j {
+            J::Null => Ok(None),
+            other => self.id(other).map(Some),
+        }
+    }
+
+    fn atom(&self, j: &J) -> R<Atom> {
+        let code = u32_(j)?;
+        if code <= SYM_LAST {
+            return Ok(code);
+        }
+        let idx = (code - SYM_LAST - 1) as usize;
+        self.atom_ids
+            .get(idx)
+            .copied()
+            .ok_or_else(|| invalid("a continuation atom reference is out of range."))
+    }
+
+    fn str_id(&self, j: &J) -> R<u32> {
+        let idx = usize_(j)?;
+        self.str_ids
+            .get(idx)
+            .copied()
+            .ok_or_else(|| invalid("a continuation string reference is out of range."))
+    }
+
+    fn cell_id(&self, j: &J) -> R<u32> {
+        let idx = usize_(j)?;
+        self.cell_ids
+            .get(idx)
+            .copied()
+            .ok_or_else(|| invalid("a continuation cell reference is out of range."))
+    }
+
+    fn coro_id(&self, j: &J) -> R<u32> {
+        let idx = usize_(j)?;
+        self.coro_ids
+            .get(idx)
+            .copied()
+            .ok_or_else(|| invalid("a continuation coroutine reference is out of range."))
+    }
+
+    fn val(&self, j: &J) -> R<Value> {
+        let parse_u32 = |s: &str| -> R<u32> {
+            s[1..]
+                .parse::<u32>()
+                .map_err(|_| invalid("a continuation value reference is malformed."))
+        };
+        Ok(match j {
+            J::Null => Value::Null,
+            J::Bool(b) => Value::Bool(*b),
+            J::Number(_) => Value::Num(unnum(j)?),
+            J::String(s) => match s.as_str() {
+                "u" => Value::Undef,
+                "i" => Value::Uninit,
+                "NaN" | "Inf" | "-Inf" | "-0" => Value::Num(unnum(j)?),
+                t if t.starts_with('s') => {
+                    let i = parse_u32(t)? as usize;
+                    let sid = *self.str_ids.get(i).ok_or_else(|| {
+                        invalid("a continuation string reference is out of range.")
+                    })?;
+                    Value::Str(sid)
+                }
+                t if t.starts_with('o') => {
+                    let i = parse_u32(t)? as usize;
+                    let oid = *self.obj_ids.get(i).ok_or_else(|| {
+                        invalid("a continuation object reference is out of range.")
+                    })?;
+                    Value::Obj(oid)
+                }
+                t if t.starts_with('B') => {
+                    let b = parse_u32(t)?;
+                    if (b as usize) >= self.natives.core_heap {
+                        return Err(invalid("a core built-in reference is out of range."));
+                    }
+                    Value::Obj(b)
+                }
+                t if t.starts_with('S') => {
+                    let slot = parse_u32(t)? as usize;
+                    let id = self
+                        .std_ids
+                        .get(slot)
+                        .copied()
+                        .ok_or_else(|| invalid("a built-in prototype slot is out of range."))?;
+                    if id == 0 {
+                        return Err(invalid("a built-in prototype slot is unavailable."));
+                    }
+                    Value::Obj(id)
+                }
+                t if t.starts_with('n') => {
+                    let i = parse_u32(t)? as usize;
+                    *self.big_vals.get(i).ok_or_else(|| {
+                        invalid("a continuation BigInt reference is out of range.")
+                    })?
+                }
+                t if t.starts_with('y') => {
+                    let a = parse_u32(t)?;
+                    if a > SYM_LAST {
+                        return Err(invalid("a symbol is unknown."));
+                    }
+                    Value::Sym(a)
+                }
+                _ => return Err(invalid("a continuation value is malformed.")),
+            },
+            _ => return Err(invalid("a continuation value is malformed.")),
+        })
+    }
+
+    fn vals(&self, j: &J) -> R<Vec<Value>> {
+        j.as_array()
+            .ok_or_else(|| invalid("a value list is not a list."))?
+            .iter()
+            .map(|v| self.val(v))
+            .collect()
+    }
+
+    fn slot(&self, j: &J) -> R<Slot> {
+        Ok(Slot::pack(self.val(j)?))
+    }
+
+    fn slots(&self, j: &J) -> R<Vec<Slot>> {
+        j.as_array()
+            .ok_or_else(|| invalid("a stack is not a list."))?
+            .iter()
+            .map(|v| self.slot(v))
+            .collect()
+    }
+
+    fn outcome(&self, j: &J) -> R<Result<Value, Value>> {
+        let v = self.val(at(j, 1)?)?;
+        match at(j, 0)?.as_str() {
+            Some("ok") => Ok(Ok(v)),
+            Some("err") => Ok(Err(v)),
+            _ => Err(invalid("an outcome is malformed.")),
+        }
+    }
+
+    fn reaction(&self, j: &J) -> R<Reaction> {
+        let tag = at(j, 0)?.as_str().unwrap_or("");
+        Ok(match tag {
+            "then" => Reaction::Then {
+                on_ful: self.val(at(j, 1)?)?,
+                on_rej: self.val(at(j, 2)?)?,
+                derived: self.id(at(j, 3)?)?,
+                env: match j.get(4) {
+                    Some(e) => self.opt_id(e)?,
+                    None => None,
+                },
+            },
+            "await" => Reaction::Await(self.coro_id(at(j, 1)?)?),
+            "resolve" => Reaction::Resolve(self.id(at(j, 1)?)?),
+            "comb" => Reaction::Comb {
+                comb: self.id(at(j, 1)?)?,
+                index: u32_(at(j, 2)?)?,
+            },
+            "finally" => Reaction::Finally {
+                cleanup: self.val(at(j, 1)?)?,
+                derived: self.id(at(j, 2)?)?,
+                env: match j.get(3) {
+                    Some(e) => self.opt_id(e)?,
+                    None => None,
+                },
+            },
+            "restore" => Reaction::Restore {
+                derived: self.id(at(j, 1)?)?,
+                outcome: self.outcome(at(j, 2)?)?,
+            },
+            "awaitgen" => Reaction::AwaitGen(self.id(at(j, 1)?)?),
+            "genreturn" => Reaction::GenReturn(self.id(at(j, 1)?)?),
+            "fromsync" => Reaction::FromSync {
+                made: self.id(at(j, 1)?)?,
+                done: boolean(at(j, 2)?)?,
+                close: self.opt_id(at(j, 3)?)?,
+            },
+            _ => return Err(invalid(format!("forbidden or unknown reaction {tag}."))),
+        })
+    }
+
+    fn job(&self, j: &J) -> R<Job> {
+        Ok(match at(j, 0)?.as_str() {
+            Some("r") => Job::Reaction(self.reaction(at(j, 1)?)?, self.outcome(at(j, 2)?)?),
+            Some("t") => Job::Thenable {
+                promise: self.id(at(j, 1)?)?,
+                thenable: self.val(at(j, 2)?)?,
+                then: self.val(at(j, 3)?)?,
+                env: match j.get(4) {
+                    Some(e) => self.opt_id(e)?,
+                    None => None,
+                },
+            },
+            _ => return Err(invalid("a job is unknown.")),
+        })
+    }
+
+    fn map(&self, vm: Option<&mut Vm>, j: &J) -> R<OrderedMap> {
+        let end = uint(at(j, 0)?)?;
+        let raw = at(j, 1)?
+            .as_array()
+            .ok_or_else(|| invalid("map entries are not a list."))?;
+        match vm {
+            None => {
+                let mut last: Option<u64> = None;
+                for e in raw {
+                    let pos = uint(at(e, 0)?)?;
+                    if pos >= end || last.is_some_and(|l| pos <= l) {
+                        return Err(invalid("map positions are malformed."));
+                    }
+                    last = Some(pos);
+                    let _ = self.val(at(e, 1)?)?;
+                    let _ = self.val(at(e, 2)?)?;
+                }
+                Ok(OrderedMap::default())
+            }
+            Some(vm) => {
+                let mut entries = Vec::with_capacity(raw.len());
+                let mut keys = Vec::with_capacity(raw.len());
+                for e in raw {
+                    let k = self.val(at(e, 1)?)?;
+                    let v = self.val(at(e, 2)?)?;
+                    let key = vm.map_key(&k);
+                    keys.push(key);
+                    entries.push((uint(at(e, 0)?)?, vm.map_entry_key(key, k), v));
+                }
+                OrderedMap::restore(end, entries, keys)
+                    .ok_or_else(|| invalid("map positions are malformed."))
+            }
+        }
+    }
+
+    fn frame(&self, j: &J) -> R<Box<Frame>> {
+        let kind_j = at(j, 7)?;
+        let native = at(kind_j, 0)?.as_str() == Some("x");
+        let proto = usize_(at(j, 0)?)?;
+        if !native && proto >= self.protos.len() {
+            return Err(invalid("a frame's function is not in the program."));
+        }
+        let func = if native {
+            self.native_proto.clone()
+        } else {
+            self.protos[proto].clone()
+        };
+        let pc = usize_(at(j, 1)?)?;
+        if pc >= func.code.len() {
+            return Err(invalid(format!("a frame's pc {pc} is out of range.")));
+        }
+        let kind = match at(kind_j, 0)?.as_str() {
+            Some("n") => FrameKind::Normal,
+            Some("x") => {
+                let code = u32_(at(kind_j, 1)?)?;
+                let op = u16::try_from(code)
+                    .ok()
+                    .and_then(crate::native::NativeOp::from_code)
+                    .ok_or_else(|| invalid("a native frame's step is unknown."))?;
+                let sub = match kind_j.get(2) {
+                    Some(s) => u16::try_from(u32_(s)?)
+                        .map_err(|_| invalid("a native frame's step is unknown."))?,
+                    None => 0,
+                };
+                FrameKind::Native(op, sub)
+            }
+            Some("a") => FrameKind::Async(self.coro_id(at(kind_j, 1)?)?),
+            Some("g") => {
+                let g = self.id(at(kind_j, 1)?)?;
+                let r = at(kind_j, 2)?;
+                let r = match r {
+                    J::String(s) if s == "i" => Resume::Iter,
+                    J::String(s) if s == "d" => Resume::Delegate,
+                    J::String(s) if s == "r" => Resume::Result,
+                    J::String(s) if s == "x" => Resume::Native,
+                    J::Array(_) => Resume::Collect(self.id(at(r, 1)?)?),
+                    _ => return Err(invalid("a generator frame's resume is unknown.")),
+                };
+                FrameKind::Generator(g, r)
+            }
+            _ => return Err(invalid("a frame's mode is unknown.")),
+        };
+        let upvals: Vec<u32> = at(j, 3)?
+            .as_array()
+            .ok_or_else(|| invalid("a frame's upvalues are not a list."))?
+            .iter()
+            .map(|c| self.cell_id(c))
+            .collect::<R<_>>()?;
+        let yield_pc_j = at(j, 9)?;
+        let yield_pc = if kind
+            == FrameKind::Native(crate::native::NativeOp::Effects, crate::effects::HANDLE)
+            && yield_pc_j.as_u64() != Some(crate::vm::NO_YIELD as u64)
+        {
+            self.id(yield_pc_j)?
+        } else {
+            u32_(yield_pc_j)?
+        };
+        Ok(Box::new(Frame {
+            func,
+            pc,
+            base: usize_(at(j, 2)?)?,
+            upvals: upvals.into(),
+            hbase: u32_(at(j, 4)?)?,
+            extra: self.vals(at(j, 5)?)?.into(),
+            argc: u32_(at(j, 6)?)?,
+            kind,
+            is_base: boolean(at(j, 8)?)?,
+            yield_pc,
+            depth: 0,
+        }))
+    }
+
+    fn saved(&self, j: &J) -> R<Box<SavedFrame>> {
+        let frame = match at(j, 0)? {
+            J::Null => None,
+            f => Some(self.frame(f)?),
+        };
+        let above = match j.get(4) {
+            Some(list) => list
+                .as_array()
+                .ok_or_else(|| invalid("saved frames are not a list."))?
+                .iter()
+                .map(|f| self.frame(f))
+                .collect::<R<Vec<Box<Frame>>>>()?,
+            None => Vec::new(),
+        };
+        let splits = match j.get(5) {
+            Some(list) => list
+                .as_array()
+                .ok_or_else(|| invalid("saved frame splits are not a list."))?
+                .iter()
+                .map(|p| Ok((u32_(at(p, 0)?)?, u32_(at(p, 1)?)?)))
+                .collect::<R<Vec<(u32, u32)>>>()?,
+            None => Vec::new(),
+        };
+        let handlers = at(j, 2)?
+            .as_array()
+            .ok_or_else(|| invalid("handlers are not a list."))?
+            .iter()
+            .map(|h| {
+                Ok(Handler {
+                    pc: u32_(at(h, 0)?)?,
+                    sp: u32_(at(h, 1)?)?,
+                })
+            })
+            .collect::<R<Vec<Handler>>>()?;
+        let saved = Box::new(SavedFrame {
+            frame,
+            stack: self.slots(at(j, 1)?)?,
+            handlers,
+            started: boolean(at(j, 3)?)?,
+            above,
+            splits,
+        });
+        check_splits(&saved)?;
+        Ok(saved)
+    }
+
+    fn gen_state(&self, j: &J) -> R<GenState> {
+        Ok(match at(j, 0)?.as_str() {
+            Some("done") => GenState::Done,
+            Some("susp") => GenState::Suspended(self.saved(at(j, 1)?)?),
+            Some("run") => GenState::Running(self.saved(at(j, 1)?)?),
+            _ => return Err(invalid("a generator state is unknown.")),
+        })
+    }
+
+    fn map_world(&self, w: u32) -> R<u32> {
+        if w == 0 {
+            return Ok(0);
+        }
+        self.world_map
+            .get(&w)
+            .copied()
+            .ok_or_else(|| invalid("a continuation world id is unknown."))
+    }
+
+    fn obj(&self, vm: Option<&mut Vm>, j: &J, is_root: bool, root_shot_state: Id) -> R<Obj> {
+        let proto = self.opt_id(at(j, 0)?)?;
+        let flags = u32_(at(j, 1)?)? as u8;
+        let mut items = Vec::new();
+        for p in at(j, 2)?
+            .as_array()
+            .ok_or_else(|| invalid("object properties are not a list."))?
+        {
+            items.push(Prop {
+                key: self.atom(at(p, 0)?)?,
+                value: self.val(at(p, 1)?)?,
+                flags: u32_(at(p, 2)?)? as u8,
+            });
+        }
+        let kind = self.kind(vm, at(j, 3)?, is_root, root_shot_state)?;
+        Ok(Obj {
+            props: Props::from_items(items),
+            proto,
+            kind,
+            flags,
+            visit: 0,
+        })
+    }
+
+    fn kind(&self, mut vm: Option<&mut Vm>, j: &J, is_root: bool, root_shot_state: Id) -> R<Kind> {
+        if j.as_str() == Some("o") {
+            return Ok(Kind::Ordinary);
+        }
+        let f = |i: usize| at(j, i);
+        let tag = f(0)?.as_str().unwrap_or("");
+        Ok(match tag {
+            "a" => Kind::Array(self.vals(f(1)?)?),
+            "g" => Kind::Arguments(self.vals(f(1)?)?),
+            "c" => {
+                let p = usize_(f(1)?)?;
+                if p >= self.protos.len() {
+                    return Err(invalid("a closure's function is not in the program."));
+                }
+                let upvals: Vec<u32> = f(2)?
+                    .as_array()
+                    .ok_or_else(|| invalid("upvalues are not a list."))?
+                    .iter()
+                    .map(|c| self.cell_id(c))
+                    .collect::<R<_>>()?;
+                Kind::Closure(Box::new(Closure {
+                    proto: self.protos[p].clone(),
+                    upvals: upvals.into(),
+                    this: self.val(f(3)?)?,
+                    home: self.val(f(4)?)?,
+                    fields: self.val(f(5)?)?,
+                }))
+            }
+            "n" => {
+                let i = usize_(f(1)?)?;
+                let native = *self
+                    .natives
+                    .list
+                    .get(i)
+                    .ok_or_else(|| invalid("a native function is not in this build."))?;
+                if self.natives.host_natives.contains(&(native as usize)) {
+                    return Err(invalid(
+                        "a host native function is forbidden in a continuation.",
+                    ));
+                }
+                Kind::Native {
+                    f: native,
+                    data: self.val(f(2)?)?,
+                    name: self.atom(f(3)?)?,
+                    length: u32_(f(4)?)? as u8,
+                    ctor: boolean(f(5)?)?,
+                }
+            }
+            "b" => Kind::Bound(Box::new((
+                self.val(f(1)?)?,
+                self.val(f(2)?)?,
+                self.vals(f(3)?)?,
+            ))),
+            "e" => Kind::Error(match f(1)? {
+                J::Null => None,
+                e => Some(Box::new(crate::object::Failure {
+                    kind: kind_named(&string(at(e, 0)?)?)?,
+                    message: string(at(e, 1)?)?,
+                    offset: opt_u32(at(e, 2)?)?,
+                    site: Default::default(),
+                    host: e.get(3).and_then(J::as_bool).unwrap_or(false),
+                })),
+            }),
+            "p" => {
+                let st = f(1)?;
+                let state = match at(st, 0)?.as_str() {
+                    Some("pending") => PromiseState::Pending,
+                    Some("ok") => PromiseState::Fulfilled(self.val(at(st, 1)?)?),
+                    Some("err") => PromiseState::Rejected(self.val(at(st, 1)?)?),
+                    _ => return Err(invalid("a promise's state is unknown.")),
+                };
+                let mut reactions = Vec::new();
+                for r in f(2)?
+                    .as_array()
+                    .ok_or_else(|| invalid("promise reactions are not a list."))?
+                {
+                    let sr = if r
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .is_some_and(J::is_array)
+                    {
+                        crate::vm::ScheduledReaction {
+                            reaction: self.reaction(at(r, 0)?)?,
+                            sched: Some(self.id(at(r, 1)?)?),
+                        }
+                    } else {
+                        crate::vm::ScheduledReaction {
+                            reaction: self.reaction(r)?,
+                            sched: None,
+                        }
+                    };
+                    reactions.push(sr);
+                }
+                Kind::Promise(Box::new(PromiseData { state, reactions }))
+            }
+            "m" => Kind::Map(Box::new(self.map(vm.as_deref_mut(), f(1)?)?)),
+            "s" => Kind::Set(Box::new(self.map(vm.as_deref_mut(), f(1)?)?)),
+            "wm" => Kind::WeakMap(Box::new(self.map(vm.as_deref_mut(), f(1)?)?)),
+            "ws" => Kind::WeakSet(Box::new(self.map(vm.as_deref_mut(), f(1)?)?)),
+            "gen" => Kind::Generator(self.gen_state(f(1)?)?),
+            "ai" => Kind::ArrayIter {
+                target: self.id(f(1)?)?,
+                pos: u32_(f(2)?)?,
+                kind: Dec::iter_kind(f(3)?)?,
+            },
+            "mi" => Kind::MapIter {
+                target: self.id(f(1)?)?,
+                pos: uint(f(2)?)?,
+                kind: Dec::iter_kind(f(3)?)?,
+            },
+            "xi" => Kind::ExoticIter {
+                target: self.id(f(1)?)?,
+                pos: u32_(f(2)?)?,
+                kind: Dec::iter_kind(f(3)?)?,
+            },
+            "si" => Kind::StrIter {
+                s: self.str_id(f(1)?)?,
+                pos: u32_(f(2)?)?,
+            },
+            "li" => Kind::ListIter {
+                items: self.vals(f(1)?)?.into(),
+                pos: u32_(f(2)?)?,
+            },
+            "r" => Kind::Resolvers {
+                promise: self.id(f(1)?)?,
+                done: boolean(f(2)?)?,
+            },
+            "cb" => Kind::Combinator(Box::new(Combinator {
+                kind: match uint(f(1)?)? {
+                    0 => CombKind::All,
+                    1 => CombKind::AllSettled,
+                    _ => CombKind::Any,
+                },
+                promise: self.id(f(2)?)?,
+                values: self.vals(f(3)?)?,
+                remaining: usize_(f(4)?)?,
+            })),
+            "re" => {
+                let source = string(f(1)?)?;
+                let flags = string(f(2)?)?;
+                let (regex, flags) = crate::builtins::regexp::compile(&source, &flags)
+                    .map_err(|_| invalid("a regular expression does not compile."))?;
+                Kind::RegExp(Box::new(crate::builtins::regexp::RegExpData {
+                    source,
+                    flags,
+                    regex,
+                    last_index: unnum(f(3)?)?,
+                }))
+            }
+            "d" => Kind::Date(unnum(f(1)?)?),
+            "y" => Kind::Bytes(Box::new(crate::builtins::bytes::Bytes {
+                store: self.id(f(1)?)?,
+                start: usize_(f(2)?)?,
+                len: usize_(f(3)?)?,
+                buffer: boolean(f(4)?)?,
+                elem: crate::builtins::bytes::Elem::from_code(uint(f(5)?)?)
+                    .ok_or_else(|| invalid("a typed array's kind is unknown."))?,
+            })),
+            "st" => Kind::Storage(hex_bytes(&string(f(1)?)?)?),
+            "bi" => {
+                let digits = string(f(1)?)?;
+                let magnitude = digits.strip_prefix('-').unwrap_or(&digits);
+                let n = (magnitude.len() as u64 <= crate::builtins::bigint::MAX_BIGINT_BITS / 4)
+                    .then(|| num_bigint::BigInt::parse_bytes(digits.as_bytes(), 16))
+                    .flatten()
+                    .filter(|_| magnitude.bytes().all(|c| c.is_ascii_hexdigit()));
+                Kind::BigInt(Box::new(
+                    n.ok_or_else(|| invalid("a BigInt is malformed."))?,
+                ))
+            }
+            "td" => Kind::TextDecoder(Box::new(crate::builtins::bytes::Decoder {
+                fatal: boolean(f(1)?)?,
+                ignore_bom: boolean(f(2)?)?,
+                queued: hex_bytes(&string(f(3)?)?)?,
+                seen: boolean(f(4)?)?,
+            })),
+            "ih" => {
+                use crate::builtins::iterator::{Helper, HelperOp, HelperState};
+                let op = f(3)?;
+                let op = match at(op, 0)?.as_str() {
+                    Some("wrap") => HelperOp::Wrap,
+                    Some("map") => HelperOp::Map(self.val(at(op, 1)?)?),
+                    Some("filter") => HelperOp::Filter(self.val(at(op, 1)?)?),
+                    Some("take") => HelperOp::Take(unnum(at(op, 1)?)?),
+                    Some("drop") => HelperOp::Drop(unnum(at(op, 1)?)?),
+                    Some("flatmap") => HelperOp::FlatMap(
+                        self.val(at(op, 1)?)?,
+                        match at(op, 2)? {
+                            J::Null => None,
+                            p => Some((self.val(at(p, 0)?)?, self.val(at(p, 1)?)?)),
+                        },
+                    ),
+                    _ => return Err(invalid("an iterator helper is unknown.")),
+                };
+                let state = match uint(f(5)?)? {
+                    0 => HelperState::Start,
+                    1 => HelperState::Suspended,
+                    2 => HelperState::Running,
+                    _ => HelperState::Done,
+                };
+                Kind::IterHelper(Box::new(Helper {
+                    iter: self.val(f(1)?)?,
+                    next: self.val(f(2)?)?,
+                    op,
+                    counter: unnum(f(4)?)?,
+                    state,
+                    site: self.val(f(6)?)?,
+                }))
+            }
+            "url" => {
+                let url = url::Url::parse(&string(f(1)?)?)
+                    .map_err(|_| invalid("a URL does not parse."))?;
+                Kind::Url(Box::new(crate::builtins::web::UrlData {
+                    url,
+                    params: self.id(f(2)?)?,
+                }))
+            }
+            "sp" => Kind::SearchParams(Box::new(crate::builtins::web::Params {
+                list: pairs(f(1)?)?,
+                url: self.opt_id(f(2)?)?,
+            })),
+            "h" => Kind::Headers(Box::new(crate::builtins::web::HeaderList {
+                list: pairs(f(1)?)?,
+            })),
+            "ag" => {
+                let phase = match uint(f(2)?)? {
+                    0 => AsyncPhase::Start,
+                    1 => AsyncPhase::Yield,
+                    2 => AsyncPhase::Executing,
+                    3 => AsyncPhase::AwaitingReturn,
+                    _ => AsyncPhase::Completed,
+                };
+                let mut queue = VecDeque::new();
+                for r in f(3)?
+                    .as_array()
+                    .ok_or_else(|| invalid("a request queue is not a list."))?
+                {
+                    queue.push_back(AsyncRequest {
+                        kind: u32_(at(r, 0)?)? as u8,
+                        value: self.val(at(r, 1)?)?,
+                        promise: self.id(at(r, 2)?)?,
+                    });
+                }
+                Kind::AsyncGenerator(Box::new(AsyncGen {
+                    state: self.gen_state(f(1)?)?,
+                    phase,
+                    queue,
+                }))
+            }
+            "acc" => Kind::Accessor(Box::new(Accessor {
+                get: self.val(f(1)?)?,
+                set: self.val(f(2)?)?,
+            })),
+            "afs" => Kind::AsyncFromSync {
+                sync: self.id(f(1)?)?,
+                next: self.val(f(2)?)?,
+            },
+            "eo" => Kind::EffectOp(Box::new(crate::effects::EffectOp {
+                name: self.atom(f(1)?)?,
+                key: self.atom(f(2)?)?,
+                named: boolean(f(3)?)?,
+                arity: u32_(f(4)?)? as u16,
+            })),
+            "sc" => Kind::SharedCell(self.val(f(1)?)?),
+            "hs" => {
+                let mut clauses = Vec::new();
+                for c in f(1)?
+                    .as_array()
+                    .ok_or_else(|| invalid("a handler's clauses are not a list."))?
+                {
+                    clauses.push((self.atom(at(c, 0)?)?, self.val(at(c, 1)?)?));
+                }
+                Kind::HandlerSpec(Box::new(crate::effects::HandlerSpec {
+                    clauses,
+                    wildcard: self.val(f(2)?)?,
+                    ret: self.val(f(3)?)?,
+                    throw: self.val(f(4)?)?,
+                    flags: u32_(f(5)?)? as u8,
+                }))
+            }
+            "hd" => {
+                let raw_w = u32_(f(2)?)?;
+                let raw_p = u32_(f(3)?)?;
+                Kind::Handler(Box::new(crate::effects::HandlerData {
+                    spec: self.id(f(1)?)?,
+                    world: self
+                        .world_map
+                        .get(&raw_w)
+                        .copied()
+                        .unwrap_or(self.caller_world),
+                    parent: self
+                        .world_map
+                        .get(&raw_p)
+                        .copied()
+                        .unwrap_or(self.caller_world),
+                    saved_delimited: self.opt_id(f(4)?)?,
+                    async_settling: self.opt_id(f(5)?)?,
+                    async_inner: self.opt_id(f(6)?)?,
+                    flags: u32_(f(7)?)? as u8,
+                }))
+            }
+            "he" => {
+                let raw_w = u32_(f(2)?)?;
+                Kind::HandlerEnv(Box::new(crate::effects::HandlerEnv {
+                    spec: self.id(f(1)?)?,
+                    world: self.world_map.get(&raw_w).copied().unwrap_or(0),
+                    parent: self.opt_id(f(3)?)?,
+                    async_settling: self.opt_id(f(4)?)?,
+                    async_inner: self.opt_id(f(5)?)?,
+                    ops_off: boolean(f(6)?)?,
+                }))
+            }
+            "ds" => {
+                let queue = f(1)?
+                    .as_array()
+                    .ok_or_else(|| invalid("a delimited scheduler's queue is not a list."))?
+                    .iter()
+                    .map(|j| self.job(j))
+                    .collect::<R<VecDeque<_>>>()?;
+                Kind::DelimitedScheduler(Box::new(crate::effects::DelimitedScheduler {
+                    queue,
+                    prev: self.opt_id(f(2)?)?,
+                    active: boolean(f(3)?)?,
+                }))
+            }
+            "ab" => Kind::Abort(self.val(f(1)?)?),
+            "rg" => Kind::ResourceGuard(Box::new(crate::effects::ResourceGuard {
+                name: self.atom(f(1)?)?,
+                flags: u32_(f(2)?)? as u8,
+                on_fork: self.val(f(3)?)?,
+                on_suspend: self.val(f(4)?)?,
+                on_abort: self.val(f(5)?)?,
+            })),
+            "k" => {
+                let saved = match f(1)? {
+                    J::Null => None,
+                    s => Some(self.saved(s)?),
+                };
+                let handler = self.id(f(2)?)?;
+                let world = self.map_world(u32_(f(3)?)?)?;
+                let mut worlds: Vec<u32> = f(4)?
+                    .as_array()
+                    .ok_or_else(|| invalid("a continuation's worlds are not a list."))?
+                    .iter()
+                    .map(|w| self.map_world(u32_(w)?))
+                    .collect::<R<Vec<u32>>>()?;
+                worlds.sort_unstable();
+                worlds.dedup();
+                let active = self.map_world(u32_(f(5)?)?)?;
+                let op = self.atom(f(6)?)?;
+                let used = if is_root { 0 } else { u32_(f(7)?)? };
+                let flags = u32_(f(8)?)? as u8;
+                let one_shot = flags & crate::effects::ONE_SHOT != 0;
+                let trail =
+                    if is_root {
+                        if one_shot {
+                            None
+                        } else {
+                            Some(Box::new(crate::effects::Trail::default()))
+                        }
+                    } else {
+                        match f(9)? {
+                            J::Null => None,
+                            t => {
+                                let mut trail = crate::effects::Trail::default();
+                                for o in at(t, 0)?.as_array().ok_or_else(|| {
+                                    invalid("a continuation's trail is not a list.")
+                                })? {
+                                    trail.objs.insert(
+                                        self.id(at(o, 0)?)?,
+                                        self.obj(vm.as_deref_mut(), at(o, 1)?, false, 0)?,
+                                    );
+                                }
+                                for c in at(t, 1)?.as_array().ok_or_else(|| {
+                                    invalid("a continuation's trail is not a list.")
+                                })? {
+                                    trail
+                                        .cells
+                                        .insert(self.cell_id(at(c, 0)?)?, self.slot(at(c, 1)?)?);
+                                }
+                                trail.armed = boolean(at(t, 2)?)?;
+                                for entry in at(t, 3)?.as_array().ok_or_else(|| {
+                                    invalid("a continuation's trailed coroutines are not a list.")
+                                })? {
+                                    let cid = self.coro_id(at(entry, 0)?)?;
+                                    let sv = match at(entry, 1)? {
+                                        J::Null => None,
+                                        s => Some(self.saved(s)?),
+                                    };
+                                    let p = self.opt_id(at(entry, 2)?)?;
+                                    let e = self.opt_id(at(entry, 3)?)?;
+                                    trail.coroutines.insert(cid, (sv, p, e));
+                                }
+                                Some(Box::new(trail))
+                            }
+                        }
+                    };
+                let shot_state = if is_root {
+                    root_shot_state
+                } else {
+                    self.id(f(10)?)?
+                };
+                let asyncs: Vec<(u32, Id)> = f(11)?
+                    .as_array()
+                    .ok_or_else(|| invalid("a continuation's coroutines are not a list."))?
+                    .iter()
+                    .map(|a| Ok((self.coro_id(at(a, 0)?)?, self.id(at(a, 1)?)?)))
+                    .collect::<R<_>>()?;
+                let guards: Vec<(Id, u32)> = f(12)?
+                    .as_array()
+                    .ok_or_else(|| invalid("a continuation's guards are not a list."))?
+                    .iter()
+                    .map(|g| Ok((self.id(at(g, 0)?)?, self.map_world(u32_(at(g, 1)?)?)?)))
+                    .collect::<R<_>>()?;
+                let saved_delimited = self.opt_id(f(13)?)?;
+                let async_settling = self.opt_id(f(14)?)?;
+                let async_inner = self.opt_id(f(15)?)?;
+                Kind::Continuation(Box::new(crate::effects::Cont {
+                    saved,
+                    handler,
+                    world,
+                    worlds: worlds.into_boxed_slice(),
+                    active,
+                    op,
+                    used,
+                    flags,
+                    trail,
+                    shot_state,
+                    asyncs,
+                    guards,
+                    saved_delimited,
+                    async_settling,
+                    async_inner,
+                }))
+            }
+            _ => return Err(invalid(format!("forbidden or unknown object kind {tag}."))),
+        })
+    }
+}
+
+/// Authenticates, validates, and atomically restores an `EFFSEAL2` guest continuation (`k.toBytes()`) into `vm`.
+pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id, String> {
+    fn fail(msg: impl fmt::Display) -> String {
+        format!("Invalid continuation: {msg}")
+    }
+    if sealed.len() > MAX_CONTINUATION_BYTES + crate::seal::HEADER_BYTES {
+        return Err(fail("payload exceeds maximum size limit."));
+    }
+    let plain = crate::seal::open_sealed(
+        &vm.host.continuation_key,
+        crate::seal::GUEST_CONTINUATION_DOMAIN,
+        sealed,
+    )
+    .map_err(fail)?;
+    let parsed: J =
+        serde_json::from_slice(&plain).map_err(|e| fail(format!("not valid UTF-8 JSON ({e}).")))?;
+    if parsed.get("format").and_then(J::as_str) != Some(crate::seal::GUEST_CONTINUATION_DOMAIN) {
+        return Err(fail("unsupported or malformed continuation format."));
+    }
+    let build = parsed.get("build").and_then(J::as_str).unwrap_or("");
+    let expected_build = build_id();
+    if build != expected_build {
+        return Err(fail(format!(
+            "saved by another build ({build}); this runtime is {expected_build}."
+        )));
+    }
+    let loaded = parsed
+        .get("loaded")
+        .and_then(J::as_u64)
+        .and_then(|n| u16::try_from(n).ok())
+        .ok_or_else(|| fail("missing lazy built-in flags."))?;
+    let code_len = parsed
+        .get("code")
+        .and_then(J::as_u64)
+        .map(|n| n as usize)
+        .ok_or_else(|| fail("missing code table size."))?;
+    if code_len > vm.protos.len() && loaded & crate::builtins::LAZY_FROM_ASYNC != 0 {
+        crate::builtins::array::from_async_code(vm, false);
+    }
+    let bc = parsed.get("bytecode").and_then(J::as_str).unwrap_or("");
+    if bc != vm_bytecode_hash(vm) {
+        return Err(fail(
+            "continuation belongs to a different program's bytecode.",
+        ));
+    }
+
+    // Phase 1: parse & validate everything into staged structures before mutating `vm` heap/worlds/cells.
+    let strings_j = field_list(&parsed, "strings").map_err(|e| fail(e.message))?;
+    let atoms_j = field_list(&parsed, "atoms").map_err(|e| fail(e.message))?;
+    let bigints_j = field_list(&parsed, "bigints").map_err(|e| fail(e.message))?;
+    let worlds_j = field_list(&parsed, "worlds").map_err(|e| fail(e.message))?;
+    let cells_j = field_list(&parsed, "cells").map_err(|e| fail(e.message))?;
+    let coros_j = field_list(&parsed, "coroutines").map_err(|e| fail(e.message))?;
+    let objs_j = field_list(&parsed, "objs").map_err(|e| fail(e.message))?;
+    let root_idx = field(&parsed, "root")
+        .and_then(usize_)
+        .map_err(|e| fail(e.message))?;
+
+    if strings_j.len() > MAX_CONTINUATION_AUX
+        || atoms_j.len() > MAX_CONTINUATION_AUX
+        || bigints_j.len() > MAX_CONTINUATION_AUX
+        || worlds_j.len() > MAX_CONTINUATION_WORLDS
+        || cells_j.len() > MAX_CONTINUATION_AUX
+        || coros_j.len() > MAX_CONTINUATION_COROS
+        || objs_j.len() > MAX_CONTINUATION_RECORDS
+        || root_idx >= objs_j.len()
+    {
+        return Err(fail(
+            "continuation payload exceeds bounds or root is out of range.",
+        ));
+    }
+
+    let strings: Vec<String> = strings_j
+        .iter()
+        .map(string)
+        .collect::<R<_>>()
+        .map_err(|e| fail(e.message))?;
+    let atoms_text: Vec<String> = atoms_j
+        .iter()
+        .map(string)
+        .collect::<R<_>>()
+        .map_err(|e| fail(e.message))?;
+    let mut bigints_parsed = Vec::with_capacity(bigints_j.len());
+    for bj in bigints_j {
+        let digits = string(bj).map_err(|e| fail(e.message))?;
+        let magnitude = digits.strip_prefix('-').unwrap_or(&digits);
+        let n = (magnitude.len() as u64 <= crate::builtins::bigint::MAX_BIGINT_BITS / 4)
+            .then(|| num_bigint::BigInt::parse_bytes(digits.as_bytes(), 16))
+            .flatten()
+            .filter(|_| magnitude.bytes().all(|c| c.is_ascii_hexdigit()))
+            .ok_or_else(|| fail("a BigInt is malformed."))?;
+        bigints_parsed.push(n);
+    }
+
+    // Validate worlds list is strictly topological (parents before children, zero cycles, no 0/duplicates).
+    let mut world_pairs: Vec<(u32, u32)> = Vec::with_capacity(worlds_j.len());
+    let mut seen_worlds = rustc_hash::FxHashSet::default();
+    for wj in worlds_j {
+        let old_w = at(wj, 0).and_then(u32_).map_err(|e| fail(e.message))?;
+        let old_p = at(wj, 1).and_then(u32_).map_err(|e| fail(e.message))?;
+        if old_w == 0 || !seen_worlds.insert(old_w) {
+            return Err(fail(
+                "continuation world ancestry has invalid or duplicate world id.",
+            ));
+        }
+        if old_p != 0 && !seen_worlds.contains(&old_p) {
+            return Err(fail(
+                "continuation world ancestry is not acyclic topological order.",
+            ));
+        }
+        world_pairs.push((old_w, old_p));
+    }
+
+    let mut obj_world_tags = Vec::with_capacity(objs_j.len());
+    let mut obj_bodies = Vec::with_capacity(objs_j.len());
+    for oj in objs_j {
+        let w = at(oj, 0).and_then(u32_).map_err(|e| fail(e.message))?;
+        if w != 0 && !seen_worlds.contains(&w) {
+            return Err(fail("an object names an unknown continuation world."));
+        }
+        obj_world_tags.push(w);
+        obj_bodies.push(at(oj, 1).map_err(|e| fail(e.message))?);
+    }
+    let mut cell_world_tags = Vec::with_capacity(cells_j.len());
+    let mut cell_vals = Vec::with_capacity(cells_j.len());
+    for cj in cells_j {
+        let w = at(cj, 0).and_then(u32_).map_err(|e| fail(e.message))?;
+        if w != 0 && !seen_worlds.contains(&w) {
+            return Err(fail("a cell names an unknown continuation world."));
+        }
+        cell_world_tags.push(w);
+        cell_vals.push(at(cj, 1).map_err(|e| fail(e.message))?);
+    }
+
+    // Stage-decode against synthetic local IDs to validate EVERY record, reference, EffectOp, and frame BEFORE mutating `vm`!
+    let synthetic_strs: Vec<u32> = (0..strings.len() as u32).collect();
+    let synthetic_atoms: Vec<Atom> = (0..atoms_text.len() as u32)
+        .map(|i| SYM_LAST + 1 + i)
+        .collect();
+    let synthetic_bigs: Vec<Value> = (0..bigints_parsed.len() as u32).map(Value::Big).collect();
+    let synthetic_objs: Vec<Id> = (0..objs_j.len() as Id).collect();
+    let synthetic_cells: Vec<u32> = (0..cells_j.len() as u32).collect();
+    let synthetic_coros: Vec<u32> = (0..coros_j.len() as u32).collect();
+    let mut synthetic_worlds = FxHashMap::default();
+    for (i, &(old_w, _)) in world_pairs.iter().enumerate() {
+        synthetic_worlds.insert(old_w, (i + 1) as u32);
+    }
+    let synthetic_std: [Id; STD_SLOT_COUNT] = std::array::from_fn(|i| (i + 1) as Id);
+
+    let stage_dec = ContDec {
+        natives: natives(),
+        protos: &vm.protos,
+        native_proto: &vm.native_proto,
+        str_ids: &synthetic_strs,
+        atom_ids: &synthetic_atoms,
+        big_vals: &synthetic_bigs,
+        obj_ids: &synthetic_objs,
+        cell_ids: &synthetic_cells,
+        coro_ids: &synthetic_coros,
+        world_map: &synthetic_worlds,
+        caller_world: 0,
+        std_ids: synthetic_std,
+    };
+
+    let mut staged_objs = Vec::with_capacity(obj_bodies.len());
+    for (i, body) in obj_bodies.iter().enumerate() {
+        let o = stage_dec
+            .obj(None, body, i == root_idx, 0)
+            .map_err(|e| fail(e.message))?;
+        // Validate EffectOp invariants (named ops cannot spoof lexical prefix; lexical ops must carry it).
+        if let Kind::EffectOp(op) = &o.kind {
+            let name_txt = atoms_text
+                .get((op.name.saturating_sub(SYM_LAST + 1)) as usize)
+                .map(String::as_str)
+                .unwrap_or("");
+            let key_txt = atoms_text
+                .get((op.key.saturating_sub(SYM_LAST + 1)) as usize)
+                .map(String::as_str)
+                .unwrap_or("");
+            if op.named {
+                if name_txt.is_empty()
+                    || name_txt != key_txt
+                    || name_txt.starts_with(crate::effects::LEXICAL_PREFIX)
+                {
+                    return Err(fail("named effect op is malformed."));
+                }
+            } else if !key_txt.starts_with(crate::effects::LEXICAL_PREFIX) {
+                return Err(fail("lexical effect op is missing capability prefix."));
+            }
+        }
+        staged_objs.push(o);
+    }
+    for cv in &cell_vals {
+        stage_dec.slot(cv).map_err(|e| fail(e.message))?;
+    }
+    for coj in coros_j {
+        if let Ok(sv) = at(coj, 0)
+            && !sv.is_null()
+        {
+            stage_dec.saved(sv).map_err(|e| fail(e.message))?;
+        }
+        let prom = at(coj, 1)
+            .and_then(|v| stage_dec.opt_id(v))
+            .map_err(|e| fail(e.message))?;
+        if let Some(pid) = prom
+            && !matches!(
+                staged_objs.get(pid as usize).map(|o| &o.kind),
+                Some(Kind::Promise(_))
+            )
+        {
+            return Err(fail("a coroutine's promise is not a Promise."));
+        }
+        let _owner = at(coj, 2)
+            .and_then(|v| stage_dec.opt_id(v))
+            .map_err(|e| fail(e.message))?;
+        let env = at(coj, 3)
+            .and_then(|v| stage_dec.opt_id(v))
+            .map_err(|e| fail(e.message))?;
+        if let Some(eid) = env
+            && !matches!(
+                staged_objs.get(eid as usize).map(|o| &o.kind),
+                Some(Kind::HandlerEnv(_))
+            )
+        {
+            return Err(fail("a coroutine's handler env is not a HandlerEnv."));
+        }
+    }
+
+    // Validate root Continuation invariants on `staged_objs[root_idx]`.
+    let Kind::Continuation(root_c) = &staged_objs[root_idx].kind else {
+        return Err(fail("root value is not a Continuation."));
+    };
+    if root_c.aborted() {
+        return Err(fail("an aborted continuation cannot be restored."));
+    }
+    let Some(root_saved) = root_c.saved.as_deref() else {
+        return Err(fail("continuation has no saved frames."));
+    };
+    if root_saved.frame.is_none() {
+        return Err(fail("continuation frame stack is empty."));
+    }
+    let frame_count = 1 + root_saved.above.len();
+    if frame_count > 3 * crate::vm::MAX_DEPTH {
+        return Err(fail("continuation frame stack exceeds maximum depth."));
+    }
+    if root_c.world == 0 {
+        return Err(fail("continuation world is invalid."));
+    }
+    match staged_objs.get(root_c.handler as usize).map(|o| &o.kind) {
+        Some(Kind::Handler(h)) => {
+            if !matches!(
+                staged_objs.get(h.spec as usize).map(|o| &o.kind),
+                Some(Kind::HandlerSpec(_))
+            ) {
+                return Err(fail("continuation handler spec is invalid."));
+            }
+        }
+        _ => return Err(fail("continuation handler is invalid.")),
+    }
+    for &(cid, pid) in &root_c.asyncs {
+        if (cid as usize) >= coros_j.len()
+            || !matches!(
+                staged_objs.get(pid as usize).map(|o| &o.kind),
+                Some(Kind::Promise(_))
+            )
+        {
+            return Err(fail("continuation async coroutine entry is invalid."));
+        }
+    }
+    for f in root_saved.frame.iter().chain(root_saved.above.iter()) {
+        if let FrameKind::Async(cid) = f.kind
+            && !root_c.asyncs.iter().any(|(r, _)| *r == cid)
+        {
+            return Err(fail(
+                "continuation async frame is missing from asyncs table.",
+            ));
+        }
+    }
+    for &(gid, _) in &root_c.guards {
+        if !matches!(
+            staged_objs.get(gid as usize).map(|o| &o.kind),
+            Some(Kind::ResourceGuard(_))
+        ) {
+            return Err(fail("continuation resource guard is invalid."));
+        }
+    }
+    if let Some(d) = root_c.saved_delimited
+        && !matches!(
+            staged_objs.get(d as usize).map(|o| &o.kind),
+            Some(Kind::DelimitedScheduler(_))
+        )
+    {
+        return Err(fail("continuation delimited scheduler is invalid."));
+    }
+    if let Some(p) = root_c.async_settling
+        && !matches!(
+            staged_objs.get(p as usize).map(|o| &o.kind),
+            Some(Kind::Promise(_))
+        )
+    {
+        return Err(fail("continuation settling promise is invalid."));
+    }
+    if let Some(p) = root_c.async_inner
+        && !matches!(
+            staged_objs.get(p as usize).map(|o| &o.kind),
+            Some(Kind::Promise(_))
+        )
+    {
+        return Err(fail("continuation inner promise is invalid."));
+    }
+
+    // Collect any lazy built-in bits needed by `loaded` (and ensure `LAZY_EFFECTS`).
+    let mut need_lazy = loaded | crate::builtins::LAZY_EFFECTS;
+    for slot in 0..STD_SLOT_COUNT {
+        let bit = std_slot_lazy_bit(slot);
+        if loaded & bit != 0 {
+            need_lazy |= bit;
+        }
+    }
+
+    // Phase 2: atomic commit into `vm` (all structural validation has already succeeded!).
+    for bit in 0..16 {
+        let mask = 1u16 << bit;
+        if need_lazy & mask != 0 {
+            crate::builtins::ensure(vm, mask);
+        }
+    }
+    let std_ids: [Id; STD_SLOT_COUNT] = std::array::from_fn(|slot| std_slot_get(vm, slot));
+
+    let caller_world = vm.heap.world;
+    let mut world_map: FxHashMap<u32, u32> = FxHashMap::default();
+    for &(old_w, old_p) in &world_pairs {
+        let mapped_parent = if old_p == 0 {
+            caller_world
+        } else {
+            world_map[&old_p]
+        };
+        let new_w = vm.alloc_world(mapped_parent);
+        world_map.insert(old_w, new_w);
+    }
+
+    let str_ids: Vec<u32> = strings.into_iter().map(|s| vm.atoms.alloc(s)).collect();
+    let atom_ids: Vec<Atom> = atoms_text.iter().map(|s| vm.atoms.intern(s)).collect();
+    let big_vals: Vec<Value> = bigints_parsed.into_iter().map(|n| vm.big_val(n)).collect();
+
+    let mut cell_ids = Vec::with_capacity(cell_vals.len());
+    for &w in &cell_world_tags {
+        let cid = vm.new_cell() as u32;
+        if w != 0 {
+            vm.tag_cell(cid, world_map[&w]);
+        }
+        cell_ids.push(cid);
+    }
+
+    let mut coro_ids = Vec::with_capacity(coros_j.len());
+    for _ in 0..coros_j.len() {
+        let cid = vm.coroutines.len() as u32;
+        vm.coroutines.push(Coroutine {
+            saved: None,
+            promise: None,
+            owner: None,
+            handler_env: None,
+        });
+        coro_ids.push(cid);
+    }
+
+    let root_shot_state = crate::effects::new_shot_state(vm);
+    let mut obj_ids = Vec::with_capacity(obj_bodies.len());
+    let saved_world = std::mem::take(&mut vm.heap.world);
+    for &w in &obj_world_tags {
+        let oid = vm.alloc(Obj::new(None, Kind::Ordinary));
+        if w != 0 {
+            vm.tag_obj(oid, world_map[&w]);
+        }
+        obj_ids.push(oid);
+    }
+    vm.heap.world = saved_world;
+
+    let protos_snap = vm.protos.clone();
+    let native_proto_snap = vm.native_proto.clone();
+    let real_dec = ContDec {
+        natives: natives(),
+        protos: &protos_snap,
+        native_proto: &native_proto_snap,
+        str_ids: &str_ids,
+        atom_ids: &atom_ids,
+        big_vals: &big_vals,
+        obj_ids: &obj_ids,
+        cell_ids: &cell_ids,
+        coro_ids: &coro_ids,
+        world_map: &world_map,
+        caller_world,
+        std_ids,
+    };
+
+    let mut decoded_objs = Vec::with_capacity(obj_bodies.len());
+    for (i, body) in obj_bodies.iter().enumerate() {
+        decoded_objs.push(
+            real_dec
+                .obj(Some(vm), body, i == root_idx, root_shot_state)
+                .map_err(|e| fail(e.message))?,
+        );
+    }
+    let mut decoded_cells = Vec::with_capacity(cell_vals.len());
+    for cv in &cell_vals {
+        decoded_cells.push(real_dec.slot(cv).map_err(|e| fail(e.message))?);
+    }
+    let mut decoded_coros = Vec::with_capacity(coros_j.len());
+    for coj in coros_j {
+        let sv = match at(coj, 0).map_err(|e| fail(e.message))? {
+            J::Null => None,
+            s => Some(real_dec.saved(s).map_err(|e| fail(e.message))?),
+        };
+        let promise = real_dec
+            .opt_id(at(coj, 1).map_err(|e| fail(e.message))?)
+            .map_err(|e| fail(e.message))?;
+        let owner = real_dec
+            .opt_id(at(coj, 2).map_err(|e| fail(e.message))?)
+            .map_err(|e| fail(e.message))?;
+        let handler_env = real_dec
+            .opt_id(at(coj, 3).map_err(|e| fail(e.message))?)
+            .map_err(|e| fail(e.message))?;
+        decoded_coros.push(Coroutine {
+            saved: sv,
+            promise,
+            owner,
+            handler_env,
+        });
+    }
+
+    for (cid, sl) in cell_ids.iter().zip(decoded_cells) {
+        vm.cells[*cid as usize] = sl;
+    }
+    for (cid, co) in coro_ids.iter().zip(decoded_coros) {
+        vm.coroutines[*cid as usize] = co;
+    }
+    let mut conts_to_arm = Vec::new();
+    for (&oid, obj) in obj_ids.iter().zip(decoded_objs) {
+        let is_cont = matches!(obj.kind, Kind::Continuation(_));
+        let arm = matches!(
+            &obj.kind,
+            Kind::Continuation(c) if c.trail.is_some() && !c.aborted()
+        );
+        vm.heap[oid as usize] = obj;
+        if is_cont {
+            vm.own_coroutines(oid);
+        }
+        if arm {
+            conts_to_arm.push(oid);
+        }
+    }
+    for oid in conts_to_arm {
+        vm.heap.arm(oid);
+    }
+
+    Ok(obj_ids[root_idx])
 }
 
 #[cfg(test)]

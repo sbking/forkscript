@@ -132,7 +132,13 @@ const LAZY: &[LazyGroup] = &[
     (LAZY_FROM_ASYNC, &["Array"], array::setup_from_async),
     (
         LAZY_EFFECTS,
-        &["Effect", "defineEffect", "returns", "Handlers"],
+        &[
+            "Effect",
+            "Continuation",
+            "defineEffect",
+            "returns",
+            "Handlers",
+        ],
         crate::effects::setup,
     ),
 ];
@@ -260,6 +266,7 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "Infinity",
     "globalThis",
     "Effect",
+    "Continuation",
     "defineEffect",
     "returns",
     "Handlers",

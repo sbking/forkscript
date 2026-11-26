@@ -178,13 +178,28 @@ type GlobalsFn = dyn Fn(&Run) -> Vec<(String, HostValue)> + Send + Sync;
 type EffectsFn = dyn Fn(&Run) -> Vec<(String, crate::HostEffect)> + Send + Sync;
 
 /// What a runtime shares with every run it starts.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Setup {
     pub globals: Option<Arc<GlobalsFn>>,
     pub effects: Option<Arc<EffectsFn>>,
     pub modules: Arc<[(String, String)]>,
     pub limits: Limits,
     pub translate: Translate,
+    /// Secret key authenticating and encrypting `EFFSEAL2` continuation envelopes (`k.toBytes()` / `HostContinuation::to_bytes()`).
+    pub continuation_key: Arc<[u8]>,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            globals: None,
+            effects: None,
+            modules: Arc::from([]),
+            limits: Limits::default(),
+            translate: Translate::default(),
+            continuation_key: Arc::from(crate::seal::random_bytes(32)),
+        }
+    }
 }
 
 impl Setup {
@@ -305,6 +320,24 @@ impl Runtime {
         self
     }
 
+    /// Sets the secret key used to encrypt and authenticate continuation envelopes (`k.toBytes()`,
+    /// `Continuation.fromBytes()`, `HostContinuation::to_bytes()`, and `Runtime::resume_continuation()`).
+    /// By default each runtime generates an ephemeral 256-bit random key; pass a shared key to migrate
+    /// continuations across runtimes or processes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key` is empty.
+    pub fn continuation_key(mut self, key: impl AsRef<[u8]>) -> Self {
+        let bytes = key.as_ref();
+        assert!(
+            !bytes.is_empty(),
+            "continuation_key must be non-empty bytes."
+        );
+        self.setup.continuation_key = Arc::from(bytes);
+        self
+    }
+
     /// Parses, compiles and runs `code` on the calling thread, blocking on asynchronous host work. An interrupted
     /// run ends with an `ExecutionFailure` saying so; [`Program::run`] tells the two apart.
     pub fn execute<'c>(&self, code: impl Into<Code<'c>>) -> Outcome {
@@ -351,6 +384,117 @@ impl Runtime {
     pub fn resume_bytes(&self, bytes: &[u8]) -> Result<Program<'_>, SnapshotError> {
         let state = from_bytes(bytes)?;
         Program::resume(self, &state)
+    }
+
+    /// Resumes an authenticated `EFFSEAL2` [`HostContinuation::to_bytes`](crate::HostContinuation::to_bytes)
+    /// envelope synchronously with `value`, allowing hot-swapped `HostEffect` handlers on this runtime.
+    pub fn resume_continuation(
+        &self,
+        bytes: &[u8],
+        value: impl Into<HostValue>,
+    ) -> Result<Outcome, SnapshotError> {
+        let state = crate::program::decode_host_continuation(&self.setup.continuation_key, bytes)?;
+        let prog = Program::resume_host(
+            self,
+            &state,
+            crate::program::HostContAction::Resume(value.into()),
+        )?;
+        Ok(match prog.run() {
+            Ok(o) => o,
+            Err(_) => crate::run::failed_interrupted(),
+        })
+    }
+
+    /// Resumes an authenticated `EFFSEAL2` [`HostContinuation::to_bytes`](crate::HostContinuation::to_bytes)
+    /// envelope asynchronously with `value`.
+    pub async fn resume_continuation_async(
+        &self,
+        bytes: &[u8],
+        value: impl Into<HostValue>,
+    ) -> Result<Outcome, SnapshotError> {
+        let state = crate::program::decode_host_continuation(&self.setup.continuation_key, bytes)?;
+        let prog = Program::resume_host(
+            self,
+            &state,
+            crate::program::HostContAction::Resume(value.into()),
+        )?;
+        Ok(match prog.run_async().await {
+            Ok(o) => o,
+            Err(_) => crate::run::failed_interrupted(),
+        })
+    }
+
+    /// Throws `error` into an authenticated `EFFSEAL2` host continuation envelope synchronously.
+    pub fn throw_continuation(
+        &self,
+        bytes: &[u8],
+        error: impl Into<crate::HostError>,
+    ) -> Result<Outcome, SnapshotError> {
+        let state = crate::program::decode_host_continuation(&self.setup.continuation_key, bytes)?;
+        let prog = Program::resume_host(
+            self,
+            &state,
+            crate::program::HostContAction::Throw(error.into()),
+        )?;
+        Ok(match prog.run() {
+            Ok(o) => o,
+            Err(_) => crate::run::failed_interrupted(),
+        })
+    }
+
+    /// Throws `error` into an authenticated `EFFSEAL2` host continuation envelope asynchronously.
+    pub async fn throw_continuation_async(
+        &self,
+        bytes: &[u8],
+        error: impl Into<crate::HostError>,
+    ) -> Result<Outcome, SnapshotError> {
+        let state = crate::program::decode_host_continuation(&self.setup.continuation_key, bytes)?;
+        let prog = Program::resume_host(
+            self,
+            &state,
+            crate::program::HostContAction::Throw(error.into()),
+        )?;
+        Ok(match prog.run_async().await {
+            Ok(o) => o,
+            Err(_) => crate::run::failed_interrupted(),
+        })
+    }
+
+    /// Aborts an authenticated `EFFSEAL2` host continuation envelope synchronously (unwinding `finally` blocks and
+    /// running unreleased `ResourceGuard` `onAbort` hooks).
+    pub fn abort_continuation(
+        &self,
+        bytes: &[u8],
+        reason: impl Into<HostValue>,
+    ) -> Result<Outcome, SnapshotError> {
+        let state = crate::program::decode_host_continuation(&self.setup.continuation_key, bytes)?;
+        let prog = Program::resume_host(
+            self,
+            &state,
+            crate::program::HostContAction::Abort(reason.into()),
+        )?;
+        Ok(match prog.run() {
+            Ok(o) => o,
+            Err(_) => crate::run::failed_interrupted(),
+        })
+    }
+
+    /// Aborts an authenticated `EFFSEAL2` host continuation envelope asynchronously.
+    pub async fn abort_continuation_async(
+        &self,
+        bytes: &[u8],
+        reason: impl Into<HostValue>,
+    ) -> Result<Outcome, SnapshotError> {
+        let state = crate::program::decode_host_continuation(&self.setup.continuation_key, bytes)?;
+        let prog = Program::resume_host(
+            self,
+            &state,
+            crate::program::HostContAction::Abort(reason.into()),
+        )?;
+        Ok(match prog.run_async().await {
+            Ok(o) => o,
+            Err(_) => crate::run::failed_interrupted(),
+        })
     }
 
     pub(crate) fn setup(&self) -> &Setup {

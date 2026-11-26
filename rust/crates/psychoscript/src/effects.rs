@@ -55,6 +55,7 @@ pub const SDK_CALL: u16 = 8;
 pub const SDK_INTERCEPT: u16 = 9;
 pub const SDK_PIPELINE: u16 = 10;
 pub const HOST_EFFECT_WAIT: u16 = 11;
+pub const SUSPEND_SERIALIZE: u16 = 12;
 
 /// `HandlerSpec::flags` and `Cont::flags`.
 pub const SHALLOW: u8 = 1;
@@ -361,9 +362,14 @@ pub fn setup(vm: &mut Vm) {
             ("throw", 1, k_throw),
             ("abort", 1, k_abort),
             ("clone", 0, k_clone),
+            ("toBytes", 0, k_to_bytes),
         ],
     );
     crate::builtins::accessors(vm, k_proto, &["used", "aborted", "op", "oneShot"]);
+
+    let cont_global = vm.new_object();
+    vm.methods(cont_global, &[("fromBytes", 1, effect_deserialize)]);
+    vm.global("Continuation", Value::Obj(cont_global));
 
     let cell_proto = vm.plain(op);
     vm.realm.std.shared_cell = cell_proto;
@@ -399,6 +405,8 @@ pub fn setup(vm: &mut Vm) {
             ("intercept", 3, sdk_effect_intercept),
             ("handler", 3, sdk_effect_handler),
             ("collector", 3, sdk_effect_collector),
+            ("serialize", 1, effect_serialize),
+            ("deserialize", 1, effect_deserialize),
         ],
     );
     let star = vm.str_val("*");
@@ -1159,6 +1167,7 @@ pub(crate) fn step(vm: &mut Vm, sub: u16, fr: Slots, input: Input) -> Result<Ste
         SDK_INTERCEPT => sdk_intercept_step(vm, fr, input),
         SDK_PIPELINE => sdk_pipeline_step(vm, fr, input),
         HOST_EFFECT_WAIT => host_effect_wait_step(vm, fr, input),
+        SUSPEND_SERIALIZE => suspend_serialize_step(vm, fr, input),
         _ => Ok(Step::Done(Value::Undef)),
     }
 }
@@ -2234,6 +2243,163 @@ fn k_clone(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
         }
     }
     crate::relocate::template(vm, k).map(Value::Obj)
+}
+
+/// Slots of a `SUSPEND_SERIALIZE` frame: `[hooks_arr, info, idx, k]`.
+const SS_HOOKS: usize = 0;
+const SS_INFO: usize = 1;
+const SS_IDX: usize = 2;
+const SS_K: usize = 3;
+
+fn finish_serialize_continuation(vm: &mut Vm, k: Id) -> Res {
+    let bytes = match crate::snapshot::serialize_continuation(vm, k) {
+        Ok(b) => b,
+        Err(crate::snapshot::ContSerErr::Type(msg)) => return Err(vm.type_error(&msg)),
+        Err(crate::snapshot::ContSerErr::Range(msg)) => return Err(vm.range_error(&msg)),
+    };
+    Ok(crate::builtins::bytes::new_bytes(vm, bytes, false))
+}
+
+fn serialize_cont_with_hooks(vm: &mut Vm, k: Id, skip_hooks: bool) -> Res {
+    let (flags, op, aborted, consumed, guards) = match &vm.heap[k as usize].kind {
+        Kind::Continuation(c) => (c.flags, c.op, c.aborted(), c.consumed(vm), c.guards.clone()),
+        _ => return Err(vm.type_error("Effect.serialize expects a Continuation.")),
+    };
+    if aborted {
+        let name = vm.atoms.text(op).to_owned();
+        return Err(vm.type_error(&format!(
+            "Cannot serialize aborted continuation for '{name}'."
+        )));
+    }
+    if flags & ONE_SHOT != 0 && consumed {
+        let name = vm.atoms.text(op).to_owned();
+        return Err(vm.type_error(&format!(
+            "Cannot serialize consumed one-shot continuation for '{name}'."
+        )));
+    }
+    if !skip_hooks && !guards.is_empty() {
+        let isolate = flags & ISOLATE != 0;
+        let mut suspend_hooks = Vec::new();
+        for &(gid, _) in &guards {
+            let guard_obj = if isolate {
+                match &vm.heap[k as usize].kind {
+                    Kind::Continuation(c) => c
+                        .trail
+                        .as_deref()
+                        .and_then(|t| t.objs.get(&gid))
+                        .or_else(|| vm.heap.get(gid as usize)),
+                    _ => vm.heap.get(gid as usize),
+                }
+            } else {
+                vm.heap.get(gid as usize)
+            };
+            if let Some(Kind::ResourceGuard(g)) = guard_obj.map(|o| &o.kind) {
+                if g.released() {
+                    continue;
+                }
+                if !g.allow_serialize() && !vm.is_callable(&g.on_suspend) {
+                    let name = vm.atoms.text(g.name).to_owned();
+                    return Err(
+                        vm.type_error(&format!("Resource '{name}' does not allow serialization."))
+                    );
+                }
+                if vm.is_callable(&g.on_suspend) {
+                    suspend_hooks.push(g.on_suspend);
+                }
+            }
+        }
+        if !suspend_hooks.is_empty() {
+            let hooks_arr = vm.new_array(suspend_hooks);
+            let info = vm.new_object();
+            let op_k = vm.atoms.intern_static("op");
+            let op_v = Value::Str(vm.atoms.atom_str(op));
+            vm.define(info, op_k, op_v);
+            let _ = vm.enter_native_with(
+                NativeOp::Effects,
+                SUSPEND_SERIALIZE,
+                Value::Undef,
+                Value::Undef,
+                &[hooks_arr, Value::Obj(info), Value::Num(0.0), Value::Obj(k)],
+            );
+            return Ok(Value::Undef);
+        }
+    }
+    finish_serialize_continuation(vm, k)
+}
+
+fn suspend_serialize_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
+    match input {
+        Input::Threw(e) => Err(e),
+        Input::Start | Input::Returned(_) | Input::Finished(_) => {
+            let idx = fr.index(vm, SS_IDX);
+            let next_hook = match fr.get(vm, SS_HOOKS) {
+                Value::Obj(arr_id) => match &vm.heap[arr_id as usize].kind {
+                    Kind::Array(items) => items.get(idx).copied(),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(hook) = next_hook {
+                fr.set_index(vm, SS_IDX, idx + 1);
+                let info = fr.slot(vm, SS_INFO);
+                return fr.call_slots(vm, Slot::pack(hook), Slot::UNDEF, [info]);
+            }
+            let Some(k) = fr.get(vm, SS_K).as_obj() else {
+                return Err(vm.type_error("Effect.serialize expects a Continuation."));
+            };
+            let bytes = finish_serialize_continuation(vm, k)?;
+            Ok(Step::Done(bytes))
+        }
+    }
+}
+
+fn k_to_bytes(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
+    let k = this_cont(vm, &this, "toBytes")?;
+    serialize_cont_with_hooks(vm, k, false)
+}
+
+fn effect_serialize(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    let k_val = arg(args, 0);
+    let Some(k) = k_val.as_obj().filter(|&id| {
+        matches!(
+            vm.heap.get(id as usize).map(|o| &o.kind),
+            Some(Kind::Continuation(_))
+        )
+    }) else {
+        return Err(vm.type_error("Effect.serialize expects a Continuation."));
+    };
+    serialize_cont_with_hooks(vm, k, false)
+}
+
+fn effect_deserialize(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    let input = arg(args, 0);
+    let raw = match input {
+        Value::Obj(id) => match &vm.heap[id as usize].kind {
+            Kind::Bytes(b) if b.elem == crate::builtins::bytes::Elem::U8 => b.data(vm).to_vec(),
+            _ => {
+                return Err(vm.type_error(
+                    "Effect.deserialize expects a Uint8Array produced by Effect.serialize.",
+                ));
+            }
+        },
+        _ => {
+            return Err(vm.type_error(
+                "Effect.deserialize expects a Uint8Array produced by Effect.serialize.",
+            ));
+        }
+    };
+    match crate::snapshot::deserialize_continuation(vm, &raw) {
+        Ok(k_id) => Ok(Value::Obj(k_id)),
+        Err(msg) => {
+            let err = vm.make_error(vm.realm.error_proto, &msg);
+            if let Value::Obj(eid) = err {
+                let nk = vm.atoms.intern_static("name");
+                let nv = vm.str_val("SnapshotError");
+                vm.define_hidden(eid, nk, nv);
+            }
+            Err(err)
+        }
+    }
 }
 
 fn k_abort(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {

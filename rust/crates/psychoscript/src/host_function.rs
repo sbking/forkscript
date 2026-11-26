@@ -1149,6 +1149,22 @@ impl HostContinuation {
         &self.snapshot
     }
 
+    /// Serializes this host continuation into an authenticated, encrypted `EFFSEAL2` byte envelope sealed with the
+    /// runtime's continuation key (`Runtime::continuation_key`). Transfers ownership of any captured durable calls.
+    /// Resume later (even in another process or with hot-swapped `HostEffect` handlers) via
+    /// [`Runtime::resume_continuation`](crate::Runtime::resume_continuation),
+    /// [`Runtime::throw_continuation`](crate::Runtime::throw_continuation), or
+    /// [`Runtime::abort_continuation`](crate::Runtime::abort_continuation).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let bytes = crate::program::encode_host_continuation(
+            &self.setup.continuation_key,
+            &self.op,
+            &self.snapshot,
+        );
+        self.detach_durable();
+        bytes
+    }
+
     /// Resumes the continuation synchronously with `value`, running a fresh isolated branch to completion.
     pub fn resume(&self, value: impl Into<HostValue>) -> crate::Outcome {
         if !self.admit_branch() {

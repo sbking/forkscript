@@ -78,6 +78,7 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "URIError",
     "AggregateError",
     "Effect",
+    "Continuation",
     "defineEffect",
     "returns",
     "Handlers",
@@ -295,6 +296,8 @@ pub struct RunHost {
     pub(crate) globals: Globals,
     /// Host handlers for unhandled named algebraic effects.
     pub(crate) effects: HostEffects,
+    /// Secret key authenticating and encrypting `EFFSEAL2` continuation envelopes for this runtime.
+    pub(crate) continuation_key: Arc<[u8]>,
     /// Module names that load a global, beyond its own name.
     pub(crate) modules: Arc<[(String, String)]>,
     pub(crate) translate: Translate,
@@ -394,10 +397,12 @@ impl RunHost {
         modules: Arc<[(String, String)]>,
         translate: Translate,
         run: Run,
+        continuation_key: Arc<[u8]>,
     ) -> Self {
         Self {
             globals,
             effects,
+            continuation_key,
             modules,
             translate,
             run,
@@ -446,6 +451,7 @@ impl RunHost {
             Arc::from([]),
             Translate::default(),
             Run::new(None, Data::Null),
+            Arc::from([0u8; 32]),
         )
     }
 

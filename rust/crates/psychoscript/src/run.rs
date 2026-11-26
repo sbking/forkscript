@@ -183,6 +183,7 @@ pub fn start(
         setup.modules.clone(),
         setup.translate,
         run,
+        setup.continuation_key.clone(),
     );
     let mut vm = Vm::new(host, setup.limits, atoms);
     vm.start_cpu_meter();
@@ -215,6 +216,7 @@ pub struct Resumed {
 pub fn start_for_resume(
     rt: &Runtime,
     restored: crate::snapshot::Restored,
+    allow_effect_swap: bool,
 ) -> Result<Resumed, crate::snapshot::SnapshotError> {
     let code = restored.code;
     let mut atoms = Strings::new();
@@ -228,7 +230,12 @@ pub fn start_for_resume(
     let run = Run::new(restored.run_id, restored.metadata);
     let globals = setup.globals_for(&run);
     let effects = setup.effects_for(&run);
-    if crate::snapshot::hosts_id(&globals, &effects) != restored.hosts {
+    let hosts_match = if allow_effect_swap {
+        crate::snapshot::hosts_id(&globals, &[]) == restored.globals_hosts
+    } else {
+        crate::snapshot::hosts_id(&globals, &effects) == restored.hosts
+    };
+    if !hosts_match {
         return Err(crate::snapshot::SnapshotError::new(
             "This state was saved by a runtime with other host globals; resume it with the same ones.",
         ));
@@ -239,6 +246,7 @@ pub fn start_for_resume(
         setup.modules.clone(),
         setup.translate,
         run,
+        setup.continuation_key.clone(),
     );
     let mut vm = Vm::new(host, restored.limits, atoms);
     vm.start_cpu_meter();
