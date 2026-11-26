@@ -132,7 +132,8 @@ fn natives() -> &'static Natives {
             crate::builtins::ensure(&mut vm, 1 << bit);
         }
         let host_list = host::snapshot_natives();
-        let host_natives: Vec<usize> = host_list.iter().map(|f| *f as usize).collect();
+        let mut host_natives: Vec<usize> = host_list.iter().map(|f| *f as usize).collect();
+        host_natives.push((crate::effects::host_effect_fn_retry as NativeFn) as usize);
         let mut list: Vec<NativeFn> = Vec::new();
         list.extend(host_list);
         list.extend(crate::builtins::array::snapshot_natives());
@@ -3621,13 +3622,30 @@ pub(crate) enum ContSerErr {
     Range(String),
 }
 
-fn vm_bytecode_hash(vm: &Vm) -> String {
-    let mut text = String::new();
-    for p in &vm.protos {
-        text.push_str(&format!("{:?}|{:?}|{}\n", p.code, p.pos, p.nlocals));
+/// Cryptographic SHA-256 digest binding a guest continuation to the exact program source and template table
+/// (so same-width literal substitutions or reordered globals can never cross-restore).
+fn vm_program_digest(vm: &Vm) -> String {
+    let code_bytes = vm.code.as_bytes();
+    let code_len = (code_bytes.len() as u64).to_le_bytes();
+    let tmpl_len = (vm.template_objs_ref().len() as u64).to_le_bytes();
+    bytes_hex(&crate::seal::sha256(&[&code_len, code_bytes, &tmpl_len]))
+}
+
+fn has_from_async_compiled(vm: &Vm) -> bool {
+    if vm.realm.std.loaded & crate::builtins::LAZY_FROM_ASYNC == 0 {
+        return false;
     }
-    text.push_str(&format!("{}", vm.consts.len()));
-    hex(hash(text.as_bytes()))
+    let (ap, ck) = (vm.realm.array_proto, vm.names.constructor);
+    let Some(Value::Obj(array)) = vm.heap[ap as usize].props.get(ck).copied() else {
+        return false;
+    };
+    let Some(fk) = vm.atoms.lookup("fromAsync") else {
+        return false;
+    };
+    let Some(Value::Obj(callee)) = vm.heap[array as usize].props.get(fk).copied() else {
+        return false;
+    };
+    matches!(vm.native_data(callee), Value::Num(_))
 }
 
 fn std_slot_of(vm: &Vm, id: Id) -> Option<usize> {
@@ -3720,12 +3738,22 @@ fn is_handle_marker(f: &Frame) -> bool {
         && f.yield_pc != crate::vm::NO_YIELD
 }
 
+fn is_forbidden_portable_frame(kind: FrameKind) -> bool {
+    kind == FrameKind::Native(
+        crate::native::NativeOp::Effects,
+        crate::effects::HOST_EFFECT_WAIT,
+    )
+}
+
 struct ContEnc<'v> {
     vm: &'v Vm,
     natives: &'static Natives,
     protos: FxHashMap<usize, usize>,
     root_k: Id,
     root_trail: Option<&'v crate::effects::Trail>,
+    /// Outer settling promises belonging to `root_k` / its root handler; encoded as clean pending placeholders so
+    /// outer caller reactions (`Reaction::Program`, `Reaction::Await(main_coro)`) are never dragged into bytes.
+    root_settlings: [Option<Id>; 2],
     op_name: String,
     str_map: FxHashMap<u32, usize>,
     strings: Vec<String>,
@@ -3737,6 +3765,8 @@ struct ContEnc<'v> {
     objs: Vec<J>,
     obj_worlds: Vec<u32>,
     work_objs: Vec<(usize, Id)>,
+    trail_imgs: Vec<J>,
+    work_trail_imgs: Vec<(usize, &'v Obj)>,
     cell_map: FxHashMap<u32, usize>,
     cells: Vec<J>,
     cell_worlds: Vec<u32>,
@@ -3744,6 +3774,8 @@ struct ContEnc<'v> {
     coro_map: FxHashMap<u32, usize>,
     coros: Vec<J>,
     work_coros: Vec<(usize, u32)>,
+    /// Coroutine ownership derived from serialized `Cont::asyncs` (avoiding live `vm.coroutines` races).
+    coro_owners: FxHashMap<u32, Id>,
     owned_worlds: rustc_hash::FxHashSet<u32>,
 }
 
@@ -3760,6 +3792,10 @@ impl<'v> ContEnc<'v> {
             "Continuation for '{}' cannot be serialized: {msg}",
             self.op_name
         ))
+    }
+
+    fn is_root_settling(&self, id: Id) -> bool {
+        self.root_settlings.contains(&Some(id))
     }
 
     fn str_ref(&mut self, s: u32) -> Result<usize, ContSerErr> {
@@ -3819,7 +3855,7 @@ impl<'v> ContEnc<'v> {
         if let Some(&idx) = self.obj_map.get(&id) {
             return Ok(ObjRefCode::Local(idx));
         }
-        if self.objs.len() >= MAX_CONTINUATION_RECORDS {
+        if self.objs.len() + self.trail_imgs.len() >= MAX_CONTINUATION_RECORDS {
             return Err(self.range(format!(
                 "holds more than {MAX_CONTINUATION_RECORDS} objects."
             )));
@@ -3830,6 +3866,18 @@ impl<'v> ContEnc<'v> {
         self.obj_map.insert(id, idx);
         self.work_objs.push((idx, id));
         Ok(ObjRefCode::Local(idx))
+    }
+
+    fn push_trail_img(&mut self, o: &'v Obj) -> Result<usize, ContSerErr> {
+        if self.objs.len() + self.trail_imgs.len() >= MAX_CONTINUATION_RECORDS {
+            return Err(self.range(format!(
+                "holds more than {MAX_CONTINUATION_RECORDS} objects."
+            )));
+        }
+        let idx = self.trail_imgs.len();
+        self.trail_imgs.push(J::Null);
+        self.work_trail_imgs.push((idx, o));
+        Ok(idx)
     }
 
     fn id_ref(&mut self, id: Id) -> Result<J, ContSerErr> {
@@ -3997,6 +4045,9 @@ impl<'v> ContEnc<'v> {
     }
 
     fn frame_ref(&mut self, f: &Frame) -> Result<J, ContSerErr> {
+        if is_forbidden_portable_frame(f.kind) {
+            return Err(self.refuse("holds a host-effect wait frame."));
+        }
         let kind = match f.kind {
             FrameKind::Normal => json!(["n"]),
             FrameKind::Native(op, sub) => json!(["x", op.code(), sub]),
@@ -4039,14 +4090,37 @@ impl<'v> ContEnc<'v> {
         ]))
     }
 
-    fn saved_ref(&mut self, s: &SavedFrame) -> Result<J, ContSerErr> {
+    fn saved_ref(&mut self, s: &SavedFrame, is_gen: bool) -> Result<J, ContSerErr> {
+        let mut cell_at = vec![false; s.stack.len()];
+        let mark = |f: &Frame, start: usize, cell_at: &mut [bool]| {
+            if matches!(f.kind, FrameKind::Native(..)) {
+                return;
+            }
+            for &c in f.func.cell_slots.iter() {
+                if let Some(b) = cell_at.get_mut(start + c as usize) {
+                    *b = true;
+                }
+            }
+        };
+        if let Some(f) = s.frame.as_deref() {
+            let start = if is_gen { f.base } else { 2 };
+            mark(f, start, &mut cell_at);
+        }
+        for f in &s.above {
+            mark(f, f.base + 2, &mut cell_at);
+        }
         let frame = match &s.frame {
             Some(f) => self.frame_ref(f)?,
             None => J::Null,
         };
+        let cells_len = self.vm.cells.len() as u64;
         let mut stack = Vec::with_capacity(s.stack.len());
-        for sl in &s.stack {
-            stack.push(self.slot_ref(sl)?);
+        for (i, sl) in s.stack.iter().enumerate() {
+            if cell_at[i] && sl.0 < cells_len {
+                stack.push(J::from(format!("C{}", self.cell_ref(sl.0 as u32)?)));
+            } else {
+                stack.push(self.slot_ref(sl)?);
+            }
         }
         let handlers: Vec<J> = s.handlers.iter().map(handler).collect();
         let mut out = json!([frame, stack, handlers, s.started]);
@@ -4068,12 +4142,22 @@ impl<'v> ContEnc<'v> {
     fn gen_state_ref(&mut self, g: &GenState) -> Result<J, ContSerErr> {
         Ok(match g {
             GenState::Done => json!(["done"]),
-            GenState::Suspended(s) => json!(["susp", self.saved_ref(s)?]),
-            GenState::Running(s) => json!(["run", self.saved_ref(s)?]),
+            GenState::Suspended(s) => json!(["susp", self.saved_ref(s, true)?]),
+            GenState::Running(s) => json!(["run", self.saved_ref(s, true)?]),
         })
     }
 
-    fn encode_obj(&mut self, o: &Obj, is_root: bool) -> Result<J, ContSerErr> {
+    fn encode_obj(&mut self, o: &'v Obj, obj_id: Option<Id>) -> Result<J, ContSerErr> {
+        let is_root = obj_id == Some(self.root_k);
+        if let Some(id) = obj_id
+            && self.is_root_settling(id)
+            && matches!(o.kind, Kind::Promise(_))
+        {
+            // Strip outer caller reactions (e.g. `Reaction::Program` or `Reaction::Await(main_coro)`) from the
+            // root async handler's settling promise; `relocate::shot` / `in_place` replaces it per shot on resume.
+            let proto = self.opt_id_ref(o.proto)?;
+            return Ok(json!([proto, o.flags, [], ["p", ["pending"], []]]));
+        }
         let mut props = Vec::with_capacity(o.props.items.len());
         for p in &o.props.items {
             props.push(json!([
@@ -4083,11 +4167,16 @@ impl<'v> ContEnc<'v> {
             ]));
         }
         let proto = self.opt_id_ref(o.proto)?;
-        let kind = self.encode_kind(&o.kind, is_root)?;
+        let kind = self.encode_kind(&o.kind, obj_id, is_root)?;
         Ok(json!([proto, o.flags, props, kind]))
     }
 
-    fn encode_kind(&mut self, k: &Kind, is_root: bool) -> Result<J, ContSerErr> {
+    fn encode_kind(
+        &mut self,
+        k: &'v Kind,
+        obj_id: Option<Id>,
+        is_root: bool,
+    ) -> Result<J, ContSerErr> {
         Ok(match k {
             Kind::Ordinary => J::from("o"),
             Kind::Array(items) => json!(["a", self.vals_ref(items)?]),
@@ -4207,7 +4296,9 @@ impl<'v> ContEnc<'v> {
                 b.elem.code()
             ]),
             Kind::Storage(data) => json!(["st", bytes_hex(data)]),
-            Kind::BigInt(n) => json!(["bi", n.to_str_radix(16)]),
+            Kind::BigInt(_) => {
+                return Err(self.refuse("direct BigInt object reference is not portable."));
+            }
             Kind::TextDecoder(d) => {
                 json!(["td", d.fatal, d.ignore_bom, bytes_hex(&d.queued), d.seen])
             }
@@ -4354,22 +4445,24 @@ impl<'v> ContEnc<'v> {
                     }
                 }
                 let saved = match &c.saved {
-                    Some(s) => self.saved_ref(s)?,
+                    Some(s) => self.saved_ref(s, false)?,
                     None => J::Null,
                 };
                 // For the root continuation, capture-time before-images in `root_trail` are already baked into the
-                // serialized objects, cells, and coroutines; fresh shot_state and trail are created on restore.
+                // serialized objects, cells, and coroutines; preserve `used` and `shot_state` so resource-fork
+                // limits and clone sharing remain intact across `toBytes()` / `fromBytes()`.
                 let trail = if is_root {
                     J::Null
                 } else {
                     match &c.trail {
                         None => J::Null,
                         Some(t) => {
-                            let mut objs_t: Vec<(&Id, &Obj)> = t.objs.iter().collect();
+                            let mut objs_t: Vec<(&Id, &'v Obj)> = t.objs.iter().collect();
                             objs_t.sort_by_key(|(id, _)| **id);
                             let mut images = Vec::with_capacity(objs_t.len());
                             for (id, o) in objs_t {
-                                images.push(json!([self.id_ref(*id)?, self.encode_obj(o, false)?]));
+                                let img_idx = self.push_trail_img(o)?;
+                                images.push(json!([self.id_ref(*id)?, img_idx]));
                             }
                             let mut cells_t: Vec<(&u32, &Slot)> = t.cells.iter().collect();
                             cells_t.sort_by_key(|(cid, _)| **cid);
@@ -4382,7 +4475,7 @@ impl<'v> ContEnc<'v> {
                             let mut coro_imgs = Vec::with_capacity(coros_t.len());
                             for (cid, (sv, p, e)) in coros_t {
                                 let svj = match sv {
-                                    Some(s) => self.saved_ref(s)?,
+                                    Some(s) => self.saved_ref(s, false)?,
                                     None => J::Null,
                                 };
                                 coro_imgs.push(json!([
@@ -4396,13 +4489,12 @@ impl<'v> ContEnc<'v> {
                         }
                     }
                 };
-                let shot_state = if is_root {
-                    J::Null
-                } else {
-                    self.id_ref(c.shot_state)?
-                };
+                let shot_state = self.id_ref(c.shot_state)?;
                 let mut asyncs = Vec::with_capacity(c.asyncs.len());
                 for &(cid, pid) in &c.asyncs {
+                    if let Some(owner_id) = obj_id {
+                        self.coro_owners.entry(cid).or_insert(owner_id);
+                    }
                     asyncs.push(json!([self.coro_ref(cid)?, self.id_ref(pid)?]));
                 }
                 let mut guards = Vec::with_capacity(c.guards.len());
@@ -4417,7 +4509,7 @@ impl<'v> ContEnc<'v> {
                     c.worlds.to_vec(),
                     c.active,
                     self.atom_ref(c.op)?,
-                    if is_root { 0 } else { c.used },
+                    c.used,
                     c.flags,
                     trail,
                     shot_state,
@@ -4441,7 +4533,8 @@ enum ObjRefCode {
 /// Serializes guest continuation `root_k` (including its capture-time trail view, worlds, closures, async coroutines,
 /// and guards) into an authenticated, encrypted `EFFSEAL2` envelope sealed with `vm.host.continuation_key`.
 pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, ContSerErr> {
-    let (op_name, root_trail) = match vm.heap.get(root_k as usize).map(|o| &o.kind) {
+    let (op_name, root_trail, root_settlings) = match vm.heap.get(root_k as usize).map(|o| &o.kind)
+    {
         Some(Kind::Continuation(c)) => {
             let op_name = vm.atoms.text(c.op).to_owned();
             let Some(saved) = c.saved.as_deref() else {
@@ -4455,7 +4548,16 @@ pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, Con
                     "Continuation for '{op_name}' has {frames} frames, which cannot be restored."
                 )));
             }
-            (op_name, c.trail.as_deref())
+            let h_settling = c
+                .trail
+                .as_deref()
+                .and_then(|t| t.objs.get(&c.handler))
+                .or_else(|| vm.heap.get(c.handler as usize))
+                .and_then(|o| match &o.kind {
+                    Kind::Handler(h) => h.async_settling,
+                    _ => None,
+                });
+            (op_name, c.trail.as_deref(), [c.async_settling, h_settling])
         }
         _ => {
             return Err(ContSerErr::Type(
@@ -4475,6 +4577,7 @@ pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, Con
             .collect(),
         root_k,
         root_trail,
+        root_settlings,
         op_name,
         str_map: FxHashMap::default(),
         strings: Vec::new(),
@@ -4486,6 +4589,8 @@ pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, Con
         objs: Vec::new(),
         obj_worlds: Vec::new(),
         work_objs: Vec::new(),
+        trail_imgs: Vec::new(),
+        work_trail_imgs: Vec::new(),
         cell_map: FxHashMap::default(),
         cells: Vec::new(),
         cell_worlds: Vec::new(),
@@ -4493,6 +4598,7 @@ pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, Con
         coro_map: FxHashMap::default(),
         coros: Vec::new(),
         work_coros: Vec::new(),
+        coro_owners: FxHashMap::default(),
         owned_worlds: rustc_hash::FxHashSet::default(),
     };
 
@@ -4501,7 +4607,12 @@ pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, Con
         _ => return Err(enc.refuse("root is not a continuation object.")),
     };
 
-    while !enc.work_objs.is_empty() || !enc.work_cells.is_empty() || !enc.work_coros.is_empty() {
+    let mut coro_cids: Vec<(usize, u32)> = Vec::new();
+    while !enc.work_objs.is_empty()
+        || !enc.work_trail_imgs.is_empty()
+        || !enc.work_cells.is_empty()
+        || !enc.work_coros.is_empty()
+    {
         while let Some((idx, id)) = enc.work_objs.pop() {
             let is_root = id == root_k;
             let obj = if is_root {
@@ -4511,7 +4622,10 @@ pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, Con
                     .and_then(|t| t.objs.get(&id))
                     .unwrap_or(&vm.heap[id as usize])
             };
-            enc.objs[idx] = enc.encode_obj(obj, is_root)?;
+            enc.objs[idx] = enc.encode_obj(obj, Some(id))?;
+        }
+        while let Some((idx, o)) = enc.work_trail_imgs.pop() {
+            enc.trail_imgs[idx] = enc.encode_obj(o, None)?;
         }
         while let Some((idx, cell_id)) = enc.work_cells.pop() {
             let sl = enc
@@ -4522,25 +4636,37 @@ pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, Con
             enc.cells[idx] = enc.slot_ref(&sl)?;
         }
         while let Some((idx, cid)) = enc.work_coros.pop() {
+            coro_cids.push((idx, cid));
             let co = &vm.coroutines[cid as usize];
             let (sv_ref, prom, env) = match enc.root_trail.and_then(|t| t.coroutines.get(&cid)) {
                 Some((sv, p, e)) => (sv.as_deref(), *p, *e),
                 None => (co.saved.as_deref(), co.promise, co.handler_env),
             };
             let sv_json = match sv_ref {
-                Some(s) => enc.saved_ref(s)?,
+                Some(s) => enc.saved_ref(s, false)?,
                 None => J::Null,
             };
-            let owner = co
-                .owner
-                .filter(|&o| o == root_k || enc.obj_map.contains_key(&o));
             enc.coros[idx] = json!([
                 sv_json,
                 enc.opt_id_ref(prom)?,
-                enc.opt_id_ref(owner)?,
+                J::Null,
                 enc.opt_id_ref(env)?
             ]);
         }
+    }
+
+    // Resolve coroutine owners deterministically after the entire object graph is known (from serialized `Cont::asyncs`).
+    for (idx, cid) in coro_cids {
+        if let Some(&owner_id) = enc.coro_owners.get(&cid)
+            && let Some(owner_j) = enc.obj_map.get(&owner_id).map(|&oi| json!(oi))
+            && let J::Array(items) = &mut enc.coros[idx]
+        {
+            items[2] = owner_j;
+        }
+    }
+
+    if enc.owned_worlds.len() > MAX_CONTINUATION_WORLDS {
+        return Err(enc.range(format!("holds more than {MAX_CONTINUATION_WORLDS} worlds.")));
     }
 
     // Build topologically sorted world table for `owned_worlds` (parents before children; outside parents become 0).
@@ -4594,8 +4720,9 @@ pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, Con
     let payload = json!({
         "format": crate::seal::GUEST_CONTINUATION_DOMAIN,
         "build": build_id(),
-        "bytecode": vm_bytecode_hash(vm),
+        "program": vm_program_digest(vm),
         "code": vm.protos.len(),
+        "hasFromAsync": has_from_async_compiled(vm),
         "loaded": vm.realm.std.loaded,
         "strings": enc.strings,
         "atoms": enc.atoms,
@@ -4604,6 +4731,7 @@ pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, Con
         "cells": tagged_cells,
         "coroutines": enc.coros,
         "objs": tagged_objs,
+        "trailImgs": enc.trail_imgs,
         "root": root_idx,
     });
     let json_bytes = serde_json::to_vec(&payload)
@@ -4626,19 +4754,41 @@ pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, Con
 struct ContDec<'a> {
     natives: &'static Natives,
     protos: &'a [Arc<crate::bytecode::FuncProto>],
+    /// Extra `(code_len, captures_len)` metadata for `Array.fromAsync` protos during Phase 1 staging before commit.
+    extra_protos: &'a [(usize, usize)],
     native_proto: &'a Arc<crate::bytecode::FuncProto>,
     str_ids: &'a [u32],
     atom_ids: &'a [Atom],
     big_vals: &'a [Value],
     obj_ids: &'a [Id],
+    trail_img_jsons: &'a [J],
     cell_ids: &'a [u32],
     coro_ids: &'a [u32],
     world_map: &'a FxHashMap<u32, u32>,
     caller_world: u32,
     std_ids: [Id; STD_SLOT_COUNT],
+    used_std_bits: std::cell::Cell<u16>,
 }
 
 impl ContDec<'_> {
+    fn proto_meta(&self, idx: usize) -> R<(usize, usize)> {
+        if let Some(p) = self.protos.get(idx) {
+            return Ok((p.code.len(), p.captures.len()));
+        }
+        let extra = idx.saturating_sub(self.protos.len());
+        self.extra_protos
+            .get(extra)
+            .copied()
+            .ok_or_else(|| invalid("a function is not in the program."))
+    }
+
+    fn proto_arc(&self, idx: usize) -> Arc<crate::bytecode::FuncProto> {
+        self.protos
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| self.native_proto.clone())
+    }
+
     fn id(&self, j: &J) -> R<Id> {
         match j {
             J::Number(_) => {
@@ -4666,6 +4816,8 @@ impl ContDec<'_> {
                     if id == 0 {
                         return Err(invalid("a built-in prototype slot is unavailable."));
                     }
+                    self.used_std_bits
+                        .set(self.used_std_bits.get() | std_slot_lazy_bit(slot));
                     Ok(id)
                 }
                 _ => Err(invalid("a continuation object reference is malformed.")),
@@ -4762,6 +4914,8 @@ impl ContDec<'_> {
                     if id == 0 {
                         return Err(invalid("a built-in prototype slot is unavailable."));
                     }
+                    self.used_std_bits
+                        .set(self.used_std_bits.get() | std_slot_lazy_bit(slot));
                     Value::Obj(id)
                 }
                 t if t.starts_with('n') => {
@@ -4792,6 +4946,16 @@ impl ContDec<'_> {
     }
 
     fn slot(&self, j: &J) -> R<Slot> {
+        if let Some(rest) = j.as_str().and_then(|s| s.strip_prefix('C')) {
+            let idx = rest
+                .parse::<usize>()
+                .map_err(|_| invalid("a continuation cell slot reference is malformed."))?;
+            let cid = *self
+                .cell_ids
+                .get(idx)
+                .ok_or_else(|| invalid("a continuation cell slot reference is out of range."))?;
+            return Ok(Slot(cid as u64));
+        }
         Ok(Slot::pack(self.val(j)?))
     }
 
@@ -4908,16 +5072,18 @@ impl ContDec<'_> {
         let kind_j = at(j, 7)?;
         let native = at(kind_j, 0)?.as_str() == Some("x");
         let proto = usize_(at(j, 0)?)?;
-        if !native && proto >= self.protos.len() {
-            return Err(invalid("a frame's function is not in the program."));
-        }
+        let (code_len, captures_len) = if native {
+            (self.native_proto.code.len(), 0)
+        } else {
+            self.proto_meta(proto)?
+        };
         let func = if native {
             self.native_proto.clone()
         } else {
-            self.protos[proto].clone()
+            self.proto_arc(proto)
         };
         let pc = usize_(at(j, 1)?)?;
-        if pc >= func.code.len() {
+        if pc >= code_len {
             return Err(invalid(format!("a frame's pc {pc} is out of range.")));
         }
         let kind = match at(kind_j, 0)?.as_str() {
@@ -4933,7 +5099,13 @@ impl ContDec<'_> {
                         .map_err(|_| invalid("a native frame's step is unknown."))?,
                     None => 0,
                 };
-                FrameKind::Native(op, sub)
+                let fk = FrameKind::Native(op, sub);
+                if is_forbidden_portable_frame(fk) {
+                    return Err(invalid(
+                        "a host-effect wait frame is forbidden in a continuation.",
+                    ));
+                }
+                fk
             }
             Some("a") => FrameKind::Async(self.coro_id(at(kind_j, 1)?)?),
             Some("g") => {
@@ -4957,6 +5129,11 @@ impl ContDec<'_> {
             .iter()
             .map(|c| self.cell_id(c))
             .collect::<R<_>>()?;
+        if !native && upvals.len() != captures_len {
+            return Err(invalid(
+                "a frame's upvalues do not match its function's captures.",
+            ));
+        }
         let yield_pc_j = at(j, 9)?;
         let yield_pc = if kind
             == FrameKind::Native(crate::native::NativeOp::Effects, crate::effects::HANDLE)
@@ -5015,9 +5192,17 @@ impl ContDec<'_> {
                 })
             })
             .collect::<R<Vec<Handler>>>()?;
+        let stack = self.slots(at(j, 1)?)?;
+        for f in &above {
+            if f.base > stack.len() || f.hbase as usize > handlers.len() {
+                return Err(invalid(
+                    "a saved frame's stack or handler base is out of range.",
+                ));
+            }
+        }
         let saved = Box::new(SavedFrame {
             frame,
-            stack: self.slots(at(j, 1)?)?,
+            stack,
             handlers,
             started: boolean(at(j, 3)?)?,
             above,
@@ -5046,7 +5231,13 @@ impl ContDec<'_> {
             .ok_or_else(|| invalid("a continuation world id is unknown."))
     }
 
-    fn obj(&self, vm: Option<&mut Vm>, j: &J, is_root: bool, root_shot_state: Id) -> R<Obj> {
+    fn obj(
+        &self,
+        vm: Option<&mut Vm>,
+        j: &J,
+        is_root: bool,
+        decoded_imgs: Option<&[Obj]>,
+    ) -> R<Obj> {
         let proto = self.opt_id(at(j, 0)?)?;
         let flags = u32_(at(j, 1)?)? as u8;
         let mut items = Vec::new();
@@ -5060,7 +5251,7 @@ impl ContDec<'_> {
                 flags: u32_(at(p, 2)?)? as u8,
             });
         }
-        let kind = self.kind(vm, at(j, 3)?, is_root, root_shot_state)?;
+        let kind = self.kind(vm, at(j, 3)?, is_root, decoded_imgs)?;
         Ok(Obj {
             props: Props::from_items(items),
             proto,
@@ -5070,7 +5261,13 @@ impl ContDec<'_> {
         })
     }
 
-    fn kind(&self, mut vm: Option<&mut Vm>, j: &J, is_root: bool, root_shot_state: Id) -> R<Kind> {
+    fn kind(
+        &self,
+        vm: Option<&mut Vm>,
+        j: &J,
+        is_root: bool,
+        decoded_imgs: Option<&[Obj]>,
+    ) -> R<Kind> {
         if j.as_str() == Some("o") {
             return Ok(Kind::Ordinary);
         }
@@ -5081,17 +5278,18 @@ impl ContDec<'_> {
             "g" => Kind::Arguments(self.vals(f(1)?)?),
             "c" => {
                 let p = usize_(f(1)?)?;
-                if p >= self.protos.len() {
-                    return Err(invalid("a closure's function is not in the program."));
-                }
+                let (_, captures_len) = self.proto_meta(p)?;
                 let upvals: Vec<u32> = f(2)?
                     .as_array()
                     .ok_or_else(|| invalid("upvalues are not a list."))?
                     .iter()
                     .map(|c| self.cell_id(c))
                     .collect::<R<_>>()?;
+                if upvals.len() != captures_len {
+                    return Err(invalid("a closure's cells do not match its captures."));
+                }
                 Kind::Closure(Box::new(Closure {
-                    proto: self.protos[p].clone(),
+                    proto: self.proto_arc(p),
                     upvals: upvals.into(),
                     this: self.val(f(3)?)?,
                     home: self.val(f(4)?)?,
@@ -5165,10 +5363,10 @@ impl ContDec<'_> {
                 }
                 Kind::Promise(Box::new(PromiseData { state, reactions }))
             }
-            "m" => Kind::Map(Box::new(self.map(vm.as_deref_mut(), f(1)?)?)),
-            "s" => Kind::Set(Box::new(self.map(vm.as_deref_mut(), f(1)?)?)),
-            "wm" => Kind::WeakMap(Box::new(self.map(vm.as_deref_mut(), f(1)?)?)),
-            "ws" => Kind::WeakSet(Box::new(self.map(vm.as_deref_mut(), f(1)?)?)),
+            "m" => Kind::Map(Box::new(self.map(vm, f(1)?)?)),
+            "s" => Kind::Set(Box::new(self.map(vm, f(1)?)?)),
+            "wm" => Kind::WeakMap(Box::new(self.map(vm, f(1)?)?)),
+            "ws" => Kind::WeakSet(Box::new(self.map(vm, f(1)?)?)),
             "gen" => Kind::Generator(self.gen_state(f(1)?)?),
             "ai" => Kind::ArrayIter {
                 target: self.id(f(1)?)?,
@@ -5229,17 +5427,6 @@ impl ContDec<'_> {
                     .ok_or_else(|| invalid("a typed array's kind is unknown."))?,
             })),
             "st" => Kind::Storage(hex_bytes(&string(f(1)?)?)?),
-            "bi" => {
-                let digits = string(f(1)?)?;
-                let magnitude = digits.strip_prefix('-').unwrap_or(&digits);
-                let n = (magnitude.len() as u64 <= crate::builtins::bigint::MAX_BIGINT_BITS / 4)
-                    .then(|| num_bigint::BigInt::parse_bytes(digits.as_bytes(), 16))
-                    .flatten()
-                    .filter(|_| magnitude.bytes().all(|c| c.is_ascii_hexdigit()));
-                Kind::BigInt(Box::new(
-                    n.ok_or_else(|| invalid("a BigInt is malformed."))?,
-                ))
-            }
             "td" => Kind::TextDecoder(Box::new(crate::builtins::bytes::Decoder {
                 fatal: boolean(f(1)?)?,
                 ignore_bom: boolean(f(2)?)?,
@@ -5420,9 +5607,11 @@ impl ContDec<'_> {
                 worlds.dedup();
                 let active = self.map_world(u32_(f(5)?)?)?;
                 let op = self.atom(f(6)?)?;
-                let used = if is_root { 0 } else { u32_(f(7)?)? };
+                let used = u32_(f(7)?)?;
                 let flags = u32_(f(8)?)? as u8;
                 let one_shot = flags & crate::effects::ONE_SHOT != 0;
+                // Always construct decoded trails with `armed = false`; Phase 2 arms every live multi-shot trail
+                // through `vm.heap.arm(oid)` so `worlds.cover` and `worlds.armed` stay exact.
                 let trail =
                     if is_root {
                         if one_shot {
@@ -5438,10 +5627,16 @@ impl ContDec<'_> {
                                 for o in at(t, 0)?.as_array().ok_or_else(|| {
                                     invalid("a continuation's trail is not a list.")
                                 })? {
-                                    trail.objs.insert(
-                                        self.id(at(o, 0)?)?,
-                                        self.obj(vm.as_deref_mut(), at(o, 1)?, false, 0)?,
-                                    );
+                                    let target_id = self.id(at(o, 0)?)?;
+                                    let img_idx = usize_(at(o, 1)?)?;
+                                    if img_idx >= self.trail_img_jsons.len() {
+                                        return Err(invalid(
+                                            "a continuation trail image index is out of range.",
+                                        ));
+                                    }
+                                    if let Some(imgs) = decoded_imgs {
+                                        trail.objs.insert(target_id, imgs[img_idx].clone());
+                                    }
                                 }
                                 for c in at(t, 1)?.as_array().ok_or_else(|| {
                                     invalid("a continuation's trail is not a list.")
@@ -5450,7 +5645,8 @@ impl ContDec<'_> {
                                         .cells
                                         .insert(self.cell_id(at(c, 0)?)?, self.slot(at(c, 1)?)?);
                                 }
-                                trail.armed = boolean(at(t, 2)?)?;
+                                let _ = boolean(at(t, 2)?)?;
+                                trail.armed = false;
                                 for entry in at(t, 3)?.as_array().ok_or_else(|| {
                                     invalid("a continuation's trailed coroutines are not a list.")
                                 })? {
@@ -5467,11 +5663,7 @@ impl ContDec<'_> {
                             }
                         }
                     };
-                let shot_state = if is_root {
-                    root_shot_state
-                } else {
-                    self.id(f(10)?)?
-                };
+                let shot_state = self.id(f(10)?)?;
                 let asyncs: Vec<(u32, Id)> = f(11)?
                     .as_array()
                     .ok_or_else(|| invalid("a continuation's coroutines are not a list."))?
@@ -5510,6 +5702,142 @@ impl ContDec<'_> {
     }
 }
 
+fn validate_effect_op_obj(o: &Obj, atoms_text: &[String]) -> Result<(), &'static str> {
+    let Kind::EffectOp(op) = &o.kind else {
+        return Ok(());
+    };
+    if op.name <= SYM_LAST || op.key <= SYM_LAST {
+        return Err("effect op atom is not a string key.");
+    }
+    let name_txt = atoms_text
+        .get((op.name - SYM_LAST - 1) as usize)
+        .map(String::as_str)
+        .unwrap_or("");
+    let key_txt = atoms_text
+        .get((op.key - SYM_LAST - 1) as usize)
+        .map(String::as_str)
+        .unwrap_or("");
+    if op.named {
+        if name_txt.is_empty()
+            || name_txt != key_txt
+            || name_txt.starts_with(crate::effects::LEXICAL_PREFIX)
+        {
+            return Err("named effect op is malformed.");
+        }
+    } else if !key_txt.starts_with(crate::effects::LEXICAL_PREFIX) {
+        return Err("lexical effect op is missing capability prefix.");
+    }
+    Ok(())
+}
+
+fn validate_saved_markers(s: &SavedFrame, staged_objs: &[Obj]) -> Result<(), &'static str> {
+    for f in s.frame.iter().chain(s.above.iter()) {
+        if is_handle_marker(f)
+            && !matches!(
+                staged_objs.get(f.yield_pc as usize).map(|o| &o.kind),
+                Some(Kind::Handler(_))
+            )
+        {
+            return Err("a handler marker frame does not name a Handler.");
+        }
+    }
+    Ok(())
+}
+
+fn validate_cont_record(
+    c: &crate::effects::Cont,
+    is_root: bool,
+    staged_objs: &[Obj],
+    coros_len: usize,
+) -> Result<(), &'static str> {
+    if is_root {
+        if c.aborted() {
+            return Err("an aborted continuation cannot be restored.");
+        }
+        let Some(root_saved) = c.saved.as_deref() else {
+            return Err("continuation has no saved frames.");
+        };
+        if root_saved.frame.is_none() {
+            return Err("continuation frame stack is empty.");
+        }
+    }
+    if let Some(saved) = c.saved.as_deref() {
+        let frame_count = saved.frame.iter().count() + saved.above.len();
+        if frame_count > 3 * crate::vm::MAX_DEPTH {
+            return Err("continuation frame stack exceeds maximum depth.");
+        }
+        validate_saved_markers(saved, staged_objs)?;
+        for f in saved.frame.iter().chain(saved.above.iter()) {
+            if let FrameKind::Async(cid) = f.kind
+                && !c.asyncs.iter().any(|(r, _)| *r == cid)
+            {
+                return Err("continuation async frame is missing from asyncs table.");
+            }
+        }
+    }
+    if c.world == 0 {
+        return Err("continuation world is invalid.");
+    }
+    match staged_objs.get(c.handler as usize).map(|o| &o.kind) {
+        Some(Kind::Handler(h)) => {
+            if !matches!(
+                staged_objs.get(h.spec as usize).map(|o| &o.kind),
+                Some(Kind::HandlerSpec(_))
+            ) {
+                return Err("continuation handler spec is invalid.");
+            }
+        }
+        _ => return Err("continuation handler is invalid."),
+    }
+    match staged_objs.get(c.shot_state as usize).map(|o| &o.kind) {
+        Some(Kind::SharedCell(Value::Num(n))) if n.is_finite() && *n >= 0.0 => {}
+        _ => return Err("continuation shot_state is invalid."),
+    }
+    for &(cid, pid) in &c.asyncs {
+        if (cid as usize) >= coros_len
+            || !matches!(
+                staged_objs.get(pid as usize).map(|o| &o.kind),
+                Some(Kind::Promise(_))
+            )
+        {
+            return Err("continuation async coroutine entry is invalid.");
+        }
+    }
+    for &(gid, _) in &c.guards {
+        if !matches!(
+            staged_objs.get(gid as usize).map(|o| &o.kind),
+            Some(Kind::ResourceGuard(_))
+        ) {
+            return Err("continuation resource guard is invalid.");
+        }
+    }
+    if let Some(d) = c.saved_delimited
+        && !matches!(
+            staged_objs.get(d as usize).map(|o| &o.kind),
+            Some(Kind::DelimitedScheduler(_))
+        )
+    {
+        return Err("continuation delimited scheduler is invalid.");
+    }
+    if let Some(p) = c.async_settling
+        && !matches!(
+            staged_objs.get(p as usize).map(|o| &o.kind),
+            Some(Kind::Promise(_))
+        )
+    {
+        return Err("continuation settling promise is invalid.");
+    }
+    if let Some(p) = c.async_inner
+        && !matches!(
+            staged_objs.get(p as usize).map(|o| &o.kind),
+            Some(Kind::Promise(_))
+        )
+    {
+        return Err("continuation inner promise is invalid.");
+    }
+    Ok(())
+}
+
 /// Authenticates, validates, and atomically restores an `EFFSEAL2` guest continuation (`k.toBytes()`) into `vm`.
 pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id, String> {
     fn fail(msg: impl fmt::Display) -> String {
@@ -5536,6 +5864,10 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
             "saved by another build ({build}); this runtime is {expected_build}."
         )));
     }
+    let prog = parsed.get("program").and_then(J::as_str).unwrap_or("");
+    if prog != vm_program_digest(vm) {
+        return Err(fail("continuation belongs to a different program."));
+    }
     let loaded = parsed
         .get("loaded")
         .and_then(J::as_u64)
@@ -5546,17 +5878,27 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
         .and_then(J::as_u64)
         .map(|n| n as usize)
         .ok_or_else(|| fail("missing code table size."))?;
-    if code_len > vm.protos.len() && loaded & crate::builtins::LAZY_FROM_ASYNC != 0 {
-        crate::builtins::array::from_async_code(vm, false);
-    }
-    let bc = parsed.get("bytecode").and_then(J::as_str).unwrap_or("");
-    if bc != vm_bytecode_hash(vm) {
-        return Err(fail(
-            "continuation belongs to a different program's bytecode.",
-        ));
+    let payload_from_async = parsed
+        .get("hasFromAsync")
+        .and_then(J::as_bool)
+        .unwrap_or(false);
+    let receiver_from_async = has_from_async_compiled(vm);
+    let need_compile_from_async = payload_from_async && !receiver_from_async;
+    let extra_protos: &[(usize, usize)] = if need_compile_from_async {
+        crate::builtins::array::from_async_meta()
+    } else {
+        &[]
+    };
+    let expected_code_len = vm.protos.len() + extra_protos.len();
+    if code_len != expected_code_len
+        && !(receiver_from_async
+            && !payload_from_async
+            && code_len + crate::builtins::array::from_async_meta().len() == vm.protos.len())
+    {
+        return Err(fail("continuation code table does not match this program."));
     }
 
-    // Phase 1: parse & validate everything into staged structures before mutating `vm` heap/worlds/cells.
+    // Phase 1: parse & validate EVERYTHING into staged structures before mutating `vm`!
     let strings_j = field_list(&parsed, "strings").map_err(|e| fail(e.message))?;
     let atoms_j = field_list(&parsed, "atoms").map_err(|e| fail(e.message))?;
     let bigints_j = field_list(&parsed, "bigints").map_err(|e| fail(e.message))?;
@@ -5564,6 +5906,7 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
     let cells_j = field_list(&parsed, "cells").map_err(|e| fail(e.message))?;
     let coros_j = field_list(&parsed, "coroutines").map_err(|e| fail(e.message))?;
     let objs_j = field_list(&parsed, "objs").map_err(|e| fail(e.message))?;
+    let trail_imgs_j = field_list(&parsed, "trailImgs").map_err(|e| fail(e.message))?;
     let root_idx = field(&parsed, "root")
         .and_then(usize_)
         .map_err(|e| fail(e.message))?;
@@ -5574,7 +5917,7 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
         || worlds_j.len() > MAX_CONTINUATION_WORLDS
         || cells_j.len() > MAX_CONTINUATION_AUX
         || coros_j.len() > MAX_CONTINUATION_COROS
-        || objs_j.len() > MAX_CONTINUATION_RECORDS
+        || objs_j.len() + trail_imgs_j.len() > MAX_CONTINUATION_RECORDS
         || root_idx >= objs_j.len()
     {
         return Err(fail(
@@ -5604,13 +5947,13 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
         bigints_parsed.push(n);
     }
 
-    // Validate worlds list is strictly topological (parents before children, zero cycles, no 0/duplicates).
+    // Validate worlds list is strictly topological (parents BEFORE children, zero self-parents/cycles, no 0/dups).
     let mut world_pairs: Vec<(u32, u32)> = Vec::with_capacity(worlds_j.len());
     let mut seen_worlds = rustc_hash::FxHashSet::default();
     for wj in worlds_j {
         let old_w = at(wj, 0).and_then(u32_).map_err(|e| fail(e.message))?;
         let old_p = at(wj, 1).and_then(u32_).map_err(|e| fail(e.message))?;
-        if old_w == 0 || !seen_worlds.insert(old_w) {
+        if old_w == 0 || seen_worlds.contains(&old_w) {
             return Err(fail(
                 "continuation world ancestry has invalid or duplicate world id.",
             ));
@@ -5620,18 +5963,32 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
                 "continuation world ancestry is not acyclic topological order.",
             ));
         }
+        seen_worlds.insert(old_w);
         world_pairs.push((old_w, old_p));
     }
 
     let mut obj_world_tags = Vec::with_capacity(objs_j.len());
     let mut obj_bodies = Vec::with_capacity(objs_j.len());
-    for oj in objs_j {
+    let mut nested_armed_flags: Vec<bool> = Vec::with_capacity(objs_j.len());
+    for (i, oj) in objs_j.iter().enumerate() {
         let w = at(oj, 0).and_then(u32_).map_err(|e| fail(e.message))?;
         if w != 0 && !seen_worlds.contains(&w) {
             return Err(fail("an object names an unknown continuation world."));
         }
+        let body = at(oj, 1).map_err(|e| fail(e.message))?;
+        let was_armed = if i != root_idx
+            && let Some(kind_j) = body.get(3)
+            && kind_j.get(0).and_then(J::as_str) == Some("k")
+            && let Some(trail_j) = kind_j.get(9)
+            && !trail_j.is_null()
+        {
+            trail_j.get(2).and_then(J::as_bool).unwrap_or(false)
+        } else {
+            false
+        };
         obj_world_tags.push(w);
-        obj_bodies.push(at(oj, 1).map_err(|e| fail(e.message))?);
+        obj_bodies.push(body);
+        nested_armed_flags.push(was_armed);
     }
     let mut cell_world_tags = Vec::with_capacity(cells_j.len());
     let mut cell_vals = Vec::with_capacity(cells_j.len());
@@ -5662,54 +6019,45 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
     let stage_dec = ContDec {
         natives: natives(),
         protos: &vm.protos,
+        extra_protos,
         native_proto: &vm.native_proto,
         str_ids: &synthetic_strs,
         atom_ids: &synthetic_atoms,
         big_vals: &synthetic_bigs,
         obj_ids: &synthetic_objs,
+        trail_img_jsons: trail_imgs_j,
         cell_ids: &synthetic_cells,
         coro_ids: &synthetic_coros,
         world_map: &synthetic_worlds,
         caller_world: 0,
         std_ids: synthetic_std,
+        used_std_bits: std::cell::Cell::new(0),
     };
 
+    let mut staged_trail_imgs = Vec::with_capacity(trail_imgs_j.len());
+    for tj in trail_imgs_j {
+        let o = stage_dec
+            .obj(None, tj, false, None)
+            .map_err(|e| fail(e.message))?;
+        validate_effect_op_obj(&o, &atoms_text).map_err(fail)?;
+        staged_trail_imgs.push(o);
+    }
     let mut staged_objs = Vec::with_capacity(obj_bodies.len());
     for (i, body) in obj_bodies.iter().enumerate() {
         let o = stage_dec
-            .obj(None, body, i == root_idx, 0)
+            .obj(None, body, i == root_idx, None)
             .map_err(|e| fail(e.message))?;
-        // Validate EffectOp invariants (named ops cannot spoof lexical prefix; lexical ops must carry it).
-        if let Kind::EffectOp(op) = &o.kind {
-            let name_txt = atoms_text
-                .get((op.name.saturating_sub(SYM_LAST + 1)) as usize)
-                .map(String::as_str)
-                .unwrap_or("");
-            let key_txt = atoms_text
-                .get((op.key.saturating_sub(SYM_LAST + 1)) as usize)
-                .map(String::as_str)
-                .unwrap_or("");
-            if op.named {
-                if name_txt.is_empty()
-                    || name_txt != key_txt
-                    || name_txt.starts_with(crate::effects::LEXICAL_PREFIX)
-                {
-                    return Err(fail("named effect op is malformed."));
-                }
-            } else if !key_txt.starts_with(crate::effects::LEXICAL_PREFIX) {
-                return Err(fail("lexical effect op is missing capability prefix."));
-            }
-        }
+        validate_effect_op_obj(&o, &atoms_text).map_err(fail)?;
         staged_objs.push(o);
     }
     for cv in &cell_vals {
         stage_dec.slot(cv).map_err(|e| fail(e.message))?;
     }
     for coj in coros_j {
-        if let Ok(sv) = at(coj, 0)
-            && !sv.is_null()
-        {
-            stage_dec.saved(sv).map_err(|e| fail(e.message))?;
+        let sv_j = at(coj, 0).map_err(|e| fail(e.message))?;
+        if !sv_j.is_null() {
+            let sv = stage_dec.saved(sv_j).map_err(|e| fail(e.message))?;
+            validate_saved_markers(&sv, &staged_objs).map_err(fail)?;
         }
         let prom = at(coj, 1)
             .and_then(|v| stage_dec.opt_id(v))
@@ -5722,9 +6070,17 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
         {
             return Err(fail("a coroutine's promise is not a Promise."));
         }
-        let _owner = at(coj, 2)
+        let owner = at(coj, 2)
             .and_then(|v| stage_dec.opt_id(v))
             .map_err(|e| fail(e.message))?;
+        if let Some(oid) = owner
+            && !matches!(
+                staged_objs.get(oid as usize).map(|o| &o.kind),
+                Some(Kind::Continuation(_))
+            )
+        {
+            return Err(fail("a coroutine's owner is not a Continuation."));
+        }
         let env = at(coj, 3)
             .and_then(|v| stage_dec.opt_id(v))
             .map_err(|e| fail(e.message))?;
@@ -5738,104 +6094,47 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
         }
     }
 
-    // Validate root Continuation invariants on `staged_objs[root_idx]`.
-    let Kind::Continuation(root_c) = &staged_objs[root_idx].kind else {
+    // Validate root AND every nested Continuation (plus Generators/AsyncGenerators) in `staged_objs` & `staged_trail_imgs`.
+    if !matches!(staged_objs[root_idx].kind, Kind::Continuation(_)) {
         return Err(fail("root value is not a Continuation."));
-    };
-    if root_c.aborted() {
-        return Err(fail("an aborted continuation cannot be restored."));
     }
-    let Some(root_saved) = root_c.saved.as_deref() else {
-        return Err(fail("continuation has no saved frames."));
-    };
-    if root_saved.frame.is_none() {
-        return Err(fail("continuation frame stack is empty."));
-    }
-    let frame_count = 1 + root_saved.above.len();
-    if frame_count > 3 * crate::vm::MAX_DEPTH {
-        return Err(fail("continuation frame stack exceeds maximum depth."));
-    }
-    if root_c.world == 0 {
-        return Err(fail("continuation world is invalid."));
-    }
-    match staged_objs.get(root_c.handler as usize).map(|o| &o.kind) {
-        Some(Kind::Handler(h)) => {
-            if !matches!(
-                staged_objs.get(h.spec as usize).map(|o| &o.kind),
-                Some(Kind::HandlerSpec(_))
-            ) {
-                return Err(fail("continuation handler spec is invalid."));
+    for (i, o) in staged_objs.iter().enumerate() {
+        match &o.kind {
+            Kind::Continuation(c) => {
+                validate_cont_record(c, i == root_idx, &staged_objs, coros_j.len())
+                    .map_err(fail)?;
             }
-        }
-        _ => return Err(fail("continuation handler is invalid.")),
-    }
-    for &(cid, pid) in &root_c.asyncs {
-        if (cid as usize) >= coros_j.len()
-            || !matches!(
-                staged_objs.get(pid as usize).map(|o| &o.kind),
-                Some(Kind::Promise(_))
-            )
-        {
-            return Err(fail("continuation async coroutine entry is invalid."));
+            Kind::Generator(GenState::Suspended(s) | GenState::Running(s)) => {
+                validate_saved_markers(s, &staged_objs).map_err(fail)?;
+            }
+            Kind::AsyncGenerator(ag) => {
+                if let GenState::Suspended(s) | GenState::Running(s) = &ag.state {
+                    validate_saved_markers(s, &staged_objs).map_err(fail)?;
+                }
+            }
+            _ => {}
         }
     }
-    for f in root_saved.frame.iter().chain(root_saved.above.iter()) {
-        if let FrameKind::Async(cid) = f.kind
-            && !root_c.asyncs.iter().any(|(r, _)| *r == cid)
-        {
-            return Err(fail(
-                "continuation async frame is missing from asyncs table.",
-            ));
-        }
-    }
-    for &(gid, _) in &root_c.guards {
-        if !matches!(
-            staged_objs.get(gid as usize).map(|o| &o.kind),
-            Some(Kind::ResourceGuard(_))
-        ) {
-            return Err(fail("continuation resource guard is invalid."));
-        }
-    }
-    if let Some(d) = root_c.saved_delimited
-        && !matches!(
-            staged_objs.get(d as usize).map(|o| &o.kind),
-            Some(Kind::DelimitedScheduler(_))
-        )
-    {
-        return Err(fail("continuation delimited scheduler is invalid."));
-    }
-    if let Some(p) = root_c.async_settling
-        && !matches!(
-            staged_objs.get(p as usize).map(|o| &o.kind),
-            Some(Kind::Promise(_))
-        )
-    {
-        return Err(fail("continuation settling promise is invalid."));
-    }
-    if let Some(p) = root_c.async_inner
-        && !matches!(
-            staged_objs.get(p as usize).map(|o| &o.kind),
-            Some(Kind::Promise(_))
-        )
-    {
-        return Err(fail("continuation inner promise is invalid."));
-    }
-
-    // Collect any lazy built-in bits needed by `loaded` (and ensure `LAZY_EFFECTS`).
-    let mut need_lazy = loaded | crate::builtins::LAZY_EFFECTS;
-    for slot in 0..STD_SLOT_COUNT {
-        let bit = std_slot_lazy_bit(slot);
-        if loaded & bit != 0 {
-            need_lazy |= bit;
+    for o in &staged_trail_imgs {
+        if let Kind::Continuation(c) = &o.kind {
+            validate_cont_record(c, false, &staged_objs, coros_j.len()).map_err(fail)?;
         }
     }
 
-    // Phase 2: atomic commit into `vm` (all structural validation has already succeeded!).
+    // Fold every Std(slot) bit actually referenced during Phase 1 into `need_lazy` so Phase 2 is infallible.
+    let need_lazy = loaded | stage_dec.used_std_bits.get() | crate::builtins::LAZY_EFFECTS;
+
+    // Phase 2: atomic commit into `vm` (all structural & program validation has already succeeded!).
     for bit in 0..16 {
         let mask = 1u16 << bit;
         if need_lazy & mask != 0 {
             crate::builtins::ensure(vm, mask);
         }
+    }
+    if need_compile_from_async && !crate::builtins::array::ensure_from_async_live(vm) {
+        return Err(fail(
+            "Array.fromAsync built-in code could not be initialized.",
+        ));
     }
     let std_ids: [Id; STD_SLOT_COUNT] = std::array::from_fn(|slot| std_slot_get(vm, slot));
 
@@ -5858,8 +6157,9 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
     let mut cell_ids = Vec::with_capacity(cell_vals.len());
     for &w in &cell_world_tags {
         let cid = vm.new_cell() as u32;
-        if w != 0 {
-            vm.tag_cell(cid, world_map[&w]);
+        let target_w = if w != 0 { world_map[&w] } else { caller_world };
+        if target_w != 0 {
+            vm.tag_cell(cid, target_w);
         }
         cell_ids.push(cid);
     }
@@ -5876,13 +6176,20 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
         coro_ids.push(cid);
     }
 
-    let root_shot_state = crate::effects::new_shot_state(vm);
     let mut obj_ids = Vec::with_capacity(obj_bodies.len());
     let saved_world = std::mem::take(&mut vm.heap.world);
-    for &w in &obj_world_tags {
+    for (i, &w) in obj_world_tags.iter().enumerate() {
         let oid = vm.alloc(Obj::new(None, Kind::Ordinary));
-        if w != 0 {
-            vm.tag_obj(oid, world_map[&w]);
+        let is_shared = matches!(staged_objs[i].kind, Kind::SharedCell(_));
+        let target_w = if is_shared {
+            0
+        } else if w != 0 {
+            world_map[&w]
+        } else {
+            caller_world
+        };
+        if target_w != 0 {
+            vm.tag_obj(oid, target_w);
         }
         obj_ids.push(oid);
     }
@@ -5893,23 +6200,34 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
     let real_dec = ContDec {
         natives: natives(),
         protos: &protos_snap,
+        extra_protos: &[],
         native_proto: &native_proto_snap,
         str_ids: &str_ids,
         atom_ids: &atom_ids,
         big_vals: &big_vals,
         obj_ids: &obj_ids,
+        trail_img_jsons: trail_imgs_j,
         cell_ids: &cell_ids,
         coro_ids: &coro_ids,
         world_map: &world_map,
         caller_world,
         std_ids,
+        used_std_bits: std::cell::Cell::new(0),
     };
 
+    let mut decoded_trail_imgs = Vec::with_capacity(trail_imgs_j.len());
+    for tj in trail_imgs_j {
+        decoded_trail_imgs.push(
+            real_dec
+                .obj(Some(vm), tj, false, None)
+                .map_err(|e| fail(e.message))?,
+        );
+    }
     let mut decoded_objs = Vec::with_capacity(obj_bodies.len());
     for (i, body) in obj_bodies.iter().enumerate() {
         decoded_objs.push(
             real_dec
-                .obj(Some(vm), body, i == root_idx, root_shot_state)
+                .obj(Some(vm), body, i == root_idx, Some(&decoded_trail_imgs))
                 .map_err(|e| fail(e.message))?,
         );
     }
@@ -5946,18 +6264,28 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
     for (cid, co) in coro_ids.iter().zip(decoded_coros) {
         vm.coroutines[*cid as usize] = co;
     }
+    // Account for restored trail images, cells, and coroutines against `max_heap_bytes`.
+    let extra_bytes = (decoded_trail_imgs.len() as u64) * crate::heap::OBJECT_BYTES
+        + (cell_ids.len() as u64) * crate::heap::ELEMENT_BYTES
+        + (coro_ids.len() as u64) * crate::heap::OBJECT_BYTES;
+    if extra_bytes > 0 {
+        vm.charge_heap(extra_bytes);
+    }
+
     let mut conts_to_arm = Vec::new();
-    for (&oid, obj) in obj_ids.iter().zip(decoded_objs) {
+    for (i, (&oid, obj)) in obj_ids.iter().zip(decoded_objs).enumerate() {
         let is_cont = matches!(obj.kind, Kind::Continuation(_));
-        let arm = matches!(
-            &obj.kind,
-            Kind::Continuation(c) if c.trail.is_some() && !c.aborted()
-        );
+        let should_arm = match &obj.kind {
+            Kind::Continuation(c) if c.trail.is_some() && !c.aborted() => {
+                i == root_idx || nested_armed_flags[i]
+            }
+            _ => false,
+        };
         vm.heap[oid as usize] = obj;
         if is_cont {
             vm.own_coroutines(oid);
         }
-        if arm {
+        if should_arm {
             conts_to_arm.push(oid);
         }
     }

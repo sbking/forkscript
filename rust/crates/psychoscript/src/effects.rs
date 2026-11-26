@@ -2314,13 +2314,13 @@ fn serialize_cont_with_hooks(vm: &mut Vm, k: Id, skip_hooks: bool) -> Res {
             let op_k = vm.atoms.intern_static("op");
             let op_v = Value::Str(vm.atoms.atom_str(op));
             vm.define(info, op_k, op_v);
-            let _ = vm.enter_native_with(
+            vm.enter_native_with(
                 NativeOp::Effects,
                 SUSPEND_SERIALIZE,
                 Value::Undef,
                 Value::Undef,
                 &[hooks_arr, Value::Obj(info), Value::Num(0.0), Value::Obj(k)],
-            );
+            )?;
             return Ok(Value::Undef);
         }
     }
@@ -2347,7 +2347,7 @@ fn suspend_serialize_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, 
             let Some(k) = fr.get(vm, SS_K).as_obj() else {
                 return Err(vm.type_error("Effect.serialize expects a Continuation."));
             };
-            let bytes = finish_serialize_continuation(vm, k)?;
+            let bytes = serialize_cont_with_hooks(vm, k, true)?;
             Ok(Step::Done(bytes))
         }
     }

@@ -10,7 +10,7 @@
 //! `encKey = HMAC-SHA256(key, "effscript-seal-v2 encryption\0")`
 //! `macKey = HMAC-SHA256(key, "effscript-seal-v2 authentication\0")`
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::hint::black_box;
 
 pub const MAGIC: &[u8; 8] = b"EFFSEAL2";
 pub const NONCE_BYTES: usize = 16;
@@ -165,30 +165,29 @@ pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     sha256(&[&outer, &inner_hash])
 }
 
-/// Fills `buf` with CSPRNG bytes from `/dev/urandom` on Unix, or a SHA-256-mixed high-entropy fallback.
+/// Fills a `Vec<u8>` of length `n` with cryptographically secure random bytes from the OS CSPRNG.
+/// Fails closed rather than falling back to predictable entropy so default continuation keys and CTR nonces are
+/// never silently weakened.
 pub fn random_bytes(n: usize) -> Vec<u8> {
-    use std::io::Read;
     let mut buf = vec![0u8; n];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-        && f.read_exact(&mut buf).is_ok()
-    {
+    if n == 0 {
         return buf;
     }
-    static COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
-    let mut at = 0usize;
-    while at < n {
-        let now = crate::time::SystemTime::now()
-            .duration_since(crate::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let c = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let addr = (&at as *const usize as usize) as u64;
-        let block = sha256(&[&now.to_le_bytes(), &c.to_le_bytes(), &addr.to_le_bytes()]);
-        let take = (n - at).min(32);
-        buf[at..at + take].copy_from_slice(&block[..take]);
-        at += take;
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .expect("OS CSPRNG (/dev/urandom) is unavailable for continuation sealing");
+        f.read_exact(&mut buf)
+            .expect("OS CSPRNG (/dev/urandom) failed to provide entropy");
+        buf
     }
-    buf
+    #[cfg(not(unix))]
+    {
+        panic!(
+            "OS CSPRNG is unavailable on this target; configure a platform CSPRNG before sealing continuations"
+        );
+    }
 }
 
 fn derive_keys(key: &[u8]) -> ([u8; 32], [u8; 32]) {
@@ -273,9 +272,9 @@ pub fn open_sealed(key: &[u8], domain: &str, bytes: &[u8]) -> Result<Vec<u8>, St
     let expected = tag_of(&mac_key, domain, &nonce, ciphertext);
     let mut diff = 0u8;
     for i in 0..TAG_BYTES {
-        diff |= expected[i] ^ tag[i];
+        diff |= black_box(expected[i] ^ tag[i]);
     }
-    if diff != 0 {
+    if black_box(diff) != 0 {
         return Err(
             "authentication failed (the bytes were tampered with, or sealed by a runtime with another continuation key)."
                 .to_owned(),

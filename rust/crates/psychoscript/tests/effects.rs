@@ -3340,3 +3340,365 @@ fn wave_r3_host_continuation_to_bytes_and_hot_swap() {
         .unwrap();
     assert_eq!(cross_domain, json!("SnapshotError"));
 }
+
+/// Regression tests for the Rust Wave R3 Three-Model Audit Council findings (guest semantics:
+/// captured-local cell slots, nested multi-shot `trail.armed` re-arming & sweep safety, preserved root `used` and
+/// `shot_state` across `toBytes()`/`fromBytes()`, top-level & awaited `async` handler `async_settling` stripping,
+/// post-`onSuspend` `aborted` re-check, and enclosing-world isolation on restore).
+#[test]
+fn case_wave_r3_council_regressions_guest() {
+    case(
+        "wave r3 council guest regressions",
+        r#"
+          const Op = Effect.op("Op")
+          const Inner = Effect.op("Inner")
+          const Outer = Effect.op("Outer")
+
+          // 1. Closure-captured local inside parked frame AND suspended generator (`cell_slots` remapping).
+          let donorBump
+          const cellBytes = Effect.handle(() => {
+            let x = 10
+            const inc = () => ++x
+            donorBump = () => { x += 100 }
+            const v = Effect.perform(Op, 0)
+            const a = inc()
+            return [x, v, a]
+          }, { [Op](_v, k) { return k.toBytes() } })
+          donorBump()
+          const cellK = Continuation.fromBytes(cellBytes)
+          const cellS1 = cellK.resume(1)
+          const cellS2 = cellK.resume(2)
+
+          function* cellGen() {
+            let g = 5
+            const bump = () => ++g
+            yield bump()
+            const d = Effect.perform(Op, 0)
+            yield g + d + bump()
+          }
+          const genBytes = Effect.handle(() => {
+            const it = cellGen()
+            const first = it.next().value
+            const second = it.next().value
+            return [first, second]
+          }, { [Op](_v, k) { return k.toBytes() } })
+          const genK = Continuation.fromBytes(genBytes)
+          const genS1 = genK.resume(10)
+          const genS2 = genK.resume(20)
+
+          // 2. Nested live multi-shot continuation stays armed on restore and sweeping it never disarms outer!
+          let innerLeak
+          const nestedBytes = Effect.handle(() => {
+            const outerBox = { v: 1 }
+            const kInner = Effect.handle(() => {
+              const innerBox = { n: 10 }
+              innerLeak = innerBox
+              const d = Effect.perform(Inner, 0)
+              innerBox.n += d
+              return innerBox.n
+            }, { [Inner](_v, k) { return k } })
+            innerLeak.n = 99
+            const tag = Effect.perform(Outer, 0)
+            outerBox.v += tag
+            return [outerBox.v, kInner.resume(3), kInner.resume(4)]
+          }, { [Outer](_v, k) { return k.toBytes() } })
+          const outerRestored = Continuation.fromBytes(nestedBytes)
+          const n1 = outerRestored.resume(5)
+          const n2 = outerRestored.resume(6)
+
+          // 3. Preserved `used` & `shot_state` enforce `oneShotOnly` and `onFork` shot numbering after fromBytes().
+          let forkedAfterSerErr = ""
+          Effect.handle(() => {
+            const g = Effect.guard({ name: "lin", oneShotOnly: true, allowSerialize: true })
+            const v = Effect.perform(Op, 0)
+            g.release()
+            return v
+          }, {
+            [Op](_v, k) {
+              k.resume("first")
+              const k2 = Continuation.fromBytes(k.toBytes())
+              try { k2.resume("second") } catch (e) { forkedAfterSerErr = e.name }
+            },
+          })
+          const forkEvents = Effect.handle(() => {
+            const seen = Effect.shared(0)
+            const g = Effect.guard({
+              name: "hooked",
+              allowSerialize: true,
+              onFork(info) { seen.value = info.shot },
+            })
+            const v = Effect.perform(Op, 0)
+            g.release()
+            return [v, seen.value]
+          }, {
+            [Op](_v, k) {
+              k.resume("a")
+              const k2 = Continuation.fromBytes(k.toBytes())
+              return k2.resume("b")
+            },
+          })
+
+          // 4. Async handler `toBytes()` works even when outer `Effect.handle(async ...)` is awaited by caller!
+          let asyncSaved
+          const asyncHandled = await Effect.handle(async () => {
+            const a = await Promise.resolve(7)
+            const b = Effect.perform(Op, a)
+            return a + b
+          }, {
+            [Op](v, k) {
+              asyncSaved = k.toBytes()
+              return v + 100
+            },
+          })
+          const asyncResumed = await Continuation.fromBytes(asyncSaved).resume(35)
+
+          // 5. `onSuspend` hook aborting `k` causes `toBytes()` to throw TypeError instead of sealing aborted `k`.
+          let abortInHookErr = ""
+          Effect.handle(() => {
+            let capturedK
+            return Effect.handle(() => {
+              Effect.guard({
+                name: "sabotage",
+                allowSerialize: true,
+                onSuspend() { capturedK.abort("mid-hook") },
+              })
+              return Effect.perform(Op, 0)
+            }, {
+              [Op](_v, k) {
+                capturedK = k
+                try { k.toBytes() } catch (e) { abortInHookErr = e.name }
+              },
+            })
+          }, {})
+
+          return {
+            cellS1,
+            cellS2,
+            genS1,
+            genS2,
+            n1,
+            n2,
+            forkedAfterSerErr,
+            forkEvents,
+            asyncHandled,
+            asyncResumed,
+            abortInHookErr,
+          }
+        "#,
+        json!({
+            "cellS1": [11, 1, 11],
+            "cellS2": [11, 2, 11],
+            "genS1": [6, 23],
+            "genS2": [6, 33],
+            "n1": [6, 13, 14],
+            "n2": [7, 13, 14],
+            "forkedAfterSerErr": "TypeError",
+            "forkEvents": ["b", 2],
+            "asyncHandled": 107,
+            "asyncResumed": 42,
+            "abortInHookErr": "TypeError",
+        }),
+    );
+}
+
+/// Regression tests for the Rust Wave R3 Three-Model Audit Council findings (host & security:
+/// same-width literal substitution rejection, hot-swap in-flight replay incompatibility, receiver limit enforcement,
+/// failed `install_host_action` non-reentry, and `HostContinuation::abort` single-cancel without hanging).
+#[test]
+fn wave_r3_council_regressions_host_and_security() {
+    use psychoscript::{Data, DurableFunction, Limits};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let key = b"council-r3-security-key-32bytes!";
+
+    // 1. Same-width literal substitution (+10 vs +20) MUST be rejected by `vm_program_digest`.
+    let prog_a = r#"
+      const P = Effect.op("P")
+      if (mode === "save") {
+        return Effect.handle(() => Effect.perform(P, 0) + 10, { [P](_, k) { return Array.from(k.toBytes()) } })
+      }
+      return Continuation.fromBytes(new Uint8Array(saved)).resume(5)
+    "#;
+    let prog_b = prog_a.replace("+ 10", "+ 20");
+    let rt = Runtime::make().continuation_key(key);
+    let saved = rt
+        .execute_with(
+            prog_a,
+            &psychoscript::ProgramOptions::default().bindings([("mode", Data::from("save"))]),
+        )
+        .json()
+        .unwrap();
+    let res_b = rt.execute_with(
+        &prog_b,
+        &psychoscript::ProgramOptions::default().bindings([
+            ("mode", Data::from("load")),
+            ("saved", Data::from_json(&saved)),
+        ]),
+    );
+    assert!(
+        res_b.result.is_err(),
+        "same-width literal substitution must fail continuation restore"
+    );
+
+    // 2. Receiver tighter `max_heap_bytes` ceiling is enforced by `resume_continuation`.
+    let saved_host: Arc<std::sync::Mutex<Option<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(None));
+    let cap_host = saved_host.clone();
+    let rt_unlim = Runtime::make().continuation_key(key).effects(move |_| {
+        let cap = cap_host.clone();
+        [(
+            "Gate.wait",
+            HostEffect::new(move |_, k, _| {
+                *cap.lock().unwrap() = Some(k.to_bytes());
+                Ok(HostValue::from("paused"))
+            }),
+        )]
+    });
+    let _ = rt_unlim.execute(
+        r#"
+          const n = Effect.perform("Gate.wait", 0)
+          const big = new Uint8Array(n)
+          return big.length
+        "#,
+    );
+    let host_bytes = saved_host.lock().unwrap().clone().expect("host bytes");
+    let rt_tight = Runtime::make().continuation_key(key).limits(Limits {
+        max_heap_bytes: Some(200_000),
+        ..Limits::default()
+    });
+    let tight_out = rt_tight
+        .resume_continuation(&host_bytes, 400_000.0)
+        .unwrap();
+    assert_eq!(
+        tight_out.result.unwrap_err().kind,
+        psychoscript::DiagnosticKind::MemoryLimitExceeded
+    );
+
+    // 3. Failed `install_host_action` (HostValue::FunctionMarker) does NOT increment `used` or re-invoke handler!
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let inv_c = invocations.clone();
+    let rt_bad_resume = Runtime::make().effects(move |_| {
+        let inv = inv_c.clone();
+        [(
+            "Gate.bad",
+            HostEffect::new(move |_, k, _| {
+                inv.fetch_add(1, Ordering::SeqCst);
+                let bad = k.resume(HostValue::FunctionMarker);
+                let used_after_bad = k.used();
+                let good = k.resume(99.0);
+                Ok(HostValue::Object(vec![
+                    ("badErr".into(), HostValue::Bool(bad.result.is_err())),
+                    (
+                        "usedAfterBad".into(),
+                        HostValue::Number(used_after_bad as f64),
+                    ),
+                    ("good".into(), good.result.unwrap().to_host()),
+                ]))
+            }),
+        )]
+    });
+    let bad_res = rt_bad_resume
+        .execute(r#"return Effect.perform("Gate.bad", 0) + 1"#)
+        .json()
+        .unwrap();
+    assert_eq!(
+        bad_res,
+        json!({ "badErr": true, "usedAfterBad": 0, "good": 100 })
+    );
+    assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+    // 4. `HostContinuation::abort` with an in-flight durable call terminates immediately (no hang!) and cancels ONCE.
+    let cancel_count = Arc::new(AtomicUsize::new(0));
+    let cancel_c = cancel_count.clone();
+    let rt_durable_abort = Runtime::make()
+        .globals(move |_| {
+            let cancels = cancel_c.clone();
+            [(
+                "slowJob",
+                HostValue::from(DurableFunction::new(
+                    |_args, _call| async { Ok(Data::from("started-token")) },
+                    |_data, _call| std::future::pending::<psychoscript::HostResult>(),
+                    move |_data, _call| {
+                        cancels.fetch_add(1, Ordering::SeqCst);
+                        async {}
+                    },
+                )),
+            )]
+        })
+        .effects(|_| {
+            [(
+                "Gate.abortNow",
+                HostEffect::new(|_, k, _| {
+                    let out = k.abort("cancelled");
+                    Ok(HostValue::Bool(out.result.is_ok()))
+                }),
+            )]
+        });
+    let abort_out = rt_durable_abort
+        .execute(
+            r#"
+              const p = slowJob()
+              Effect.perform("Gate.abortNow", 0)
+              return await p
+            "#,
+        )
+        .json()
+        .unwrap();
+    assert_eq!(abort_out, json!(true));
+    assert_eq!(cancel_count.load(Ordering::SeqCst), 1);
+
+    // 5. Hot-swapping an in-flight idempotent `HostEffect::Fn` to a sync `HostFunction` fails cleanly (no panic!).
+    let saved_swap: Arc<std::sync::Mutex<Option<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(None));
+    let cap_swap = saved_swap.clone();
+    let rt_swap1 = Runtime::make().continuation_key(key).effects(move |_| {
+        let cap = cap_swap.clone();
+        [
+            (
+                "Net.get",
+                HostEffect::from(
+                    HostFunction::new_async(|_args, _call| {
+                        std::future::pending::<psychoscript::HostResult>()
+                    })
+                    .idempotent(),
+                ),
+            ),
+            (
+                "Gate.pause",
+                HostEffect::new(move |_, k, _| {
+                    *cap.lock().unwrap() = Some(k.to_bytes());
+                    Ok(HostValue::from("paused"))
+                }),
+            ),
+        ]
+    });
+    let _ = rt_swap1.execute(
+        r#"
+          const pending = Effect.perform("Net.get", "url")
+          Effect.perform("Gate.pause", 0)
+          try {
+            return await pending
+          } catch (e) {
+            return "caught:" + e.message
+          }
+        "#,
+    );
+    let swap_bytes = saved_swap.lock().unwrap().clone().expect("swap bytes");
+    let rt_swap2 = Runtime::make().continuation_key(key).effects(|_| {
+        [(
+            "Net.get",
+            HostEffect::from(HostFunction::new(|_, _| Ok(HostValue::from("sync")))),
+        )]
+    });
+    let swap_res = rt_swap2
+        .resume_continuation(&swap_bytes, HostValue::Undefined)
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(
+        swap_res
+            .as_str()
+            .unwrap()
+            .contains("not compatible for replay"),
+        "got {swap_res}"
+    );
+}

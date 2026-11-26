@@ -248,7 +248,32 @@ pub fn start_for_resume(
         run,
         setup.continuation_key.clone(),
     );
-    let mut vm = Vm::new(host, restored.limits, atoms);
+    let limits = if allow_effect_swap {
+        fn stricter<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
+            match (a, b) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            }
+        }
+        crate::Limits {
+            timeout_ms: stricter(setup.limits.timeout_ms, restored.limits.timeout_ms),
+            max_output_bytes: stricter(
+                setup.limits.max_output_bytes,
+                restored.limits.max_output_bytes,
+            ),
+            max_heap_bytes: stricter(setup.limits.max_heap_bytes, restored.limits.max_heap_bytes),
+            slice_ms: stricter(setup.limits.slice_ms, restored.limits.slice_ms),
+            clock: restored.limits.clock,
+            max_value_depth: stricter(
+                setup.limits.max_value_depth,
+                restored.limits.max_value_depth,
+            ),
+        }
+    } else {
+        restored.limits
+    };
+    let mut vm = Vm::new(host, limits, atoms);
     vm.start_cpu_meter();
     vm.setup();
     crate::builtins::ensure_program(&mut vm, &program);

@@ -1319,23 +1319,49 @@ fn spawn_call(vm: &mut Vm, p: Id, f: &Callee, mut r: Restart, holds_functions: b
 }
 
 /// Starts a restored call in flight again: an idempotent one runs again with its key, a started durable one waits on
-/// its data. A function no longer at its path fails the call.
+/// its data. A function no longer at its path—or hot-swapped to an incompatible handler kind—fails the call cleanly.
 pub fn restart(vm: &mut Vm, r: Restart) {
     let p = r.promise;
     let found = r.path.as_deref().and_then(|path| vm.host.resolve(path));
-    match found {
-        Some(f) => spawn_call(vm, p, &f, r, false),
-        None => {
-            let message = format!("{} is not available in this runtime.", r.label);
-            vm.inbox.push_back((
-                p,
-                Settlement::Failure(Failed::from_parts(
-                    DiagnosticKind::ExecutionFailure,
-                    message.into(),
-                    Vec::new(),
-                )),
-            ));
-        }
+    let compatible = match (&found, &r.start) {
+        (Some(Callee::Fn(hf)), Start::Again) => hf.idempotent && matches!(hf.body, Body::Async(_)),
+        (Some(Callee::Durable(_)), Start::Wait(_)) => true,
+        _ => false,
+    };
+    if compatible && let Some(f) = found {
+        spawn_call(vm, p, &f, r, false);
+        return;
+    }
+    let message = match found {
+        None => format!("{} is not available in this runtime.", r.label),
+        Some(_) => format!("{} is not compatible for replay in this runtime.", r.label),
+    };
+    vm.inbox.push_back((
+        p,
+        Settlement::Failure(Failed::from_parts(
+            DiagnosticKind::ExecutionFailure,
+            message.into(),
+            Vec::new(),
+        )),
+    ));
+}
+
+/// Cancels any captured durable calls in `vm.host.restarts` directly without spawning idempotent replays, used when
+/// aborting a [`HostContinuation`](crate::HostContinuation).
+pub fn cancel_restarts_for_abort(vm: &mut Vm) {
+    for r in std::mem::take(&mut vm.host.restarts) {
+        let Start::Wait(data) = r.start else {
+            continue;
+        };
+        let Some(Callee::Durable(d)) = r.path.as_deref().and_then(|path| vm.host.resolve(path))
+        else {
+            continue;
+        };
+        let durable = DurableCall {
+            call: vm.host.call(r.call),
+            args: r.args,
+        };
+        let _ = crate::exec::block_on((d.cancel)(data, durable));
     }
 }
 

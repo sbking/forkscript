@@ -298,12 +298,24 @@ impl<'a> Program<'a> {
         let mut running = restore(rt, state, true)?;
         let is_abort = matches!(action, HostContAction::Abort(_));
         if let Err(e) = crate::effects::install_host_action(&mut running.vm, action) {
+            running.vm.frames.clear();
+            running.vm.jobs.clear();
+            running.vm.host.restarts.clear();
+            running.vm.host.queued.clear();
             running.vm.outcome = Some(Err(e));
+            return Ok(Self::with(
+                rt,
+                State::Failed(Box::new(run::finish(*running))),
+            ));
         }
         if is_abort {
             running.abort_root = true;
         }
         Ok(Self::with(rt, State::Running(running)))
+    }
+
+    pub(crate) fn is_failed(&self) -> bool {
+        matches!(self.state, State::Failed(_))
     }
 
     /// What suspends this run from another thread.
@@ -428,7 +440,11 @@ impl<'a> Program<'a> {
                     if round_trips(&self.shared) {
                         r.vm.start_roundtrip(r.round_trip_every);
                     }
-                    snapshot::restart_calls(&mut r.vm);
+                    if r.abort_root {
+                        crate::host::cancel_restarts_for_abort(&mut r.vm);
+                    } else {
+                        snapshot::restart_calls(&mut r.vm);
+                    }
                     if r.vm.frames.is_empty() && !r.resumed() {
                         run::call_main(&mut r.vm);
                     }
@@ -453,7 +469,9 @@ impl<'a> Program<'a> {
                     worker.compute(r);
                     continue;
                 }
-                if let Err(e) = r.vm.continue_frames()
+                if r.vm.outcome.is_none()
+                    && r.vm.fatal.is_none()
+                    && let Err(e) = r.vm.continue_frames()
                     && r.vm.outcome.is_none()
                 {
                     r.vm.outcome = Some(Err(e));
@@ -464,12 +482,11 @@ impl<'a> Program<'a> {
                     && !r.vm.suspended
                     && r.vm.frames.is_empty()
                     && r.vm.jobs.is_empty()
-                    && r.vm.host.calls.is_empty()
                     && r.vm.host.queued.is_empty()
                 {
                     r.vm.outcome = Some(Ok(crate::value::Value::Undef));
                 }
-                if !r.vm.suspended && r.vm.outcome.is_none() {
+                if !r.vm.suspended && r.vm.outcome.is_none() && r.vm.fatal.is_none() {
                     let _ = r.vm.drive();
                 }
                 if r.abort_root
@@ -478,7 +495,6 @@ impl<'a> Program<'a> {
                     && !r.vm.suspended
                     && r.vm.frames.is_empty()
                     && r.vm.jobs.is_empty()
-                    && r.vm.host.calls.is_empty()
                     && r.vm.host.queued.is_empty()
                 {
                     r.vm.outcome = Some(Ok(crate::value::Value::Undef));
@@ -498,7 +514,10 @@ impl<'a> Program<'a> {
             }
             // Check if an unhandled named effect paused for a full `HostEffect` continuation handler (whether it ran
             // locally or on the offload worker thread).
-            if let Some(pending) = crate::effects::take_pending_host(&mut r.vm) {
+            if r.vm.outcome.is_none()
+                && r.vm.fatal.is_none()
+                && let Some(pending) = crate::effects::take_pending_host(&mut r.vm)
+            {
                 match self.handle_pending_host_effect(pending) {
                     HostEffectStep::Done(outcome) => return Poll::Ready(Ok(outcome)),
                     HostEffectStep::Interrupted => return Poll::Ready(Err(Interrupted)),
@@ -972,7 +991,11 @@ pub(crate) fn encode_host_continuation(key: &[u8], op: &str, snapshot: &Snapshot
         "op": op,
         "snapshot": snapshot.0,
     });
-    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    let bytes = serde_json::to_vec(&payload).expect("host continuation JSON serialization");
+    assert!(
+        bytes.len() + crate::seal::HEADER_BYTES <= MAX_HOST_CONTINUATION_BYTES,
+        "host continuation envelope exceeds {MAX_HOST_CONTINUATION_BYTES}-byte limit"
+    );
     crate::seal::seal(key, crate::seal::HOST_CONTINUATION_DOMAIN, &bytes)
 }
 
@@ -1048,15 +1071,25 @@ pub(crate) fn run_host_continuation(
     action: HostContAction,
     owner: Option<crate::HostContinuation>,
 ) -> Outcome {
+    let is_abort = matches!(action, HostContAction::Abort(_));
     let rt = Runtime::from_setup(setup);
     let prog = match Program::resume_host(&rt, &snapshot, action) {
         Ok(p) => {
-            if let Some(k) = owner {
-                k.detach_durable();
+            if !p.is_failed() {
+                if let Some(k) = owner {
+                    k.detach_durable();
+                }
+            } else if !is_abort && let Some(k) = owner {
+                k.rollback_branch();
             }
             p
         }
-        Err(e) => return run::failed_snapshot(e),
+        Err(e) => {
+            if !is_abort && let Some(k) = owner {
+                k.rollback_branch();
+            }
+            return run::failed_snapshot(e);
+        }
     };
     match prog.run() {
         Ok(o) => o,
@@ -1070,15 +1103,25 @@ pub(crate) async fn run_host_continuation_async(
     action: HostContAction,
     owner: Option<crate::HostContinuation>,
 ) -> Outcome {
+    let is_abort = matches!(action, HostContAction::Abort(_));
     let rt = Runtime::from_setup(setup);
     let prog = match Program::resume_host(&rt, &snapshot, action) {
         Ok(p) => {
-            if let Some(k) = owner {
-                k.detach_durable();
+            if !p.is_failed() {
+                if let Some(k) = owner {
+                    k.detach_durable();
+                }
+            } else if !is_abort && let Some(k) = owner {
+                k.rollback_branch();
             }
             p
         }
-        Err(e) => return run::failed_snapshot(e),
+        Err(e) => {
+            if !is_abort && let Some(k) = owner {
+                k.rollback_branch();
+            }
+            return run::failed_snapshot(e);
+        }
     };
     match prog.run_async().await {
         Ok(o) => o,

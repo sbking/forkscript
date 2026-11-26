@@ -540,6 +540,47 @@ fn helper_throw(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     })
 }
 
+/// Compiles `FROM_ASYNC` into `vm` in live mode (binding `$Callback` and `$Throw`) and records its proto index on
+/// `Array.fromAsync` so later calls do not recompile duplicates. No-op if already compiled.
+pub(crate) fn ensure_from_async_live(vm: &mut Vm) -> bool {
+    super::ensure(vm, super::LAZY_FROM_ASYNC);
+    let (ap, ck) = (vm.realm.array_proto, vm.names.constructor);
+    let Value::Obj(array) = vm.get_obj(ap, ck) else {
+        return false;
+    };
+    let fk = vm.atoms.intern_static("fromAsync");
+    let Value::Obj(callee) = vm.get_obj(array, fk) else {
+        return false;
+    };
+    if matches!(vm.native_data(callee), Value::Num(_)) {
+        return true;
+    }
+    let Some(at) = from_async_code(vm, true) else {
+        return false;
+    };
+    if let Kind::Native { data, .. } = &mut vm.heap[callee as usize].kind {
+        *data = Value::Num(at as f64);
+    }
+    true
+}
+
+/// Static prototype layout `(code_len, captures_len)` of `FROM_ASYNC`, for validating serialized frames before
+/// mutating a receiver VM.
+pub(crate) fn from_async_meta() -> &'static [(usize, usize)] {
+    static META: std::sync::OnceLock<Vec<(usize, usize)>> = std::sync::OnceLock::new();
+    META.get_or_init(|| {
+        let mut atoms = crate::strings::Strings::new();
+        match crate::compiler::compile_internal(FROM_ASYNC, &mut atoms) {
+            Ok(prog) => prog
+                .protos
+                .iter()
+                .map(|p| (p.code.len(), p.captures.len()))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    })
+}
+
 /// The natives `from_async_code` binds, which a snapshot saves by position.
 pub(crate) fn snapshot_natives() -> [crate::vm::NativeFn; 2] {
     [helper_callback, helper_throw]

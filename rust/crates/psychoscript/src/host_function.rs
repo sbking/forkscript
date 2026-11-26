@@ -1118,6 +1118,11 @@ impl HostContinuation {
         true
     }
 
+    pub(crate) fn rollback_branch(&self) {
+        let mut st = self.lock_state();
+        st.used = st.used.saturating_sub(1);
+    }
+
     fn try_begin_abort(&self) -> bool {
         let mut st = self.lock_state();
         if st.aborted {
@@ -1238,7 +1243,7 @@ impl HostContinuation {
             self.setup.clone(),
             self.snapshot.clone(),
             crate::program::HostContAction::Abort(reason.into()),
-            None,
+            Some(self.clone()),
         )
     }
 
@@ -1254,7 +1259,7 @@ impl HostContinuation {
                 this.setup.clone(),
                 this.snapshot.clone(),
                 crate::program::HostContAction::Abort(r),
-                None,
+                Some(this),
             )
             .await
         })
