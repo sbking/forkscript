@@ -376,6 +376,13 @@ pub fn url_href(vm: &Vm, id: Id) -> String {
 
 // ---------- URLSearchParams ----------
 
+fn params_ref(vm: &Vm, id: Id) -> &Params {
+    match &vm.heap[id as usize].kind {
+        Kind::SearchParams(p) => p,
+        _ => unreachable!("checked by the receiver test"),
+    }
+}
+
 fn params_mut(vm: &mut Vm, id: Id) -> &mut Params {
     match &mut vm.heap[id as usize].kind {
         Kind::SearchParams(p) => p,
@@ -398,7 +405,7 @@ pub fn params_text(vm: &Vm, id: Id) -> String {
 
 /// Writes a changed list back into the URL it belongs to.
 fn update(vm: &mut Vm, id: Id) {
-    let p = params_mut(vm, id);
+    let p = params_ref(vm, id);
     let (text, owner) = (serialize(&p.list), p.url);
     let empty = p.list.is_empty();
     if let Some(u) = owner
@@ -648,7 +655,7 @@ fn params_ctor(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             parse_query(&s)
         }
         Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::SearchParams(_)) => {
-            params_mut(vm, id).list.clone()
+            params_ref(vm, id).list.clone()
         }
         _ => match read_pairs(vm, &init, false, callee)? {
             Some(list) => list,
@@ -699,7 +706,7 @@ fn p_get(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     requires_args(vm, args, "URLSearchParams", "get", 1)?;
     let id = this_params(vm, &this, "get")?;
     let k = usv_arg(vm, args, 0)?;
-    let found = params_mut(vm, id)
+    let found = params_ref(vm, id)
         .list
         .iter()
         .find(|(n, _)| n == &k)
@@ -714,7 +721,7 @@ fn p_get_all(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     requires_args(vm, args, "URLSearchParams", "getAll", 1)?;
     let id = this_params(vm, &this, "getAll")?;
     let k = usv_arg(vm, args, 0)?;
-    let found: Vec<String> = params_mut(vm, id)
+    let found: Vec<String> = params_ref(vm, id)
         .list
         .iter()
         .filter(|(n, _)| n == &k)
@@ -732,7 +739,7 @@ fn p_has(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         Value::Undef => None,
         v => Some(usv_text(vm, &v)?),
     };
-    Ok(Value::Bool(params_mut(vm, id).list.iter().any(|(n, x)| {
+    Ok(Value::Bool(params_ref(vm, id).list.iter().any(|(n, x)| {
         n == &k && v.as_ref().is_none_or(|v| v == x)
     })))
 }
@@ -792,7 +799,7 @@ fn pairs_for_each(
 fn p_for_each(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     requires_args(vm, args, "URLSearchParams", "forEach", 1)?;
     let id = this_params(vm, &this, "forEach")?;
-    let pairs = params_mut(vm, id).list.clone();
+    let pairs = params_ref(vm, id).list.clone();
     pairs_for_each(vm, &this, args, pairs, "URLSearchParams.forEach", callee)
 }
 
@@ -899,6 +906,13 @@ pub fn header_entries(list: &[(String, String)]) -> Vec<(String, String)> {
     out
 }
 
+fn headers_ref(vm: &Vm, id: Id) -> &HeaderList {
+    match &vm.heap[id as usize].kind {
+        Kind::Headers(h) => h,
+        _ => unreachable!("checked by the receiver test"),
+    }
+}
+
 fn headers_mut(vm: &mut Vm, id: Id) -> &mut HeaderList {
     match &mut vm.heap[id as usize].kind {
         Kind::Headers(h) => h,
@@ -978,7 +992,7 @@ fn h_get(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = this_headers(vm, &this, "get")?;
     let k = str_arg(vm, args, 0)?;
     let n = header_name(vm, &k)?;
-    let values: Vec<String> = headers_mut(vm, id)
+    let values: Vec<String> = headers_ref(vm, id)
         .list
         .iter()
         .filter(|(x, _)| x == &n)
@@ -992,7 +1006,7 @@ fn h_get(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
 
 fn h_get_set_cookie(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     let id = this_headers(vm, &this, "getSetCookie")?;
-    let values: Vec<String> = headers_mut(vm, id)
+    let values: Vec<String> = headers_ref(vm, id)
         .list
         .iter()
         .filter(|(x, _)| x == "set-cookie")
@@ -1008,7 +1022,7 @@ fn h_has(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let k = str_arg(vm, args, 0)?;
     let n = header_name(vm, &k)?;
     Ok(Value::Bool(
-        headers_mut(vm, id).list.iter().any(|(x, _)| x == &n),
+        headers_ref(vm, id).list.iter().any(|(x, _)| x == &n),
     ))
 }
 
@@ -1039,7 +1053,7 @@ fn h_set(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
 fn h_for_each(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     requires_args(vm, args, "Headers", "forEach", 1)?;
     let id = this_headers(vm, &this, "forEach")?;
-    let pairs = header_entries(&headers_mut(vm, id).list);
+    let pairs = header_entries(&headers_ref(vm, id).list);
     pairs_for_each(vm, &this, args, pairs, "Headers.forEach", callee)
 }
 
@@ -1062,7 +1076,7 @@ fn h_entries(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
 
 /// The `{ name: value }` object Headers serialize to.
 pub fn headers_object(vm: &mut Vm, id: Id) -> Value {
-    let entries = header_entries(&headers_mut(vm, id).list);
+    let entries = header_entries(&headers_ref(vm, id).list);
     let o = vm.new_object();
     for (k, v) in entries {
         let k = vm.atoms.intern(&k);

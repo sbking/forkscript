@@ -65,6 +65,7 @@ impl Cloner {
     }
 
     /// The copy of world `w`, made on first use under the copy of its parent; a world outside the set is its own.
+    /// Walks ancestors iteratively so deeply nested handler trees cannot overflow the Rust stack.
     fn world(&mut self, vm: &mut Vm, w: u32) -> u32 {
         if !self.in_set(w) {
             return w;
@@ -72,15 +73,27 @@ impl Cloner {
         if let Some(&n) = self.worlds.get(&w) {
             return n;
         }
-        let p = vm.worlds_mut().parent_of(w);
-        let np = if p != w && self.in_set(p) {
-            self.world(vm, p)
-        } else {
-            self.root
-        };
-        let n = vm.alloc_world(np);
-        self.worlds.insert(w, n);
-        n
+        let mut chain = Vec::new();
+        let mut cur = w;
+        let mut np = self.root;
+        while self.in_set(cur) {
+            if let Some(&mapped) = self.worlds.get(&cur) {
+                np = mapped;
+                break;
+            }
+            chain.push(cur);
+            let p = vm.worlds_mut().parent_of(cur);
+            if p == cur {
+                break;
+            }
+            cur = p;
+        }
+        while let Some(orig) = chain.pop() {
+            let n = vm.alloc_world(np);
+            self.worlds.insert(orig, n);
+            np = n;
+        }
+        np
     }
 
     /// Object `id` as the continuation was captured.
@@ -337,7 +350,13 @@ impl Cloner {
     }
 
     /// Relocates continuation `c`, the contents of copy `copy`, or a before-image in a trail when that is `None`.
-    fn cont(&mut self, vm: &mut Vm, copy: Option<Id>, c: &mut Cont) -> Result<(), Value> {
+    /// Returns any remapped `(key, before_image)` entries from `c.trail.objs` for iterative relocation by `relocate`.
+    fn cont(
+        &mut self,
+        vm: &mut Vm,
+        copy: Option<Id>,
+        c: &mut Cont,
+    ) -> Result<Option<Vec<(Id, Obj)>>, Value> {
         // A copy's async frames get records of their own, which it owns as the original owns its; an image's keep
         // theirs, which only name them (with the promise each one's copy is for) to the copies made from it later.
         let asyncs = std::mem::take(&mut c.asyncs);
@@ -377,14 +396,18 @@ impl Cloner {
         worlds.sort_unstable();
         worlds.dedup();
         c.worlds = worlds.into_boxed_slice();
+        let mut pending = None;
         if let Some(t) = c.trail.as_deref_mut() {
             // Armed once the copy is complete (`finish`), if it ever is.
             t.armed = false;
             let objs = std::mem::take(&mut t.objs);
-            for (id, mut image) in objs {
-                let n = self.obj(vm, id)?;
-                self.relocate(vm, None, &mut image)?;
-                t.objs.insert(n, image);
+            if !objs.is_empty() {
+                let mut entries = Vec::with_capacity(objs.len());
+                for (id, image) in objs {
+                    let n = self.obj(vm, id)?;
+                    entries.push((n, image));
+                }
+                pending = Some(entries);
             }
             let cells = std::mem::take(&mut t.cells);
             for (cell, s) in cells {
@@ -396,11 +419,81 @@ impl Cloner {
                 self.arm.push(n);
             }
         }
+        Ok(pending)
+    }
+
+    /// Relocates the references `o` holds, including any nested trail before-images iteratively so deeply nested
+    /// continuations cannot overflow the Rust stack.
+    fn relocate(&mut self, vm: &mut Vm, copy: Option<Id>, root: &mut Obj) -> Result<(), Value> {
+        let Some(mut root_pending) = self.relocate_shallow(vm, copy, root)? else {
+            return Ok(());
+        };
+        struct TrailFrame {
+            key: Id,
+            img: Obj,
+            pending: Vec<(Id, Obj)>,
+            done: FxHashMap<Id, Obj>,
+        }
+        let mut root_done = FxHashMap::default();
+        let mut stack: Vec<TrailFrame> = Vec::new();
+        loop {
+            let next = match stack.last_mut() {
+                Some(f) => f.pending.pop(),
+                None => root_pending.pop(),
+            };
+            if let Some((key, mut img)) = next {
+                match self.relocate_shallow(vm, None, &mut img)? {
+                    Some(pending) => {
+                        stack.push(TrailFrame {
+                            key,
+                            img,
+                            pending,
+                            done: FxHashMap::default(),
+                        });
+                    }
+                    None => match stack.last_mut() {
+                        Some(f) => {
+                            f.done.insert(key, img);
+                        }
+                        None => {
+                            root_done.insert(key, img);
+                        }
+                    },
+                }
+            } else if let Some(mut f) = stack.pop() {
+                if let Kind::Continuation(c) = &mut f.img.kind
+                    && let Some(t) = c.trail.as_deref_mut()
+                {
+                    t.objs = f.done;
+                }
+                match stack.last_mut() {
+                    Some(parent) => {
+                        parent.done.insert(f.key, f.img);
+                    }
+                    None => {
+                        root_done.insert(f.key, f.img);
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        if let Kind::Continuation(c) = &mut root.kind
+            && let Some(t) = c.trail.as_deref_mut()
+        {
+            t.objs = root_done;
+        }
         Ok(())
     }
 
-    /// Relocates the references `o` holds; `copy` is the object it is the contents of, if it is one.
-    fn relocate(&mut self, vm: &mut Vm, copy: Option<Id>, o: &mut Obj) -> Result<(), Value> {
+    /// Relocates one object's direct references; for a continuation with trail before-images, returns them for
+    /// iterative processing by `relocate`.
+    fn relocate_shallow(
+        &mut self,
+        vm: &mut Vm,
+        copy: Option<Id>,
+        o: &mut Obj,
+    ) -> Result<Option<Vec<(Id, Obj)>>, Value> {
         if let Some(p) = o.proto {
             o.proto = Some(self.obj(vm, p)?);
         }
@@ -503,10 +596,10 @@ impl Cloner {
                 a.get = self.val(vm, a.get)?;
                 a.set = self.val(vm, a.set)?;
             }
-            Kind::Continuation(c) => self.cont(vm, copy, c)?,
+            Kind::Continuation(c) => return self.cont(vm, copy, c),
             Kind::Handler(h) => self.handler(vm, h)?,
         }
-        Ok(())
+        Ok(None)
     }
 
     fn handler(&mut self, vm: &mut Vm, h: &mut HandlerData) -> Result<(), Value> {
@@ -526,7 +619,10 @@ impl Cloner {
         loop {
             if let Some((n, mut image)) = self.work.pop() {
                 self.relocate(vm, Some(n), &mut image)?;
-                vm.heap[n as usize] = image;
+                if let Kind::Continuation(c) = &image.kind {
+                    vm.charge_heap(crate::heap::cont_bytes(c));
+                }
+                *vm.heap.raw_mut(n as usize) = image;
                 continue;
             }
             if let Some((n, s)) = self.cell_work.pop() {
@@ -590,7 +686,7 @@ type Copy = (Box<SavedFrame>, HandlerData, u32, u32, Vec<(u32, Id)>);
 /// Copies continuation `k` into a fresh world under the running one: its frames, its handler (as a shallow one, its op
 /// clauses off, if `shallow`) and the world the performing code ran in, each the copy's.
 fn copy(vm: &mut Vm, k: Id, src: Source, shallow: bool) -> Result<Copy, Value> {
-    let root = vm.alloc_world(vm.world);
+    let root = vm.alloc_world(vm.heap.world);
     let mut c = Cloner {
         src: Some(k),
         set: src.worlds.clone(),
@@ -628,7 +724,7 @@ fn copy(vm: &mut Vm, k: Id, src: Source, shallow: bool) -> Result<Copy, Value> {
         }
     };
     h.world = root;
-    h.parent = vm.world;
+    h.parent = vm.heap.world;
     if shallow {
         h.flags |= OPS_OFF;
     }

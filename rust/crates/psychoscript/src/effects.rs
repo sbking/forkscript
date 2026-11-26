@@ -255,12 +255,12 @@ fn make_op(vm: &mut Vm, name: String, named: bool) -> Res {
     let key = vm.atoms.intern(&key);
     let proto = vm.realm.std.effect_op;
     // An op is the program's for the whole run: no world owns it.
-    let world = std::mem::take(&mut vm.world);
+    let world = std::mem::take(&mut vm.heap.world);
     let id = vm.alloc(Obj::new(
         Some(proto),
         Kind::EffectOp(Box::new(EffectOp { name, key, named })),
     ));
-    vm.world = world;
+    vm.heap.world = world;
     Ok(Value::Obj(id))
 }
 
@@ -324,9 +324,9 @@ pub(crate) fn op_key(vm: &Vm, id: Id) -> Option<Atom> {
 fn effect_shared(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let proto = vm.realm.std.shared_cell;
     // Shared by every branch: no world owns it, so no trail keeps its writes.
-    let world = std::mem::take(&mut vm.world);
+    let world = std::mem::take(&mut vm.heap.world);
     let id = vm.alloc(Obj::new(Some(proto), Kind::SharedCell(arg(args, 0))));
-    vm.world = world;
+    vm.heap.world = world;
     Ok(Value::Obj(id))
 }
 
@@ -570,13 +570,13 @@ fn enter_handle(vm: &mut Vm, args: &[Value], callee: Id, shallow: bool) -> Res {
     if vm.frames.len() >= 3 * crate::vm::MAX_DEPTH {
         return Err(vm.range_error("Maximum call stack size exceeded"));
     }
-    let parent = vm.world;
+    let parent = vm.heap.world;
     let world = vm.alloc_world(parent);
     d.world = world;
     d.parent = parent;
     let hid = vm.alloc(Obj::new(None, Kind::Handler(Box::new(d))));
     vm.tag_obj(hid, world);
-    vm.world = world;
+    vm.heap.world = world;
     let phase = Value::Num(0.0);
     if let Err(e) = vm.enter_native_with(
         NativeOp::Effects,
@@ -585,7 +585,7 @@ fn enter_handle(vm: &mut Vm, args: &[Value], callee: Id, shallow: bool) -> Res {
         Value::Undef,
         &[Value::Obj(hid), body, phase],
     ) {
-        vm.world = parent;
+        vm.heap.world = parent;
         return Err(e);
     }
     if let Some(f) = vm.frames.last_mut() {
@@ -606,7 +606,7 @@ fn body_done(vm: &mut Vm, h: &HandlerData) {
     if let Some(f) = vm.frames.last_mut() {
         f.yield_pc = NO_YIELD;
     }
-    vm.world = h.parent;
+    vm.heap.world = h.parent;
 }
 
 /// The steps of `NativeOp::Effects` frames.
@@ -670,6 +670,7 @@ fn handle_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
             let h = handler_data(vm, hid);
             body_done(vm, &h);
             if vm.is_callable(&h.throw) {
+                vm.receive_host_failure(&e);
                 fr.set_index(vm, H_PHASE, 2);
                 return fr.call_slots(vm, Slot::pack(h.throw), Slot::UNDEF, [Slot::pack(e)]);
             }
@@ -825,7 +826,7 @@ fn capture(
     op_arg: Value,
     name: Atom,
 ) {
-    let active = vm.world;
+    let active = vm.heap.world;
     let h = handler_data(vm, hid);
     let saved = if fi + 1 < vm.frames.len() {
         vm.park_range(fi + 1, None).0
@@ -833,7 +834,7 @@ fn capture(
         empty_saved()
     };
     let is_base = vm.drop_top_frame();
-    vm.world = h.parent;
+    vm.heap.world = h.parent;
     let worlds = vm.worlds_mut().subtree(h.world);
     let one_shot = h.flags & ONE_SHOT != 0;
     let asyncs = vm.parked_coroutines(&saved);
@@ -871,9 +872,9 @@ fn capture(
 /// A one-shot continuation's consumption token: a shared cell no world owns, so no trail keeps a write to it and no
 /// fork copies it.
 pub(crate) fn new_token(vm: &mut Vm) -> Id {
-    let world = std::mem::take(&mut vm.world);
+    let world = std::mem::take(&mut vm.heap.world);
     let t = vm.alloc(Obj::new(None, Kind::SharedCell(Value::Bool(false))));
-    vm.world = world;
+    vm.heap.world = world;
     t
 }
 
@@ -985,7 +986,7 @@ fn resume(vm: &mut Vm, k: Id, value: Value, shallow: bool, throw: bool) -> Res {
     // suspended or done by an earlier shot: it runs its body here again, and must keep this caller's stack.
     take_over_generators(vm, &saved);
     push_marker(vm, hid);
-    vm.world = active;
+    vm.heap.world = active;
     vm.restore_frame_as(&mut saved, false);
     let mode = Value::Num(if throw { 1.0 } else { 0.0 });
     let _ = vm.enter_native_with(
@@ -1010,7 +1011,7 @@ fn saved_depth(s: &SavedFrame) -> (usize, usize) {
 
 /// A one-shot continuation gives its own frames back, its worlds now under the world resuming it.
 fn in_place(vm: &mut Vm, k: Id, shallow: bool) -> (Box<SavedFrame>, Id, u32) {
-    let parent = vm.world;
+    let parent = vm.heap.world;
     let (saved, handler, world, active, token, asyncs) = match &mut vm.heap[k as usize].kind {
         Kind::Continuation(c) => {
             c.used += 1;

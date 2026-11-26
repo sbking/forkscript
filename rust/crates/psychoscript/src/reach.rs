@@ -337,6 +337,15 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
     }
 
     fn head(&mut self, o: &Obj) {
+        let mut nested = Vec::new();
+        self.head_one(o, &mut nested);
+        while let Some(img) = nested.pop() {
+            self.head_one(img, &mut nested);
+            bulk(img, 0, usize::MAX, &mut *self.0);
+        }
+    }
+
+    fn head_one<'a>(&mut self, o: &'a Obj, nested: &mut Vec<&'a Obj>) {
         if let Some(p) = o.proto {
             self.id(p);
         }
@@ -474,8 +483,7 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                 if let Some(t) = &c.trail {
                     for (id, o) in &t.objs {
                         self.id(*id);
-                        self.head(o);
-                        bulk(o, 0, usize::MAX, &mut *self.0);
+                        nested.push(o);
                     }
                     for (cell, s) in &t.cells {
                         (self.0)(Ref::Cell(*cell));

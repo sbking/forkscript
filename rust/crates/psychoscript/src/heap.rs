@@ -77,15 +77,15 @@ impl Vm {
     /// Runs `setup`, a lazy group's, noting the objects it makes as built-ins when the run has a heap limit.
     pub(crate) fn making_builtins(&mut self, setup: fn(&mut Vm)) {
         // Built-ins belong to the run, not to the effect world a program happens to name them in (see `effects.rs`).
-        let world = std::mem::take(&mut self.world);
+        let world = std::mem::take(&mut self.heap.world);
         if self.heap_meter.is_none() {
             setup(self);
-            self.world = world;
+            self.heap.world = world;
             return;
         }
         let (len, free) = (self.heap.len(), self.gc.free_objects().to_vec());
         setup(self);
-        self.world = world;
+        self.heap.world = world;
         let left = self.gc.free_objects().len().min(free.len());
         self.lazy_builtins.extend_from_slice(&free[left..]);
         self.lazy_builtins.extend(len as Id..self.heap.len() as Id);
@@ -271,33 +271,66 @@ fn object_bytes(vm: &Vm, o: &Obj) -> u64 {
     }
 }
 
-/// The size of a before-image a continuation's trail keeps of an object: the object itself in the size model above,
-/// and a typed array storage's bytes, which the image copies.
-pub(crate) fn image_bytes(o: &Obj) -> u64 {
-    let own = OBJECT_BYTES + PROPERTY_BYTES * o.props.len() as u64;
-    own + match &o.kind {
-        Kind::Array(items) | Kind::Arguments(items) => ELEMENT_BYTES * items.len() as u64,
-        Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => {
-            ENTRY_BYTES * m.live as u64
-        }
-        Kind::Storage(data) => data.len() as u64,
-        _ => 0,
-    }
+/// What a continuation keeps directly beside its object (apart from its trail): its parked frames, worlds and asyncs.
+fn cont_own_bytes(c: &crate::effects::Cont) -> u64 {
+    c.saved
+        .as_deref()
+        .map_or(0, saved_bytes)
+        .saturating_add(ELEMENT_BYTES * (c.worlds.len() as u64 + c.asyncs.len() as u64))
 }
 
-/// The size of a parked run of frames: an object's per frame, an element's per stack slot and handler.
+/// The size of a before-image a continuation's trail keeps of an object: the object itself in the size model above,
+/// a typed array storage's bytes, and any continuation's frames, worlds and nested trail. Iterative so deep nested
+/// trails cannot overflow the Rust stack.
+pub(crate) fn image_bytes(o: &Obj) -> u64 {
+    let mut total = 0u64;
+    let mut work: Vec<&Obj> = Vec::new();
+    let mut cur = Some(o);
+    while let Some(o) = cur {
+        total = total.saturating_add(OBJECT_BYTES + PROPERTY_BYTES * o.props.len() as u64);
+        match &o.kind {
+            Kind::Array(items) | Kind::Arguments(items) => {
+                total = total.saturating_add(ELEMENT_BYTES * items.len() as u64);
+            }
+            Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => {
+                total = total.saturating_add(ENTRY_BYTES * m.live as u64);
+            }
+            Kind::Storage(data) => {
+                total = total.saturating_add(data.len() as u64);
+            }
+            Kind::Continuation(c) => {
+                total = total.saturating_add(cont_own_bytes(c));
+                if let Some(t) = &c.trail {
+                    total = total.saturating_add(ELEMENT_BYTES * t.cells.len() as u64);
+                    work.extend(t.objs.values());
+                }
+            }
+            _ => {}
+        }
+        cur = work.pop();
+    }
+    total
+}
+
+/// The size of a parked run of frames: an object's per frame, an element's per stack slot, handler and extra argument.
 pub(crate) fn saved_bytes(s: &crate::vm::SavedFrame) -> u64 {
-    let frames = s.frame.is_some() as u64 + s.above.len() as u64;
-    OBJECT_BYTES * frames + ELEMENT_BYTES * (s.stack.len() + s.handlers.len()) as u64
+    let mut frames = 0u64;
+    let mut extra = 0u64;
+    for f in s.frame.iter().chain(s.above.iter()) {
+        frames += 1;
+        extra = extra.saturating_add(f.extra.len() as u64);
+    }
+    OBJECT_BYTES * frames + ELEMENT_BYTES * (s.stack.len() as u64 + s.handlers.len() as u64 + extra)
 }
 
 /// What a continuation keeps beside its object: its frames, its list of worlds and its trail.
-fn cont_bytes(c: &crate::effects::Cont) -> u64 {
-    let mut bytes =
-        c.saved.as_deref().map_or(0, saved_bytes) + ELEMENT_BYTES * c.worlds.len() as u64;
+pub(crate) fn cont_bytes(c: &crate::effects::Cont) -> u64 {
+    let mut bytes = cont_own_bytes(c);
     if let Some(t) = &c.trail {
-        bytes +=
-            t.objs.values().map(image_bytes).sum::<u64>() + ELEMENT_BYTES * t.cells.len() as u64;
+        bytes = bytes.saturating_add(ELEMENT_BYTES * t.cells.len() as u64);
+        for o in t.objs.values() {
+            bytes = bytes.saturating_add(image_bytes(o));
+        }
     }
     bytes
 }

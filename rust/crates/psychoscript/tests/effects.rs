@@ -1393,3 +1393,231 @@ fn a_suspended_run_resumes_its_continuations_in_round_trip_mode() {
 fn effect_cases_under_gc_stress() {
     cases_again_with("PSYCHOSCRIPT_GC_STRESS");
 }
+
+/// A before-image of a nested continuation carries its own frames, worlds and nested trail (including copied typed
+/// array storage): both acquisition debt and live measurement count it toward `max_heap_bytes`.
+#[test]
+fn nested_trailed_continuation_counts_toward_the_heap_limit() {
+    let code = |keep_outer: &str| {
+        format!(
+            r#"
+              const Inner = Effect.op("Inner")
+              const Outer = Effect.op("Outer")
+              let outer, innerLeak, bufLeak
+              Effect.handle(() => {{
+                const inner = Effect.handle(() => {{
+                  const big = new Uint8Array(250000)
+                  bufLeak = big
+                  return Effect.perform(Inner, 0) + big[0]
+                }}, {{ [Inner](_v, kk) {{ return kk }} }})
+                // Populate inner's trail with the 250 KB storage before-image (500 KB live so far).
+                bufLeak[0] = 42
+                innerLeak = inner
+                return Effect.perform(Outer, 0)
+              }}, {{ [Outer](_v, kk) {{ {keep_outer} return 0 }} }})
+              // Mutating `inner` makes `outer`'s trail deep-clone `inner` (and its 250 KB nested trail -> 750 KB).
+              innerLeak.tag = 1
+              let sum = 0
+              for (let i = 0; i < 2000; i++) sum += i
+              return sum
+            "#
+        )
+    };
+    let rt = capped(650_000);
+    support::check(&rt, "nested dropped", &code(""), Ok(json!(1_999_000)), &[]);
+    support::check(
+        &rt,
+        "nested kept",
+        &code("outer = kk;"),
+        Err(psychoscript::DiagnosticKind::MemoryLimitExceeded),
+        &[],
+    );
+}
+
+/// Extra arguments owned by a parked frame count toward `max_heap_bytes` when retained in a continuation.
+#[test]
+fn parked_frame_extra_args_count_toward_the_heap_limit() {
+    let code = |keep: &str| {
+        format!(
+            r#"
+              const Park = Effect.op("Park")
+              let k
+              const args = new Array(15000).fill(1)
+              function park() {{ return Effect.perform(Park, 0) + arguments.length }}
+              Effect.handle(() => park(...args), {{ [Park](_v, kk) {{ {keep} return 0 }} }})
+              let s = 0
+              for (let i = 0; i < 500; i++) s += i
+              return s + args.length
+            "#
+        )
+    };
+    // 15,000 args * 16 bytes = 240 KB; keeping `k` adds 240 KB for its parked frame's `extra` -> 480 KB > 380 KB.
+    let rt = capped(380_000);
+    support::check(&rt, "extra dropped", &code(""), Ok(json!(139_750)), &[]);
+    support::check(
+        &rt,
+        "extra kept",
+        &code("k = kk;"),
+        Err(psychoscript::DiagnosticKind::MemoryLimitExceeded),
+        &[],
+    );
+}
+
+/// Pure reads (`JSON.stringify` visit stamps, `URLSearchParams.get/has/getAll`, `Headers.get/has/getSetCookie`)
+/// do not fire the write barrier or copy objects into an armed continuation's trail.
+#[test]
+fn case_pure_reads_do_not_corrupt_or_trigger_trails() {
+    case(
+        "pure reads",
+        r#"
+          const Park = Effect.op("Park")
+          let leakObj, leakParams, leakHeaders
+          const k = Effect.handle(() => {
+            const o = { a: 1, b: [2, 3] }
+            const p = new URLSearchParams("x=1&x=2&y=3")
+            const h = new Headers([["X-Test", "alpha"], ["Set-Cookie", "a=1"]])
+            leakObj = o
+            leakParams = p
+            leakHeaders = h
+            const tag = Effect.perform(Park, 0)
+            return [tag, o.a, p.get("x"), p.getAll("x").join(","), h.get("x-test"), h.getSetCookie().join(",")]
+          }, { [Park](_v, kk) { return kk } })
+          const s = JSON.stringify(leakObj)
+          const pRead = [leakParams.get("x"), leakParams.has("y"), leakParams.getAll("x").length]
+          const hRead = [leakHeaders.get("x-test"), leakHeaders.has("x-test"), leakHeaders.getSetCookie().length]
+          // Now mutate after pure reads: the trail must capture the original state cleanly.
+          leakObj.a = 99
+          leakParams.set("x", "mutated")
+          leakHeaders.set("x-test", "mutated")
+          return {
+            s,
+            pRead,
+            hRead,
+            shot1: k.resume("s1"),
+            shot2: k.resume("s2"),
+            after: [leakObj.a, leakParams.get("x"), leakHeaders.get("x-test")],
+          }
+        "#,
+        json!({
+            "s": "{\"a\":1,\"b\":[2,3]}",
+            "pRead": ["1", true, 2],
+            "hRead": ["alpha", true, 1],
+            "shot1": ["s1", 1, "1", "1,2", "alpha", "a=1"],
+            "shot2": ["s2", 1, "1", "1,2", "alpha", "a=1"],
+            "after": [99, "mutated", "mutated"],
+        }),
+    );
+}
+
+/// Repeated writes to the same object and closure cell while a trail is armed preserve the first before-image
+/// (epoch fast path) and keep subsequent arms accurate.
+#[test]
+fn case_repeated_writes_and_re_arming_keep_exact_before_images() {
+    case(
+        "repeated writes epoch",
+        r#"
+          const Park = Effect.op("Park")
+          let leak, bump
+          const k1 = Effect.handle(() => {
+            const box = { n: 1 }
+            let c = 10
+            leak = box
+            bump = (d) => { c += d }
+            const v1 = Effect.perform(Park, "first")
+            const v2 = Effect.perform(Park, "second")
+            return [v1, v2, box.n, c]
+          }, { [Park](tag, kk) { return { tag, k: kk } } })
+          // Many repeated writes in epoch 1 (must keep box.n=1, c=10 in k1's trail).
+          for (let i = 0; i < 200; i++) {
+            leak.n = 100 + i
+            bump(1)
+          }
+          // Resume k1 to capture k2 (arms a fresh trail, bumping epoch), then mutate again.
+          const r1 = k1.k.resume("a")
+          const k2 = r1.k
+          return {
+            fromK1: k1.k.resume("b").k.resume("c"),
+            fromK2a: k2.resume("x"),
+            fromK2b: k2.resume("y"),
+            now: leak.n,
+          }
+        "#,
+        json!({
+            "fromK1": ["b", "c", 1, 10],
+            "fromK2a": ["a", "x", 1, 10],
+            "fromK2b": ["a", "y", 1, 10],
+            "now": 299,
+        }),
+    );
+}
+
+/// Deeply nested worlds and nested trails relocate and trace iteratively without overflowing the Rust stack.
+#[test]
+fn case_many_nested_handlers_and_worlds_reclaim_cleanly() {
+    case(
+        "many worlds",
+        r#"
+          const Op = Effect.op("Op")
+          let sum = 0
+          for (let i = 0; i < 4000; i++) {
+            sum += Effect.handle(() => {
+              const o = { v: 1 }
+              return o.v
+            }, {})
+          }
+          // Deeply nested handler chain with multi-shot fork at the top.
+          const Choose = Effect.op("Choose")
+          function nest(d) {
+            if (d === 0) return Effect.perform(Choose, [1, 2])
+            return Effect.handle(() => {
+              const box = { d }
+              return nest(d - 1) + box.d
+            }, { [Op](v, k) { return k.resume(v) } })
+          }
+          const forked = Effect.handle(() => nest(80), {
+            return(v) { return [v] },
+            [Choose](opts, k) {
+              const out = []
+              for (const o of opts) out.push(...k.resume(o))
+              return out
+            },
+          })
+          return { sum, forked }
+        "#,
+        json!({ "sum": 4000, "forked": [3241, 3242] }),
+    );
+}
+
+/// Catching a host failure in `Effect.handle`'s `throw` clause turns it into an ordinary program error, matching
+/// `try / catch`.
+#[test]
+fn handler_throw_clause_receives_host_failure_as_program_error() {
+    let rt = Runtime::make().globals(|_| {
+        [(
+            "boom",
+            HostValue::from(HostFunction::new(|_, _| -> Result<HostValue, HostValue> {
+                Err(psychoscript::Failure::new("Refused", "Not today").into())
+            })),
+        )]
+    });
+    // Without a throw clause, the host failure keeps its kind.
+    support::check(
+        &rt,
+        "uncaught host failure",
+        "return Effect.handle(() => boom(), {})",
+        Err(psychoscript::DiagnosticKind::Host("Refused".into())),
+        &[],
+    );
+    // Caught and rethrown inside `throw(e)`, it becomes an ordinary ExecutionFailure.
+    support::check(
+        &rt,
+        "throw clause host failure",
+        r#"
+          return Effect.handle(() => boom(), {
+            throw(e) { throw e },
+          })
+        "#,
+        Err(psychoscript::DiagnosticKind::ExecutionFailure),
+        &[],
+    );
+}

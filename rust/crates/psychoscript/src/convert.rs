@@ -291,7 +291,7 @@ impl Mode {
     #[inline(always)]
     fn revisited(&self, vm: &mut Vm, id: Id) -> bool {
         let first = if self.stamp != 0 {
-            let o = &mut vm.heap[id as usize];
+            let o = vm.heap.raw_mut(id as usize);
             std::mem::replace(&mut o.visit, self.stamp) != self.stamp
         } else {
             self.seen.borrow_mut().insert(id)

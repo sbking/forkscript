@@ -98,6 +98,9 @@ pub struct Heap {
     /// The write barrier's switches in one byte, so a write tests a single flag: `MARKING` while the collector marks,
     /// `TRAILING` while a multi-shot continuation keeps a trail of what writes overwrite (see `worlds.rs`).
     pub(crate) barrier: u8,
+    /// The allocation world of algebraic effects (see `effects.rs`): 0 outside every `Effect.handle`, where allocation
+    /// tags nothing. Kept in the padding beside `barrier` so `Vm::alloc` stays on the same hot cache line.
+    pub(crate) world: u32,
     marks: Marks,
     /// Algebraic effects' worlds and trails, once a program enters one (see `worlds.rs`).
     pub(crate) worlds: Option<Box<crate::worlds::Worlds>>,
@@ -123,6 +126,7 @@ impl Heap {
         Heap {
             objs: Vec::with_capacity(n),
             barrier: 0,
+            world: 0,
             marks: Marks::default(),
             worlds: None,
         }
@@ -147,6 +151,12 @@ impl Heap {
     #[inline(always)]
     pub(crate) fn raw_mut(&mut self, i: usize) -> &mut Obj {
         &mut self.objs[i]
+    }
+
+    /// Splits the heap's object storage and world tables for the trail write barrier.
+    #[inline(always)]
+    pub(crate) fn split_worlds_mut(&mut self) -> (&mut [Obj], Option<&mut crate::worlds::Worlds>) {
+        (&mut self.objs, self.worlds.as_deref_mut())
     }
 
     /// The bytes of storage object `i` (`Kind::Storage`), past the marking barrier: bytes hold no references, so
@@ -960,10 +970,8 @@ impl Vm {
                 WHITE => {
                     self.gc.cell_color[at] = FREE;
                     self.cells[at] = Slot::UNDEF;
-                    if let Some(w) = self.heap.worlds.as_deref_mut()
-                        && let Some(t) = w.cell.get_mut(at)
-                    {
-                        *t = 0;
+                    if let Some(w) = self.heap.worlds.as_deref_mut() {
+                        w.forget_cell(at);
                     }
                     self.gc.cell_free.push(at as u32);
                 }

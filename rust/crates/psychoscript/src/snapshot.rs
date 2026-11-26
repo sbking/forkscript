@@ -483,7 +483,7 @@ impl Enc<'_> {
                     std.weak_map, std.weak_set, std.iterator_helper, std.uri_error, std.url, std.params,
                     std.headers, std.loaded, std.array_buffer, std.typed, std.bigint, std.effect_op,
                     std.continuation, std.shared_cell],
-            "world": vm.world,
+            "world": vm.heap.world,
             "worlds": worlds_json(vm),
             "host": host,
         }))
@@ -752,7 +752,8 @@ impl Enc<'_> {
                             cells
                                 .iter()
                                 .map(|(c, s)| json!([c, slot(s)]))
-                                .collect::<Vec<_>>()
+                                .collect::<Vec<_>>(),
+                            t.armed
                         ])
                     }
                 };
@@ -2200,6 +2201,10 @@ impl Dec<'_> {
                         {
                             trail.cells.insert(u32_(at(c, 0)?)?, self.slot(at(c, 1)?)?);
                         }
+                        trail.armed = match t.get(2) {
+                            Some(a) => boolean(a)?,
+                            None => true,
+                        };
                         Some(Box::new(trail))
                     }
                 };
@@ -2567,21 +2572,29 @@ fn worlds_json(vm: &Vm) -> J {
     })
 }
 
-/// Where a saved frame's stack splits between generators (see `Vm::park_split`): at frames it has, in order, and at
-/// places in its stack, in order, below the frames of each region.
+/// Where a saved frame's stack splits between generators (see `Vm::park_split`): at generator frames it has, in
+/// order, and at places in its stack, in order, below the frames of each region.
 fn check_splits(s: &SavedFrame) -> R<()> {
     let bad = || invalid("a saved frame's splits are malformed.");
     let mut splits = s.splits.as_slice();
-    if splits
-        .first()
-        .is_some_and(|x| x.0 == crate::vm::GENERATOR_FIRST)
+    if let Some(&(first, at)) = splits.first()
+        && first == crate::vm::GENERATOR_FIRST
     {
+        if at != 0
+            || !s
+                .frame
+                .as_deref()
+                .is_some_and(|f| matches!(f.kind, FrameKind::Generator(..)))
+        {
+            return Err(bad());
+        }
         splits = &splits[1..];
     }
     let mut last: Option<u32> = None;
     let mut start = 0;
     for &(j, at) in splits {
         if j as usize >= s.above.len()
+            || !matches!(s.above[j as usize].kind, FrameKind::Generator(..))
             || last.is_some_and(|l| j <= l)
             || at < start
             || at as usize > s.stack.len()
@@ -2657,13 +2670,14 @@ fn reachable(vm: &Vm) -> Vec<bool> {
 
 /// Algebraic effects' records against each other and the arenas, before any is used: worlds that exist, ids in range,
 /// a trail only on a multi-shot continuation and over cells that exist, splits that fit; and, for what the run can
-/// still reach, a handler where a marker or a continuation names one, a one-shot continuation's token, and the
-/// promises of the coroutine records it owns.
-fn check_effects(vm: &Vm) -> R<()> {
+/// still reach (including before-images embedded in reachable trails), a handler where a marker or a continuation
+/// names one, a one-shot continuation's token, and the coroutine records and promises its async frames name.
+fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
     // A world id the tables have. Garbage the sweep has not reached yet may name one reclaimed since, which is no
     // harm: only the range is checked.
     let worlds = vm.heap.worlds.as_deref();
     let live = |x: u32| x == 0 || worlds.is_some_and(|w| (x as usize) < w.parent.len());
+    let nonzero_live = |x: u32| x != 0 && live(x);
     let kind = |id: Id| vm.heap.get(id as usize).map(|o| &o.kind);
     let handler = |id: Id| matches!(kind(id), Some(Kind::Handler(_)));
     let is_marker = |f: &Frame| {
@@ -2681,8 +2695,20 @@ fn check_effects(vm: &Vm) -> R<()> {
                 }
         })
     };
+    let async_ids_in_bounds = |s: &SavedFrame| {
+        s.frame.iter().chain(s.above.iter()).all(|f| match f.kind {
+            FrameKind::Async(cid) => (cid as usize) < vm.coroutines.len(),
+            _ => true,
+        })
+    };
+    let saved_asyncs_in_list = |s: &SavedFrame, asyncs: &[(u32, Id)]| {
+        s.frame.iter().chain(s.above.iter()).all(|f| match f.kind {
+            FrameKind::Async(cid) => asyncs.iter().any(|(r, _)| *r == cid),
+            _ => true,
+        })
+    };
     let bad = |what: &str| invalid(format!("{what} is malformed."));
-    if !live(vm.world) {
+    if !live(vm.heap.world) {
         return Err(bad("the run's world"));
     }
     if !vm
@@ -2692,9 +2718,23 @@ fn check_effects(vm: &Vm) -> R<()> {
         || !vm
             .coroutines
             .iter()
+            .filter(|c| c.owner.is_none())
             .all(|c| c.saved.as_deref().is_none_or(|s| markers_ok(s, true)))
     {
         return Err(bad("a handler's marker"));
+    }
+    if !vm.frames.iter().all(|f| match f.kind {
+        FrameKind::Async(cid) => {
+            (cid as usize) < vm.coroutines.len() && vm.coroutines[cid as usize].owner.is_none()
+        }
+        _ => true,
+    }) || !vm
+        .coroutines
+        .iter()
+        .filter(|c| c.owner.is_none())
+        .all(|c| c.saved.as_deref().is_none_or(async_ids_in_bounds))
+    {
+        return Err(bad("an async frame's coroutine"));
     }
     if vm.coroutines.iter().any(|c| {
         c.owner
@@ -2703,16 +2743,49 @@ fn check_effects(vm: &Vm) -> R<()> {
         return Err(bad("a coroutine's owner"));
     }
     let mut reached: Option<Vec<bool>> = None;
+    let mut embedded: Vec<&Obj> = Vec::new();
     for (id, o) in vm.heap.iter().enumerate() {
         match &o.kind {
             Kind::Handler(h) if !live(h.world) || !live(h.parent) => {
                 return Err(bad("a handler's world"));
             }
+            Kind::Generator(GenState::Suspended(s) | GenState::Running(s)) => {
+                let needs_check = s
+                    .frame
+                    .iter()
+                    .chain(s.above.iter())
+                    .any(|f| is_marker(f) || matches!(f.kind, FrameKind::Async(_)));
+                if needs_check && reached.get_or_insert_with(|| reachable(vm))[id] {
+                    if !markers_ok(s, true) {
+                        return Err(bad("a handler's marker"));
+                    }
+                    if !async_ids_in_bounds(s) {
+                        return Err(bad("an async frame's coroutine"));
+                    }
+                }
+            }
+            Kind::AsyncGenerator(a) => {
+                if let GenState::Suspended(s) | GenState::Running(s) = &a.state {
+                    let needs_check = s
+                        .frame
+                        .iter()
+                        .chain(s.above.iter())
+                        .any(|f| is_marker(f) || matches!(f.kind, FrameKind::Async(_)));
+                    if needs_check && reached.get_or_insert_with(|| reachable(vm))[id] {
+                        if !markers_ok(s, true) {
+                            return Err(bad("a handler's marker"));
+                        }
+                        if !async_ids_in_bounds(s) {
+                            return Err(bad("an async frame's coroutine"));
+                        }
+                    }
+                }
+            }
             Kind::Continuation(c) => {
                 let one_shot = c.flags & crate::effects::ONE_SHOT != 0;
-                if !live(c.world)
+                if !nonzero_live(c.world)
                     || !live(c.active)
-                    || !c.worlds.iter().all(|x| live(*x))
+                    || !c.worlds.iter().all(|x| nonzero_live(*x))
                     || !c.worlds.windows(2).all(|p| p[0] < p[1])
                     || c.worlds.binary_search(&c.world).is_err()
                 {
@@ -2725,45 +2798,120 @@ fn check_effects(vm: &Vm) -> R<()> {
                     return Err(bad("a continuation's coroutines"));
                 }
                 if c.trail.is_some() == one_shot
+                    || c.token.is_some() != one_shot
                     || c.trail.as_ref().is_some_and(|t| {
                         t.cells.keys().any(|cell| *cell as usize >= vm.cells.len())
                     })
                 {
-                    return Err(bad("a continuation's trail"));
+                    return Err(bad("a continuation's trail or token"));
                 }
-                let reached = reached.get_or_insert_with(|| reachable(vm))[id];
-                if !c.saved.as_deref().is_none_or(|s| markers_ok(s, reached)) {
+                let is_reached = reached.get_or_insert_with(|| reachable(vm))[id];
+                if !c.saved.as_deref().is_none_or(|s| markers_ok(s, is_reached)) {
                     return Err(bad("a handler's marker"));
                 }
-                if reached
-                    && (!handler(c.handler)
-                        || c.token
-                            .is_some_and(|t| !matches!(kind(t), Some(Kind::SharedCell(_))))
-                        || c.asyncs
-                            .iter()
-                            .any(|(_, p)| !matches!(kind(*p), Some(Kind::Promise(_)))))
-                {
-                    return Err(bad("a continuation's handler, token or coroutines"));
+                if is_reached {
+                    if !handler(c.handler)
+                        || (one_shot
+                            && !c
+                                .token
+                                .is_some_and(|t| matches!(kind(t), Some(Kind::SharedCell(_)))))
+                        || (!one_shot && !c.trail.as_ref().is_some_and(|t| t.armed))
+                        || c.asyncs.iter().any(|(r, p)| {
+                            !matches!(kind(*p), Some(Kind::Promise(_)))
+                                || vm.coroutines[*r as usize].owner != Some(id as Id)
+                                || vm.coroutines[*r as usize].promise != Some(*p)
+                        })
+                        || !c
+                            .saved
+                            .as_deref()
+                            .is_none_or(|s| saved_asyncs_in_list(s, &c.asyncs))
+                    {
+                        return Err(bad("a continuation's handler, token or coroutines"));
+                    }
+                    if let Some(t) = c.trail.as_deref() {
+                        embedded.extend(t.objs.values());
+                    }
                 }
             }
             _ => {}
         }
     }
-    Ok(())
+    // Validate before-images embedded in reachable trails iteratively (a trail can hold nested continuations,
+    // handlers or generators that a multi-shot fork will relocate and later execute).
+    while let Some(o) = embedded.pop() {
+        match &o.kind {
+            Kind::Handler(h) if !live(h.world) || !live(h.parent) => {
+                return Err(bad("a trailed handler's world"));
+            }
+            Kind::Generator(GenState::Suspended(s) | GenState::Running(s)) => {
+                if !markers_ok(s, true) || !async_ids_in_bounds(s) {
+                    return Err(bad("a trailed generator's frames"));
+                }
+            }
+            Kind::AsyncGenerator(a) => {
+                if let GenState::Suspended(s) | GenState::Running(s) = &a.state
+                    && (!markers_ok(s, true) || !async_ids_in_bounds(s))
+                {
+                    return Err(bad("a trailed generator's frames"));
+                }
+            }
+            Kind::Continuation(c) => {
+                let one_shot = c.flags & crate::effects::ONE_SHOT != 0;
+                if !nonzero_live(c.world)
+                    || !live(c.active)
+                    || !c.worlds.iter().all(|x| nonzero_live(*x))
+                    || !c.worlds.windows(2).all(|p| p[0] < p[1])
+                    || c.worlds.binary_search(&c.world).is_err()
+                {
+                    return Err(bad("a trailed continuation's worlds"));
+                }
+                if c.trail.is_some() == one_shot
+                    || c.token.is_some() != one_shot
+                    || c.trail.as_ref().is_some_and(|t| {
+                        t.cells.keys().any(|cell| *cell as usize >= vm.cells.len())
+                    })
+                {
+                    return Err(bad("a trailed continuation's trail or token"));
+                }
+                if !handler(c.handler)
+                    || (one_shot
+                        && !c
+                            .token
+                            .is_some_and(|t| matches!(kind(t), Some(Kind::SharedCell(_)))))
+                    || !c.saved.as_deref().is_none_or(|s| markers_ok(s, true))
+                    || c.asyncs
+                        .iter()
+                        .any(|(_, p)| !matches!(kind(*p), Some(Kind::Promise(_))))
+                    || !c
+                        .saved
+                        .as_deref()
+                        .is_none_or(|s| saved_asyncs_in_list(s, &c.asyncs))
+                {
+                    return Err(bad("a trailed continuation's handler, token or coroutines"));
+                }
+                if let Some(t) = c.trail.as_deref() {
+                    embedded.extend(t.objs.values());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(reached)
 }
 
-/// Restores the world tables and re-arms the trails of the continuations that kept one, once every effect record
-/// checks out against them.
+/// Restores the world tables and re-arms the trails of the reachable continuations that kept an armed one, once every
+/// effect record checks out against them.
 fn restore_worlds(vm: &mut Vm, st: &J) -> R<()> {
-    vm.world = match st.get("world") {
+    vm.heap.world = match st.get("world") {
         Some(w) => u32_(w)?,
         None => 0,
     };
     let Some(j) = st.get("worlds").filter(|j| !j.is_null()) else {
-        if vm.world != 0 {
+        if vm.heap.world != 0 {
             return Err(invalid("the run's world is unknown."));
         }
-        return check_effects(vm);
+        check_effects(vm)?;
+        return Ok(());
     };
     let mut w = crate::worlds::Worlds::new();
     w.parent = field_list(j, "parent")?
@@ -2771,7 +2919,7 @@ fn restore_worlds(vm: &mut Vm, st: &J) -> R<()> {
         .map(u32_)
         .collect::<R<Vec<u32>>>()?;
     let n = w.parent.len();
-    if n == 0 || vm.world as usize >= n {
+    if n == 0 || vm.heap.world as usize >= n {
         return Err(invalid("the run's worlds are malformed."));
     }
     w.kids = vec![Vec::new(); n];
@@ -2826,20 +2974,25 @@ fn restore_worlds(vm: &mut Vm, st: &J) -> R<()> {
         }
     }
     vm.heap.worlds = Some(Box::new(w));
-    if let Err(e) = check_effects(vm) {
-        vm.heap.worlds = None;
-        return Err(e);
+    let reached = match check_effects(vm) {
+        Ok(r) => r,
+        Err(e) => {
+            vm.heap.worlds = None;
+            return Err(e);
+        }
+    };
+    let mut to_arm = Vec::new();
+    for id in 0..vm.heap.len() {
+        if let Kind::Continuation(c) = &mut vm.heap.raw_mut(id).kind
+            && let Some(t) = c.trail.as_deref_mut()
+        {
+            let was_armed = std::mem::replace(&mut t.armed, false);
+            if was_armed && reached.as_ref().is_some_and(|r| r[id]) {
+                to_arm.push(id as Id);
+            }
+        }
     }
-    let armed: Vec<Id> = vm
-        .heap
-        .iter()
-        .enumerate()
-        .filter_map(|(id, o)| match &o.kind {
-            Kind::Continuation(c) if c.trail.is_some() => Some(id as Id),
-            _ => None,
-        })
-        .collect();
-    for k in armed {
+    for k in to_arm {
         vm.heap.arm(k);
     }
     Ok(())
@@ -3244,6 +3397,104 @@ mod tests {
                     }
                 }),
             ),
+            (
+                "a GENERATOR_FIRST split on a non-generator frame",
+                Box::new(move |st, base| {
+                    for (_, k) in conts(st, base) {
+                        let saved = k[1].as_array_mut().unwrap();
+                        while saved.len() < 6 {
+                            saved.push(json!([]));
+                        }
+                        saved[5] = json!([[crate::vm::GENERATOR_FIRST, 0]]);
+                    }
+                }),
+            ),
+            (
+                "a one-shot continuation missing its token",
+                Box::new(move |st, base| {
+                    for (_, k) in conts(st, base) {
+                        if k[8].as_u64().unwrap() & 4 != 0 {
+                            k[10] = J::Null;
+                        }
+                    }
+                }),
+            ),
+            (
+                "a reachable multi-shot continuation with an unarmed trail",
+                Box::new(move |st, base| {
+                    for (_, k) in conts(st, base) {
+                        if trail(k) {
+                            k[9][2] = json!(false);
+                        }
+                    }
+                }),
+            ),
+            (
+                "a saved async frame naming an out-of-range coroutine",
+                Box::new(move |st, base| {
+                    for (_, k) in conts(st, base) {
+                        if let Some(frame) = k[1].get_mut(0)
+                            && frame[7][0] == "a"
+                        {
+                            frame[7][1] = json!(999_999);
+                        }
+                    }
+                }),
+            ),
+            (
+                "a saved async frame whose coroutine is missing from c.asyncs",
+                Box::new(move |st, base| {
+                    for (_, k) in conts(st, base) {
+                        if !k[11].as_array().unwrap().is_empty() {
+                            k[11] = json!([]);
+                        }
+                    }
+                }),
+            ),
+            (
+                "a continuation coroutine whose owner mismatches",
+                Box::new(move |st, _base| {
+                    for c in st["coroutines"].as_array_mut().unwrap() {
+                        if !c[2].is_null() {
+                            c[2] = J::Null;
+                        }
+                    }
+                }),
+            ),
+            (
+                "a continuation coroutine whose promise mismatches",
+                Box::new(move |st, base| {
+                    let handler = conts(st, base)[0].1[2].clone();
+                    for c in st["coroutines"].as_array_mut().unwrap() {
+                        if !c[2].is_null() {
+                            c[1] = handler.clone();
+                        }
+                    }
+                }),
+            ),
+            (
+                "an embedded trailed continuation missing its token",
+                Box::new(move |st, base| {
+                    let mut one_shot_obj = None;
+                    for o in st["heap"].as_array().unwrap() {
+                        if o[3][0] == "k" && o[3][8].as_u64().unwrap() & 4 != 0 {
+                            let mut copy = o.clone();
+                            copy[3][10] = J::Null;
+                            one_shot_obj = Some(copy);
+                            break;
+                        }
+                    }
+                    let bad_img = one_shot_obj.expect("one-shot continuation");
+                    for (id, k) in conts(st, base) {
+                        if trail(k) {
+                            k[9][0]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(json!([id, bad_img.clone()]));
+                        }
+                    }
+                }),
+            ),
         ];
         for (what, edit) in cases {
             let bad = tampered(&state, edit);
@@ -3256,6 +3507,28 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn unreachable_disarmed_continuation_is_not_rearmed_on_restore() {
+        let (rt, state) = effect_state();
+        // Append an unreachable multi-shot continuation whose trail is disarmed (`armed: false`), as a mid-sweep
+        // snapshot or failed fork can leave behind: restore must accept it and never re-arm it.
+        let with_dead = tampered(&state, |st, base| {
+            let dead = st["heap"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o[3][0] == "k" && !o[3][9].is_null())
+                .unwrap()
+                .clone();
+            let mut dead = dead;
+            dead[3][9][2] = json!(false);
+            let _ = base;
+            st["heap"].as_array_mut().unwrap().push(dead);
+        });
+        let o = rt.resume(&with_dead).unwrap().run().unwrap();
+        assert_eq!(o.json().unwrap(), json!([111, 3, 211]));
     }
 
     #[test]

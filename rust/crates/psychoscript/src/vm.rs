@@ -360,9 +360,6 @@ pub struct Vm {
     pub(crate) slice: Option<Box<crate::cpu::Slice>>,
     /// What `console.count`, `group` and `time` remember, once one is called. Saved with the run.
     pub(crate) console: Option<Box<crate::builtins::object::ConsoleState>>,
-    /// The allocation world of algebraic effects (see `effects.rs`): 0 outside every `Effect.handle`, where allocation
-    /// tags nothing. Saved with the run.
-    pub(crate) world: u32,
     /// Set while a native function runs called from Rust (`call`), not from the dispatch loop: a Rust frame waits on
     /// it, so it must not capture or reinstate a continuation.
     pub(crate) rust_native: bool,
@@ -476,7 +473,6 @@ impl Vm {
             cpu: None,
             slice: None,
             console: None,
-            world: 0,
             rust_native: false,
             effects: None,
         }
@@ -517,15 +513,15 @@ impl Vm {
             && let Some(id) = self.gc_alloc()
         {
             self.heap.put(id as usize, obj);
-            if self.world != 0 {
-                self.tag_obj(id, self.world);
+            if self.heap.world != 0 {
+                self.tag_obj(id, self.heap.world);
             }
             return id;
         }
         self.heap.push(obj);
         let id = (self.heap.len() - 1) as Id;
-        if self.world != 0 {
-            self.tag_obj(id, self.world);
+        if self.heap.world != 0 {
+            self.tag_obj(id, self.heap.world);
         }
         id
     }
@@ -538,8 +534,8 @@ impl Vm {
             self.cells.push(Slot::UNINIT);
             self.cells.len() as u64 - 1
         };
-        if self.world != 0 {
-            self.tag_cell(c as u32, self.world);
+        if self.heap.world != 0 {
+            self.tag_cell(c as u32, self.heap.world);
         }
         c
     }
@@ -995,7 +991,7 @@ impl Vm {
         if self.json_walks == u32::MAX {
             self.json_walks = 0;
             for i in 0..self.heap.len() {
-                self.heap[i].visit = 0;
+                self.heap.raw_mut(i).visit = 0;
             }
         }
         self.json_walks += 1;
@@ -2377,11 +2373,11 @@ impl Vm {
         if splits.first().is_some_and(|s| s.0 == GENERATOR_FIRST) {
             splits.remove(0);
             // The generator gets the stack it is resumed from as its resumer's, and runs on its own.
-            let resumer = std::mem::take(&mut self.stack);
-            if let FrameKind::Generator(g, _) = first.kind
-                && let Some(s) = self.running_saved(g)
-            {
-                s.stack = resumer;
+            if let FrameKind::Generator(g, _) = first.kind {
+                let resumer = std::mem::take(&mut self.stack);
+                if let Some(s) = self.running_saved(g) {
+                    s.stack = resumer;
+                }
             }
         }
         let below = self.stack.len();
@@ -3033,10 +3029,10 @@ impl Vm {
         let cooked: Vec<Value> = site.cooked.iter().map(|c| c.unwrap_or_default()).collect();
         let raw = site.raw.clone();
         // A site's strings are one object for the whole run, which no effect world owns.
-        let world = std::mem::take(&mut self.world);
+        let world = std::mem::take(&mut self.heap.world);
         let raw = self.new_array(raw);
         let strings = self.new_array(cooked);
-        self.world = world;
+        self.heap.world = world;
         if let Value::Obj(id) = strings {
             let rk = self.atoms.intern_static("raw");
             self.heap[id as usize].props.push_new(rk, raw, FIXED);

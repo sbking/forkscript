@@ -46,6 +46,13 @@ pub struct Worlds {
     pub(crate) cover: FxHashMap<u32, Vec<Id>>,
     /// How many trails are armed; the barrier's `TRAILING` switch is on while any is.
     pub(crate) armed: u32,
+    /// Bumped whenever a trail is armed (`Heap::arm`); an object or cell stamped with the current epoch has already
+    /// been handled for every currently armed trail, so repeated writes exit in O(1).
+    pub(crate) epoch: u32,
+    /// Last `epoch` at which each object was checked/trailed by `trail_obj`.
+    pub(crate) obj_epoch: Vec<u32>,
+    /// Last `epoch` at which each cell was checked/trailed by `trail_cell`.
+    pub(crate) cell_epoch: Vec<u32>,
     /// The size of the before-images trails took since the heap meter last looked (see `heap.rs`).
     pub(crate) debt: u64,
 }
@@ -55,6 +62,7 @@ impl Worlds {
         Worlds {
             parent: vec![0],
             kids: vec![Vec::new()],
+            epoch: 1,
             ..Worlds::default()
         }
     }
@@ -137,6 +145,9 @@ impl Worlds {
 
     pub(crate) fn set_obj(&mut self, id: Id, w: u32) {
         let i = id as usize;
+        if let Some(e) = self.obj_epoch.get_mut(i) {
+            *e = 0;
+        }
         if self.obj.len() <= i {
             if w == 0 {
                 return;
@@ -148,6 +159,9 @@ impl Worlds {
 
     pub(crate) fn set_cell(&mut self, c: u32, w: u32) {
         let i = c as usize;
+        if let Some(e) = self.cell_epoch.get_mut(i) {
+            *e = 0;
+        }
         if self.cell.len() <= i {
             if w == 0 {
                 return;
@@ -156,18 +170,36 @@ impl Worlds {
         }
         self.cell[i] = w;
     }
+
+    pub(crate) fn forget_cell(&mut self, c: usize) {
+        if let Some(t) = self.cell.get_mut(c) {
+            *t = 0;
+        }
+        if let Some(e) = self.cell_epoch.get_mut(c) {
+            *e = 0;
+        }
+    }
+
+    fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            self.obj_epoch.clear();
+            self.cell_epoch.clear();
+        }
+    }
 }
 
 /// Whether object `o` is control state, which every shot copies even under `isolate: false`: a handler, a promise,
 /// its resolving functions and their state, a combinator's.
-pub(crate) fn is_control(heap: &Heap, o: &crate::object::Obj) -> bool {
+pub(crate) fn is_control(objs: &[crate::object::Obj], o: &crate::object::Obj) -> bool {
     match &o.kind {
         Kind::Handler(_) | Kind::Promise(_) | Kind::Resolvers { .. } | Kind::Combinator(_) => true,
         Kind::Native {
             data: Value::Obj(d),
             ..
         } => matches!(
-            heap.get(*d as usize).map(|o| &o.kind),
+            objs.get(*d as usize).map(|o| &o.kind),
             Some(Kind::Resolvers { .. } | Kind::Combinator(_))
         ),
         _ => false,
@@ -180,45 +212,56 @@ impl Heap {
     #[cold]
     #[inline(never)]
     pub(crate) fn trail_obj(&mut self, i: usize) {
-        let Some(w) = self.worlds.as_deref() else {
+        let (objs, worlds) = self.split_worlds_mut();
+        let Some(w) = worlds else {
             return;
         };
         let world = w.obj_world(i as Id);
         if world == 0 {
             return;
         }
-        let Some(ks) = w.cover.get(&world) else {
+        let epoch = w.epoch;
+        if w.obj_epoch.get(i).copied() == Some(epoch) {
             return;
-        };
-        let ks = ks.clone();
-        let mut control = None;
-        for k in ks {
-            if k as usize == i || k as usize >= self.len() {
-                continue;
-            }
-            let (wants, isolate) = match &self[k as usize].kind {
-                Kind::Continuation(c) => (
-                    c.trail
-                        .as_ref()
-                        .is_some_and(|t| t.armed && !t.objs.contains_key(&(i as Id))),
-                    c.flags & ISOLATE != 0,
-                ),
-                _ => (false, false),
-            };
-            if !wants || (!isolate && !*control.get_or_insert_with(|| is_control(self, &self[i]))) {
-                continue;
-            }
-            let image = self[i].clone();
-            let bytes = crate::heap::image_bytes(&image);
-            if let Kind::Continuation(c) = &mut self.raw_mut(k as usize).kind
-                && let Some(t) = &mut c.trail
-            {
-                t.objs.insert(i as Id, image);
-            }
-            if let Some(w) = self.worlds.as_deref_mut() {
-                w.debt = w.debt.saturating_add(bytes);
+        }
+        let mut added = 0u64;
+        if let Some(ks) = w.cover.get(&world) {
+            let mut control = None;
+            for &k in ks {
+                if k as usize == i || k as usize >= objs.len() {
+                    continue;
+                }
+                let (wants, isolate) = match &objs[k as usize].kind {
+                    Kind::Continuation(c) => (
+                        c.trail
+                            .as_ref()
+                            .is_some_and(|t| t.armed && !t.objs.contains_key(&(i as Id))),
+                        c.flags & ISOLATE != 0,
+                    ),
+                    _ => (false, false),
+                };
+                if !wants
+                    || (!isolate && !*control.get_or_insert_with(|| is_control(objs, &objs[i])))
+                {
+                    continue;
+                }
+                let image = objs[i].clone();
+                let bytes = crate::heap::image_bytes(&image);
+                if let Kind::Continuation(c) = &mut objs[k as usize].kind
+                    && let Some(t) = &mut c.trail
+                {
+                    t.objs.insert(i as Id, image);
+                }
+                added = added.saturating_add(bytes);
             }
         }
+        if added != 0 {
+            w.debt = w.debt.saturating_add(added);
+        }
+        if w.obj_epoch.len() <= i {
+            w.obj_epoch.resize(i + 1, 0);
+        }
+        w.obj_epoch[i] = epoch;
     }
 
     /// The trail's barrier for a write to closure cell `c`, whose value is `old` until then. A continuation that shares
@@ -226,44 +269,54 @@ impl Heap {
     #[cold]
     #[inline(never)]
     pub(crate) fn trail_cell(&mut self, c: usize, old: Slot) {
-        let Some(w) = self.worlds.as_deref() else {
+        let (objs, worlds) = self.split_worlds_mut();
+        let Some(w) = worlds else {
             return;
         };
         let world = w.cell_world(c as u32);
         if world == 0 {
             return;
         }
-        let Some(ks) = w.cover.get(&world) else {
+        let epoch = w.epoch;
+        if w.cell_epoch.get(c).copied() == Some(epoch) {
             return;
-        };
-        let ks = ks.clone();
-        let mut kept = 0;
-        for k in ks {
-            if k as usize >= self.len() {
-                continue;
-            }
-            if let Kind::Continuation(cont) = &mut self.raw_mut(k as usize).kind
-                && cont.flags & ISOLATE != 0
-                && let Some(t) = &mut cont.trail
-                && t.armed
-                && !t.cells.contains_key(&(c as u32))
-            {
-                t.cells.insert(c as u32, old);
-                kept += 1;
+        }
+        let mut kept = 0u64;
+        if let Some(ks) = w.cover.get(&world) {
+            for &k in ks {
+                if k as usize >= objs.len() {
+                    continue;
+                }
+                if let Kind::Continuation(cont) = &mut objs[k as usize].kind
+                    && cont.flags & ISOLATE != 0
+                    && let Some(t) = &mut cont.trail
+                    && t.armed
+                    && !t.cells.contains_key(&(c as u32))
+                {
+                    t.cells.insert(c as u32, old);
+                    kept += 1;
+                }
             }
         }
-        if let Some(w) = self.worlds.as_deref_mut() {
+        if kept != 0 {
             w.debt = w.debt.saturating_add(kept * crate::heap::ELEMENT_BYTES);
         }
+        if w.cell_epoch.len() <= c {
+            w.cell_epoch.resize(c + 1, 0);
+        }
+        w.cell_epoch[c] = epoch;
     }
 
     /// The sweep freed object `i`: it has no world any more, and a continuation freed with it no trail.
     pub(crate) fn forget_world_obj(&mut self, i: usize) {
         self.disarm(i as Id);
-        if let Some(w) = self.worlds.as_deref_mut()
-            && let Some(t) = w.obj.get_mut(i)
-        {
-            *t = 0;
+        if let Some(w) = self.worlds.as_deref_mut() {
+            if let Some(t) = w.obj.get_mut(i) {
+                *t = 0;
+            }
+            if let Some(e) = w.obj_epoch.get_mut(i) {
+                *e = 0;
+            }
         }
     }
 
@@ -280,6 +333,7 @@ impl Heap {
             w.cover.entry(*world).or_default().push(k);
         }
         w.armed += 1;
+        w.bump_epoch();
         self.barrier |= TRAILING;
         if let Kind::Continuation(c) = &mut self.raw_mut(k as usize).kind
             && let Some(t) = &mut c.trail
@@ -421,13 +475,17 @@ impl Vm {
         }
     }
 
-    /// As marking ends: frees the worlds nothing live names. A world lives while a live object or cell is tagged with
-    /// it, a live handler or continuation names it, the run is in it, or a live world descends from it.
+    /// As marking ends: disarms unreachable continuations' trails and frees the worlds nothing live names. A world
+    /// lives while a live object or cell is tagged with it, a live handler or continuation names it, the run is in it,
+    /// or a live world descends from it.
     pub(crate) fn reclaim_worlds(&mut self) {
         let Some(w) = self.heap.worlds.as_deref() else {
             return;
         };
         let n = w.parent.len();
+        if n <= 1 || w.free.len() + 1 >= n {
+            return;
+        }
         let mut live = vec![false; n];
         let mark = |live: &mut Vec<bool>, x: u32| {
             if let Some(l) = live.get_mut(x as usize) {
@@ -435,7 +493,7 @@ impl Vm {
             }
         };
         mark(&mut live, 0);
-        mark(&mut live, self.world);
+        mark(&mut live, self.heap.world);
         for (id, &tag) in w.obj.iter().enumerate() {
             if tag != 0 && self.heap.marked(id) {
                 mark(&mut live, tag);
@@ -446,17 +504,22 @@ impl Vm {
                 mark(&mut live, tag);
             }
         }
+        let mut dead_trails = Vec::new();
         for (id, o) in self.heap.iter().enumerate() {
             match &o.kind {
                 Kind::Handler(h) if self.heap.marked(id) => {
                     mark(&mut live, h.world);
                     mark(&mut live, h.parent);
                 }
-                Kind::Continuation(c) if self.heap.marked(id) => {
-                    mark(&mut live, c.world);
-                    mark(&mut live, c.active);
-                    for x in c.worlds.iter() {
-                        mark(&mut live, *x);
+                Kind::Continuation(c) => {
+                    if self.heap.marked(id) {
+                        mark(&mut live, c.world);
+                        mark(&mut live, c.active);
+                        for x in c.worlds.iter() {
+                            mark(&mut live, *x);
+                        }
+                    } else if c.trail.as_ref().is_some_and(|t| t.armed) {
+                        dead_trails.push(id as Id);
                     }
                 }
                 _ => {}
@@ -475,21 +538,31 @@ impl Vm {
                 steps += 1;
             }
         }
+        // Disarm unreachable continuations before their worlds are recycled so a mid-sweep snapshot or reuse of those
+        // world ids never sees a stale armed trail.
+        for k in dead_trails {
+            self.heap.disarm(k);
+        }
         let Some(w) = self.heap.worlds.as_deref_mut() else {
             return;
         };
+        let mut freed_any = false;
         for (x, alive) in live.iter().enumerate().skip(1) {
             if *alive || w.parent[x] == FREE_WORLD {
                 continue;
-            }
-            let p = w.parent[x];
-            if let Some(k) = w.kids.get_mut(p as usize) {
-                k.retain(|c| *c as usize != x);
             }
             w.parent[x] = FREE_WORLD;
             w.kids[x].clear();
             w.cover.remove(&(x as u32));
             w.free.push(x as u32);
+            freed_any = true;
+        }
+        if freed_any {
+            for (p, alive) in live.iter().enumerate() {
+                if *alive {
+                    w.kids[p].retain(|&c| w.parent[c as usize] != FREE_WORLD);
+                }
+            }
         }
     }
 }
