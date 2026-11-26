@@ -61,8 +61,10 @@ export class Driver {
     | undefined
   private activeHostEffectController: AbortController | undefined
   /**
-   * Durable calls a `Host.effect` continuation took over: it was captured while they were `started`, so their work
-   * belongs to it (restored runs of it wait on them), and ending this run must not cancel that work.
+   * Durable calls a `Host.effect` continuation took over: it was captured while they were `started`, and its handler
+   * then exported it (`k.toBytes()`) or ran it (`k.resume`, `k.throw`, `k.abort`), so their work belongs to it
+   * (restored runs of it wait on or cancel them), and ending this run must not cancel that work. Until a handler does
+   * one of those, the work stays this run's, and ending the run cancels it.
    */
   private readonly transferred = new Set<number>()
 
@@ -166,13 +168,11 @@ export class Driver {
   }
 
   /**
-   * Hands the durable calls now `started` over to a continuation captured from this run (see `transferred`): their
-   * work keeps running when this run ends, and only the continuation's restored runs wait on or cancel it.
+   * Hands durable calls (by id) over to a continuation captured from this run (see `transferred`): their work keeps
+   * running when this run ends, and only the continuation's restored runs wait on or cancel it.
    */
-  transferStartedDurableCalls(): void {
-    for (const call of this.vm.calls()) {
-      if (call.status === "started") this.transferred.add(call.id)
-    }
+  transferDurableCalls(ids: Iterable<number>): void {
+    for (const id of ids) this.transferred.add(id)
   }
 
   /** Stops the run: `run` returns `CANCELLED` at its next step. */

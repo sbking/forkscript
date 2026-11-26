@@ -58,9 +58,17 @@ export type Header = {
 
 export type SnapshotHeader = Header
 
+/**
+ * The host globals' fingerprint: every registered global by name and kind (primitives and second names for one object
+ * included; see `Interpreter.hostGlobalShape`), the objects they reach, and the hooks and namespaces among them.
+ */
 export const hostsId = (ctx: Interpreter<unknown>): string =>
   hash(
-    [...ctx.intrinsics.globalHosts(), ...(ctx.hosts?.shape ?? [])].join("\n"),
+    [
+      ...(ctx.hostGlobalShape ?? []).map((row) => `global ${row}`),
+      ...ctx.intrinsics.globalHosts(),
+      ...(ctx.hosts?.shape ?? []),
+    ].join("\n"),
   )
 
 // --- Validation ---

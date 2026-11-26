@@ -6,7 +6,7 @@ import type { Builtins } from "./intrinsics.js"
 import { IntrinsicNames } from "./intrinsic-names.js"
 import { type AstNode, type Binding, IteratorSymbol, PendingThrow } from "./model.js"
 import { isRuntimeModule, moduleName, resolveModule } from "./modules.js"
-import { define, type HostNamespace, keys, peek, makingIntrinsics, nativeRule, Obj, Protector, type Value } from "./objects.js"
+import { Callable, define, type HostNamespace, keys, peek, makingIntrinsics, nativeRule, Obj, Protector, type Value } from "./objects.js"
 import type { HostResult } from "../host.js"
 import { Prelude } from "../prelude/prelude.js"
 import type { ConsoleState } from "../stdlib/console.js"
@@ -41,6 +41,12 @@ export class Interpreter<R> {
   readonly hostEffectHandlers = new Map<string, EffectHandler<unknown>>()
   /** The secret that seals and authenticates this runtime's continuation bytes (see `Options.continuationKey`). */
   readonly continuationKey: Uint8Array
+  /**
+   * Every registered host global, by name, sorted: `"name":kind`, or `"name"="other"` for a global that is the same
+   * object as an earlier one. Part of a snapshot's host fingerprint (see `hostsId`) apart from the intrinsic walk,
+   * which names objects only, once each, so it can't see primitive globals or a second name for one object.
+   */
+  readonly hostGlobalShape: ReadonlyArray<string>
   /** The parsed sources this execution runs, by id, so a `NodeId` resolves to its node. */
   readonly sources = new Map<string, Source>()
   /** The global bindings: the intrinsics, the host's globals, and the program's bindings. */
@@ -84,6 +90,7 @@ export class Interpreter<R> {
     this.builtins.Array.guard = { key: IteratorSymbol, protector: this.protector }
     this.builtins.Iterator.guard = { key: "next", protector: this.protector }
     const hosts = options.globals?.(this) ?? []
+    this.hostGlobalShape = describeHostGlobals(hosts)
     const effectEntries = options.effects?.(this) ?? []
     for (const [name, value] of effectEntries) {
       this.hostEffects.set(name, value)
@@ -170,4 +177,18 @@ function cannotImport(specifier: string): string {
     return `Cannot import "${specifier}": local files can't be imported.`
   if (isRuntimeModule(specifier)) return `Cannot import "${specifier}": this runtime doesn't provide it.`
   return `Cannot import "${specifier}": packages can't be installed here.`
+}
+
+/** See `Interpreter.hostGlobalShape`. */
+const describeHostGlobals = (hosts: ReadonlyArray<readonly [string, Value]>): ReadonlyArray<string> => {
+  const sorted = [...hosts].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+  const first = new Map<Obj, string>()
+  return sorted.map(([name, value]) => {
+    const key = JSON.stringify(name)
+    if (!(value instanceof Obj)) return `${key}:${value === null ? "null" : typeof value}`
+    const alias = first.get(value)
+    if (alias !== undefined) return `${key}=${JSON.stringify(alias)}`
+    first.set(value, name)
+    return `${key}:${value instanceof Callable ? "function" : "object"}`
+  })
 }

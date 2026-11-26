@@ -101,15 +101,25 @@ export type HandlerImpl<Spec extends EffectSpec, In = any, Out = In> = {
  * A collector's implementation: branch clauses (`(...args, k)`) plus optional `return`/`throw`. Without a `return`
  * clause the runtime installs `return(v) { return [v] }`, so branches collect into `A[]`; with one, the pipeline result
  * is what that clause returns (`Ret`), not an array of the body's results.
+ *
+ * Whatever ends the handled computation is its result: the `return` clause when the body finishes, or an operation or
+ * `throw` clause that answers without resuming. So every clause answers with the collector's output type, and `k`
+ * resumes to it (`NoInfer`: only the `return` clause decides what `Ret` is).
  */
 export type CollectorImpl<Spec extends EffectSpec, Ret = never> = {
   readonly return?: (value: any) => Ret
-  readonly throw?: (error: unknown) => any
+  readonly throw?: (error: unknown) => NoInfer<CollectorAnswer<Ret>>
 } & {
   readonly [K in keyof Spec]?: Spec[K] extends (...args: infer Args) => infer R
-    ? (...args: [...Args, k: Continuation<R, any>]) => any
+    ? (...args: [...Args, k: Continuation<R, NoInfer<CollectorAnswer<Ret>>>]) => NoInfer<CollectorAnswer<Ret>>
     : never
 }
+
+/**
+ * What a collector's clauses answer with: its `return` clause's output, or (with the default `return(v) { return [v] }`)
+ * an array of results whose element type is the body's, which a collector's definition can't name yet.
+ */
+export type CollectorAnswer<Ret> = [Ret] extends [never] ? ReadonlyArray<unknown> : Ret
 
 /** The result transform of a collector: `CollectArray` with the default return clause, else its return clause's output. */
 export type CollectorOut<Ret> = [Ret] extends [never] ? CollectArray : Ret
@@ -139,7 +149,20 @@ export type HandlerLayer<E extends AnyEffectDef = AnyEffectDef, Out = IdentityRe
   apply<A>(body: () => A): ApplyTransform<A, Out>
 }
 
-type ApplyTransform<A, T> = T extends IdentityReturn ? A : T extends CollectArray ? A[] : T
+/**
+ * Sentinel for a result no type can describe: a `Handlers.stack(...layers)` over an array whose length (and so whose
+ * transforms) is only known at run time, and which holds a layer that changes the result.
+ */
+export declare const UnknownResultBrand: unique symbol
+export type UnknownResult = { readonly [UnknownResultBrand]: true }
+
+type ApplyTransform<A, T> = T extends UnknownResult
+  ? unknown
+  : T extends IdentityReturn
+    ? A
+    : T extends CollectArray
+      ? A[]
+      : T
 
 /** Applies a stack of transforms from innermost (last element) to outermost (first element). */
 type ApplyTransforms<A, Stack extends ReadonlyArray<unknown>> = Stack extends readonly [
@@ -208,10 +231,22 @@ export type StackCaps<Items, Acc = {}> = Items extends readonly [infer Head, ...
   ? StackCaps<Rest, Overwrite<Acc, ItemCaps<Head>>>
   : Acc
 
-/** The result transforms of `Handlers.stack(...items)`, in order (the first item outermost). */
+/**
+ * The result transforms of `Handlers.stack(...items)`, in order (the first item outermost). A spread array of unknown
+ * length keeps the body's type only when every layer it may hold keeps it (`Effect.intercept`, or an identity
+ * `Effect.handler`); otherwise the result is `unknown`, never the body's type with the transforms dropped.
+ */
 export type StackTransforms<Items> = Items extends readonly [infer Head, ...infer Rest]
   ? readonly [...ItemTransforms<Head>, ...StackTransforms<Rest>]
-  : readonly []
+  : Items extends ReadonlyArray<unknown>
+    ? DynamicStackTransforms<Items>
+    : readonly []
+
+type DynamicStackTransforms<Items extends ReadonlyArray<unknown>> = [Items[number]] extends [
+  HandlerLayer<any, IdentityReturn>,
+]
+  ? readonly []
+  : readonly [UnknownResult]
 
 export type PromiseInterleaving<T> = {
   readonly value: T

@@ -80,7 +80,7 @@ describe("EffScript SDK Type-Level Checks", () => {
       })
       const outerCollector = Effect.collector(OuterSearch, {
         pick(xs, k) {
-          return xs.map((x) => k.resume(x))
+          return xs.flatMap((x) => k.resume(x))
         },
       })
       const nested: Winner[][] = Handlers.provide("llm", liveLLM)
@@ -126,18 +126,45 @@ describe("EffScript SDK Type-Level Checks", () => {
         write: (_line: string) => returns<void>(),
       })
 
-      // A custom return clause decides the pipeline result: not an array of the body's results.
+      // A custom return clause decides the pipeline result: not an array of the body's results. Every clause answers
+      // with that type, since a clause that doesn't resume ends the computation; `k` resumes to it too.
       const best = Effect.collector(Pick, {
         return(v: number) {
           return { best: v }
         },
         pick(xs, k) {
+          const answers = xs.map((x) => k.resume(x))
+          return answers.reduce((a, b) => (b.best > a.best ? b : a))
+        },
+        throw(_error: unknown) {
+          return { best: Number.NaN }
+        },
+      })
+      // The body performs the op, so the pick clause's answer is the result.
+      const scored: { best: number } = Handlers.use(best).runWith((cap: { Pick: Cap<typeof Pick> }) =>
+        cap.Pick.pick([1, 5, 3]),
+      )
+      // @ts-expect-error the custom return clause's output is not an array
+      const _notArray: number[] = Handlers.use(best).run(() => 1)
+      // A clause answering with an array of resumed answers is not the collector's `{ best: number }` output.
+      Effect.collector(Pick, {
+        return(v: number) {
+          return { best: v }
+        },
+        // @ts-expect-error the pick clause must answer { best: number }, not an array of them
+        pick(xs, k) {
           return xs.map((x) => k.resume(x))
         },
       })
-      const scored: { best: number } = Handlers.use(best).run(() => 1)
-      // @ts-expect-error the custom return clause's output is not an array
-      const _notArray: number[] = Handlers.use(best).run(() => 1)
+      Effect.collector(Pick, {
+        return(v: number) {
+          return { best: v }
+        },
+        // @ts-expect-error the throw clause must answer { best: number } too
+        throw(_error: unknown) {
+          return "failed"
+        },
+      })
 
       // The default return clause still collects into the body's result type.
       const all = Effect.collector(Pick, {
@@ -165,7 +192,32 @@ describe("EffScript SDK Type-Level Checks", () => {
       // @ts-expect-error the stack provides no 'Missing' capability
       stacked.runWith((cap: { Missing: Cap<typeof Log> }) => String(cap))
 
-      return { scored, collected, stackedOut, nestedStack, withCaps, _notArray, _notString, _stackedWrong }
+      // A spread array of layers has no known length: with a collector possibly among them, the result is unknown.
+      const layers: ReadonlyArray<typeof quiet | typeof all> = [quiet, all]
+      const dynamic: unknown = Handlers.stack(...layers).run(() => "d")
+      // @ts-expect-error the dynamic stack may collect, so its result is not the body's string
+      const _dynamicWrong: string = Handlers.stack(...layers).run(() => "d")
+      // A tuple prefix still applies exactly, and the dynamic rest widens what follows it.
+      // @ts-expect-error the spread rest may hold a collector, so the result is not string[]
+      const _prefixWrong: string[] = Handlers.stack(all, ...layers).run(() => "p")
+      // Only identity layers (intercepts) in the array: the body's type is kept, whatever the count.
+      const quietLayers: ReadonlyArray<typeof quiet> = [quiet, quiet]
+      const identity: string = Handlers.stack(...quietLayers).run(() => "q")
+
+      return {
+        scored,
+        collected,
+        stackedOut,
+        nestedStack,
+        withCaps,
+        _notArray,
+        _notString,
+        _stackedWrong,
+        dynamic,
+        _dynamicWrong,
+        _prefixWrong,
+        identity,
+      }
     }
 
     expect(typeof _typecheckOnly).toBe("function")

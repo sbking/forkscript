@@ -353,6 +353,8 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
       "hostEffectHandlers",
       // The continuation key is a secret: never saved. A restored run is made with its runtime's own key.
       "continuationKey",
+      // Remade with the host globals; it is checked against the saved state's host fingerprint, not restored from it.
+      "hostGlobalShape",
       "moduleGlobals",
       "sources",
       "prelude",

@@ -536,6 +536,7 @@ export const hashOf = (codes: ReadonlyArray<Code>): string => {
     mixArr(c.captures)
     mixArr(c.handlers)
     mixArr(c.finallies)
+    mixArr(c.finallyOffsets)
     mixArr(c.sites)
     mix(c.consts.length)
     for (const k of c.consts) {
@@ -570,7 +571,10 @@ export const hashOf = (codes: ReadonlyArray<Code>): string => {
   return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0")
 }
 
-/** Content-addressed hash for a single compiled function (independent of source id, function index, or AST sites). */
+/**
+ * Content-addressed hash for a single compiled function (independent of source id, function index, or AST sites). It
+ * covers every table the VM executes from, `finallyOffsets` included.
+ */
 export const hashCodeContent = (c: Code): string => {
   let h1 = 0x811c9dc5
   let h2 = 0x9e3779b9
@@ -598,6 +602,8 @@ export const hashCodeContent = (c: Code): string => {
   mixArr(c.captures)
   mixArr(c.handlers)
   mixArr(c.finallies)
+  // The jump table into `finallies`: restoring code whose offsets were changed must fail the hash check too.
+  mixArr(c.finallyOffsets)
   mix(c.consts.length)
   for (const k of c.consts) {
     if (typeof k === "string") {

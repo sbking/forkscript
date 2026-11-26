@@ -3,7 +3,9 @@ import path from "node:path"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { EffScript, Host } from "../src/index.js"
-import { openSealed, seal } from "../src/runtime/seal.js"
+import { createHmac } from "node:crypto"
+import { continuationKeyBytes, hmacSha256, openSealed, seal, sha256 } from "../src/runtime/seal.js"
+import { codeFromJson } from "../src/code.js"
 import { createBuiltins } from "../src/runtime/intrinsics.js"
 import { Interpreter } from "../src/runtime/interpreter.js"
 import { hostGlobals } from "../src/runtime/extensions.js"
@@ -1320,5 +1322,477 @@ describe("Re-audit hardening of 2bed1b9", () => {
       return Handlers.use(h).run(() => [Ops.sum(), Ops.sum(5), Ops.sum(5, 6), Ops.headTail(), Ops.headTail(1, 2, 3)])
     `)
     expect(val).toEqual([30, 25, 11, 700, 102])
+  })
+})
+
+// --- Sign-off audit of 75e2a3a: private envelope bytes and keys with encrypt-then-MAC, `isolate: false` control flow
+// --- and guard ownership, explicit durable handoff, staged cursors, async-generator reactions, hash coverage, writer
+// --- parity, and host-global fingerprints.
+
+const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex")
+const ascii = (text: string) => new TextEncoder().encode(text)
+const repeat = (byte: number, length: number) => new Uint8Array(length).fill(byte)
+
+/** Whether `needle` occurs anywhere in `haystack`, byte for byte. */
+const containsBytes = (haystack: ArrayLike<number>, needle: Uint8Array): boolean =>
+  Buffer.from(Uint8Array.from(haystack)).indexOf(Buffer.from(needle)) >= 0
+
+describe("Sign-off hardening of 75e2a3a", () => {
+  it("S1. HMAC-SHA256 matches the RFC 4231 known-answer vectors (and SHA-256 its FIPS 180 vector)", () => {
+    expect(hex(sha256(ascii("abc")))).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    const vectors: Array<readonly [Uint8Array, Uint8Array, string]> = [
+      // Test case 1
+      [repeat(0x0b, 20), ascii("Hi There"), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"],
+      // Test case 2: a key shorter than the block
+      [ascii("Jefe"), ascii("what do ya want for nothing?"), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"],
+      // Test case 3
+      [repeat(0xaa, 20), repeat(0xdd, 50), "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"],
+      // Test case 4
+      [
+        Uint8Array.from({ length: 25 }, (_, i) => i + 1),
+        repeat(0xcd, 50),
+        "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b",
+      ],
+      // Test case 6: a key longer than the block is hashed first
+      [
+        repeat(0xaa, 131),
+        ascii("Test Using Larger Than Block-Size Key - Hash Key First"),
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+      ],
+      // Test case 7: a long key and long data
+      [
+        repeat(0xaa, 131),
+        ascii(
+          "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.",
+        ),
+        "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2",
+      ],
+    ]
+    for (const [key, data, expected] of vectors) {
+      expect(hex(hmacSha256(key, data))).toBe(expected)
+      // Split input is the same message.
+      expect(hex(hmacSha256(key, data.subarray(0, 3), data.subarray(3)))).toBe(expected)
+      // And the platform's implementation agrees.
+      expect(hex(createHmac("sha256", key).update(data).digest())).toBe(expected)
+    }
+    // Test case 5: truncated to 128 bits
+    expect(hex(hmacSha256(repeat(0x0c, 20), ascii("Test With Truncation")).subarray(0, 16))).toBe(
+      "a3b6167473100ee06e0c796c2955552b",
+    )
+  })
+
+  it("S1. copies the caller's key bytes (a Buffer's slice would alias them) and opens a private copy of the envelope", async () => {
+    // Node's Buffer#slice aliases its buffer: the runtime's key must not change when the caller's Buffer does.
+    const keyBuffer = Buffer.from("buffer-held-continuation-key")
+    const keyBytes = continuationKeyBytes(keyBuffer)
+    expect(keyBytes.buffer).not.toBe(keyBuffer.buffer)
+    const runtime = EffScript.make({ continuationKey: keyBuffer })
+    const exported = await runtime.execute(EXPORT_NESTED)
+    if (!exported.ok) throw new Error(exported.error.message)
+    keyBuffer.fill(0)
+    const restored = await runtime.execute(
+      `const k = Continuation.fromBytes(new Uint8Array(bytes)); return k.resume("ok")`,
+      { bindings: { bytes: exported.value } },
+    )
+    expect(restored).toMatchObject({ ok: true, value: "ok:1" })
+
+    // The envelope is authenticated over a private copy and the payload is a fresh buffer: changing the caller's
+    // (possibly shared) bytes afterwards changes nothing that was authenticated or parsed.
+    const payload = ascii(JSON.stringify({ hello: "world" }))
+    const sealed = seal(sharedKeyBytes, CONTINUATION_FORMAT, payload)
+    const shared = new Uint8Array(new SharedArrayBuffer(sealed.byteLength))
+    shared.set(sealed)
+    const opened = openSealed(sharedKeyBytes, CONTINUATION_FORMAT, shared)
+    if (!opened.ok) throw new Error(opened.reason)
+    expect(opened.payload.buffer).not.toBe(shared.buffer)
+    shared.fill(0xff)
+    expect(new TextDecoder().decode(opened.payload)).toBe(JSON.stringify({ hello: "world" }))
+  })
+
+  it("S6. sealed bytes are encrypted: no lexical capability key or readable handler text, and any tampering fails first", async () => {
+    const exporter = EffScript.make({ continuationKey: SHARED_KEY })
+    const exported = await exporter.execute(`
+      const Secret = Effect.op("Secret")
+      return Effect.handle(() => {
+        const note = "TOP-SECRET-HANDLER-MARKER"
+        const got = Effect.perform(Secret, null)
+        return note + ":" + got
+      }, {
+        [Secret](_a: unknown, k: any) { return Array.from(k.toBytes()) },
+      })
+    `)
+    if (!exported.ok) throw new Error(exported.error.message)
+    const bytes = exported.value as Array<number>
+
+    // The plaintext holds the capability and the program's text; the sealed bytes hold neither.
+    const plain = openPayload(bytes)
+    const opRecord = plain.records.find((r: any) => r.t === "EffectOpObj" && r.f[2] === false)
+    const capability: string = opRecord.f[1]
+    expect(capability.startsWith("\0eff-cap:")).toBe(true)
+    expect(JSON.stringify(plain)).toContain("TOP-SECRET-HANDLER-MARKER")
+    for (const needle of [capability, capability.slice(9), "eff-cap", "TOP-SECRET-HANDLER-MARKER", "Secret", "records", CONTINUATION_FORMAT]) {
+      expect(containsBytes(bytes, ascii(needle))).toBe(false)
+    }
+    // A fresh nonce per seal: the same continuation never seals to the same bytes.
+    const again = seal(sharedKeyBytes, CONTINUATION_FORMAT, ascii(JSON.stringify(plain)))
+    const twice = seal(sharedKeyBytes, CONTINUATION_FORMAT, ascii(JSON.stringify(plain)))
+    expect(hex(again)).not.toBe(hex(twice))
+
+    // Nonce (bytes 8-23), tag (24-55), and ciphertext (56-) each fail authentication before anything is decrypted.
+    const ctx = new Interpreter<never>({ builtins: createBuiltins(), continuationKey: sharedKeyBytes })
+    for (const at of [8, 23, 24, 55, 56, bytes.length - 1]) {
+      const tampered = new Uint8Array(bytes)
+      tampered[at] = tampered[at]! ^ 0x01
+      const opened = openSealed(sharedKeyBytes, CONTINUATION_FORMAT, tampered)
+      expect(opened.ok).toBe(false)
+      if (!opened.ok) expect(opened.reason).toContain("authentication failed")
+      expect(() => deserializeContinuation(ctx.vm, tampered)).toThrow("authentication failed")
+    }
+    // The genuine bytes still restore.
+    expect(deserializeContinuation(ctx.vm, new Uint8Array(bytes)).opName).toBe("Secret")
+  })
+
+  it("S2. isolate: false keeps an awaited helper's multi-shot answers per shot while program objects stay shared", async () => {
+    const runtime = EffScript.make({
+      globals: () => ({
+        tick: Host.fn(async () => {
+          await new Promise((r) => setTimeout(r, 5))
+          return "ticked"
+        }),
+      }),
+    })
+    const res = await runtime.execute(`
+      const Choose = Effect.op("Choose")
+      const helper = async (log: number[]) => {
+        await tick()
+        const v = Effect.perform(Choose, null)
+        log.push(v)
+        return v * 2
+      }
+      const outcome = await Effect.handle(async () => {
+        const log: number[] = []
+        const x = await helper(log)
+        return [x + 10, log.slice()]
+      }, {
+        async [Choose](_a: unknown, k: any) {
+          const a = await k.resume(3)
+          const b = await k.resume(5)
+          return [a, b]
+        },
+      }, { isolate: false })
+      return outcome
+    `)
+    // Each shot settles its own answer ([16, ...] and [20, ...]), and the log made inside the handled body is one
+    // shared array: the second shot sees the first shot's push.
+    expect(res).toMatchObject({ ok: true, value: [[16, [3]], [20, [3, 5]]] })
+  })
+
+  it("S3. isolate: false keeps each guard's logical owner through outer resume, inner capture, and abort", async () => {
+    const val = await runTS(`
+      const Outer = Effect.op("Outer")
+      const Inner = Effect.op("Inner")
+      const log: string[] = []
+      const nested = Effect.handle(() => {
+        return Effect.handle(() => {
+          const g = Effect.guard({ name: "inner-g", onAbort(r: unknown) { log.push("abort:" + String(r)) } })
+          Effect.perform(Outer, null)
+          Effect.perform(Inner, null)
+          g.release()
+          return "done"
+        }, {
+          [Inner](_a: unknown, k: any) {
+            k.abort("inner-cancel")
+            return "inner-aborted"
+          },
+        }, { isolate: false })
+      }, {
+        [Outer](_a: unknown, k: any) { return k.resume(null) },
+      }, { isolate: false })
+
+      // A guard made in the handled body before the first capture is still found by a second capture of the same
+      // handler inside the resumed shot, so its one-shot restriction holds there too.
+      const forked = Effect.handle(() => {
+        const g = Effect.guard({ name: "conn", oneShotOnly: true })
+        const first = Effect.perform(Outer, 1)
+        const second = Effect.perform(Outer, 2)
+        return first + second
+      }, {
+        [Outer](n: number, k: any) {
+          if (n === 1) return k.resume(10)
+          const once = k.resume(20)
+          try {
+            k.resume(30)
+            return "UNEXPECTED:" + once
+          } catch (e: any) {
+            return once + "|" + e.message
+          }
+        },
+      }, { isolate: false })
+      return { nested, log, forked }
+    `)
+    expect(val).toEqual({
+      nested: "inner-aborted",
+      log: ["abort:inner-cancel"],
+      forked: "30|Resource 'conn' is one-shot only and cannot be forked across multi-shot resumption.",
+    })
+  })
+
+  const durableRuntime = (handler: (arg: unknown, k: any) => unknown) => {
+    const counts = { starts: 0, cancels: 0 }
+    const pending = Promise.withResolvers<number>()
+    const runtime = EffScript.make({
+      globals: () => ({
+        fastTick: Host.fn(async () => "tick", { type: "async", idempotent: true }),
+        job: Host.durableFn({
+          start: () => {
+            counts.starts++
+            return "job-1"
+          },
+          wait: () => pending.promise,
+          cancel: () => {
+            counts.cancels++
+          },
+        }),
+      }),
+      effects: () => ({ "Gate.pause": Host.effect(handler as any) }),
+    })
+    return { runtime, counts, pending }
+  }
+
+  it("S4. a Host.effect handler that exports k keeps the durable call alive for the restored continuation", async () => {
+    const { runtime, counts, pending } = durableRuntime((_arg, k) => ({ exported: Array.from(k.toBytes()) }))
+    const first = await runtime.execute(`
+      const p = job()
+      await fastTick()
+      const Gate = defineEffect("Gate", { pause: () => returns<number>() })
+      const v = Gate.pause()
+      return v + (await p)
+    `)
+    if (!first.ok) throw new Error(first.error.message)
+    expect(counts.cancels).toBe(0)
+    const resumed = runtime.resumeContinuation(new Uint8Array((first.value as any).exported), 5)
+    pending.resolve(37)
+    expect(await resumed).toMatchObject({ ok: true, value: 42 })
+    expect(counts).toEqual({ starts: 1, cancels: 0 })
+  })
+
+  it("S4. a Host.effect handler that returns or throws without handing k on leaves the durable call to teardown", async () => {
+    const program = `
+      const p = job()
+      await fastTick()
+      const Gate = defineEffect("Gate", { pause: () => returns<number>() })
+      let out = ""
+      try {
+        out = "returned:" + Gate.pause()
+      } catch (e: any) {
+        out = "caught:" + e.message
+      }
+      return out
+    `
+    // Answers without exporting, resuming, or aborting k (so 7 is the run's result): the run ends, and its teardown
+    // cancels the work.
+    const returning = durableRuntime(() => 7)
+    expect(await returning.runtime.execute(program)).toMatchObject({ ok: true, value: 7 })
+    expect(returning.counts).toEqual({ starts: 1, cancels: 1 })
+
+    // Throws at once: the same.
+    const throwing = durableRuntime(() => {
+      throw new Error("refused")
+    })
+    const thrown = await throwing.runtime.execute(program)
+    expect(JSON.stringify(thrown)).toContain("refused")
+    expect(throwing.counts).toEqual({ starts: 1, cancels: 1 })
+  })
+
+  it("S5. a failed import never leaves a cursor registered on a live host Map", async () => {
+    const hostMap = () => new Map([["a", 1], ["b", 2], ["c", 3]])
+    const exporter = EffScript.make({ continuationKey: SHARED_KEY, globals: () => ({ hostMap: hostMap() }) })
+    const exported = await exporter.execute(`
+      const Pause = Effect.op("Pause")
+      return Effect.handle(() => {
+        const it = hostMap.keys()
+        it.next()
+        Effect.perform(Pause, null)
+        return it.next().value
+      }, {
+        [Pause](_a: unknown, k: any) { return Array.from(k.toBytes()) },
+      })
+    `)
+    if (!exported.ok) throw new Error(exported.error.message)
+    const bytes = exported.value as Array<number>
+    const payload = openPayload(bytes)
+    // The iterator's position refers to the receiver's own host Map by name.
+    expect(JSON.stringify(payload.records)).toContain("@hostMap")
+
+    const ctx = new Interpreter<never>({
+      builtins: createBuiltins(),
+      continuationKey: sharedKeyBytes,
+      globals: (ctx) => hostGlobals(ctx, { hostMap: hostMap() }),
+    })
+    const live = (ctx.globalScope.get("hostMap")!.value as any).map
+    const cursorsBefore = live.cursors.length
+
+    // Authenticated, decodable, but the graph fails to remap after the iterator's position was cloned: the handler
+    // spec (cloned after the frames) has no clause table.
+    const broken = openPayload(bytes)
+    const cont = broken.records.find((r: any) => r.t === "ContinuationObj")
+    const specRef = cont.f[6]
+    expect(specRef[0]).toBe("r")
+    broken.records[specRef[1]].f[0] = 5
+    expect(() => deserializeContinuation(ctx.vm, new Uint8Array(sealPayload(broken)))).toThrow("could not be imported")
+    expect(live.cursors.length).toBe(cursorsBefore)
+
+    // The genuine bytes import, registering the restored position on the live Map only then.
+    const k = deserializeContinuation(ctx.vm, new Uint8Array(bytes))
+    expect(k.opName).toBe("Pause")
+    expect(live.cursors.length).toBe(cursorsBefore + 1)
+  })
+
+  it("S7. forked async generators and async-from-sync iteration settle each branch's own state", async () => {
+    const val = await runTS(`
+      // return(value) on an unstarted async generator waits on value (an awaitReturn reaction).
+      const generators = Effect.explorePromises(async () => {
+        async function* gen() { yield 1 }
+        const it = gen()
+        let release: (v: string) => void = () => {}
+        const gate = new Promise<string>((r) => { release = r })
+        const ret = it.return(gate)
+        const a = (async () => { await null; return "a" })()
+        const b = (async () => { await null; release("g"); return "b" })()
+        const r = await ret
+        return [await a, await b, r.value, r.done].join(",")
+      })
+      // for await over a sync iterable of promises (asyncFromSync reactions).
+      const adapters = Effect.explorePromises(async () => {
+        let release: () => void = () => {}
+        const gate = new Promise<number>((r) => { release = () => r(2) })
+        const seen: number[] = []
+        const loop = (async () => {
+          for await (const x of [Promise.resolve(1), gate]) seen.push(x)
+          return seen.join("+")
+        })()
+        const a = (async () => { await null; release(); return "a" })()
+        return [await loop, await a].join(",")
+      })
+      return {
+        generators: generators.map((o) => o.value),
+        adapters: adapters.map((o) => o.value),
+      }
+    `)
+    const v = val as { generators: Array<string>; adapters: Array<string> }
+    expect(v.generators.length).toBeGreaterThan(1)
+    expect(new Set(v.generators)).toEqual(new Set(["a,b,g,true"]))
+    expect(v.adapters.length).toBeGreaterThan(1)
+    expect(new Set(v.adapters)).toEqual(new Set(["1+2,a"]))
+  })
+
+  it("S8. a Code's content hash covers finallyOffsets, so a swapped finally table fails import", async () => {
+    const exporter = EffScript.make({ continuationKey: SHARED_KEY })
+    const exported = await exporter.execute(`
+      const Pause = Effect.op("Pause")
+      return Effect.handle(() => {
+        let log = ""
+        try {
+          try {
+            Effect.perform(Pause, null)
+            log += "a"
+          } finally {
+            log += "b"
+          }
+        } finally {
+          log += "c"
+        }
+        return log
+      }, {
+        [Pause](_a: unknown, k: any) { return Array.from(k.toBytes()) },
+      })
+    `)
+    if (!exported.ok) throw new Error(exported.error.message)
+    const bytes = exported.value as Array<number>
+    const payload = openPayload(bytes)
+    let swapped = false
+    for (const codes of Object.values(payload.units) as Array<Array<any>>) {
+      for (const json of codes) {
+        const offsets: Array<number> = json.finallyOffsets
+        if (swapped || offsets.length < 2 || offsets[0] === offsets[1]) continue
+        const before = codeFromJson(structuredClone(json), undefined as never).contentHash
+        ;[offsets[0], offsets[1]] = [offsets[1]!, offsets[0]!]
+        // Still a structurally valid table, but not the one this code was hashed with.
+        expect(codeFromJson(structuredClone(json), undefined as never).contentHash).not.toBe(before)
+        swapped = true
+      }
+    }
+    expect(swapped).toBe(true)
+    const ctx = new Interpreter<never>({ builtins: createBuiltins(), continuationKey: sharedKeyBytes })
+    expect(() => deserializeContinuation(ctx.vm, new Uint8Array(sealPayload(payload)))).toThrow("content hash mismatch")
+    expect(deserializeContinuation(ctx.vm, new Uint8Array(bytes)).opName).toBe("Pause")
+  })
+
+  it("S10. toBytes() refuses a continuation the reader would refuse (a host function's hooked result)", async () => {
+    const runtime = EffScript.make({
+      globals: () => ({
+        mk: Host.fn(() => ({ greet: () => "hi" }), {
+          snapshot: { encode: () => "made", decode: () => ({ greet: () => "hi" }) },
+        }),
+      }),
+    })
+    const res = await runtime.execute(`
+      const Pause = Effect.op("Pause")
+      return Effect.handle(() => {
+        const made = mk()
+        Effect.perform(Pause, null)
+        return made.greet()
+      }, {
+        [Pause](_a: unknown, k: any) {
+          try {
+            k.toBytes()
+            return "UNEXPECTED_OK"
+          } catch (e: any) {
+            return e.name + ":" + e.message
+          }
+        },
+      })
+    `)
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.value).toStartWith("TypeError:")
+    expect(res.value).toContain("cannot be serialized")
+    expect(res.value).toMatch(/forbidden type 'Host(Function|Value)'/)
+  })
+
+  it("S11. the host fingerprint covers every registered global by name, primitives and second names included", async () => {
+    const make = (globals: Record<string, unknown>) =>
+      new Interpreter<never>({ builtins: createBuiltins(), globals: (ctx) => hostGlobals(ctx, globals) })
+    const tool = Host.fn(() => 1)
+    const base = hostsId(make({ tool, limit: 1 }) as any)
+    expect(hostsId(make({ tool, limit: 1 }) as any)).toBe(base)
+    // A primitive global added, removed, or changed in kind.
+    expect(hostsId(make({ tool }) as any)).not.toBe(base)
+    expect(hostsId(make({ tool, limit: "1" }) as any)).not.toBe(base)
+    expect(hostsId(make({ tool, limit: 1, debug: true }) as any)).not.toBe(base)
+    // A second name for the same host function, added or renamed.
+    const aliased = hostsId(make({ tool, limit: 1, alias: tool }) as any)
+    expect(aliased).not.toBe(base)
+    expect(hostsId(make({ tool, limit: 1, other: tool }) as any)).not.toBe(aliased)
+
+    // A full snapshot saved with one primitive global is refused by a runtime registering it differently.
+    const waiting = Promise.withResolvers<void>()
+    const gate = Host.durableFn({
+      start: () => "g",
+      wait: () => {
+        waiting.resolve()
+        return new Promise<string>(() => {})
+      },
+      cancel: () => {},
+    })
+    const saver = EffScript.make({ globals: () => ({ gate, limit: 1 }) })
+    const program = saver.program(`const tag = await gate(); return tag + limit`)
+    const running = program.run()
+    await waiting.promise
+    const suspended = await program.suspend()
+    await running
+    if (suspended.ok !== "suspended") throw new Error("expected a suspended run")
+    const other = EffScript.make({ globals: () => ({ gate, limit: "1" }) })
+    await expect(other.resume(suspended.state).run()).rejects.toThrow("other host globals")
   })
 })

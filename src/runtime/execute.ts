@@ -448,6 +448,12 @@ const instantiate = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<st
       if (userGlobals === undefined && userEffects === undefined) {
         return [...(setup.programGlobals?.(ctx) ?? [])]
       }
+      // The effect bridge rides in the converted record under a reserved key, never in the host's own record: a host
+      // global can't take that name, and the bridge is filtered back out before the globals are registered (so the
+      // snapshot fingerprint, built from the registered globals, covers exactly the host's own).
+      if (userGlobals !== undefined && Object.hasOwn(userGlobals, EFFECT_BRIDGE_KEY)) {
+        throw new TypeError("A host global cannot use the name reserved for the effect bridge.")
+      }
       const merged: Record<string, unknown> = userGlobals === undefined ? {} : { ...userGlobals }
       if (userEffects !== undefined) {
         const wrappedEffects: Record<string, unknown> = {}
@@ -587,11 +593,17 @@ export class Running<R> {
     } finally {
       for (const c of replayed) c.status = "running"
     }
-    // The contract for durable work in flight: a `started` durable call is saved in the continuation's state, so the
-    // continuation owns it from here. Its restored runs (`k.resume`, or `Runtime.resumeContinuation` on exported
-    // bytes) wait on it; this run ending — say, because the handler exported `k.toBytes()` and returned — does not
-    // cancel it.
-    this.driver.transferStartedDurableCalls()
+    // The contract for durable work in flight: a `started` durable call is saved in the continuation's state, but this
+    // run keeps owning it until the handler hands the continuation on, by exporting it (`k.toBytes()`) or running it
+    // (`k.resume`, `k.throw`, `k.abort`). From then on the continuation's restored runs wait on or cancel that work, and
+    // this run ending does not cancel it. A handler that does neither (it returns, throws, or never runs because the run
+    // was cancelled first) leaves the work to this run, whose teardown cancels it.
+    const startedAtCapture = this.ctx.vm
+      .calls()
+      .filter((c) => c.status === "started")
+      .map((c) => c.id)
+    const driver = this.driver
+    const handOver = () => driver.transferDurableCalls(startedAtCapture)
 
     let used = 0
     let aborted = false
@@ -603,20 +615,27 @@ export class Running<R> {
       get aborted() {
         return aborted
       },
-      toBytes: () => encodeHostContinuation(keyOf(this.setup), stop.opName, snapshot),
+      toBytes: () => {
+        const bytes = encodeHostContinuation(keyOf(this.setup), stop.opName, snapshot)
+        handOver()
+        return bytes
+      },
       resume: (value?: unknown) => {
         if (aborted) return Promise.reject(new TypeError(`Host continuation '${stop.opName}' has been aborted.`))
         used++
+        handOver()
         return runRestoredHostContinuation(this.setup, snapshot, { kind: "resume", value }, options)
       },
       throw: (error: unknown) => {
         if (aborted) return Promise.reject(new TypeError(`Host continuation '${stop.opName}' has been aborted.`))
         used++
+        handOver()
         return runRestoredHostContinuation(this.setup, snapshot, { kind: "throw", error }, options)
       },
       abort: async (reason?: unknown) => {
         if (aborted) return
         aborted = true
+        handOver()
         await runRestoredHostContinuation(this.setup, snapshot, { kind: "abort", reason }, options)
       },
     }
