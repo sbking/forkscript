@@ -88,7 +88,7 @@ pub struct Frame {
 pub const NO_YIELD: u32 = u32::MAX;
 
 /// A `SavedFrame::splits` entry first: the parked frames start with an async generator's, run on its own stack.
-const GENERATOR_FIRST: u32 = u32::MAX;
+pub(crate) const GENERATOR_FIRST: u32 = u32::MAX;
 
 /// Generator request kinds, as `DelegateCall` and async generator queues number them.
 pub const REQ_NEXT: u8 = 0;
@@ -127,6 +127,9 @@ pub enum Exit {
 pub struct Coroutine {
     pub saved: Option<Box<SavedFrame>>,
     pub promise: Option<Id>,
+    /// The continuation that parked its async frame and owns it (see `effects.rs`): not a root, but traced and freed
+    /// with that continuation.
+    pub owner: Option<Id>,
 }
 
 #[derive(Clone)]
@@ -1425,6 +1428,15 @@ impl Vm {
         self.frames.push(f);
     }
 
+    /// How many running frames count toward the call-stack limit.
+    pub(crate) fn counted_depth(&self) -> usize {
+        if self.frames.len() > MAX_DEPTH {
+            self.program_depth()
+        } else {
+            self.counted_frames() as usize
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn counted_frames(&self) -> u32 {
@@ -2636,12 +2648,14 @@ impl Vm {
         match self.free_coroutines.pop() {
             Some(c) => {
                 self.coroutines[c as usize].promise = promise;
+                self.coroutines[c as usize].owner = None;
                 c
             }
             None => {
                 self.coroutines.push(Coroutine {
                     saved: None,
                     promise,
+                    owner: None,
                 });
                 self.coroutines.len() as u32 - 1
             }
@@ -2653,6 +2667,7 @@ impl Vm {
     pub(crate) fn free_coroutine(&mut self, c: u32) {
         let co = &mut self.coroutines[c as usize];
         co.promise = None;
+        co.owner = None;
         if co
             .saved
             .as_ref()

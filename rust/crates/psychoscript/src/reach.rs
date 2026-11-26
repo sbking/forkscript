@@ -97,7 +97,8 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
     for (p, _) in &vm.inbox {
         t.id(*p);
     }
-    for c in &vm.coroutines {
+    // A record a continuation owns (an async frame it parked) lives by the continuation, which traces its promise.
+    for c in vm.coroutines.iter().filter(|c| c.owner.is_none()) {
         if let Some(s) = &c.saved {
             t.saved(s);
         }
@@ -461,10 +462,18 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                 }
                 self.id(c.handler);
                 self.atom(c.op);
+                if let Some(t) = c.token {
+                    self.id(t);
+                }
+                for (_, p) in &c.asyncs {
+                    self.id(*p);
+                }
                 // What the trail keeps of the continuation's worlds as captured: each before-image's references,
-                // and the cells it overwrote.
+                // and the cells it overwrote. The objects it keeps images of live as long as it does, so their ids
+                // are never another object's while the trail names them.
                 if let Some(t) = &c.trail {
-                    for o in t.objs.values() {
+                    for (id, o) in &t.objs {
+                        self.id(*id);
                         self.head(o);
                         bulk(o, 0, usize::MAX, &mut *self.0);
                     }

@@ -10,7 +10,9 @@
 //!
 //! Stack slots hold closure cells as raw indexes, which read as tiny numbers: a bytecode frame's cell locals are known
 //! from its function (`FuncProto::cell_slots`), and only those are taken as cells. Under `isolate: false` only the
-//! control state is copied (handlers and promises), and the program's objects and cells stay shared.
+//! control state is copied (handlers, promises with the functions that settle them, combinators), and the program's
+//! objects and cells stay shared. A copied async frame gets a coroutine record of its own, for the promise its
+//! continuation's record has; a copied one-shot continuation shares the original's consumption token.
 //!
 //! What can't be copied (a crossing to the host in progress, a promise an `await` parks a coroutine on) makes the
 //! resume a TypeError before anything the program can see changed.
@@ -117,8 +119,8 @@ impl Cloner {
         let copy = match &image.kind {
             // Shared by every branch, or immutable.
             Kind::EffectOp(_) | Kind::SharedCell(_) | Kind::Namespace(_) | Kind::BigInt(_) => false,
-            // Control state, each shot's own.
-            Kind::Handler(_) | Kind::Promise(_) | Kind::Resolvers { .. } => true,
+            // Control state, each shot's own: a promise and the functions that settle it go together.
+            _ if crate::worlds::is_control(&vm.heap, &image) => true,
             _ => self.isolate,
         };
         if !copy {
@@ -181,7 +183,16 @@ impl Cloner {
         Ok(Arc::from(out))
     }
 
-    fn frame(&mut self, vm: &mut Vm, f: &mut Frame) -> Result<(), Value> {
+    /// Relocates a parked frame. An async frame gets a coroutine record of its own, for the promise `asyncs` (the
+    /// owning continuation's records) has for it, and the new record goes to `made`; with no `made` (the frames of a
+    /// trail's before-image, which never run) it keeps its record's id, which names it in the image's own list.
+    fn frame(
+        &mut self,
+        vm: &mut Vm,
+        f: &mut Frame,
+        asyncs: &[(u32, Id)],
+        made: Option<&mut Vec<(u32, Id)>>,
+    ) -> Result<(), Value> {
         self.vals(vm, &mut f.extra)?;
         f.upvals = self.upvals(vm, &f.upvals)?;
         match f.kind {
@@ -194,13 +205,16 @@ impl Cloner {
                 f.kind = FrameKind::Generator(g, r);
             }
             FrameKind::Async(c) => {
-                let promise = match vm.coroutines.get(c as usize).and_then(|co| co.promise) {
-                    Some(p) => Some(self.obj(vm, p)?),
+                let promise = match asyncs.iter().find(|(r, _)| *r == c) {
+                    Some((_, p)) => self.obj(vm, *p)?,
                     None => return Err(unsupported(vm, "the program's own body")),
                 };
-                let n = vm.new_coroutine(promise);
-                self.coroutines.push(n);
-                f.kind = FrameKind::Async(n);
+                if let Some(made) = made {
+                    let n = vm.new_coroutine(Some(promise));
+                    self.coroutines.push(n);
+                    made.push((n, promise));
+                    f.kind = FrameKind::Async(n);
+                }
             }
             FrameKind::Native(crate::native::NativeOp::Effects, crate::effects::HANDLE)
                 if f.yield_pc != NO_YIELD =>
@@ -212,8 +226,15 @@ impl Cloner {
         Ok(())
     }
 
-    /// Relocates a saved frame's frames and stack in place.
-    fn saved(&mut self, vm: &mut Vm, s: &mut SavedFrame, layout: Layout) -> Result<(), Value> {
+    /// Relocates a saved frame's frames and stack in place (see `frame` for `asyncs` and `made`).
+    fn saved(
+        &mut self,
+        vm: &mut Vm,
+        s: &mut SavedFrame,
+        layout: Layout,
+        asyncs: &[(u32, Id)],
+        mut made: Option<&mut Vec<(u32, Id)>>,
+    ) -> Result<(), Value> {
         let mut cell_at = vec![false; s.stack.len()];
         let mark = |f: &Frame, start: usize, cell_at: &mut Vec<bool>| {
             if matches!(f.kind, FrameKind::Native(..)) {
@@ -231,11 +252,11 @@ impl Cloner {
                 Layout::Generator => f.base,
             };
             mark(f, start, &mut cell_at);
-            self.frame(vm, f)?;
+            self.frame(vm, f, asyncs, made.as_deref_mut())?;
         }
         for f in s.above.iter_mut() {
             mark(f, f.base + 2, &mut cell_at);
-            self.frame(vm, f)?;
+            self.frame(vm, f, asyncs, made.as_deref_mut())?;
         }
         let cells = vm.cells.len() as u64;
         for (i, slot) in s.stack.iter_mut().enumerate() {
@@ -250,7 +271,7 @@ impl Cloner {
 
     fn gen_state(&mut self, vm: &mut Vm, g: &mut GenState) -> Result<(), Value> {
         match g {
-            GenState::Suspended(s) => self.saved(vm, s, Layout::Generator),
+            GenState::Suspended(s) => self.saved(vm, s, Layout::Generator, &[], None),
             // Its body runs in frames the copy reinstates (which give it its resumer's stack back), or nowhere.
             GenState::Running(_) => {
                 *g = GenState::Running(crate::effects::blank_saved());
@@ -315,10 +336,37 @@ impl Cloner {
         Ok(())
     }
 
+    /// Relocates continuation `c`, the contents of copy `copy`, or a before-image in a trail when that is `None`.
     fn cont(&mut self, vm: &mut Vm, copy: Option<Id>, c: &mut Cont) -> Result<(), Value> {
+        // A copy's async frames get records of their own, which it owns as the original owns its; an image's keep
+        // theirs, which only name them (with the promise each one's copy is for) to the copies made from it later.
+        let asyncs = std::mem::take(&mut c.asyncs);
+        let mut made = Vec::new();
         if let Some(s) = c.saved.as_deref_mut() {
-            self.saved(vm, s, Layout::Park)?;
+            self.saved(
+                vm,
+                s,
+                Layout::Park,
+                &asyncs,
+                copy.is_some().then_some(&mut made),
+            )?;
         }
+        c.asyncs = match copy {
+            Some(n) => {
+                for (r, _) in &made {
+                    vm.coroutines[*r as usize].owner = Some(n);
+                }
+                made
+            }
+            None => {
+                let mut kept = Vec::with_capacity(asyncs.len());
+                for (r, p) in asyncs {
+                    kept.push((r, self.obj(vm, p)?));
+                }
+                kept
+            }
+        };
+        // A one-shot continuation's token is shared, never copied: whichever copy resumes first uses them all.
         c.handler = self.obj(vm, c.handler)?;
         c.world = self.world(vm, c.world);
         c.active = self.world(vm, c.active);
@@ -330,6 +378,8 @@ impl Cloner {
         worlds.dedup();
         c.worlds = worlds.into_boxed_slice();
         if let Some(t) = c.trail.as_deref_mut() {
+            // Armed once the copy is complete (`finish`), if it ever is.
+            t.armed = false;
             let objs = std::mem::take(&mut t.objs);
             for (id, mut image) in objs {
                 let n = self.obj(vm, id)?;
@@ -487,16 +537,13 @@ impl Cloner {
             break;
         }
         for k in std::mem::take(&mut self.arm) {
-            let worlds = match &vm.heap[k as usize].kind {
-                Kind::Continuation(c) => c.worlds.clone(),
-                _ => continue,
-            };
-            vm.heap.arm(k, &worlds);
+            vm.heap.arm(k);
         }
         Ok(())
     }
 
-    /// A failed copy leaves nothing the program can see: its copies are garbage, its coroutines freed.
+    /// A failed copy leaves nothing the program can see: its copies are garbage (their trails never armed), its
+    /// coroutines freed.
     fn abandon(&mut self, vm: &mut Vm) {
         for c in std::mem::take(&mut self.coroutines) {
             vm.free_coroutine(c);
@@ -513,6 +560,7 @@ struct Source {
     active: u32,
     op: Atom,
     flags: u8,
+    asyncs: Vec<(u32, Id)>,
 }
 
 fn source(vm: &Vm, k: Id) -> Option<Source> {
@@ -531,17 +579,17 @@ fn source(vm: &Vm, k: Id) -> Option<Source> {
         active: c.active,
         op: c.op,
         flags: c.flags,
+        asyncs: c.asyncs.clone(),
     })
 }
 
+/// A copy of a continuation: its frames, the handler for its marker, its root world, the world the performing code
+/// ran in, and the coroutine records made for its async frames.
+type Copy = (Box<SavedFrame>, HandlerData, u32, u32, Vec<(u32, Id)>);
+
 /// Copies continuation `k` into a fresh world under the running one: its frames, its handler (as a shallow one, its op
 /// clauses off, if `shallow`) and the world the performing code ran in, each the copy's.
-fn copy(
-    vm: &mut Vm,
-    k: Id,
-    src: Source,
-    shallow: bool,
-) -> Result<(Box<SavedFrame>, HandlerData, u32, u32), Value> {
+fn copy(vm: &mut Vm, k: Id, src: Source, shallow: bool) -> Result<Copy, Value> {
     let root = vm.alloc_world(vm.world);
     let mut c = Cloner {
         src: Some(k),
@@ -559,8 +607,9 @@ fn copy(
     c.worlds.insert(src.world, root);
     let mut saved = src.saved;
     let mut h = src.handler;
+    let mut made = Vec::new();
     let r = (|| {
-        c.saved(vm, &mut saved, Layout::Park)?;
+        c.saved(vm, &mut saved, Layout::Park, &src.asyncs, Some(&mut made))?;
         for (_, f) in h.clauses.iter_mut() {
             *f = c.val(vm, *f)?;
         }
@@ -583,7 +632,7 @@ fn copy(
     if shallow {
         h.flags |= OPS_OFF;
     }
-    Ok((saved, h, root, active))
+    Ok((saved, h, root, active, made))
 }
 
 /// A multi-shot resume's copy of continuation `k`: its frames, the handler for its marker, and the world to run in.
@@ -591,7 +640,8 @@ pub(crate) fn shot(vm: &mut Vm, k: Id, shallow: bool) -> Result<(Box<SavedFrame>
     let Some(src) = source(vm, k) else {
         return Err(vm.type_error("The continuation has no frames to resume."));
     };
-    let (saved, h, root, active) = copy(vm, k, src, shallow)?;
+    // The shot's async frames run now: their records are the run's.
+    let (saved, h, root, active, _) = copy(vm, k, src, shallow)?;
     if let Kind::Continuation(c) = &mut vm.heap[k as usize].kind {
         c.used += 1;
     }
@@ -606,11 +656,12 @@ pub(crate) fn template(vm: &mut Vm, k: Id) -> Result<Id, Value> {
         return Err(vm.type_error("The continuation has no frames to clone."));
     };
     let (op, flags) = (src.op, src.flags);
-    let (saved, h, root, active) = copy(vm, k, src, false)?;
+    let (saved, h, root, active, asyncs) = copy(vm, k, src, false)?;
+    vm.charge_heap(crate::heap::saved_bytes(&saved));
     let hid = vm.alloc(Obj::new(None, Kind::Handler(Box::new(h))));
     vm.tag_obj(hid, root);
     let worlds = vm.worlds_mut().subtree(root);
-    let armed = flags & crate::effects::ONE_SHOT == 0 && flags & ISOLATE != 0;
+    let one_shot = flags & crate::effects::ONE_SHOT != 0;
     let proto = vm.realm.std.continuation;
     let cont = Cont {
         saved: Some(saved),
@@ -621,11 +672,12 @@ pub(crate) fn template(vm: &mut Vm, k: Id) -> Result<Id, Value> {
         op,
         used: 0,
         flags,
-        trail: armed.then(Default::default),
+        trail: (!one_shot).then(Default::default),
+        token: one_shot.then(|| crate::effects::new_token(vm)),
+        asyncs,
     };
     let n = vm.alloc(Obj::new(Some(proto), Kind::Continuation(Box::new(cont))));
-    if armed {
-        vm.heap.arm(n, &worlds);
-    }
+    vm.own_coroutines(n);
+    vm.heap.arm(n);
     Ok(n)
 }

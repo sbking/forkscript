@@ -113,15 +113,22 @@ impl Vm {
         self.charge_heap(now.saturating_sub(before) as u64 * PROPERTY_BYTES);
     }
 
-    /// Charges what the arenas grew by, and `fuel` units of the reference's fuel.
+    /// Charges what the arenas grew by, what continuations' trails took since, and `fuel` units of the reference's
+    /// fuel.
     fn heap_charge(&mut self, fuel: u64) {
         let (objects, strings) = (self.heap.len(), self.atoms.bufs.len());
+        let trails = self
+            .heap
+            .worlds
+            .as_deref_mut()
+            .map_or(0, |w| std::mem::take(&mut w.debt));
         let Some(m) = self.heap_meter.as_deref_mut() else {
             return;
         };
         m.debt += objects.saturating_sub(m.objects) as u64 * OBJECT_BYTES
             + strings.saturating_sub(m.strings) as u64 * STRING_BYTES
-            + fuel * FUEL_BYTES;
+            + fuel * FUEL_BYTES
+            + trails;
         m.objects = objects;
         m.strings = strings;
     }
@@ -212,6 +219,11 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
         if let Kind::Storage(data) = &o.kind {
             w.bytes += data.len() as u64;
         }
+        // What a continuation keeps outside the arenas: its frames, its worlds and its trail's before-images (whose
+        // references the walk follows to the objects themselves, counted once there).
+        if let Kind::Continuation(c) = &o.kind {
+            w.bytes += cont_bytes(c);
+        }
         // An error's `stack` text counts as part of the error, a function's `name` and `length` as part of it.
         let skip: &[Option<&Atom>] = match &o.kind {
             Kind::Error(_) => &[stack, stack],
@@ -257,6 +269,37 @@ fn object_bytes(vm: &Vm, o: &Obj) -> u64 {
 
         _ => own,
     }
+}
+
+/// The size of a before-image a continuation's trail keeps of an object: the object itself in the size model above,
+/// and a typed array storage's bytes, which the image copies.
+pub(crate) fn image_bytes(o: &Obj) -> u64 {
+    let own = OBJECT_BYTES + PROPERTY_BYTES * o.props.len() as u64;
+    own + match &o.kind {
+        Kind::Array(items) | Kind::Arguments(items) => ELEMENT_BYTES * items.len() as u64,
+        Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => {
+            ENTRY_BYTES * m.live as u64
+        }
+        Kind::Storage(data) => data.len() as u64,
+        _ => 0,
+    }
+}
+
+/// The size of a parked run of frames: an object's per frame, an element's per stack slot and handler.
+pub(crate) fn saved_bytes(s: &crate::vm::SavedFrame) -> u64 {
+    let frames = s.frame.is_some() as u64 + s.above.len() as u64;
+    OBJECT_BYTES * frames + ELEMENT_BYTES * (s.stack.len() + s.handlers.len()) as u64
+}
+
+/// What a continuation keeps beside its object: its frames, its list of worlds and its trail.
+fn cont_bytes(c: &crate::effects::Cont) -> u64 {
+    let mut bytes =
+        c.saved.as_deref().map_or(0, saved_bytes) + ELEMENT_BYTES * c.worlds.len() as u64;
+    if let Some(t) = &c.trail {
+        bytes +=
+            t.objs.values().map(image_bytes).sum::<u64>() + ELEMENT_BYTES * t.cells.len() as u64;
+    }
+    bytes
 }
 
 struct Walk<'v> {

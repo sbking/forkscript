@@ -14,7 +14,13 @@
 //!   the base of a run) and a `DELIVER` frame whose step hands `v` to the frame that performed, as that call's result;
 //!   `k.throw(e)` throws `e` there instead. A one-shot continuation (`oneShot: true`) gives its own frames back; a
 //!   multi-shot one copies them, and every object and cell of its worlds they reach, into fresh worlds
-//!   (`relocate.rs`), from the heap as it was when it was captured (`worlds.rs`).
+//!   (`relocate.rs`), from the heap as it was when it was captured (`worlds.rs`). Under `isolate: false` only the
+//!   control state is copied (handlers, promises and the functions that settle them), from capture time too.
+//! - A one-shot continuation an outer fork copies stays one continuation: its copies share a consumption token, so
+//!   resuming any of them uses them all. A continuation owns the coroutine records of the async frames it parked
+//!   until they run again, and the collector frees them with it.
+//! - Resuming counts the continuation's frames toward the call-stack limit as a call does, before anything is copied
+//!   or used.
 //! - Nothing parks across a Rust frame: a continuation is refused (a TypeError) where the frames above the marker
 //!   include the base of a nested run (a getter, a conversion such as `valueOf`, a callback a built-in calls from Rust)
 //!   or a conversion's restartable frame, or where `perform` or `resume` themselves were called from Rust.
@@ -92,11 +98,15 @@ impl HandlerData {
 }
 
 /// What a multi-shot continuation's worlds were as it was captured, where it differs from the heap now: each
-/// object's and cell's state before its first write since.
+/// object's and cell's state before its first write since. Under `isolate: false` only control state (handlers,
+/// promises and their resolving functions) is kept, since the shots share everything else.
 #[derive(Clone, Default)]
 pub struct Trail {
     pub objs: FxHashMap<Id, Obj>,
     pub cells: FxHashMap<u32, Slot>,
+    /// Whether the write barrier knows of it (`Heap::arm`): a copy's trail is armed only once the copy is complete,
+    /// and disarming one that never was changes nothing.
+    pub armed: bool,
 }
 
 /// A captured delimited continuation.
@@ -115,8 +125,27 @@ pub struct Cont {
     pub op: Atom,
     pub used: u32,
     pub flags: u8,
-    /// Armed for a multi-shot continuation that isolates its worlds.
+    /// Every multi-shot continuation's: what its worlds were as it was captured.
     pub trail: Option<Box<Trail>>,
+    /// A one-shot continuation's consumption token (a `Kind::SharedCell` no world owns, `true` once resumed): every copy
+    /// of it an outer fork makes shares it, so resuming any one of them uses them all.
+    pub token: Option<Id>,
+    /// The coroutine records of the async frames among `saved`, with their promises: the continuation owns them until
+    /// its frames run again, and the collector frees them with it (see `Vm::forget_effect_obj`).
+    pub asyncs: Vec<(u32, Id)>,
+}
+
+impl Cont {
+    /// Whether a one-shot continuation was resumed already, through this copy or another.
+    pub(crate) fn consumed(&self, vm: &Vm) -> bool {
+        self.saved.is_none()
+            || self.token.is_some_and(|t| {
+                matches!(
+                    vm.heap.get(t as usize).map(|o| &o.kind),
+                    Some(Kind::SharedCell(Value::Bool(true)))
+                )
+            })
+    }
 }
 
 /// Algebraic effects' own state in the VM.
@@ -408,26 +437,37 @@ pub(crate) fn inspect(vm: &Vm, id: Id) -> Option<String> {
 
 // ---------- handlers ----------
 
-fn handler_key(vm: &mut Vm, k: &Value) -> Result<Atom, Value> {
+/// A handler Map's key, and whether it is a string (which may name `return`, `throw` or the wildcard) rather than an
+/// op (whose clause it always is, whatever its name).
+fn handler_key(vm: &mut Vm, k: &Value) -> Result<(Atom, bool), Value> {
     match k {
         Value::Obj(id) => match op_key(vm, *id) {
-            Some(a) => Ok(a),
+            Some(a) => Ok((a, false)),
             None => {
                 Err(vm.type_error("Effect handler Map keys must be EffectOp values or strings."))
             }
         },
-        Value::Str(s) => Ok(vm.atoms.intern_id(*s)),
+        Value::Str(s) => Ok((vm.atoms.intern_id(*s), true)),
         _ => Err(vm.type_error("Effect handler Map keys must be EffectOp values or strings.")),
     }
 }
 
-/// Files clause `f` under `key`: `return`, `throw`, the wildcard, or an op's.
-fn add_clause(vm: &Vm, d: &mut HandlerData, key: Atom, f: Value) {
-    match vm.atoms.text(key) {
-        "return" => d.ret = f,
-        "throw" => d.throw = f,
-        "*" => d.wildcard = f,
-        _ => d.clauses.push((key, f)),
+/// Files clause `f` under `key`: `return`, `throw` or the wildcard when the key is a string naming one (`special`),
+/// else an op's. A later clause for the same key replaces the earlier one, in its place, as a JS `Map` would.
+fn add_clause(vm: &Vm, d: &mut HandlerData, key: Atom, special: bool, f: Value) {
+    let named = match vm.atoms.text(key) {
+        "return" if special => Some(&mut d.ret),
+        "throw" if special => Some(&mut d.throw),
+        "*" if special => Some(&mut d.wildcard),
+        _ => None,
+    };
+    if let Some(clause) = named {
+        *clause = f;
+        return;
+    }
+    match d.clauses.iter_mut().find(|(k, _)| *k == key) {
+        Some(c) => c.1 = f,
+        None => d.clauses.push((key, f)),
     }
 }
 
@@ -457,8 +497,8 @@ fn parse_handlers(vm: &mut Vm, handlers: &Value, options: &Value) -> Result<Hand
             if !vm.is_callable(&f) {
                 return Err(vm.type_error("Effect handler clause must be a function."));
             }
-            let key = handler_key(vm, &k)?;
-            add_clause(vm, &mut d, key, f);
+            let (key, special) = handler_key(vm, &k)?;
+            add_clause(vm, &mut d, key, special, f);
         }
     } else {
         let keys: Vec<Atom> = vm.heap[hid as usize]
@@ -479,7 +519,7 @@ fn parse_handlers(vm: &mut Vm, handlers: &Value, options: &Value) -> Result<Hand
                     "Effect handler clause '{label}' must be a function."
                 )));
             }
-            add_clause(vm, &mut d, key, f);
+            add_clause(vm, &mut d, key, true, f);
         }
     }
     if let Value::Obj(_) = options {
@@ -795,23 +835,27 @@ fn capture(
     let is_base = vm.drop_top_frame();
     vm.world = h.parent;
     let worlds = vm.worlds_mut().subtree(h.world);
-    let armed = h.flags & ONE_SHOT == 0 && h.flags & ISOLATE != 0;
+    let one_shot = h.flags & ONE_SHOT != 0;
+    let asyncs = vm.parked_coroutines(&saved);
+    vm.charge_heap(crate::heap::saved_bytes(&saved));
+    let token = one_shot.then(|| new_token(vm));
     let proto = vm.realm.std.continuation;
     let cont = Cont {
         saved: Some(saved),
         handler: hid,
         world: h.world,
-        worlds: worlds.clone(),
+        worlds,
         active,
         op: name,
         used: 0,
         flags: h.flags & (ONE_SHOT | ISOLATE | SHALLOW),
-        trail: armed.then(Default::default),
+        trail: (!one_shot).then(Default::default),
+        token,
+        asyncs,
     };
     let k = vm.alloc(Obj::new(Some(proto), Kind::Continuation(Box::new(cont))));
-    if armed {
-        vm.heap.arm(k, &worlds);
-    }
+    vm.own_coroutines(k);
+    vm.heap.arm(k);
     let _ = vm.enter_native_with(
         NativeOp::Effects,
         CLAUSE,
@@ -822,6 +866,15 @@ fn capture(
     if let Some(f) = vm.frames.last_mut() {
         f.is_base = is_base;
     }
+}
+
+/// A one-shot continuation's consumption token: a shared cell no world owns, so no trail keeps a write to it and no
+/// fork copies it.
+pub(crate) fn new_token(vm: &mut Vm) -> Id {
+    let world = std::mem::take(&mut vm.world);
+    let t = vm.alloc(Obj::new(None, Kind::SharedCell(Value::Bool(false))));
+    vm.world = world;
+    t
 }
 
 // ---------- resume ----------
@@ -896,19 +949,15 @@ fn push_marker(vm: &mut Vm, hid: Id) {
 /// Resumes continuation `k` with `value`, or throws it into `k` (`throw`); `shallow` resumes it as a shallow
 /// handler's, whose op clauses no longer match.
 fn resume(vm: &mut Vm, k: Id, value: Value, shallow: bool, throw: bool) -> Res {
-    let (flags, op, frames, left) = match &vm.heap[k as usize].kind {
-        Kind::Continuation(c) => (
-            c.flags,
-            c.op,
-            c.saved
-                .as_ref()
-                .map_or(0, |s| s.frame.is_some() as usize + s.above.len()),
-            c.saved.is_some(),
-        ),
+    let (flags, op, frames, counted, consumed) = match &vm.heap[k as usize].kind {
+        Kind::Continuation(c) => {
+            let (frames, counted) = c.saved.as_deref().map_or((0, 0), saved_depth);
+            (c.flags, c.op, frames, counted, c.consumed(vm))
+        }
         _ => return Ok(Value::Undef),
     };
     let one_shot = flags & ONE_SHOT != 0;
-    if one_shot && !left {
+    if one_shot && consumed {
         let name = vm.atoms.text(op).to_owned();
         return Err(vm.type_error(&format!(
             "Continuation for effect '{name}' is one-shot and has already been resumed."
@@ -917,23 +966,27 @@ fn resume(vm: &mut Vm, k: Id, value: Value, shallow: bool, throw: bool) -> Res {
     if at_boundary(vm) {
         return Err(boundary_error(vm, "Resuming a continuation"));
     }
-    if vm.frames.len() + frames + 2 >= 3 * crate::vm::MAX_DEPTH {
+    // The program's call depth, as a call checks it, before anything is copied or used: the frames that count
+    // (all but native ones) may be `MAX_DEPTH` above the program's. Three times that in frames of any kind is the
+    // physical ceiling.
+    if vm.frames.len() + frames + 2 >= 3 * crate::vm::MAX_DEPTH
+        || (vm.frames.len() + counted > crate::vm::MAX_DEPTH
+            && vm.counted_depth() + counted > crate::vm::MAX_DEPTH + 1)
+    {
         return Err(vm.range_error("Maximum call stack size exceeded"));
     }
     let shallow = shallow || flags & SHALLOW != 0;
-    let parent = vm.world;
     let (mut saved, hid, active) = if one_shot {
         in_place(vm, k, shallow)
     } else {
         crate::relocate::shot(vm, k, shallow)?
     };
-    if flags & ISOLATE == 0 {
-        take_over_generators(vm, &saved);
-    }
+    // A generator the copy shares (one made outside its worlds, or any under `isolate: false`) may have been left
+    // suspended or done by an earlier shot: it runs its body here again, and must keep this caller's stack.
+    take_over_generators(vm, &saved);
     push_marker(vm, hid);
     vm.world = active;
     vm.restore_frame_as(&mut saved, false);
-    let _ = parent;
     let mode = Value::Num(if throw { 1.0 } else { 0.0 });
     let _ = vm.enter_native_with(
         NativeOp::Effects,
@@ -945,16 +998,46 @@ fn resume(vm: &mut Vm, k: Id, value: Value, shallow: bool, throw: bool) -> Res {
     Ok(Value::Undef)
 }
 
+/// How many frames a saved frame holds, and how many of them count toward the call-stack limit (all but native ones).
+fn saved_depth(s: &SavedFrame) -> (usize, usize) {
+    let all = s.frame.iter().chain(s.above.iter());
+    let counted = all
+        .clone()
+        .filter(|f| !matches!(f.kind, FrameKind::Native(..)))
+        .count();
+    (all.count(), counted)
+}
+
 /// A one-shot continuation gives its own frames back, its worlds now under the world resuming it.
 fn in_place(vm: &mut Vm, k: Id, shallow: bool) -> (Box<SavedFrame>, Id, u32) {
     let parent = vm.world;
-    let (saved, handler, world, active) = match &mut vm.heap[k as usize].kind {
+    let (saved, handler, world, active, token, asyncs) = match &mut vm.heap[k as usize].kind {
         Kind::Continuation(c) => {
             c.used += 1;
-            (c.saved.take(), c.handler, c.world, c.active)
+            (
+                c.saved.take(),
+                c.handler,
+                c.world,
+                c.active,
+                c.token,
+                std::mem::take(&mut c.asyncs),
+            )
         }
-        _ => (None, 0, 0, 0),
+        _ => (None, 0, 0, 0, None, Vec::new()),
     };
+    if let Some(t) = token
+        && let Kind::SharedCell(v) = &mut vm.heap[t as usize].kind
+    {
+        *v = Value::Bool(true);
+    }
+    // Its async frames run again: their records are the run's once more.
+    for (c, _) in asyncs {
+        if let Some(co) = vm.coroutines.get_mut(c as usize)
+            && co.owner == Some(k)
+        {
+            co.owner = None;
+        }
+    }
     vm.worlds_mut().reparent(world, parent);
     let mut h = handler_data(vm, handler);
     h.parent = parent;
@@ -967,8 +1050,9 @@ fn in_place(vm: &mut Vm, k: Id, shallow: bool) -> (Box<SavedFrame>, Id, u32) {
     (saved.unwrap_or_else(empty_saved), hid, active)
 }
 
-/// Under `isolate: false` the shots share the program's generators: one whose body this shot holds mid-run is
-/// running that body again, whatever an earlier shot left it as.
+/// A shot shares the generators it does not copy (every one under `isolate: false`, and under `isolate: true` those
+/// made outside the continuation's worlds): one whose body this shot holds mid-run is running that body again,
+/// whatever an earlier shot left it as.
 fn take_over_generators(vm: &mut Vm, saved: &SavedFrame) {
     let gens: Vec<Id> = saved
         .frame

@@ -879,28 +879,9 @@ fn case_continuations_survive_collection() {
     );
 }
 
-/// The whole run is saved while it waits on the host, holding continuations (one with an armed trail) in variables,
-/// and restored in another runtime, which resumes them.
-#[test]
-fn a_suspended_run_resumes_its_continuations() {
-    let code = r#"
-      const Ask = Effect.op("Ask")
-      let leak, leak2
-      const savedK = Effect.handle(() => {
-        const box = { n: 1 }
-        const box2 = { n: 2 }
-        leak = box
-        leak2 = box2
-        const a = Effect.perform(Ask, "q1")
-        return a * 100 + box.n * 10 + box2.n
-      }, {
-        [Ask](_q, k) { return k },
-      })
-      leak.n = 5
-      const hostVal = await wait()
-      leak2.n = 9
-      return [savedK.resume(hostVal), savedK.resume(hostVal + 1), leak.n, leak2.n]
-    "#;
+/// Runs `code` until it waits on the host's `wait()`, saves the whole run to bytes there, and restores it in another
+/// runtime, where `wait()` gives 7: what the restored run returns.
+fn across_a_suspend(code: &str) -> Json {
     let waiting = Runtime::make().globals(|_| {
         [(
             "wait",
@@ -931,7 +912,452 @@ fn a_suspended_run_resumes_its_continuations() {
         )]
     });
     let outcome = resumed.resume_bytes(&bytes).unwrap().run().unwrap();
-    assert_eq!(outcome.json().unwrap(), json!([712, 812, 5, 9]));
+    outcome.json().unwrap()
+}
+
+/// The whole run is saved while it waits on the host, holding continuations (one with an armed trail) in variables,
+/// and restored in another runtime, which resumes them.
+#[test]
+fn a_suspended_run_resumes_its_continuations() {
+    let code = r#"
+      const Ask = Effect.op("Ask")
+      let leak, leak2
+      const savedK = Effect.handle(() => {
+        const box = { n: 1 }
+        const box2 = { n: 2 }
+        leak = box
+        leak2 = box2
+        const a = Effect.perform(Ask, "q1")
+        return a * 100 + box.n * 10 + box2.n
+      }, {
+        [Ask](_q, k) { return k },
+      })
+      leak.n = 5
+      const hostVal = await wait()
+      leak2.n = 9
+      return [savedK.resume(hostVal), savedK.resume(hostVal + 1), leak.n, leak2.n]
+    "#;
+    assert_eq!(across_a_suspend(code), json!([712, 812, 5, 9]));
+}
+
+// ---------- regressions from the audit of the first port ----------
+
+/// A one-shot continuation an outer multi-shot fork copies is still one continuation: the copies share its
+/// consumption token, so once any of them (or the original) resumes, every other one is used up.
+#[test]
+fn case_copies_of_a_one_shot_continuation_share_its_consumption() {
+    case(
+        "one-shot copies",
+        &with_choose(
+            r#"
+              const Inner = Effect.op("Inner")
+              const attempt = (inner, c) => {
+                try { return "shot" + c + ":" + inner.resume(c) } catch (e) { return "shot" + c + ":" + e.name }
+              }
+              const perShot = Effect.handle(() => {
+                const inner = Effect.handle(() => Effect.perform(Inner, 0) + 100, {
+                  [Inner](v, k) { return k },
+                }, { oneShot: true })
+                const c = Effect.perform(Choose, [1, 2, 3])
+                return attempt(inner, c)
+              }, { CHOOSE_ALL })
+              // The original resumed by the clause before either shot: both copies are used up already.
+              let original
+              const afterOriginal = Effect.handle(() => {
+                const inner = Effect.handle(() => Effect.perform(Inner, 0) + 100, {
+                  [Inner](v, k) { return k },
+                }, { oneShot: true })
+                original = inner
+                const c = Effect.perform(Choose, [1, 2])
+                return attempt(inner, c)
+              }, {
+                return(v) { return [v] },
+                [Choose](opts, k) {
+                  const out = [original.resume(7)]
+                  for (const o of opts) out.push(...k.resume(o))
+                  return out
+                },
+              })
+              return { perShot, afterOriginal }
+            "#,
+        ),
+        json!({
+            "perShot": ["shot1:101", "shot2:TypeError", "shot3:TypeError"],
+            "afterOriginal": [107, "shot1:TypeError", "shot2:TypeError"],
+        }),
+    );
+}
+
+/// The shared consumption survives a saved and restored run: copies made before the save and after it.
+#[test]
+fn copies_of_a_one_shot_continuation_stay_used_across_a_suspend() {
+    let code = r#"
+      const Choose = Effect.op("Choose")
+      const Inner = Effect.op("Inner")
+      const outer = Effect.handle(() => {
+        const inner = Effect.handle(() => Effect.perform(Inner, 0) + 100, {
+          [Inner](v, k) { return k },
+        }, { oneShot: true })
+        const c = Effect.perform(Choose, 0)
+        try { return "shot" + c + ":" + inner.resume(c) } catch (e) { return "shot" + c + ":" + e.name }
+      }, { [Choose](v, k) { return k } })
+      const spare = outer.clone()
+      const first = outer.resume(1)
+      const n = await wait()
+      return [first, outer.resume(2), spare.resume(n), outer.resume(3)]
+    "#;
+    assert_eq!(
+        across_a_suspend(code),
+        json!([
+            "shot1:101",
+            "shot2:TypeError",
+            "shot7:TypeError",
+            "shot3:TypeError"
+        ])
+    );
+}
+
+/// A fork that fails partway leaves copied continuations whose trails were never armed. Collecting them must not
+/// disarm anyone else's: a live continuation's trail still keeps the object written after its capture.
+#[test]
+fn case_a_failed_fork_leaves_other_trails_armed() {
+    case(
+        "failed fork",
+        r#"
+          const Op = Effect.op("Op")
+          const Fork = Effect.op("Fork")
+          let leak
+          const kept = Effect.handle(() => {
+            const box = { n: 1 }
+            leak = box
+            const v = Effect.perform(Op, 0)
+            return box.n * 10 + v
+          }, { [Op](v, k) { return k } })
+          // Each fork copies a nested continuation (with a trail) and then fails on a promise an async function
+          // awaits, which no fork can copy.
+          const fail = () => Effect.handle(() => {
+            const nested = Effect.handle(() => {
+              const q = new Promise(() => {})
+              ;(async () => { await q })()
+              return Effect.perform(Op, q)
+            }, { [Op](v, k) { return k } })
+            Effect.perform(Fork, 0)
+            return nested
+          }, {
+            [Fork](v, k) {
+              try { k.resume(0); return "forked" } catch (e) { return e.name }
+            },
+          })
+          const failures = []
+          for (let i = 0; i < 8; i++) failures.push(fail())
+          for (let j = 0; j < 300000; j++) [j, { j }]
+          leak.n = 5
+          return { failures: failures.join(), shots: [kept.resume(1), kept.resume(2)], now: leak.n }
+        "#,
+        json!({
+            "failures": "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError",
+            "shots": [11, 12],
+            "now": 5,
+        }),
+    );
+}
+
+/// A fork that fails after copying a continuation over an async body frees the coroutine records it made for the
+/// copy; the next async captures reuse them. Collecting the copy later must free only records it still owns, never
+/// one a live continuation took over since.
+#[test]
+fn case_a_failed_fork_frees_only_its_own_coroutine_records() {
+    case(
+        "failed fork records",
+        r#"
+          const Op = Effect.op("Op")
+          const Fork = Effect.op("Fork")
+          const fail = () => Effect.handle(() => {
+            const nested = Effect.handle(async () => {
+              const q = new Promise(() => {})
+              ;(async () => { await q })()
+              return Effect.perform(Op, q)
+            }, { [Op](v, k) { return k } })
+            Effect.perform(Fork, 0)
+            return nested
+          }, {
+            [Fork](v, k) {
+              try { k.resume(0); return "forked" } catch (e) { return e.name }
+            },
+          })
+          const kept = []
+          const failures = []
+          for (let i = 0; i < 8; i++) {
+            failures.push(fail())
+            kept.push(Effect.handle(async () => (await Effect.perform(Op, i)) * 2, {
+              [Op](v, k) { return k },
+            }, { oneShot: true }))
+          }
+          for (let j = 0; j < 300000; j++) [j, { j }]
+          const results = []
+          for (let i = 0; i < kept.length; i++) results.push(await kept[i].resume(i))
+          return { failures: failures.join(), results }
+        "#,
+        json!({
+            "failures": "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError",
+            "results": [0, 2, 4, 6, 8, 10, 12, 14],
+        }),
+    );
+}
+
+/// A generator made outside the handled worlds keeps its identity under `isolate: true`, and performs mid-`next()`:
+/// each shot takes its running body over, whatever the last shot left it as (suspended or done), and returns to its
+/// own caller.
+#[test]
+fn case_a_shared_generator_is_taken_over_by_every_shot() {
+    case(
+        "shared generator",
+        &with_choose(
+            r#"
+              function* yields() {
+                const c = Effect.perform(Choose, [1, 2])
+                const back = yield c * 10
+                return "done" + back
+              }
+              function* returns() { return Effect.perform(Choose, [3, 4]) }
+              const g = yields()
+              const h = returns()
+              const suspended = Effect.handle(() => "v" + g.next().value, { CHOOSE_ALL }, { isolate: true })
+              const done = Effect.handle(() => {
+                const r = h.next()
+                return r.value + ":" + r.done
+              }, { CHOOSE_ALL })
+              return { suspended, after: g.next("!"), done, again: h.next().done }
+            "#,
+        ),
+        json!({
+            "suspended": ["v10", "v20"],
+            "after": { "value": "done!", "done": true },
+            "done": ["3:true", "4:true"],
+            "again": true,
+        }),
+    );
+}
+
+/// Under `isolate: false` a shot shares the body's objects but not its control state: a promise and the function that
+/// resolves it are copied together, from what they were at capture (the clause settling the original changes neither
+/// shot's), while a shared array still sees both shots' pushes.
+#[test]
+fn case_isolate_false_copies_promises_with_their_resolvers() {
+    case(
+        "isolate false promises",
+        r#"
+          const Choose = Effect.op("Choose")
+          const shared = []
+          let early
+          const promises = Effect.handle(() => {
+            const { promise, resolve } = Promise.withResolvers()
+            early = resolve
+            const c = Effect.perform(Choose, [1, 2])
+            shared.push(c)
+            resolve("shot" + c)
+            return promise
+          }, {
+            return(v) { return [v] },
+            [Choose](opts, k) {
+              early("clause")
+              const out = []
+              for (const o of opts) out.push(...k.resume(o))
+              return out
+            },
+          }, { isolate: false })
+          const settled = await Promise.all(promises)
+          return { settled, shared }
+        "#,
+        json!({ "settled": ["shot1", "shot2"], "shared": [1, 2] }),
+    );
+}
+
+fn capped(bytes: u64) -> Runtime {
+    Runtime::make().limits(psychoscript::Limits {
+        max_heap_bytes: Some(bytes),
+        ..psychoscript::Limits::default()
+    })
+}
+
+/// A trail's before-images count toward `max_heap_bytes`: writing a large typed array of a world a live multi-shot
+/// continuation captured copies it into the trail, and goes over a cap the array alone is under. Dropped, the
+/// continuation keeps nothing.
+#[test]
+fn a_trail_counts_toward_the_heap_limit() {
+    let code = |keep: &str| {
+        format!(
+            r#"
+              const Park = Effect.op("Park")
+              let k, leak
+              Effect.handle(() => {{
+                const big = new Uint8Array(400000)
+                leak = big
+                return Effect.perform(Park, 0) + big.length
+              }}, {{ [Park](v, kk) {{ {keep} return 0 }} }})
+              for (let i = 0; i < 1000; i++) leak[i] = i & 255
+              return leak.length
+            "#
+        )
+    };
+    let rt = capped(600_000);
+    support::check(&rt, "dropped", &code(""), Ok(json!(400_000)), &[]);
+    support::check(
+        &rt,
+        "kept",
+        &code("k = kk;"),
+        Err(psychoscript::DiagnosticKind::MemoryLimitExceeded),
+        &[],
+    );
+}
+
+/// An async body's capture before its first `await` parks its coroutine record with the continuation, which owns it:
+/// dropping the continuation (or resuming only its copies) frees the record and its promise, so a long loop of them
+/// stays within a heap cap instead of keeping a promise per iteration.
+#[test]
+fn dropped_async_captures_free_their_coroutine_records() {
+    let code = r#"
+      const Op = Effect.op("Op")
+      let dropped = 0
+      for (let i = 0; i < 20000; i++) {
+        const r = Effect.handle(async () => {
+          const pad = [i, i, i, i]
+          Effect.perform(Op, pad)
+          await null
+          return pad
+        }, { [Op](v, k) { return "dropped" } })
+        if (r === "dropped") dropped++
+      }
+      let copied = 0
+      for (let i = 0; i < 20000; i++) {
+        const r = Effect.handle(async () => {
+          const v = Effect.perform(Op, i)
+          await null
+          return v
+        }, { [Op](v, k) { k.resume(v); return "copied" } })
+        if (r === "copied") copied++
+        await null
+      }
+      return [dropped, copied]
+    "#;
+    let rt = capped(512 * 1024);
+    support::check(&rt, "dropped async", code, Ok(json!([20000, 20000])), &[]);
+}
+
+/// The objects a trail keeps before-images of live as long as it does: one the program drops after writing it is not
+/// freed, so its id can't be reused for another object (here, promises an async function awaits, which no fork can
+/// copy) that a later fork would then take for it while relocating the nested continuation's trail.
+#[test]
+fn case_trail_keys_are_not_reused_while_the_trail_lives() {
+    case(
+        "trail keys",
+        &with_choose(
+            r#"
+              let leaks = []
+              const holder = {}
+              const r = Effect.handle(() => {
+                const inner = Effect.handle(() => {
+                  for (let i = 0; i < 50; i++) leaks.push({ tag: "old" + i })
+                  return Effect.perform(Choose, [0]) + 1
+                }, { [Choose](v, k) { return k } })
+                for (const o of leaks) o.tag = "written"
+                leaks = []
+                holder.keep = []
+                for (let j = 0; j < 100000; j++) {
+                  const q = new Promise(() => {})
+                  if (j % 10 === 0) {
+                    holder.keep.push(q)
+                    ;(async () => { await q })()
+                  } else {
+                    [j, { j }]
+                  }
+                }
+                const c = Effect.perform(Choose, [1, 2])
+                return inner.resume(c) + inner.resume(c * 10)
+              }, { CHOOSE_ALL })
+              return { r, kept: holder.keep.length }
+            "#,
+        ),
+        json!({ "r": [13, 24], "kept": 10000 }),
+    );
+}
+
+/// A handler `Map` keeps each key's type: an op named `return`, `throw` or `*` is that op's clause, never the special
+/// one a string key names; and a later entry for the same op (a named op and its name as a string, or two named ops
+/// of one name) replaces the earlier, as in a JS `Map`.
+#[test]
+fn case_handler_map_keys_keep_their_type_and_the_last_entry_wins() {
+    case(
+        "map keys",
+        r#"
+          const Ret = Effect.named("return")
+          const Thr = Effect.named("throw")
+          const Star = Effect.named("*")
+          const Lex = Effect.op("return")
+          const ops = Effect.handle(() => [
+            Effect.perform(Ret, 1),
+            Effect.perform(Thr, 2),
+            Effect.perform(Star, 3),
+            Effect.perform(Lex, 4),
+          ].join(), new Map([
+            [Ret, (v, k) => k.resume("ret" + v)],
+            [Thr, (v, k) => k.resume("thr" + v)],
+            [Star, (v, k) => k.resume("star" + v)],
+            [Lex, (v, k) => k.resume("lex" + v)],
+          ]))
+          // A string "return" is still the return clause, and an unhandled named op still falls to "*" from a string.
+          const strings = Effect.handle(() => Effect.perform("Other", 5), new Map([
+            ["return", (v) => "returned:" + v],
+            ["*", (v, k) => k.resume("wild" + v)],
+          ]))
+          const A = Effect.named("A")
+          const lastWins = Effect.handle(() => Effect.perform(A, 1) + Effect.perform("B", 2), new Map([
+            [A, (v, k) => k.resume("first")],
+            ["B", (v, k) => k.resume("first")],
+            ["A", (v, k) => k.resume("second")],
+            [Effect.named("B"), (v, k) => k.resume("second")],
+          ]))
+          return { ops, strings, lastWins }
+        "#,
+        json!({
+            "ops": "ret1,thr2,star3,lex4",
+            "strings": "returned:wild5",
+            "lastWins": "secondsecond",
+        }),
+    );
+}
+
+/// Resuming counts the continuation's frames toward the call-stack limit, as a call would, before anything is copied
+/// or used: at the deepest point a call can reach, resuming is a RangeError and a one-shot continuation stays unused.
+#[test]
+fn case_resuming_at_the_stack_limit_is_a_range_error_and_uses_nothing() {
+    case(
+        "resume depth",
+        r#"
+          const Op = Effect.op("Op")
+          const k = Effect.handle(() => Effect.perform(Op, 0) + 1, { [Op](v, k) { return k } }, { oneShot: true })
+          const multi = Effect.handle(() => Effect.perform(Op, 0) + 2, { [Op](v, k) { return k } })
+          function probe(n) { try { return probe(n + 1) } catch (e) { return n } }
+          const max = probe(0)
+          // As deep as `probe` got: no call is possible there, but `resume` is a built-in, which does not count.
+          function deep(n, which) {
+            if (n === 0) {
+              try { return "ran:" + (which === 1 ? k.resume(1) : multi.resume(1)) } catch (e) { return e.name }
+            }
+            return deep(n - 1, which)
+          }
+          const atLimit = deep(max, 1)
+          const multiAtLimit = deep(max, 2)
+          return { atLimit, multiAtLimit, used: k.used + "/" + multi.used, later: k.resume(41), again: multi.resume(40) }
+        "#,
+        json!({
+            "atLimit": "RangeError",
+            "multiAtLimit": "RangeError",
+            "used": "0/0",
+            "later": 42,
+            "again": 42,
+        }),
+    );
 }
 
 /// Runs every `case_` test of this binary again in a child process with `var=1` set.

@@ -941,7 +941,7 @@ impl Vm {
                         self.bigints.forget(at as Id, n);
                     }
                     if self.heap.worlds.is_some() {
-                        self.heap.forget_world_obj(at);
+                        self.forget_effect_obj(at);
                     }
                     self.heap.objs[at] = Obj::new(None, Kind::Ordinary);
                     self.gc.free.push(at as Id);

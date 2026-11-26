@@ -766,7 +766,12 @@ impl Enc<'_> {
                     c.op,
                     c.used,
                     c.flags,
-                    trail
+                    trail,
+                    opt_id(c.token),
+                    c.asyncs
+                        .iter()
+                        .map(|(r, p)| json!([r, p]))
+                        .collect::<Vec<_>>()
                 ])
             }
         })
@@ -856,7 +861,7 @@ impl Enc<'_> {
             Some(s) => self.saved(s)?,
             None => J::Null,
         };
-        Ok(json!([saved, opt_id(c.promise)]))
+        Ok(json!([saved, opt_id(c.promise), opt_id(c.owner)]))
     }
 
     fn job(&self, j: &Job) -> J {
@@ -1759,14 +1764,16 @@ impl Dec<'_> {
                 .collect::<R<Vec<_>>>()?,
             _ => Vec::new(),
         };
-        Ok(Box::new(SavedFrame {
+        let saved = SavedFrame {
             frame,
             stack: self.slots(at(j, 1)?)?,
             handlers: self.handlers(at(j, 2)?)?,
             started: boolean(at(j, 3)?)?,
             above,
             splits,
-        }))
+        };
+        check_splits(&saved)?;
+        Ok(Box::new(saved))
     }
 
     fn gen_state(&self, vm: &Vm, j: &J) -> R<GenState> {
@@ -2196,6 +2203,19 @@ impl Dec<'_> {
                         Some(Box::new(trail))
                     }
                 };
+                let token = match j.get(10) {
+                    Some(t) => self.opt_id(t)?,
+                    None => None,
+                };
+                let asyncs = match j.get(11) {
+                    Some(list) => list
+                        .as_array()
+                        .ok_or_else(|| invalid("a continuation's coroutines are not a list."))?
+                        .iter()
+                        .map(|a| Ok((u32_(at(a, 0)?)?, self.id(at(a, 1)?)?)))
+                        .collect::<R<Vec<_>>>()?,
+                    None => Vec::new(),
+                };
                 Kind::Continuation(Box::new(crate::effects::Cont {
                     saved,
                     handler: self.id(f(2)?)?,
@@ -2206,6 +2226,8 @@ impl Dec<'_> {
                     used: u32_(f(7)?)?,
                     flags: u32_(f(8)?)? as u8,
                     trail,
+                    token,
+                    asyncs,
                 }))
             }
             _ => return Err(invalid(format!("an object kind {tag} is unknown."))),
@@ -2427,6 +2449,10 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                     sv => Some(dec.saved(vm, sv)?),
                 },
                 promise: dec.opt_id(at(c, 1)?)?,
+                owner: match c.get(2) {
+                    Some(o) => dec.opt_id(o)?,
+                    None => None,
+                },
             })
         })
         .collect::<R<_>>()?;
@@ -2541,7 +2567,193 @@ fn worlds_json(vm: &Vm) -> J {
     })
 }
 
-/// Restores the world tables and re-arms the trails of the continuations that kept one.
+/// Where a saved frame's stack splits between generators (see `Vm::park_split`): at frames it has, in order, and at
+/// places in its stack, in order, below the frames of each region.
+fn check_splits(s: &SavedFrame) -> R<()> {
+    let bad = || invalid("a saved frame's splits are malformed.");
+    let mut splits = s.splits.as_slice();
+    if splits
+        .first()
+        .is_some_and(|x| x.0 == crate::vm::GENERATOR_FIRST)
+    {
+        splits = &splits[1..];
+    }
+    let mut last: Option<u32> = None;
+    let mut start = 0;
+    for &(j, at) in splits {
+        if j as usize >= s.above.len()
+            || last.is_some_and(|l| j <= l)
+            || at < start
+            || at as usize > s.stack.len()
+        {
+            return Err(bad());
+        }
+        last = Some(j);
+        start = at;
+    }
+    let mut region = 0;
+    for (j, f) in s.above.iter().enumerate() {
+        if region < splits.len() && splits[region].0 as usize == j {
+            region += 1;
+        }
+        if region > 0 && f.base + 2 < splits[region - 1].1 as usize {
+            return Err(bad());
+        }
+    }
+    Ok(())
+}
+
+/// Which objects the restored run can reach (from its roots and the fresh runtime's objects), as marking would find
+/// them: the checks of what a record's ids name apply to these, since garbage the sweep had not reached yet when the
+/// run was saved may name slots freed or reused since.
+fn reachable(vm: &Vm) -> Vec<bool> {
+    struct Walk<'v> {
+        vm: &'v Vm,
+        seen: Vec<bool>,
+        cells: Vec<bool>,
+        work: Vec<Id>,
+    }
+    impl Walk<'_> {
+        fn see(&mut self, r: crate::reach::Ref) {
+            use crate::reach::Ref;
+            match r {
+                Ref::Obj(id) => {
+                    if let Some(s) = self.seen.get_mut(id as usize)
+                        && !*s
+                    {
+                        *s = true;
+                        self.work.push(id);
+                    }
+                }
+                Ref::Cell(c) => {
+                    if let Some(s) = self.cells.get_mut(c as usize)
+                        && !*s
+                    {
+                        *s = true;
+                        if let Value::Obj(id) | Value::Big(id) = self.vm.cells[c as usize].get() {
+                            self.see(Ref::Obj(id));
+                        }
+                    }
+                }
+                Ref::Str(_) | Ref::Atom(_) => {}
+            }
+        }
+    }
+    let mut w = Walk {
+        vm,
+        seen: vec![false; vm.heap.len()],
+        cells: vec![false; vm.cells.len()],
+        work: Vec::new(),
+    };
+    for id in 0..vm.snapshot_base.heap.min(vm.heap.len()) {
+        w.see(crate::reach::Ref::Obj(id as Id));
+    }
+    crate::reach::roots(vm, &mut |r| w.see(r));
+    while let Some(id) = w.work.pop() {
+        crate::reach::children(&vm.heap[id as usize], &mut |r| w.see(r));
+    }
+    w.seen
+}
+
+/// Algebraic effects' records against each other and the arenas, before any is used: worlds that exist, ids in range,
+/// a trail only on a multi-shot continuation and over cells that exist, splits that fit; and, for what the run can
+/// still reach, a handler where a marker or a continuation names one, a one-shot continuation's token, and the
+/// promises of the coroutine records it owns.
+fn check_effects(vm: &Vm) -> R<()> {
+    // A world id the tables have. Garbage the sweep has not reached yet may name one reclaimed since, which is no
+    // harm: only the range is checked.
+    let worlds = vm.heap.worlds.as_deref();
+    let live = |x: u32| x == 0 || worlds.is_some_and(|w| (x as usize) < w.parent.len());
+    let kind = |id: Id| vm.heap.get(id as usize).map(|o| &o.kind);
+    let handler = |id: Id| matches!(kind(id), Some(Kind::Handler(_)));
+    let is_marker = |f: &Frame| {
+        f.kind == FrameKind::Native(crate::native::NativeOp::Effects, crate::effects::HANDLE)
+            && f.yield_pc != crate::vm::NO_YIELD
+    };
+    // A marker names its handler (`reached`), or at least an object.
+    let markers_ok = |s: &SavedFrame, reached: bool| {
+        s.frame.iter().chain(s.above.iter()).all(|f| {
+            !is_marker(f)
+                || if reached {
+                    handler(f.yield_pc)
+                } else {
+                    (f.yield_pc as usize) < vm.heap.len()
+                }
+        })
+    };
+    let bad = |what: &str| invalid(format!("{what} is malformed."));
+    if !live(vm.world) {
+        return Err(bad("the run's world"));
+    }
+    if !vm
+        .frames
+        .iter()
+        .all(|f| !is_marker(f) || handler(f.yield_pc))
+        || !vm
+            .coroutines
+            .iter()
+            .all(|c| c.saved.as_deref().is_none_or(|s| markers_ok(s, true)))
+    {
+        return Err(bad("a handler's marker"));
+    }
+    if vm.coroutines.iter().any(|c| {
+        c.owner
+            .is_some_and(|k| !matches!(kind(k), Some(Kind::Continuation(_))))
+    }) {
+        return Err(bad("a coroutine's owner"));
+    }
+    let mut reached: Option<Vec<bool>> = None;
+    for (id, o) in vm.heap.iter().enumerate() {
+        match &o.kind {
+            Kind::Handler(h) if !live(h.world) || !live(h.parent) => {
+                return Err(bad("a handler's world"));
+            }
+            Kind::Continuation(c) => {
+                let one_shot = c.flags & crate::effects::ONE_SHOT != 0;
+                if !live(c.world)
+                    || !live(c.active)
+                    || !c.worlds.iter().all(|x| live(*x))
+                    || !c.worlds.windows(2).all(|p| p[0] < p[1])
+                    || c.worlds.binary_search(&c.world).is_err()
+                {
+                    return Err(bad("a continuation's worlds"));
+                }
+                if c.asyncs
+                    .iter()
+                    .any(|(r, _)| *r as usize >= vm.coroutines.len())
+                {
+                    return Err(bad("a continuation's coroutines"));
+                }
+                if c.trail.is_some() == one_shot
+                    || c.trail.as_ref().is_some_and(|t| {
+                        t.cells.keys().any(|cell| *cell as usize >= vm.cells.len())
+                    })
+                {
+                    return Err(bad("a continuation's trail"));
+                }
+                let reached = reached.get_or_insert_with(|| reachable(vm))[id];
+                if !c.saved.as_deref().is_none_or(|s| markers_ok(s, reached)) {
+                    return Err(bad("a handler's marker"));
+                }
+                if reached
+                    && (!handler(c.handler)
+                        || c.token
+                            .is_some_and(|t| !matches!(kind(t), Some(Kind::SharedCell(_))))
+                        || c.asyncs
+                            .iter()
+                            .any(|(_, p)| !matches!(kind(*p), Some(Kind::Promise(_)))))
+                {
+                    return Err(bad("a continuation's handler, token or coroutines"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Restores the world tables and re-arms the trails of the continuations that kept one, once every effect record
+/// checks out against them.
 fn restore_worlds(vm: &mut Vm, st: &J) -> R<()> {
     vm.world = match st.get("world") {
         Some(w) => u32_(w)?,
@@ -2551,7 +2763,7 @@ fn restore_worlds(vm: &mut Vm, st: &J) -> R<()> {
         if vm.world != 0 {
             return Err(invalid("the run's world is unknown."));
         }
-        return Ok(());
+        return check_effects(vm);
     };
     let mut w = crate::worlds::Worlds::new();
     w.parent = field_list(j, "parent")?
@@ -2602,6 +2814,10 @@ fn restore_worlds(vm: &mut Vm, st: &J) -> R<()> {
             if t as usize >= n {
                 return Err(invalid("an object's world is out of range."));
             }
+            let len = if cells { vm.cells.len() } else { vm.heap.len() };
+            if i as usize >= len {
+                return Err(invalid("a world's object or cell is out of range."));
+            }
             if cells {
                 w.set_cell(i, t);
             } else {
@@ -2610,17 +2826,21 @@ fn restore_worlds(vm: &mut Vm, st: &J) -> R<()> {
         }
     }
     vm.heap.worlds = Some(Box::new(w));
-    let armed: Vec<(Id, Box<[u32]>)> = vm
+    if let Err(e) = check_effects(vm) {
+        vm.heap.worlds = None;
+        return Err(e);
+    }
+    let armed: Vec<Id> = vm
         .heap
         .iter()
         .enumerate()
         .filter_map(|(id, o)| match &o.kind {
-            Kind::Continuation(c) if c.trail.is_some() => Some((id as Id, c.worlds.clone())),
+            Kind::Continuation(c) if c.trail.is_some() => Some(id as Id),
             _ => None,
         })
         .collect();
-    for (k, worlds) in armed {
-        vm.heap.arm(k, &worlds);
+    for k in armed {
+        vm.heap.arm(k);
     }
     Ok(())
 }
@@ -2802,6 +3022,241 @@ pub fn restart_calls(vm: &mut Vm) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run saved while it waits on the host, holding a multi-shot continuation whose trail kept an object and a cell
+    /// written since, and a one-shot one over an async body (with its token and its coroutine record): the runtime
+    /// that resumes it, and the state.
+    fn effect_state() -> (crate::Runtime, Snapshot) {
+        use crate::{HostFunction, HostValue, ProgramOptions, RunOutcome, Runtime};
+        let code = r#"
+          const Ask = Effect.op("Ask")
+          let leak, bump
+          const multi = Effect.handle(() => {
+            const box = { n: 1 }
+            leak = box
+            let c = 10
+            bump = () => { c += 1 }
+            return Effect.perform(Ask, 0) + box.n + c
+          }, { [Ask](_q, k) { return k } })
+          const once = Effect.handle(async () => Effect.perform(Ask, 0) + 1, { [Ask](_q, k) { return k } }, { oneShot: true })
+          leak.n = 5
+          bump()
+          await wait()
+          return [multi.resume(100), await once.resume(2), multi.resume(200)]
+        "#;
+        let pending = Runtime::make().globals(|_| {
+            [(
+                "wait",
+                HostValue::from(
+                    HostFunction::new_async(|_, _| std::future::pending()).idempotent(),
+                ),
+            )]
+        });
+        let program = pending.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let state = std::thread::scope(|s| {
+            let running = s.spawn(move || program.run_resumable().unwrap());
+            let state = loop {
+                match suspender.suspend(None) {
+                    Ok(RunOutcome::Suspended(s)) => break s.state,
+                    Ok(RunOutcome::Done(o)) => panic!("the run ended: {:?}", o.result),
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            };
+            running.join().unwrap();
+            state
+        });
+        let resumed = Runtime::make().globals(|_| {
+            [(
+                "wait",
+                HostValue::from(
+                    HostFunction::new_async(|_, _| async { Ok(HostValue::Number(7.0)) })
+                        .idempotent(),
+                ),
+            )]
+        });
+        (resumed, state)
+    }
+
+    /// `state` with `edit` made to its saved state, hashed again as if it had been saved so.
+    fn tampered(state: &Snapshot, edit: impl FnOnce(&mut J, usize)) -> Snapshot {
+        let mut s = state.clone();
+        let base = s.0["header"]["base"][0].as_u64().unwrap() as usize;
+        edit(&mut s.0["state"], base);
+        let h = state_hash(&s.0["state"]);
+        s.0["header"]["state"] = json!(h);
+        s
+    }
+
+    /// The saved continuations: each one's id and its kind record (`["k", saved, handler, ...]`).
+    fn conts(st: &mut J, base: usize) -> Vec<(usize, &mut J)> {
+        st["heap"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, o)| o[3][0] == "k")
+            .map(|(i, o)| (base + i, &mut o[3]))
+            .collect()
+    }
+
+    /// A malformed effect record (a world, a continuation's worlds, handler, token, coroutines or trail, a saved
+    /// frame's splits) is refused with a snapshot error before anything uses it, instead of a panic or a table sized by
+    /// a bad index.
+    #[test]
+    fn malformed_effect_records_are_refused_on_restore() {
+        let (rt, state) = effect_state();
+        // Untouched but hashed again, the state resumes.
+        let same = tampered(&state, |_, _| {});
+        let o = rt.resume(&same).unwrap().run().unwrap();
+        assert_eq!(o.json().unwrap(), json!([111, 3, 211]));
+
+        let trail = |k: &J| !k[9].is_null();
+        type Edit = Box<dyn Fn(&mut J, usize)>;
+        let cases: Vec<(&str, Edit)> = vec![
+            (
+                "an object tagged far past the heap",
+                Box::new(|st, _| {
+                    st["worlds"]["obj"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!([4_000_000_000u32, 1]))
+                }),
+            ),
+            (
+                "a cell tagged past the cells",
+                Box::new(|st, _| {
+                    let n = st["cells"].as_array().unwrap().len() + 5;
+                    st["worlds"]["cell"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!([n, 1]));
+                }),
+            ),
+            (
+                "a world no table has",
+                Box::new(move |st, base| {
+                    for (_, k) in conts(st, base) {
+                        k[4] = json!([999_999]);
+                    }
+                }),
+            ),
+            (
+                "a continuation whose worlds are out of order",
+                Box::new(move |st, base| {
+                    for (_, k) in conts(st, base) {
+                        let w = k[3].clone();
+                        k[4] = json!([w, w]);
+                    }
+                }),
+            ),
+            (
+                "a handler that is not one",
+                Box::new(move |st, base| {
+                    for (id, k) in conts(st, base) {
+                        k[2] = json!(id);
+                    }
+                }),
+            ),
+            (
+                "a token that is not a shared cell",
+                Box::new(move |st, base| {
+                    for (id, k) in conts(st, base) {
+                        if !k[10].is_null() {
+                            k[10] = json!(id);
+                        }
+                    }
+                }),
+            ),
+            (
+                "a coroutine record that does not exist",
+                Box::new(move |st, base| {
+                    for (_, k) in conts(st, base) {
+                        if let Some(first) = k[11].as_array_mut().and_then(|a| a.first_mut()) {
+                            first[0] = json!(999_999);
+                        }
+                    }
+                }),
+            ),
+            (
+                "a coroutine owned by something other than a continuation",
+                Box::new(move |st, base| {
+                    let handler = conts(st, base)[0].1[2].clone();
+                    for c in st["coroutines"].as_array_mut().unwrap() {
+                        if !c[2].is_null() {
+                            c[2] = handler.clone();
+                        }
+                    }
+                }),
+            ),
+            (
+                "a trail over a cell that does not exist",
+                Box::new(move |st, base| {
+                    for (_, k) in conts(st, base) {
+                        if k[9].is_null() {
+                            continue;
+                        }
+                        if let Some(first) = k[9][1].as_array_mut().and_then(|a| a.first_mut()) {
+                            first[0] = json!(999_999_999u32);
+                        }
+                    }
+                }),
+            ),
+            (
+                "a trail over an object that does not exist",
+                Box::new(move |st, base| {
+                    for (_, k) in conts(st, base) {
+                        if k[9].is_null() {
+                            continue;
+                        }
+                        if let Some(first) = k[9][0].as_array_mut().and_then(|a| a.first_mut()) {
+                            first[0] = json!(999_999_999u32);
+                        }
+                    }
+                }),
+            ),
+            (
+                "a one-shot continuation with a trail",
+                Box::new(move |st, base| {
+                    for (_, k) in conts(st, base) {
+                        if trail(k) {
+                            k[8] = json!(k[8].as_u64().unwrap() | 4);
+                        }
+                    }
+                }),
+            ),
+            (
+                "a multi-shot continuation without one",
+                Box::new(move |st, base| {
+                    for (_, k) in conts(st, base) {
+                        k[9] = J::Null;
+                    }
+                }),
+            ),
+            (
+                "splits past the saved frames",
+                Box::new(move |st, base| {
+                    for (_, k) in conts(st, base) {
+                        let saved = k[1].as_array_mut().unwrap();
+                        saved.truncate(4);
+                        saved.push(json!([]));
+                        saved.push(json!([[0, 99_999]]));
+                    }
+                }),
+            ),
+        ];
+        for (what, edit) in cases {
+            let bad = tampered(&state, edit);
+            match rt.resume(&bad) {
+                Ok(_) => panic!("{what}: the state was taken"),
+                Err(e) => assert!(
+                    e.message.starts_with("Invalid snapshot"),
+                    "{what}: {}",
+                    e.message
+                ),
+            }
+        }
+    }
 
     #[test]
     fn a_located_error_keeps_its_class_and_message_when_saved() {

@@ -10,16 +10,21 @@
 //!   continuation's trail. The barrier is the collector's: one byte (`Heap::barrier`) holds both switches, so a write
 //!   with neither on tests one flag. What the continuation sees of its worlds is the live heap overlaid with its
 //!   trail, which is the heap as it was captured; each multi-shot resume copies that view into fresh worlds
-//!   (`relocate.rs`), and a one-shot continuation, which no trail arms, runs in place.
-//! - A trail is disarmed when its continuation is freed. A world is reclaimed once nothing tags it, no live handler or
-//!   continuation names it and no live world descends from it (`Vm::reclaim_worlds`, as marking ends), so a long
-//!   search does not grow the tables without bound.
+//!   (`relocate.rs`), and a one-shot continuation, which no trail arms, runs in place. Under `isolate: false` the
+//!   trail keeps only control state (`is_control`), which each shot copies while sharing the rest.
+//! - Arming is explicit (`Trail::armed`): a continuation copied by a fork that then failed was never armed, and
+//!   disarming it changes nothing. A trail is disarmed when its continuation is freed, and the objects it keeps
+//!   images of live while it does, so their ids are not reused under it. What its images hold counts toward the heap
+//!   limit (`Worlds::debt`, `heap.rs`). A world is reclaimed once nothing tags it, no live handler or continuation
+//!   names it and no live world descends from it (`Vm::reclaim_worlds`, as marking ends), so a long search does not
+//!   grow the tables without bound.
 
 use rustc_hash::FxHashMap;
 
 use crate::collector::{Heap, TRAILING};
+use crate::effects::ISOLATE;
 use crate::object::Kind;
-use crate::value::{Id, Slot};
+use crate::value::{Id, Slot, Value};
 use crate::vm::Vm;
 
 /// A world id no world has (a reclaimed one's parent).
@@ -41,6 +46,8 @@ pub struct Worlds {
     pub(crate) cover: FxHashMap<u32, Vec<Id>>,
     /// How many trails are armed; the barrier's `TRAILING` switch is on while any is.
     pub(crate) armed: u32,
+    /// The size of the before-images trails took since the heap meter last looked (see `heap.rs`).
+    pub(crate) debt: u64,
 }
 
 impl Worlds {
@@ -151,9 +158,25 @@ impl Worlds {
     }
 }
 
+/// Whether object `o` is control state, which every shot copies even under `isolate: false`: a handler, a promise,
+/// its resolving functions and their state, a combinator's.
+pub(crate) fn is_control(heap: &Heap, o: &crate::object::Obj) -> bool {
+    match &o.kind {
+        Kind::Handler(_) | Kind::Promise(_) | Kind::Resolvers { .. } | Kind::Combinator(_) => true,
+        Kind::Native {
+            data: Value::Obj(d),
+            ..
+        } => matches!(
+            heap.get(*d as usize).map(|o| &o.kind),
+            Some(Kind::Resolvers { .. } | Kind::Combinator(_))
+        ),
+        _ => false,
+    }
+}
+
 impl Heap {
     /// The trail's half of the write barrier: before object `i` is first written, each armed continuation whose worlds
-    /// include its world keeps its before-image.
+    /// include its world keeps its before-image (only control state's, for one that shares its worlds' objects).
     #[cold]
     #[inline(never)]
     pub(crate) fn trail_obj(&mut self, i: usize) {
@@ -168,30 +191,38 @@ impl Heap {
             return;
         };
         let ks = ks.clone();
+        let mut control = None;
         for k in ks {
             if k as usize == i || k as usize >= self.len() {
                 continue;
             }
-            let wants = match &self[k as usize].kind {
-                Kind::Continuation(c) => c
-                    .trail
-                    .as_ref()
-                    .is_some_and(|t| !t.objs.contains_key(&(i as Id))),
-                _ => false,
+            let (wants, isolate) = match &self[k as usize].kind {
+                Kind::Continuation(c) => (
+                    c.trail
+                        .as_ref()
+                        .is_some_and(|t| t.armed && !t.objs.contains_key(&(i as Id))),
+                    c.flags & ISOLATE != 0,
+                ),
+                _ => (false, false),
             };
-            if !wants {
+            if !wants || (!isolate && !*control.get_or_insert_with(|| is_control(self, &self[i]))) {
                 continue;
             }
             let image = self[i].clone();
+            let bytes = crate::heap::image_bytes(&image);
             if let Kind::Continuation(c) = &mut self.raw_mut(k as usize).kind
                 && let Some(t) = &mut c.trail
             {
                 t.objs.insert(i as Id, image);
             }
+            if let Some(w) = self.worlds.as_deref_mut() {
+                w.debt = w.debt.saturating_add(bytes);
+            }
         }
     }
 
-    /// The trail's barrier for a write to closure cell `c`, whose value is `old` until then.
+    /// The trail's barrier for a write to closure cell `c`, whose value is `old` until then. A continuation that shares
+    /// its worlds' cells keeps none.
     #[cold]
     #[inline(never)]
     pub(crate) fn trail_cell(&mut self, c: usize, old: Slot) {
@@ -206,27 +237,29 @@ impl Heap {
             return;
         };
         let ks = ks.clone();
+        let mut kept = 0;
         for k in ks {
             if k as usize >= self.len() {
                 continue;
             }
             if let Kind::Continuation(cont) = &mut self.raw_mut(k as usize).kind
+                && cont.flags & ISOLATE != 0
                 && let Some(t) = &mut cont.trail
+                && t.armed
+                && !t.cells.contains_key(&(c as u32))
             {
-                t.cells.entry(c as u32).or_insert(old);
+                t.cells.insert(c as u32, old);
+                kept += 1;
             }
+        }
+        if let Some(w) = self.worlds.as_deref_mut() {
+            w.debt = w.debt.saturating_add(kept * crate::heap::ELEMENT_BYTES);
         }
     }
 
     /// The sweep freed object `i`: it has no world any more, and a continuation freed with it no trail.
     pub(crate) fn forget_world_obj(&mut self, i: usize) {
-        let armed = match &self[i].kind {
-            Kind::Continuation(c) if c.trail.is_some() => Some(c.worlds.clone()),
-            _ => None,
-        };
-        if let Some(worlds) = armed {
-            self.disarm(i as Id, &worlds);
-        }
+        self.disarm(i as Id);
         if let Some(w) = self.worlds.as_deref_mut()
             && let Some(t) = w.obj.get_mut(i)
         {
@@ -234,24 +267,45 @@ impl Heap {
         }
     }
 
-    /// Arms continuation `k`'s trail over `worlds`.
-    pub(crate) fn arm(&mut self, k: Id, worlds: &[u32]) {
+    /// Arms continuation `k`'s trail over its worlds, unless it has none or is armed already.
+    pub(crate) fn arm(&mut self, k: Id) {
+        let worlds = match &self[k as usize].kind {
+            Kind::Continuation(c) if c.trail.as_ref().is_some_and(|t| !t.armed) => c.worlds.clone(),
+            _ => return,
+        };
         let Some(w) = self.worlds.as_deref_mut() else {
             return;
         };
-        for world in worlds {
+        for world in worlds.iter() {
             w.cover.entry(*world).or_default().push(k);
         }
         w.armed += 1;
         self.barrier |= TRAILING;
+        if let Kind::Continuation(c) = &mut self.raw_mut(k as usize).kind
+            && let Some(t) = &mut c.trail
+        {
+            t.armed = true;
+        }
     }
 
-    /// Disarms continuation `k`'s trail over `worlds`; the barrier's switch goes off with the last one.
-    pub(crate) fn disarm(&mut self, k: Id, worlds: &[u32]) {
+    /// Disarms continuation `k`'s trail, if it is armed; the barrier's switch goes off with the last one. A trail that
+    /// never was armed (a copy a failed fork left) changes nothing.
+    pub(crate) fn disarm(&mut self, k: Id) {
+        let worlds = match self.get(k as usize).map(|o| &o.kind) {
+            Some(Kind::Continuation(c)) if c.trail.as_ref().is_some_and(|t| t.armed) => {
+                c.worlds.clone()
+            }
+            _ => return,
+        };
+        if let Kind::Continuation(c) = &mut self.raw_mut(k as usize).kind
+            && let Some(t) = &mut c.trail
+        {
+            t.armed = false;
+        }
         let Some(w) = self.worlds.as_deref_mut() else {
             return;
         };
-        for world in worlds {
+        for world in worlds.iter() {
             if let Some(list) = w.cover.get_mut(world) {
                 list.retain(|x| *x != k);
                 if list.is_empty() {
@@ -268,6 +322,56 @@ impl Heap {
 }
 
 impl Vm {
+    /// The sweep frees object `at`: it leaves its world, and a continuation its trail and the coroutine records of the
+    /// async frames it parked, which nothing else can run now.
+    pub(crate) fn forget_effect_obj(&mut self, at: usize) {
+        if let Kind::Continuation(c) = &mut self.heap.raw_mut(at).kind
+            && !c.asyncs.is_empty()
+        {
+            // Only records it still owns: a copy a failed fork left names records freed then, and maybe reused since.
+            for (co, _) in std::mem::take(&mut c.asyncs) {
+                if self
+                    .coroutines
+                    .get(co as usize)
+                    .is_some_and(|r| r.owner == Some(at as Id))
+                {
+                    self.free_coroutine(co);
+                }
+            }
+        }
+        self.heap.forget_world_obj(at);
+    }
+
+    /// The coroutine records of the async frames in `saved`, a continuation's being made, with their promises.
+    pub(crate) fn parked_coroutines(&self, saved: &crate::vm::SavedFrame) -> Vec<(u32, Id)> {
+        saved
+            .frame
+            .iter()
+            .chain(saved.above.iter())
+            .filter_map(|f| match f.kind {
+                crate::vm::FrameKind::Async(c) => self
+                    .coroutines
+                    .get(c as usize)
+                    .and_then(|co| co.promise)
+                    .map(|p| (c, p)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Continuation `k` takes the coroutine records its `asyncs` lists: they are its own until its frames run again.
+    pub(crate) fn own_coroutines(&mut self, k: Id) {
+        let records: Vec<u32> = match &self.heap[k as usize].kind {
+            Kind::Continuation(c) => c.asyncs.iter().map(|(r, _)| *r).collect(),
+            _ => return,
+        };
+        for r in records {
+            if let Some(co) = self.coroutines.get_mut(r as usize) {
+                co.owner = Some(k);
+            }
+        }
+    }
+
     /// The world tables, made on first use.
     pub(crate) fn worlds_mut(&mut self) -> &mut Worlds {
         self.heap
