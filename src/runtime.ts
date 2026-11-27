@@ -21,7 +21,7 @@ import {
 } from "./runtime/execute.js"
 import type { Json } from "./data.js"
 import { guestFunctionProgram, type PrivateBindings, privatePrefix } from "./runtime/guest-function.js"
-import type { GuestContext } from "./sdk.js"
+import type { ForkProgram, GuestContext, Jsonify } from "./sdk.js"
 import { type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "./runtime/options.js"
 
 export { Compiled, SuspendError }
@@ -40,15 +40,19 @@ export type ExecuteOptions = ProgramOptions & RunOptions
 export type Runtime = {
   /**
    * Runs a program, from its source or compiled, to its end. Rejects with an `AbortError` when `options.signal`
-   * aborts.
+   * aborts. A `ForkProgram<T>` (a `.fork` file's import, say) resolves with a `Result<T>`.
    */
-  readonly execute: (code: string | Compiled, options?: ExecuteOptions) => Promise<Result>
+  readonly execute: {
+    <T>(code: ForkProgram<T>, options?: ExecuteOptions): Promise<Result<T>>
+    (code: string | Compiled, options?: ExecuteOptions): Promise<Result>
+  }
   /**
    * Runs a function written in the host's own source file inside the VM, like a browser automation `evaluate`: its
    * source (`fn.toString()`) becomes the program, so the editor highlights and typechecks guest code as ordinary
    * TypeScript. It gets the guest built-ins (`defineEffect`, `returns`, `Effect`, `Handlers`, `Continuation`, the VM's
    * own even when a binding or host global shadows one) as its first argument and `input`, a JSON value copied into the
-   * VM, as its second; what it returns (or its promise settles with) is the result.
+   * VM, as its second; what it returns (or its promise settles with) is the result, typed as the JSON it becomes
+   * (`Jsonify`): `{ count: number }` stays `{ count: number }`, and `undefined` becomes `null`.
    *
    * Only the source crosses: the function runs confined, so a host variable it closes over is a `ReferenceError` in
    * the VM (though Bun's transpiler may already have inlined a `const` string or number from an enclosing scope into
@@ -56,7 +60,7 @@ export type Runtime = {
    * a `TypeError` for a native or bound function, a class, or an object method, which have no source the VM can run
    * on its own, and for an `input` that isn't JSON (a `Date`, a `Map`, a class instance, a function, a cycle, ...).
    */
-  readonly run: RunFunction<Promise<Result>, ExecuteOptions>
+  readonly run: RunFunction
   /** A program, from its source or compiled, ready to run once; nothing runs until `program.run()`. */
   readonly program: (code: string | Compiled, options?: ProgramOptions) => Program
   /**
@@ -87,12 +91,20 @@ export type Runtime = {
 
 /**
  * `runtime.run`'s signature: with no input, the function's second parameter is `undefined`; with one, it is the input's
- * type, and the input is required.
+ * type, and the input is required. The result's value is the JSON the function's return value (or what its promise
+ * settles with) becomes.
  */
-export type RunFunction<Out, Opts> = {
-  (fn: (fx: GuestContext, input: undefined) => unknown, input?: undefined, options?: Opts): Out
-  <Input extends Json>(fn: (fx: GuestContext, input: Input) => unknown, input: Input, options?: Opts): Out
+export type RunFunction = {
+  <A>(fn: (fx: GuestContext, input: undefined) => A, input?: undefined, options?: ExecuteOptions): Promise<RunResult<A>>
+  <Input extends Json, A = unknown>(
+    fn: (fx: GuestContext, input: Input) => A,
+    input: Input,
+    options?: ExecuteOptions,
+  ): Promise<RunResult<A>>
 }
+
+/** The result of `runtime.run` for a function returning `A`: the JSON its (awaited) return value becomes. */
+export type RunResult<A> = Result<Jsonify<Awaited<A>>>
 
 /**
  * One run of a program. Aborting `run`'s signal stops it and its host calls, and it rejects with an `AbortError`;
@@ -121,8 +133,12 @@ export const make = <const G extends Globals = {}, const E extends Globals = {}>
   const prefix = privatePrefix()
   const start = (code: string | Compiled, programOptions?: ProgramOptions, privates?: PrivateBindings) =>
     makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId, privates))
-  const execute: Runtime["execute"] = (code, executeOptions) =>
-    aborting(finishExecution(start(code, executeOptions).run({ signal: executeOptions?.signal })), executeOptions?.signal)
+  // The overloads differ only in types: a ForkProgram is its source string.
+  const execute = ((code: string | Compiled, executeOptions?: ExecuteOptions): Promise<Result> =>
+    aborting(
+      finishExecution(start(code, executeOptions).run({ signal: executeOptions?.signal })),
+      executeOptions?.signal,
+    )) as Runtime["execute"]
   const run = async (fn: unknown, input?: unknown, executeOptions?: ExecuteOptions): Promise<Result> => {
     const guest = guestFunctionProgram(fn, input, {
       bindings: executeOptions?.bindings,
@@ -134,7 +150,7 @@ export const make = <const G extends Globals = {}, const E extends Globals = {}>
   }
   return {
     execute,
-    run,
+    run: run as RunFunction,
     program: (code, programOptions) => wrap(start(code, programOptions)),
     compile: (code) => compileProgram(code, { typescript: setup.typescript }),
     resume: (state) => wrap(makeProgram(() => resumeProgram(setup, state))),

@@ -79,11 +79,14 @@ export const checkMaxBytes = (maxBytes: number | undefined): void => {
   }
 }
 
-/** A run that ended: its value, or the diagnostic it failed with, plus its logs and its `run.metadata` at the end. */
-export type Result =
+/**
+ * A run that ended: its value, or the diagnostic it failed with, plus its logs and its `run.metadata` at the end. `T` is
+ * the value's type, `Json` unless the program's result type is known (`runtime.run`, or `execute` of a `ForkProgram`).
+ */
+export type Result<T = Json> =
   | {
       readonly ok: true
-      readonly value: Json
+      readonly value: T
       readonly warnings?: ReadonlyArray<Diagnostic>
       readonly logs?: ReadonlyArray<string>
       readonly truncated?: boolean
@@ -104,7 +107,7 @@ export type Suspended = {
 }
 
 /** How a run of a program ended: its result, or its saved state once suspended. */
-export type Outcome = Result | Suspended
+export type Outcome<T = Json> = Result<T> | Suspended
 
 /**
  * One run of a program, as its host globals see it. `metadata` is the host's own state for the run, as JSON: saved

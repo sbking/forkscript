@@ -7,6 +7,12 @@
 - **`runtime.run(fn, input?, options?)`** on both `Runtime` (`forkscript`) and the Effect `Runtime<R>` (`forkscript/effect`): write guest code as an ordinary function in a host file, highlighted and typechecked by your editor, and run its source confined in the VM. The function receives a `GuestContext` (`defineEffect`, `returns`, `Effect`, `Handlers`, `Continuation`, read lazily, always the VM's own even when a binding or host global shadows one) and a JSON `input`, which travels in a private binding no caller binding or host global can shadow; host closures don't cross into the VM. A function that takes an input requires one at compile time. Native and bound functions, object methods, and classes are rejected with a `TypeError`, and so is an input that isn't JSON (a `Date`, `Map`, class instance, function, BigInt, cycle, ...), with the path to the offending value.
 - **`forkscript/globals`**: opt-in ambient types for standalone guest `.ts` files (`/// <reference types="forkscript/globals" />`). They are `declare global` types, which TypeScript applies to every file in the same program, so guest files belong in their own `tsconfig.json`, apart from host files.
 - `GuestContext` type exported from `forkscript`, `forkscript/sdk`, and `forkscript/effect`.
+- **Typed results:** `Result<T = Json>` and `Outcome<T = Json>` take the value's type, defaulting to `Json` as before. `runtime.run` (Promise and Effect) types its result from the function's return value, as the JSON it becomes (`Jsonify<T>`: `undefined` becomes `null` or drops out of an object, a `Date` becomes a string, and so on, matching what a run hands back).
+- **`ForkProgram<T>`**: a program's source string branded with its result type. `runtime.execute(program)` (Promise and Effect) resolves with a `Result<T>`; a plain string or `Compiled` still gives `Result`.
+
+### Changed
+
+- `Runtime.RunFunction` (Promise and Effect) is now the concrete `runtime.run` signature, generic over the function's return type, rather than `RunFunction<Out, Opts>`.
 
 ### Fixed
 

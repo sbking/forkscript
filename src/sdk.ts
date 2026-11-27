@@ -5,6 +5,65 @@
  */
 
 import { Runtime, type Options, type Globals } from "./runtime.js"
+import type { Json } from "./data.js"
+
+// --- Typed Programs ---
+
+/** Brands a `ForkProgram`'s source with its result type. It exists only in types. */
+export declare const ForkProgramBrand: unique symbol
+
+/**
+ * A program's source, as a plain string, branded with the JSON type `T` its run gives back. `runtime.execute(program)`
+ * then resolves with a `Result<T>`. A `.fork` file imported through `@forkscript/content-mapper` has this type, with `T`
+ * worked out from its top-level `return`; for source from anywhere else, assert it: `source as ForkProgram<{ n: number }>`.
+ * At run time it is the string itself, so it goes anywhere a program's source does.
+ */
+export type ForkProgram<T = Json> = string & { readonly [ForkProgramBrand]: T }
+
+/**
+ * The JSON a guest value of type `T` becomes when a run hands it to the host, as a type. It follows `JSON.stringify`:
+ * `undefined`, functions, and symbols become `null` on their own or in an array and drop out of an object (a property
+ * that may be `undefined` becomes optional), a value with `toJSON` (a `Date`) becomes what that returns, a `Map`
+ * becomes `{}`, a `Set` becomes an array of its items, and an `Error` its `name` and `message`. A `bigint` or binary
+ * data can't cross at all (the run fails), so it becomes `never`; `any` and `unknown` become `Json`. A type that is
+ * already JSON comes back unchanged. `NaN` and the infinities still type as `number` though they arrive as `null`.
+ */
+export type Jsonify<T> = unknown extends T ? Json : JsonValue<T>
+
+type JsonValue<T> = T extends Json
+  ? T
+  : T extends undefined | void | symbol | ((...args: never) => unknown)
+    ? null
+    : T extends bigint | ArrayBuffer | ArrayBufferView
+      ? never
+      : T extends { toJSON(...args: never): infer J }
+        ? Jsonify<J>
+        : T extends Error
+          ? { name: string; message: string }
+          : T extends ReadonlySet<infer Item>
+            ? Array<Jsonify<Item>>
+            : T extends ReadonlyMap<unknown, unknown>
+              ? {}
+              : T extends ReadonlyArray<unknown>
+                ? { -readonly [K in keyof T]: Jsonify<T[K]> }
+                : JsonObject<T>
+
+// An object's string-keyed properties, minus those `JSON.stringify` leaves out; one that may be `undefined` is optional.
+type JsonObject<T> = Flatten<
+  { -readonly [K in keyof T as KeptKey<T, K, false>]: Jsonify<T[K]> } & {
+    -readonly [K in keyof T as KeptKey<T, K, true>]?: Jsonify<Exclude<T[K], undefined>>
+  }
+>
+
+type KeptKey<T, K extends keyof T, Optional extends boolean> = K extends symbol
+  ? never
+  : [T[K]] extends [undefined | void | symbol | ((...args: never) => unknown)]
+    ? never
+    : (0 extends 1 & T[K] ? false : undefined extends T[K] ? true : false) extends Optional
+      ? K
+      : never
+
+type Flatten<T> = { [K in keyof T]: T[K] } & {}
 
 // --- Operation Spec Types ---
 

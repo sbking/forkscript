@@ -67,66 +67,84 @@ Guest code declares the operations it may ask for with `defineEffect`, and handl
 
 The examples write guest code inline with **`runtime.run(fn, input)`**. It works like Playwright's `page.evaluate`: ForkScript takes the function's source and runs it inside the sandbox, so your editor highlights, autocompletes, and typechecks it like the rest of your code. The function gets the guest built-ins as its first argument and your `input` (any JSON value) as its second. For guest code kept in files or a database, see [section 5](#5-keep-guest-code-in-its-own-file).
 
-### 1. Fork a running function into isolated worlds
+### 1. Fork an agent mid-loop, without redoing its expensive first step
+
+An agent diagnoses a bug once (an expensive model call), then makes two decisions in a loop, trying both options at each one. With `.map()` over every path you'd diagnose four times and rebuild the repo for each try. Here the loop pauses at `Agent.choose(...)` and the paused moment forks:
 
 ```ts
 import { ForkScript } from "forkscript"
 
 const runtime = ForkScript.make()
 
-const result = await runtime.run(({ defineEffect, returns, Effect, Handlers }, coupons) => {
-  // returns<T>() only tells TypeScript what an operation answers; it does nothing at run time
-  const Branch = defineEffect("Branch", {
-    choose: <T>(options: T[]) => returns<T>(),
-    prune: (reason: string) => returns<never>(),
+const result = await runtime.run(({ defineEffect, returns, Effect, Handlers }, bug) => {
+  const Agent = defineEffect("Agent", {
+    diagnose: (bug: string) => returns<{ fixes: string[]; tests: string[] }>(),
+    choose: (options: string[]) => returns<string>(),
+    spend: (dollars: number) => returns<void>(),
   })
 
-  // Try every option by resuming the SAME paused continuation k once per option
-  const exploreAll = Effect.collector(Branch, {
-    choose(options, k) {
-      return options.flatMap((opt) => k.resume(opt))
+  // Shared by every branch; everything fixBug creates is copied per branch
+  const budget = Effect.shared(5)
+  const stats = Effect.shared({ diagnoseCalls: 0, locksReleased: 0 })
+
+  const explore = Effect.collector(Agent, {
+    diagnose: (bug, k) => {
+      stats.value.diagnoseCalls += 1 // an expensive model call in real life
+      return k.resume({ fixes: ["null check", "rewrite"], tests: ["add test", "skip test"] })
     },
-    prune(reason, k) {
-      k.abort(reason) // runs finally blocks, skips catch
-      return []
+    choose: (options, k) => options.flatMap((option) => k.resume(option)),
+    spend: (dollars, k) => {
+      if (budget.value < dollars) {
+        k.abort("out of budget") // runs finally blocks, skips catch
+        return []
+      }
+      budget.value -= dollars
+      return k.resume(undefined)
     },
   })
 
-  // Shared across all branches; objects created inside the run, like cart, are isolated per branch
-  const pruned = Effect.shared(0)
-
-  const outcomes = Handlers.use(exploreAll).run(() => {
-    const cart = { total: 100 }
-    const coupon = Branch.choose(coupons)
-
+  const fixBug = (bug: string) => {
+    const repo = { "auth.ts": "login()" }
+    const history: string[] = []
+    const plan = Agent.diagnose(bug) // runs once, before any fork
     try {
-      if (coupon === "SAVE20") cart.total -= 20
-      if (coupon === "HALF_OFF") cart.total /= 2
-      if (coupon === "EXPIRED") Branch.prune("expired coupon")
-      return { coupon, total: cart.total }
+      for (let step = 0; step < 2; step++) {
+        const patch = Agent.choose(step === 0 ? plan.fixes : plan.tests) // forks here, mid-loop
+        Agent.spend(1)
+        repo["auth.ts"] += ` + ${patch}`
+        history.push(patch)
+      }
+      return `${repo["auth.ts"]} (${history.length} steps)`
+    } catch {
+      return "never reached: an abort skips catch"
     } finally {
-      if (coupon === "EXPIRED") pruned.value += 1
+      stats.value.locksReleased += 1
     }
-  })
+  }
 
-  return { outcomes, pruned: pruned.value }
-}, ["SAVE20", "HALF_OFF", "EXPIRED"])
+  return { fixes: Handlers.use(explore).run(fixBug, bug), ...stats.value }
+}, "CVE-42")
 // {
 //   ok: true,
 //   value: {
-//     outcomes: [
-//       { coupon: "SAVE20", total: 80 },
-//       { coupon: "HALF_OFF", total: 50 },
+//     fixes: [
+//       "login() + null check + add test (2 steps)",
+//       "login() + null check + skip test (2 steps)",
+//       "login() + rewrite + add test (2 steps)",
 //     ],
-//     pruned: 1,
+//     diagnoseCalls: 1,
+//     locksReleased: 4,
 //   },
 //   metadata: null,
 // }
 ```
 
-`Effect.collector` wraps each finished branch's return value `T` in an array, `[T]`, so `k.resume(opt)` returns the list of outcomes below that choice and `flatMap` joins them; `prune` returns `[]` because its branch produced nothing. Notice what else happened:
-- `cart` was mutated to `80` in branch 1, yet branch 2 still started from a clean `cart.total === 100`.
-- Branch 3 called `Branch.prune(...)`, which called `k.abort(...)` and still ran the `finally` block (`pruned.value += 1`).
+Three things happened that `.map()` can't do:
+- `Agent.diagnose` ran **once** (`diagnoseCalls: 1`, not 4). Every branch forked from the moment after it, so they all share its answer.
+- Each branch got its own copy of `repo` and `history`, even though the fork happened halfway through a `for` loop: every result shows exactly 2 steps and only its own patches.
+- The `$5` budget is shared. The sixth step found it empty, so `spend` called `k.abort(...)`: that branch produced nothing, skipped its `catch`, and still ran its `finally` (`locksReleased: 4` counts the three finished branches plus the aborted one).
+
+`Effect.collector` wraps each finished branch's return value in an array, so `k.resume(option)` returns the list of outcomes below that choice and `flatMap` joins them; the aborted branch answers `[]`. `result.value` is typed from the function's return: `result.ok && result.value.diagnoseCalls` is a `number`.
 
 Only the function's source goes into the sandbox, not its surroundings. If it names a variable from your host code, that's a `ReferenceError` inside the VM, so pass data in as `input` and give it host capabilities through `globals` or `effects` (as in section 3). `runtime.run` rejects functions it can't send as source (bound and native functions, object methods, and classes) and input that isn't JSON (a `Date`, `Map`, class instance, or cycle), naming the path to the bad value. One Bun quirk: Bun's transpiler can inline a `const` string or number from the surrounding function into the source it hands over, so don't count on that either way.
 

@@ -5,7 +5,7 @@ import { adapt, fromPromise } from "./work.js"
 import type { DurableFn, EffectHandler, Fn, Namespace } from "../runtime/contract.js"
 import type { Json } from "../data.js"
 import { guestFunctionProgram, type PrivateBindings, privatePrefix } from "../runtime/guest-function.js"
-import type { RunFunction } from "../runtime.js"
+import type { ForkProgram, GuestContext, Jsonify } from "../sdk.js"
 import type { Diagnostic } from "../runtime/model.js"
 import {
   abortHostContinuation,
@@ -33,14 +33,17 @@ export type { Globals, Limits, Options, ProgramOptions, SuspendOptions, Translat
 
 /** A reusable confined runtime over host globals. */
 export type Runtime<R = never> = {
-  /** Runs a program, from its source or compiled, to its end. */
-  readonly execute: (code: string | Compiled, options?: ProgramOptions) => Effect.Effect<Result, never, R>
+  /** Runs a program, from its source or compiled, to its end. A `ForkProgram<T>` gives a `Result<T>`. */
+  readonly execute: {
+    <T>(code: ForkProgram<T>, options?: ProgramOptions): Effect.Effect<Result<T>, never, R>
+    (code: string | Compiled, options?: ProgramOptions): Effect.Effect<Result, never, R>
+  }
   /**
    * Runs a function written in the host's own source file inside the VM: its source (`fn.toString()`) becomes the
    * program, so the editor highlights and typechecks guest code as ordinary TypeScript. It gets the guest built-ins
    * (`defineEffect`, `returns`, `Effect`, `Handlers`, `Continuation`, the VM's own even when a binding or host global
    * shadows one) as its first argument and `input`, a JSON value copied into the VM, as its second; what it returns
-   * (or its promise settles with) is the result.
+   * (or its promise settles with) is the result, typed as the JSON it becomes (`Jsonify`).
    *
    * Only the source crosses: the function runs confined, so a host variable it closes over is a `ReferenceError` in
    * the VM (though Bun's transpiler may already have inlined a `const` string or number from an enclosing scope into
@@ -48,7 +51,7 @@ export type Runtime<R = never> = {
    * no source the VM can run on its own, and an `input` that isn't JSON can't be copied in: running either is a
    * defect (a `TypeError`).
    */
-  readonly run: RunFunction<Effect.Effect<Result, never, R>, ProgramOptions>
+  readonly run: RunFunction<R>
   /** A program, from its source or compiled, ready to run once; nothing runs until `program.run()`. */
   readonly program: (code: string | Compiled, options?: ProgramOptions) => Program<R>
   /**
@@ -71,6 +74,27 @@ export type Runtime<R = never> = {
   /** Aborts a serialized host continuation, unwinding its pending `finally` blocks and resource `onAbort` hooks. */
   readonly abortContinuation: (bytes: Uint8Array, reason?: Json) => Effect.Effect<void, SnapshotError, R>
 }
+
+/**
+ * `runtime.run`'s signature: with no input, the function's second parameter is `undefined`; with one, it is the input's
+ * type, and the input is required. The result's value is the JSON the function's return value (or what its promise
+ * settles with) becomes.
+ */
+export type RunFunction<R = never> = {
+  <A>(
+    fn: (fx: GuestContext, input: undefined) => A,
+    input?: undefined,
+    options?: ProgramOptions,
+  ): Effect.Effect<RunResult<A>, never, R>
+  <Input extends Json, A = unknown>(
+    fn: (fx: GuestContext, input: Input) => A,
+    input: Input,
+    options?: ProgramOptions,
+  ): Effect.Effect<RunResult<A>, never, R>
+}
+
+/** The result of `runtime.run` for a function returning `A`: the JSON its (awaited) return value becomes. */
+export type RunResult<A> = Result<Jsonify<Awaited<A>>>
 
 /**
  * One run of a program. `run()` runs it in the current fiber until it ends or is suspended, and owns its host calls:
@@ -134,7 +158,9 @@ export const make = <const G extends Globals = {}, const E extends Globals = {}>
         ),
       ),
     ) as Effect.Effect<Result, never, R>
-  const execute: Runtime<R>["execute"] = (code, programOptions) => finish(code, programOptions)
+  // The overloads differ only in types: a ForkProgram is its source string.
+  const execute = ((code: string | Compiled, programOptions?: ProgramOptions) =>
+    finish(code, programOptions)) as Runtime<R>["execute"]
   const run = (fn: unknown, input?: unknown, programOptions?: ProgramOptions): Effect.Effect<Result, never, R> =>
     Effect.suspend(() => {
       const guest = guestFunctionProgram(fn, input, {
@@ -146,7 +172,7 @@ export const make = <const G extends Globals = {}, const E extends Globals = {}>
     })
   return {
     execute,
-    run,
+    run: run as RunFunction<R>,
     program,
     compile: (code) => compileProgram(code, { typescript: setup.typescript }),
     resume: (state) => wrap(makeProgram(() => resumeProgram(setup, state))) as Program<R, SnapshotError>,
