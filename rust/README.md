@@ -4,7 +4,7 @@
 
 `forkscript` is an embeddable, sandboxed JavaScript bytecode VM written in pure Rust (zero Node, Bun, or external JS engine at build or run time). It lets your Rust host pause a running JS program mid-function, fork that paused moment into multiple isolated transactional timelines, abort unwanted branches with automatic `finally` cleanup, explore every `Promise.all` interleaving deterministically, or freeze the paused call stack into ~1 KB of encrypted bytes (`FRKSEAL1`) and resume it later in another process.
 
-Built on [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly), verified against ForkScript's TypeScript reference oracle via a shared 32-case differential test suite (normal + round-trip modes), with **zero runtime overhead** on non-effect JavaScript (`-1.31%` wall-clock / `-0.21%` retired instructions across 16 benchmarks vs upstream).
+Built on [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly), verified against ForkScript's TypeScript reference oracle via a shared 32-case differential test suite (normal + round-trip modes), with no added interpreter overhead on JavaScript that doesn't use effects (`-1.31%` wall-clock / `-0.21%` retired instructions across 16 benchmarks vs upstream PsychoScript, within noise).
 
 ## Quick Example
 

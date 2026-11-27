@@ -4,15 +4,16 @@
 
 ### Added
 
-- **`runtime.run(fn, input?, options?)`** on both `Runtime` (`forkscript`) and the Effect `Runtime<R>` (`forkscript/effect`): write guest code as an ordinary function in a host file, highlighted and typechecked by your editor, and run its source confined in the VM. The function receives a `GuestContext` (`defineEffect`, `returns`, `Effect`, `Handlers`, `Continuation`, read lazily) and a JSON `input`; host closures don't cross into the VM. Native and bound functions, object methods, and classes are rejected with a `TypeError`.
-- **`forkscript/globals`**: opt-in ambient types for standalone guest `.ts` files (`/// <reference types="forkscript/globals" />`), so a guest file typechecks with `tsc` while host files that import `Effect` from `effect` are unaffected.
+- **`runtime.run(fn, input?, options?)`** on both `Runtime` (`forkscript`) and the Effect `Runtime<R>` (`forkscript/effect`): write guest code as an ordinary function in a host file, highlighted and typechecked by your editor, and run its source confined in the VM. The function receives a `GuestContext` (`defineEffect`, `returns`, `Effect`, `Handlers`, `Continuation`, read lazily, always the VM's own even when a binding or host global shadows one) and a JSON `input`, which travels in a private binding no caller binding or host global can shadow; host closures don't cross into the VM. A function that takes an input requires one at compile time. Native and bound functions, object methods, and classes are rejected with a `TypeError`, and so is an input that isn't JSON (a `Date`, `Map`, class instance, function, BigInt, cycle, ...), with the path to the offending value.
+- **`forkscript/globals`**: opt-in ambient types for standalone guest `.ts` files (`/// <reference types="forkscript/globals" />`). They are `declare global` types, which TypeScript applies to every file in the same program, so guest files belong in their own `tsconfig.json`, apart from host files.
 - `GuestContext` type exported from `forkscript`, `forkscript/sdk`, and `forkscript/effect`.
 
 ### Fixed
 
 - TypeScript stripping (`typescript: true`, the `ForkScript.make()` default) under Node no longer rejects a program's top-level `return`.
 - TypeScript stripping under Bun keeps a program's final expression, so its REPL-style result matches plain JavaScript instead of becoming `null`.
-- A type-only import (`import type {} from "..."`) above a top-level `return` now strips cleanly under both Bun and Node.
+- Top-level `import type` statements (on one line or several) and `declare` statements above a top-level `return` now strip cleanly under both Bun and Node, found by a tokenizer rather than a line pattern, so text that only looks like one inside a string or template literal is left alone.
+- `forkscript/effect`'s `Services<G>` finds a host function's services at any depth up to its cap, and globals nested past the cap make the runtime need `GlobalsNestedTooDeep` instead of silently needing nothing.
 
 ## 0.1.0-alpha.1
 

@@ -20,6 +20,7 @@ import { CANCELLED, Driver, SUSPENDED } from "./driver.js"
 import { abrupt, type Completion, Interruption, normal } from "./signals.js"
 import { Source } from "./source.js"
 import { compileCodes, type Vm } from "../vm.js"
+import type { PrivateBindings } from "./guest-function.js"
 import type { Code } from "../code.js"
 import type { Translate } from "../runtime.js"
 import { stripTypeScript } from "../typescript.js"
@@ -212,6 +213,7 @@ export const startProgram = <R>(
   code: string | Compiled,
   bindings?: Readonly<Record<string, Json>>,
   runId: string = crypto.randomUUID(),
+  privates?: PrivateBindings,
 ): Running<R> =>
   new Running(setup, 0, () => {
     const compiled =
@@ -220,7 +222,7 @@ export const startProgram = <R>(
         : { ok: true as const, compiled: code }
     if (!compiled.ok) return { ok: false, error: compiled.error, metadata: null }
     const run: Run = { id: runId, metadata: null }
-    const runtime = instantiate(setup, run, bindings)
+    const runtime = instantiate(setup, run, bindings, privates)
     runtime.vm.hosts.runId = runId
     runtime.vm.start(compiled.compiled.source, compiled.compiled.codes)
     return [runtime, run] as const
@@ -502,8 +504,14 @@ const wrapHostEffect = (
   return new HostFn(invoke, "sync", false, undefined, false, false)
 }
 
-// A new runtime for a run: intrinsics, the host globals, host effects, the program's bindings, and its VM.
-const instantiate = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<string, Json>>): Interpreter<R> => {
+// A new runtime for a run: intrinsics, the host globals, host effects, the program's bindings, `runtime.run`'s private
+// bindings, and its VM.
+const instantiate = <R>(
+  setup: Setup<R>,
+  run: Run,
+  bindings?: Readonly<Record<string, Json>>,
+  privates?: PrivateBindings,
+): Interpreter<R> => {
   const effectValues: Array<readonly [string, Value]> = []
   const effectHandlers: Array<readonly [string, EffectHandler<unknown>]> = []
   const ctx = new Interpreter<R>({
@@ -533,6 +541,13 @@ const instantiate = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<st
       bindings === undefined
         ? undefined
         : (ctx) => Object.entries(bindings).map(([name, value]) => [name, fromJson(ctx, value)] as const),
+    privateBindings:
+      privates === undefined
+        ? undefined
+        : (ctx) => [
+            ...privates.intrinsics.map(([name, intrinsic]) => [name, ctx.prelude.scope.get(intrinsic)] as const),
+            ...(privates.input === undefined ? [] : [[privates.input[0], fromJson(ctx, privates.input[1])] as const]),
+          ],
   })
   if (roundTrip) ctx.vm.tripEvery = ROUND_TRIP_TICKS
   return ctx

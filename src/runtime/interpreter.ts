@@ -72,6 +72,11 @@ export class Interpreter<R> {
     readonly effectHandlers?: ReadonlyArray<readonly [string, EffectHandler<unknown>]>
     /** Data bound for this program, part of its saved state; host globals of the same name win. */
     readonly bindings?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
+    /**
+     * `runtime.run`'s own names (its input, and the guest built-ins as the VM made them), part of the saved state like
+     * the bindings; installed last, so no binding or host global shadows them.
+     */
+    readonly privateBindings?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
     /** The continuation key (see `Options.continuationKey`); a random one when absent. */
     readonly continuationKey?: Uint8Array | undefined
   }) {
@@ -113,7 +118,12 @@ export class Interpreter<R> {
       // so a snapshot's host-globals fingerprint covers every real host global whatever its name.
       effectEntries,
     )
-    for (const [name, value] of [...intrinsics, ...(options.bindings?.(this) ?? []), ...hosts]) {
+    for (const [name, value] of [
+      ...intrinsics,
+      ...(options.bindings?.(this) ?? []),
+      ...hosts,
+      ...(options.privateBindings?.(this) ?? []),
+    ]) {
       this.globalScope.set(name, { value })
     }
     nativeRule.sealed.add(this.builtins.Function)

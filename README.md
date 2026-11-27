@@ -2,23 +2,28 @@
 
 **Save-scum your JavaScript.**
 
-ForkScript is a sandboxed JavaScript/TypeScript VM (implemented in both **TypeScript** and **pure Rust**) that lets you treat a running program like a video-game save file:
+ForkScript is a sandboxed JavaScript/TypeScript VM built on [PsychoScript](https://github.com/anomalyco/psychoscript), a confined bytecode interpreter by [Anomaly](https://anoma.ly). It comes in two implementations, **TypeScript** and **pure Rust**, and it lets you treat a running program like a video-game save file:
 
-- **Pause a function mid-execution** — save its live local variables, call stack, and loops into a few KB of encrypted bytes (~1 KB in Rust), store it in Postgres or a URL, and wake it up days later on another server.
-- **Fork a paused moment into multiple isolated worlds** — resume the exact same line of code several times with different answers, automatically isolating every mutated object, array, and variable per branch, and keep the timeline that wins.
-- **Abort branches cleanly** — kill a branch you don't want and automatically run its `try`/`finally` cleanup blocks (while skipping `catch` so untrusted code can't swallow cancellation).
-- **Find async race conditions deterministically** — run normal `async`/`await` + `Promise.all` code and let ForkScript fork at every `await` to explore every possible interleaving.
+- Pause a function in the middle and save its call stack, loops, and local variables as a few KB of encrypted bytes (about 1 KB in Rust). Store them in Postgres or a URL and wake the function up days later on another server.
+- Resume the same paused line several times with different answers. Each branch works on its own copy of the objects it creates, so branches can't trample each other, and you keep whichever outcome wins.
+- Abort a branch you don't want. Its `finally` blocks still run, but its `catch` blocks don't, so untrusted code can't swallow the cancellation.
+- Find async race conditions deterministically: ForkScript can run ordinary `async`/`await` and `Promise.all` code under every possible ordering of its promise jobs.
 
-Guest code is **100% standard TypeScript** — ordinary functions, loops, `try`/`finally`, and `async`/`await`, with zero custom syntax and **zero runtime overhead** on normal JavaScript (`-1.31%` Rust / `-1.69%` TS vs upstream).
+Guest code is ordinary TypeScript or JavaScript, with no custom syntax. Programs that don't use effects pay no added interpreter overhead: they run within 2% of upstream PsychoScript on its own benchmark suite (see [Benchmarks](#benchmarks)).
 
-Built as a fork of [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly), keeping its strict sandbox guarantees (no ambient I/O, no `eval`, no prototype mutation) and verified across a shared 32-case TS ↔ Rust differential test suite.
+### Where ForkScript fits (and where it doesn't)
+
+- **Good fits:** sandboxed tool scripts for AI agents that pause for human approval; tree search and rollouts that need to rewind state; multi-step, multi-tab web flows written as straight-line code; deterministic tests of state machines and async interleavings.
+- **Not a fit:** ForkScript is a confined bytecode interpreter, not V8. CPU-heavy code runs much slower than under a JIT, and guest code has no ambient I/O (`fetch`, `fs`, timers) and can't load npm packages, so it isn't a drop-in runtime for Node services. It reaches the outside world only through the functions and effects your host hands it.
+
+ForkScript keeps PsychoScript's sandbox guarantees (no ambient I/O, no `eval`, no prototype mutation). The TypeScript and Rust VMs are checked against each other with a shared differential suite of 32 multi-feature effect programs, on top of the language conformance tests inherited from PsychoScript.
 
 ---
 
 ## Install
 
 ```sh
-# TypeScript / JavaScript (Node >= 24 or Bun >= 1.4, zero dependencies)
+# TypeScript / JavaScript (Node >= 24 or Bun >= 1.4; one dependency, acorn)
 npm install forkscript@alpha
 bun add forkscript@alpha
 
@@ -36,7 +41,7 @@ forkscript = "0.1.0-alpha.1"
 
 ## How it works (in 30 seconds)
 
-Think of **`try / catch`**, except the `catch` handler gets a button called **`k`** (*"the rest of the function starting right after the pause"*):
+Think of `try`/`catch`, except the `catch` handler also gets **`k`**, a handle on "the rest of the function, starting right after the pause":
 
 1. Code inside a sandboxed script calls an effect (like `Search.choose(["a", "b"])` or `Effect.perform("WaitForApproval", draft)`).
 2. Execution pauses on that exact line and jumps out to whoever is handling it — either a handler pipeline inside the script (`Handlers.use(...)`) or a handler in your Node/Rust server (`Host.effect(...)`).
@@ -48,15 +53,21 @@ Think of **`try / catch`**, except the `catch` handler gets a button called **`k
 
 ---
 
-## Quick Tour (100% Valid TypeScript)
+## Quick tour
 
-ForkScript ships a flat, composable TypeScript SDK (`defineEffect`, `Effect.intercept`, `Effect.collector`, `Effect.handler`, `Handlers.use`) so you never have to write nested callback pyramids.
+Guest code declares the operations it may ask for with `defineEffect`, and handlers answer them. ForkScript has three kinds of handler:
+
+| Handler | Each clause receives | Use it for |
+|---|---|---|
+| `Effect.intercept` | the operation's arguments and `next`, like middleware | mocks, logging, caching, rate limits: anything that answers once |
+| `Effect.collector` | the arguments and `k`; each finished branch comes back as a one-item array | trying several answers and collecting every outcome |
+| `Effect.handler` | the arguments and `k`, plus optional `return` and `throw` clauses | full control: pausing, saving `k.toBytes()`, custom result shapes |
+
+`Handlers.use(a).use(b).run(fn, ...args)` runs `fn` under a stack of them.
 
 The examples write guest code inline with **`runtime.run(fn, input)`**. It works like Playwright's `page.evaluate`: ForkScript takes the function's source and runs it inside the sandbox, so your editor highlights, autocompletes, and typechecks it like the rest of your code. The function gets the guest built-ins as its first argument and your `input` (any JSON value) as its second. For guest code kept in files or a database, see [section 5](#5-keep-guest-code-in-its-own-file).
 
 ### 1. Fork a running function into isolated worlds
-
-Define what operations your code can ask for with `defineEffect`, attach a handler with `Effect.collector`, and run your function through `Handlers.use(...).run(...)`:
 
 ```ts
 import { ForkScript } from "forkscript"
@@ -64,12 +75,13 @@ import { ForkScript } from "forkscript"
 const runtime = ForkScript.make()
 
 const result = await runtime.run(({ defineEffect, returns, Effect, Handlers }, coupons) => {
+  // returns<T>() only tells TypeScript what an operation answers; it does nothing at run time
   const Branch = defineEffect("Branch", {
     choose: <T>(options: T[]) => returns<T>(),
     prune: (reason: string) => returns<never>(),
   })
 
-  // Handler: try every option by resuming the SAME paused continuation k
+  // Try every option by resuming the SAME paused continuation k once per option
   const exploreAll = Effect.collector(Branch, {
     choose(options, k) {
       return options.flatMap((opt) => k.resume(opt))
@@ -80,7 +92,7 @@ const result = await runtime.run(({ defineEffect, returns, Effect, Handlers }, c
     },
   })
 
-  // Shared across all branches; ordinary objects like cart stay isolated per branch
+  // Shared across all branches; objects created inside the run, like cart, are isolated per branch
   const pruned = Effect.shared(0)
 
   const outcomes = Handlers.use(exploreAll).run(() => {
@@ -112,15 +124,15 @@ const result = await runtime.run(({ defineEffect, returns, Effect, Handlers }, c
 // }
 ```
 
-Notice what happened automatically:
+`Effect.collector` wraps each finished branch's return value `T` in an array, `[T]`, so `k.resume(opt)` returns the list of outcomes below that choice and `flatMap` joins them; `prune` returns `[]` because its branch produced nothing. Notice what else happened:
 - `cart` was mutated to `80` in branch 1, yet branch 2 still started from a clean `cart.total === 100`.
 - Branch 3 called `Branch.prune(...)`, which called `k.abort(...)` and still ran the `finally` block (`pruned.value += 1`).
 
-Only the function's source goes into the sandbox, not its surroundings. If it names a variable from your host code, that's a `ReferenceError` inside the VM, so pass data in as `input` and give it host capabilities through `globals` or `effects` (as in section 3). `runtime.run` rejects functions it can't send as source: bound and native functions, object methods, and classes. One Bun quirk: Bun's transpiler can inline a `const` string or number from the surrounding function into the source it hands over, so don't count on that either way.
+Only the function's source goes into the sandbox, not its surroundings. If it names a variable from your host code, that's a `ReferenceError` inside the VM, so pass data in as `input` and give it host capabilities through `globals` or `effects` (as in section 3). `runtime.run` rejects functions it can't send as source (bound and native functions, object methods, and classes) and input that isn't JSON (a `Date`, `Map`, class instance, or cycle), naming the path to the bad value. One Bun quirk: Bun's transpiler can inline a `const` string or number from the surrounding function into the source it hands over, so don't count on that either way.
 
-### 2. Stack middleware without ever touching `k` (`Effect.intercept` + `Handlers.use`)
+### 2. Stack middleware without touching `k` (`Effect.intercept`)
 
-For ordinary capabilities (mocks, caching, rate limits, virtual filesystems, logging), use `Effect.intercept` — it receives `(args..., next)` like middleware and never exposes `k`:
+For ordinary capabilities (mocks, caching, rate limits, virtual filesystems, logging), use `Effect.intercept`. Its clauses receive the operation's arguments plus `next`, which passes the call on to the next handler out:
 
 ```ts
 import { ForkScript } from "forkscript"
@@ -132,56 +144,91 @@ const result = await runtime.run(({ defineEffect, returns, Effect, Handlers }, c
     tempC: (city: string) => returns<number>(),
   })
 
+  // Answers each call (a stub here; a real one could call an API through a host global)
   const stubWeather = Effect.intercept(Weather, {
     tempC: (city) => (city === "Denver" ? 18 : 22),
   })
 
-  const withFahrenheit = (city: string) => (Weather.tempC(city) * 9) / 5 + 32
+  // Records each call, then hands it on unchanged
+  const calls: string[] = []
+  const logCalls = Effect.intercept(Weather, {
+    tempC: (city, next) => {
+      calls.push(city)
+      return next(city)
+    },
+  })
 
-  return Handlers.use(stubWeather).run(withFahrenheit, city)
+  const toFahrenheit = (city: string) => (Weather.tempC(city) * 9) / 5 + 32
+
+  // The last .use(...) is innermost: logCalls sees each call first, and next(city) passes it out to stubWeather
+  const fahrenheit = Handlers.use(stubWeather).use(logCalls).run(toFahrenheit, city)
+  return { fahrenheit, calls }
 }, "Denver")
-// { ok: true, value: 64.4, metadata: null }
+// { ok: true, value: { fahrenheit: 64.4, calls: ["Denver"] }, metadata: null }
 ```
 
-Compose any number of handlers flatly with `Handlers.use(a).use(b).run(fn, ...args)` (or `Handlers.provide("llm", liveLLM).runWith(fn, ...args)` when you want `tsc` to verify at compile time that every required capability is provided).
+`Handlers.provide("llm", liveLLM).runWith(fn, ...args)` does the same, but hands `fn` its capabilities as a first argument, so `tsc` checks that every capability `fn` asks for has been provided.
 
 ### 3. Pause to encrypted bytes, resume days later on another server
 
-Register a `Host.effect` handler on your server to catch a guest pause, serialize `k.toBytes()` to Postgres/Redis/URL, and resume it later on a completely different worker (even with swapped handlers or in Rust):
+A `Host.effect` handler on your server catches a guest pause. It can save `k.toBytes()` to Postgres, Redis, or a URL, and another worker with the same key can resume it later, even with different handlers:
 
 ```ts
 import { ForkScript, Host } from "forkscript"
 
-const secretKey = crypto.getRandomValues(new Uint8Array(32))
+// Every worker shares this secret 32-byte key
+const continuationKey = crypto.getRandomValues(new Uint8Array(32))
 let savedBytes: Uint8Array | undefined
 
-// Worker A: script pauses mid-function; server saves encrypted bytes and exits
+// Worker A: the script pauses at WaitForApproval; the server saves the sealed bytes and answers for now
 const workerA = ForkScript.make({
-  continuationKey: secretKey,
+  continuationKey,
   effects: () => ({
-    WaitForApproval: Host.effect((draft, k) => {
+    WaitForApproval: Host.effect((request, k) => {
       savedBytes = k.toBytes()
-      return { status: "waiting" }
+      return { status: "waiting", amount: request.amount }
     }),
   }),
 })
 
-const paused = await workerA.run(({ Effect }, draft) => {
-  const approved = Effect.perform<boolean>("WaitForApproval", draft)
-  return approved ? `charged ${draft.amount}` : "cancelled"
+const paused = await workerA.run(({ Effect }, order) => {
+  const approved = Effect.perform<boolean>("WaitForApproval", { amount: order.amount })
+  return approved ? `charged ${order.amount} ${order.currency}` : "cancelled"
 }, { amount: 250, currency: "USD" })
-// { ok: true, value: { status: "waiting" }, metadata: null }
+// { ok: true, value: { status: "waiting", amount: 250 }, metadata: null }
 
-// Worker B (days later, different process): authenticate bytes and resume right after the pause
-const workerB = ForkScript.make({
-  continuationKey: secretKey,
-  effects: () => ({
-    WaitForApproval: Host.fn(() => true),
-  }),
-})
-
+// Worker B, days later in another process: the same key opens the bytes, and the script continues right after
+// the pause, with `true` as WaitForApproval's answer
+const workerB = ForkScript.make({ continuationKey })
 const resumed = await workerB.resumeContinuation(savedBytes!, true)
-// { ok: true, value: "charged 250", metadata: null }
+// { ok: true, value: "charged 250 USD", metadata: null }
+```
+
+Host effects are looked up by op name, which is why the guest performs the string `"WaitForApproval"` (with `Effect.perform<boolean>` typing the answer). Worker B needs the same host `globals` as worker A, but not the same `effects`.
+
+The bytes are sealed, not single-use: anyone holding a copy can resume it again. If you hand them out in a URL, record each continuation as used (by an ID in your database, say) and refuse a second resume.
+
+The Rust VM does the same from a Rust host. Both implementations seal with the same `FRKSEAL1` envelope format, but what's inside is each VM's own state, so TypeScript bytes resume in the TypeScript VM and Rust bytes in the Rust VM. TypeScript bundles the bytecode the continuation needs; Rust binds the program's SHA-256 and resumes only into the same program.
+
+```rust
+use forkscript::{HostEffect, HostValue, Runtime};
+use std::sync::{Arc, Mutex};
+
+let key = [7u8; 32]; // every worker shares this secret key
+let saved = Arc::new(Mutex::new(None::<Vec<u8>>));
+let slot = saved.clone();
+let worker_a = Runtime::make().continuation_key(key).effects(move |_| {
+    let slot = slot.clone();
+    [("WaitForApproval", HostEffect::new(move |_order, k, _| {
+        *slot.lock().unwrap() = Some(k.to_bytes()); // seal the paused call stack
+        Ok(HostValue::from("waiting"))
+    }))]
+});
+worker_a.execute(r#"return Effect.perform("WaitForApproval", 250) ? "charged 250" : "cancelled""#);
+
+let worker_b = Runtime::make().continuation_key(key);
+let bytes = saved.lock().unwrap().take().unwrap();
+let resumed = worker_b.resume_continuation(&bytes, true).unwrap(); // "charged 250"
 ```
 
 ### 4. Catch async race conditions deterministically (`Effect.explorePromises`)
@@ -217,7 +264,23 @@ All 20 interleavings run, and two of the three final balances (110 and 125) are 
 
 ### 5. Keep guest code in its own file
 
-When guest code lives on disk or in a database, write it as a plain `.ts` program and opt into the guest built-ins' types with one reference line. Only files that carry the line see `Effect`, `Handlers`, and the rest as globals, so host files that `import { Effect } from "effect"` stay untouched:
+When guest code lives on disk or in a database, write it as a plain `.ts` program and add one reference line for the guest built-ins' types. That line works through `declare global`, which TypeScript applies to every file in the same program, not just the file that has the line. So give guest files their own folder and `tsconfig.json`, and keep that folder out of your host's `tsconfig.json`:
+
+```jsonc
+// guests/tsconfig.json
+{
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "target": "esnext",
+    "module": "nodenext",
+    "moduleDetection": "force"
+  },
+  "include": ["**/*.ts"]
+}
+```
+
+Host files then never see a bare `Effect` (naming one without importing it is still an error), and `import { Effect } from "effect"` means what it always did. Guest code written inline with `runtime.run` needs none of this: it gets the built-ins from its first argument.
 
 ```ts
 // guests/coupons.ts
@@ -259,11 +322,11 @@ const result = await runtime.execute(source, { bindings: { coupons: ["SAVE20", "
 // }
 ```
 
-A program's result is its top-level `return` or, failing that, its last expression. TypeScript doesn't allow a `return` outside a function, so a guest file ends with the expression instead (or puts `// @ts-expect-error` above its `return`). `ForkScript.make()` strips the types before running; with `Runtime.make`, pass `typescript: true`. TypeScript treats a file with only a reference line as a script, so its top-level names are shared with other script files in the same project; give each guest file its own scope with `"moduleDetection": "force"` in the guests' `tsconfig.json`.
+A program's result is its top-level `return` or, failing that, its last expression. TypeScript doesn't allow a `return` outside a function, so a guest file ends with the expression instead (or puts `// @ts-expect-error` above its `return`). `ForkScript.make()` strips the types before running. (It wraps `Runtime.make()`, the lower-level constructor, which runs plain JavaScript unless you pass `typescript: true`.) TypeScript treats a file with only a reference line as a script, sharing its top-level names with the other guest files; `"moduleDetection": "force"` above gives each file its own scope.
 
 ---
 
-## Optional Effect TS Host Bridge (`forkscript/effect`)
+## Optional Effect host bridge (`forkscript/effect`)
 
 Base `forkscript` has **zero** dependency on `effect`. If you use [Effect](https://effect.website) as your host control plane, import from `forkscript/effect`:
 - `Host.effect` handlers return `Effect<A, E, R>`, and service requirements flow into `Runtime<R>`.
@@ -300,16 +363,26 @@ const result = await Effect.runPromise(
 
 ---
 
-## Under the Hood: Encrypted Continuations & Security
+## Runtime guarantees and sharp edges
 
-### Authenticated Portable Continuations (`FRKSEAL1`)
+- **What each branch gets its own copy of.** When a handler resumes `k` more than once, every object created inside the handled function is isolated per branch: plain objects, arrays, `Map`, `Set`, `Date`, `ArrayBuffer` and typed arrays, class instances, and the variables closures capture. Two kinds of state are shared on purpose: `Effect.shared` cells, and objects created outside the handled function (like `calls` in example 2). Nothing outside the VM is rolled back either: a host function's side effects happen once per call, in whichever branch made it.
+- **Results, not exceptions.** A run resolves with `{ ok: true, value, metadata }` or `{ ok: false, error: { kind, message } }`. An uncaught guest exception is a failed result, not a rejected promise. `metadata` is whatever the run's host functions recorded on it (`null` if none did).
+- **Where it runs.** The TypeScript VM is plain JavaScript and runs on Node, Bun, and in browsers. TypeScript guest code is stripped with the host runtime's own transpiler (Bun's, or Node's built-in `module.stripTypeScriptTypes`), which is why the package asks for Node 24 or Bun 1.4. In a browser, use `Runtime.make()` and pass JavaScript. Each guest program is a single file: guest code can't import other guest files.
+- **Why `FRKSEAL1` is built from SHA-256.** `k.toBytes()` is synchronous inside the VM, and WebCrypto's AES-GCM is async-only. So the envelope uses primitives both VMs implement synchronously with no dependencies: SHA-256 in counter mode for encryption, then HMAC-SHA256 over the whole envelope (Encrypt-then-MAC).
+- **Saved bytes can be replayed.** Sealing proves the bytes came from a runtime holding your key; it doesn't make them single-use. Track which continuations you've already resumed (see example 3).
+
+---
+
+## Under the hood: encrypted continuations and security
+
+### Authenticated portable continuations (`FRKSEAL1`)
 Both guest continuations (`k.toBytes()` / `Continuation.fromBytes(bytes)`) and host continuations (`k.toBytes()` / `runtime.resumeContinuation(bytes, value)`) are wrapped in a zero-dependency synchronous Encrypt-then-MAC envelope (`FRKSEAL1`):
 - Domain-separated encryption and MAC keys derived from `continuationKey` (ephemeral CSPRNG key per runtime by default; pass a shared 32-byte key for cross-process migration).
-- 16-byte CSPRNG nonce, SHA-256-CTR encryption, constant-time HMAC-SHA256 verification over header + domain + nonce + ciphertext, and private byte-copying before verification.
+- 16-byte CSPRNG nonce, SHA-256-CTR encryption, and constant-time HMAC-SHA256 verification over header + domain + nonce + ciphertext. The bytes are copied into private memory before they're verified, so a caller who passes a view of a `SharedArrayBuffer` can't change them between the check and the decode.
 - Atomic staged decode before committing to live VM worlds, schedulers, or promise tables.
 - `ResourceGuard` hooks (`Effect.guard({ allowSerialize, oneShotOnly, onFork, onSuspend, onAbort })`) run before sealing, forking, or aborting so non-serializable handles fail cleanly or dehydrate first.
 
-### Sandbox Confinement & Limits
+### Sandbox confinement and limits
 ForkScript inherits PsychoScript's strict confinement model:
 - **No ambient I/O:** No `fetch`, `fs`, `process`, timers, or host globals — guest code only sees capabilities passed explicitly in `globals` or `effects`.
 - **No dynamic code or prototype mutation:** Strict mode only; no `eval`, `Function`, `with`, `Object.setPrototypeOf`, `__proto__`, `Proxy`, or `Reflect`.
@@ -322,38 +395,40 @@ ForkScript inherits PsychoScript's strict confinement model:
 
 Measured on Apple Silicon macOS (`--release` with thin LTO for Rust; Bun for TypeScript), comparing ForkScript against the upstream PsychoScript baseline (`abd7ad3`):
 
-### Zero-Tax Proof (Non-Effect JavaScript)
+### Baseline overhead (programs without effects)
 
-| Implementation | Benchmark Suite | Geomean Wall-Clock Delta | Geomean Retired-Instructions Delta |
+| Implementation | Benchmark suite | Geomean wall-clock change | Geomean retired-instructions change |
 |---|---|---:|---:|
 | **Rust VM (`--release`)** | 16 PsychoScript workloads (numeric loops, fib, array callbacks, promise/tool fan-out, JSON, generators, Map/Set, typed arrays) | **`-1.31%`** | **`-0.21%`** |
-| **TypeScript VM (Bun)** | 14 PsychoScript workloads | **`-1.69%`** | — |
+| **TypeScript VM (Bun)** | 14 PsychoScript workloads | **`-1.69%`** | not measured |
 
-Non-effect JavaScript pays zero overhead: `Effect` globals initialize lazily on first touch, `vm.handlerDepth === 0` short-circuits async handler capture in O(1), and the Rust VM packs the active world tag beside a single-byte merged GC + copy-on-write trail barrier while keeping `Kind` at 32 bytes.
+Negative means ForkScript was slightly faster than upstream; both are within run-to-run noise. Programs that never use effects don't pay for them: the `Effect` machinery initializes on first use, async functions skip capturing a handler when none is installed, and the Rust VM fits each object's world tag beside a one-byte combined GC and copy-on-write barrier without growing its value representation.
 
-### Effects, Isolated Worlds & Serialization
+### Effects, isolated worlds, and serialization
 
 | Benchmark | Rust VM (`--release`) | TypeScript VM (Bun) |
 |---|---:|---:|
 | One-shot `perform` / `resume` (`{ oneShot: true }`) | **2.23M ops/s** (`448 ns/op`) | **740K ops/s** (`1.4 µs/op`) |
-| Multi-shot default `perform` / `resume` | **1.48M ops/s** (`677 ns/op`) | **627K ops/s** (`1.6 µs/op`) |
-| Level 1 `Effect.intercept` | **1.11M ops/s** (`901 ns/op`) | — |
-| Isolated transactional worlds (`200-obj` graph, 64 leaves) | **2.84 ms** (**1.32× faster** than `structuredClone` at `3.76 ms`) | **13.07 ms** |
-| Outer-world shared catalog + local transactional world (64 leaves) | **0.21 ms** (**17.9× faster** than `structuredClone`) | — |
+| Multi-shot (default) `perform` / `resume` | **1.48M ops/s** (`677 ns/op`) | **627K ops/s** (`1.6 µs/op`) |
+| One `Effect.intercept` call | **1.11M ops/s** (`901 ns/op`) | not measured |
+| Isolated branches over a `200`-object graph (64 leaves) | **2.84 ms** (**1.32× faster** than `structuredClone` at `3.76 ms`) | **13.07 ms** |
+| A large catalog created outside the handler (so never copied) plus small per-branch state (64 leaves) | **0.21 ms** (**17.9× faster** than `structuredClone`) | not measured |
 | Guest `toBytes` + `fromBytes` + `resume` (small frame) | **54 µs/rt** (`921 B`) | **189 µs/rt** (`2,860 B`, bundles bytecode) |
-| Guest `toBytes` + `fromBytes` + `resume` (100-obj state) | **318 µs/rt** (`6,202 B`) | — |
-| Host cross-runtime `pause -> to_bytes -> resume_continuation` | **391 µs/rt** (`1,896 B`) | — |
+| Guest `toBytes` + `fromBytes` + `resume` (100-object state) | **318 µs/rt** (`6,202 B`) | not measured |
+| Host `pause -> to_bytes -> resume_continuation` in another runtime | **391 µs/rt** (`1,896 B`) | not measured |
+
+"Not measured" means the TypeScript benchmark harness doesn't have that case yet, not that the feature is missing: every row's feature works in both VMs.
 
 ---
 
-## Runnable Flagship Demos
+## Examples
 
-Run all four TypeScript demos against the real VM with `bun run examples/verify.ts`:
+Run all four TypeScript examples against the real VM with `bun run examples/verify.ts`:
 
-- [`examples/01-durable-branching-agent.ts`](examples/01-durable-branching-agent.ts) — Branching AI agent with isolated overlay workspaces, shared dollar budget, `k.abort()` lock cleanup, encrypted cross-runtime pause/resume with tamper rejection, and a `forkscript/effect` `Layer` variant.
-- [`examples/02-deterministic-fault-simulation.ts`](examples/02-deterministic-fault-simulation.ts) — Exhaustive interleaving exploration and deterministic multi-shot fault injection over `async`/`await` + `Promise.all`.
-- [`examples/03-seaside-multitab-flow.ts`](examples/03-seaside-multitab-flow.ts) — Multi-tab / back-button checkout flow written as straight-line code backed by portable continuation tokens.
-- [`examples/04-smc-probabilistic-and-sandbox.ts`](examples/04-smc-probabilistic-and-sandbox.ts) — Sequential Monte Carlo particle filtering (`k.clone()` / `k.abort()`) and attenuated lexical capability sandboxes (`{ lexical: true }`, `oneShotOnly` `ResourceGuard`).
+- [`examples/01-durable-branching-agent.ts`](examples/01-durable-branching-agent.ts): a branching AI agent with isolated overlay workspaces, a shared dollar budget, `k.abort()` lock cleanup, encrypted pause and resume across runtimes with tamper rejection, and a `forkscript/effect` `Layer` variant.
+- [`examples/02-deterministic-fault-simulation.ts`](examples/02-deterministic-fault-simulation.ts): exhaustive interleaving exploration and deterministic multi-shot fault injection over `async`/`await` + `Promise.all`.
+- [`examples/03-seaside-multitab-flow.ts`](examples/03-seaside-multitab-flow.ts): a multi-tab checkout flow with a working back button, written as straight-line code backed by portable continuation tokens.
+- [`examples/04-smc-probabilistic-and-sandbox.ts`](examples/04-smc-probabilistic-and-sandbox.ts): sequential Monte Carlo particle filtering (`k.clone()` / `k.abort()`) and attenuated lexical capability sandboxes (`{ lexical: true }`, a `oneShotOnly` `ResourceGuard`).
 
 ---
 
