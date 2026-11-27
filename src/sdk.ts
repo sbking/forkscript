@@ -9,8 +9,9 @@ import type { Json } from "./data.js"
 
 // --- Typed Programs ---
 
-/** Brands a `ForkProgram`'s source with its result type. It exists only in types. */
-export declare const ForkProgramBrand: unique symbol
+/** Brands a `ForkProgram`'s source with its result type. It exists only in types: there is no such value to import. */
+declare const ForkProgramBrand: unique symbol
+export type { ForkProgramBrand }
 
 /**
  * A program's source, as a plain string, branded with the JSON type `T` its run gives back. `runtime.execute(program)`
@@ -22,46 +23,91 @@ export type ForkProgram<T = Json> = string & { readonly [ForkProgramBrand]: T }
 
 /**
  * The JSON a guest value of type `T` becomes when a run hands it to the host, as a type. It follows `JSON.stringify`:
- * `undefined`, functions, and symbols become `null` on their own or in an array and drop out of an object (a property
- * that may be `undefined` becomes optional), a value with `toJSON` (a `Date`) becomes what that returns, a `Map`
- * becomes `{}`, a `Set` becomes an array of its items, and an `Error` its `name` and `message`. A `bigint` or binary
- * data can't cross at all (the run fails), so it becomes `never`; `any` and `unknown` become `Json`. A type that is
- * already JSON comes back unchanged. `NaN` and the infinities still type as `number` though they arrive as `null`.
+ * `undefined` and functions become `null` on their own or in an array and drop out of an object (a property that may be
+ * one of them becomes optional), a value with `toJSON` becomes what that returns (a `Buffer` its `{ type: "Buffer",
+ * data }`), a `Date` its ISO string or `null` when it is invalid, a `URLSearchParams` its query string, a `Headers` an
+ * object of its entries, a `Map` `{}`, a `Set` an array of its items, and an `Error` its `name` and `message`. The VM
+ * writes a symbol (one of its well-known ones) as `{}`. Only an object's own properties cross, so an object type with
+ * methods, which may be a class instance whose getters live on its prototype, has every property optional. A `bigint`
+ * or binary data can't cross at all (the run fails), so it becomes `never`; `any` and `unknown` become `Json`. A type
+ * that is already JSON comes back unchanged. `NaN` and the infinities still type as `number` though they arrive as
+ * `null`.
  */
 export type Jsonify<T> = unknown extends T ? Json : JsonValue<T>
 
+// What `JSON.stringify` leaves out of an object, and writes as `null` on its own or in an array.
+type Omitted = undefined | void | ((...args: never) => unknown) | (abstract new (...args: never) => unknown)
+
+// The run's copy-out writes these as their query string and as an object of their entries, whatever `toJSON` a host's
+// types give them (structural, so no DOM types are needed).
+type URLSearchParamsLike = { getAll(name: string): Array<string>; sort(): void }
+type HeadersLike = { getSetCookie(): Array<string>; forEach(fn: (value: string, key: string) => void): void }
+
 type JsonValue<T> = T extends Json
   ? T
-  : T extends undefined | void | symbol | ((...args: never) => unknown)
+  : T extends Omitted
     ? null
-    : T extends bigint | ArrayBuffer | ArrayBufferView
-      ? never
-      : T extends { toJSON(...args: never): infer J }
-        ? Jsonify<J>
-        : T extends Error
-          ? { name: string; message: string }
-          : T extends ReadonlySet<infer Item>
-            ? Array<Jsonify<Item>>
-            : T extends ReadonlyMap<unknown, unknown>
-              ? {}
-              : T extends ReadonlyArray<unknown>
-                ? { -readonly [K in keyof T]: Jsonify<T[K]> }
-                : JsonObject<T>
+    : T extends symbol
+      ? {}
+      : T extends Date
+        ? string | null
+        : T extends URLSearchParamsLike
+          ? string
+          : T extends HeadersLike
+            ? Record<string, string>
+            : T extends { toJSON(...args: never): infer J }
+              ? Jsonify<J>
+              : T extends bigint | ArrayBuffer | ArrayBufferView
+                ? never
+                : T extends Error
+                  ? { name: string; message: string }
+                  : T extends ReadonlySet<infer Item>
+                    ? Array<Jsonify<Item>>
+                    : T extends ReadonlyMap<unknown, unknown>
+                      ? {}
+                      : T extends ReadonlyArray<unknown>
+                        ? { -readonly [K in keyof T]: Jsonify<T[K]> }
+                        : JsonObject<T>
 
-// An object's string-keyed properties, minus those `JSON.stringify` leaves out; one that may be `undefined` is optional.
+// The members of a property's type that drop it out of an object: `undefined`, a function, or a value whose `toJSON`
+// gives one of those.
+type Dropped<V> = V extends Omitted
+  ? V
+  : V extends { toJSON(...args: never): infer J }
+    ? [Extract<J, Omitted>] extends [never]
+      ? never
+      : V
+    : never
+
+// An object's string-keyed properties, minus those `JSON.stringify` always leaves out. One it may leave out is optional,
+// and so is every property of an object with methods (a class instance's getters are on its prototype and don't cross).
 type JsonObject<T> = Flatten<
-  { -readonly [K in keyof T as KeptKey<T, K, false>]: Jsonify<T[K]> } & {
-    -readonly [K in keyof T as KeptKey<T, K, true>]?: Jsonify<Exclude<T[K], undefined>>
+  { -readonly [K in keyof T as KeyKind<T, K> extends "required" ? K : never]: Jsonify<Exclude<T[K], Dropped<T[K]>>> } & {
+    -readonly [K in keyof T as KeyKind<T, K> extends "optional" ? K : never]?: Jsonify<Exclude<T[K], Dropped<T[K]>>>
   }
 >
 
-type KeptKey<T, K extends keyof T, Optional extends boolean> = K extends symbol
-  ? never
-  : [T[K]] extends [undefined | void | symbol | ((...args: never) => unknown)]
-    ? never
-    : (0 extends 1 & T[K] ? false : undefined extends T[K] ? true : false) extends Optional
-      ? K
-      : never
+type KeyKind<T, K extends keyof T> = K extends symbol
+  ? "dropped"
+  : 0 extends 1 & T[K]
+    ? "required"
+    : unknown extends T[K]
+      ? "optional"
+      : [Exclude<T[K], Dropped<T[K]>>] extends [never]
+        ? "dropped"
+        : [Dropped<T[K]>] extends [never]
+          ? {} extends Pick<T, K>
+            ? "optional"
+            : HasMethods<T> extends true
+              ? "optional"
+              : "required"
+          : "optional"
+
+type HasMethods<T> = [
+  { [K in keyof T]-?: K extends symbol ? never : [T[K]] extends [(...args: never) => unknown] ? K : never }[keyof T],
+] extends [never]
+  ? false
+  : true
 
 type Flatten<T> = { [K in keyof T]: T[K] } & {}
 

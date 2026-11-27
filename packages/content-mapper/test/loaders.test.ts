@@ -22,7 +22,14 @@ describe("runtime loaders", () => {
       true,
       false,
     ])
+    // Only the path counts: a `.fork` in a query or hash names something else.
+    expect([isForkFile("/a/module.js?fixture=demo.fork"), isForkFile("/a/module.js#demo.fork"), isForkFile("/a/b.fork?x=.js")]).toEqual([
+      false,
+      false,
+      true,
+    ])
     const vite = forkscript()
+    expect(vite.transform("export {}", "/src/module.js?fixture=demo.fork")).toBeNull()
     expect(vite.transform(program, "/src/flow.fork?import")).toEqual({ code: forkModule(program), map: null })
     expect(vite.transform("export {}", "/src/main.ts")).toBeNull()
   })
@@ -35,6 +42,16 @@ describe("runtime loaders", () => {
       const url = pathToFileURL(file).href
       expect(load(`${url}?v=1`, {}, () => "next")).toEqual({ format: "module", shortCircuit: true, source: forkModule(program) })
       expect(load(pathToFileURL(path.join(dir, "main.ts")).href, {}, () => "next")).toBe("next")
+      // A query or hash naming a `.fork` file doesn't make another module one.
+      const module = pathToFileURL(path.join(dir, "module.js")).href
+      expect(load(`${module}?fixture=demo.fork`, {}, () => "next")).toBe("next")
+      expect(load(`${module}#demo.fork`, {}, () => "next")).toBe("next")
+      // A name with spaces or other escaped characters is decoded before it's read.
+      const spaced = path.join(dir, "my flow 100%.fork")
+      await writeFile(spaced, program)
+      const spacedUrl = pathToFileURL(spaced).href
+      expect(spacedUrl).toContain("my%20flow%20100%25.fork")
+      expect(load(`${spacedUrl}?v=2#top`, {}, () => "next")).toEqual({ format: "module", shortCircuit: true, source: forkModule(program) })
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

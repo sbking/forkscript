@@ -122,11 +122,16 @@ const NAME_PART = /[\w$\\\u0080-\uffff]/
 const BEFORE_EXPRESSION = new Set([
   "return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else", "yield", "await",
 ])
+// The statements whose parenthesized condition is followed by a statement, where `/` begins a regular expression.
+const CONDITION_KEYWORDS = new Set(["if", "while", "for", "with"])
 
 const tokenize = (code: string): Array<Token> => {
   const tokens: Array<Token> = []
-  // Open brackets, and "`" for a template's `${`, whose `}` goes back into the template.
+  // Open brackets ("c(" for the parenthesized condition of `if`, `while`, `for`, or `with`), and "`" for a template's
+  // `${`, whose `}` goes back into the template.
   const open: Array<string> = []
+  // The index of the last token that closed a control-flow condition: a statement, not an expression, follows it.
+  let conditionClose = -1
   let i = 0
   let lineBefore = false
   const push = (kind: Token["kind"], start: number, depth = open.length) => {
@@ -155,8 +160,22 @@ const tokenize = (code: string): Array<Token> => {
     const previous = tokens.at(-1)
     if (previous === undefined) return true
     if (previous.kind === "name") return BEFORE_EXPRESSION.has(previous.value)
-    if (previous.kind === "punct") return previous.value !== ")" && previous.value !== "]"
+    if (previous.kind === "punct") {
+      if (previous.value === ")") return conditionClose === tokens.length - 1
+      return previous.value !== "]"
+    }
     return false
+  }
+  // Whether a `(` at this point opens a control-flow condition: `if (`, `while (`, `for (`, `for await (`, `with (`.
+  const opensCondition = () => {
+    let keyword = tokens.length - 1
+    if (tokens[keyword]?.value === "await" && tokens[keyword - 1]?.value === "for") keyword--
+    const name = tokens[keyword]
+    return (
+      name?.kind === "name" &&
+      CONDITION_KEYWORDS.has(name.value) &&
+      !(tokens[keyword - 1]?.kind === "punct" && (tokens[keyword - 1]!.value === "." || tokens[keyword - 1]!.value === "?."))
+    )
   }
   while (i < code.length) {
     const c = code[i]!
@@ -207,13 +226,14 @@ const tokenize = (code: string): Array<Token> => {
       while (i < code.length && NAME_PART.test(code[i]!)) i++
       push("name", start)
     } else if (c === "(" || c === "[" || c === "{") {
+      const condition = c === "(" && opensCondition()
       i++
       push("punct", start)
-      open.push(c)
+      open.push(condition ? "c(" : c)
     } else if (c === ")" || c === "]" || c === "}") {
       i++
       push("punct", start)
-      open.pop()
+      if (open.pop() === "c(" && c === ")") conditionClose = tokens.length - 1
     } else {
       i += code.startsWith("=>", i) ? 2 : 1
       push("punct", start)
@@ -305,10 +325,13 @@ const importEnd = (
 }
 
 // Whether an import clause (between `import` and `from`) imports only types: `type ...`, or braces holding only
-// `type X` specifiers. `import type from "m"` imports a value called `type`, and so do `{ type }` and `{ type as t }`.
+// `type X` specifiers. `import type from "m"` and `import type, { A } from "m"` import a value called `type`, and so do
+// `{ type }` and `{ type as t }`.
 const importsOnlyTypes = (clause: ReadonlyArray<Token>): boolean => {
   const [first, second] = clause
-  if (first?.value === "type" && second !== undefined && !(second.kind === "name" && second.value === "from")) return true
+  // `import type X ...`, `import type { ... }`, `import type * as ns`; but `import type, { A } from "m"` imports a
+  // default value called `type`, as `import type from "m"` does. (`import type from from "m"` is a type import.)
+  if (first?.value === "type" && second !== undefined && second.value !== ",") return true
   // A default or namespace import (`A`, `* as ns`) beside the braces imports a value.
   if (clause.some((token) => token.depth === 0 && token.value !== "{" && token.value !== "}" && token.value !== ",")) return false
   const groups: Array<Array<Token>> = [[]]

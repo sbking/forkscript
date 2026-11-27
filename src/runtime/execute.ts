@@ -82,14 +82,31 @@ export const checkMaxBytes = (maxBytes: number | undefined): void => {
 /**
  * A run that ended: its value, or the diagnostic it failed with, plus its logs and its `run.metadata` at the end. `T` is
  * the value's type, `Json` unless the program's result type is known (`runtime.run`, or `execute` of a `ForkProgram`).
+ *
+ * A value too large for `limits.maxOutputBytes` comes back cut short, as a string holding the start of its JSON and a
+ * note saying so, and `valueTruncated` is `true`; check it before reading a typed value's fields:
+ * `if (res.ok && !res.valueTruncated) res.value.count`.
  */
 export type Result<T = Json> =
   | {
       readonly ok: true
       readonly value: T
+      /** Absent (or `false`) when `value` is the whole value. */
+      readonly valueTruncated?: false
       readonly warnings?: ReadonlyArray<Diagnostic>
       readonly logs?: ReadonlyArray<string>
       readonly truncated?: boolean
+      readonly metadata: Json
+    }
+  | {
+      readonly ok: true
+      /** The start of the value's JSON text and a note on its size: not a `T`. */
+      readonly value: string
+      /** `limits.maxOutputBytes` cut the value short. */
+      readonly valueTruncated: true
+      readonly warnings?: ReadonlyArray<Diagnostic>
+      readonly logs?: ReadonlyArray<string>
+      readonly truncated: true
       readonly metadata: Json
     }
   | {
@@ -1056,11 +1073,6 @@ const boundOutput = (result: Result, maxOutputBytes: number): Result => {
   const serialized = result.ok ? (JSON.stringify(result.value) ?? "null") : ""
   const valueBytes = result.ok ? utf8ByteLength(serialized) : 0
   const valueTruncated = valueBytes > maxOutputBytes
-  const value: Json = !result.ok
-    ? null
-    : valueTruncated
-      ? `${utf8Truncate(serialized, maxOutputBytes)} [result truncated: ${valueBytes} bytes exceeds the ${maxOutputBytes}-byte output limit; return a smaller value]`
-      : result.value
 
   const warnings = result.ok ? (result.warnings ?? []) : []
   const keptWarnings = fitting(warnings, maxOutputBytes, (warning) => utf8ByteLength(JSON.stringify(warning)) + 1)
@@ -1081,7 +1093,11 @@ const boundOutput = (result: Result, maxOutputBytes: number): Result => {
   if (!valueTruncated && !warningsCut && !logsCut) return result
   const warningsPart = keptWarnings.length > 0 ? { warnings: keptWarnings } : {}
   const logsPart = kept.length > 0 ? { logs: kept } : {}
-  return result.ok
-    ? { ok: true, value, ...warningsPart, ...logsPart, truncated: true, metadata: result.metadata }
-    : { ok: false, error: result.error, ...logsPart, truncated: true, metadata: result.metadata }
+  if (!result.ok) return { ok: false, error: result.error, ...logsPart, truncated: true, metadata: result.metadata }
+  // A cut-short value is a string, not the program's result type: `valueTruncated` says so.
+  if (!valueTruncated) {
+    return { ok: true, value: result.value, ...warningsPart, ...logsPart, truncated: true, metadata: result.metadata }
+  }
+  const notice = `${utf8Truncate(serialized, maxOutputBytes)} [result truncated: ${valueBytes} bytes exceeds the ${maxOutputBytes}-byte output limit; return a smaller value]`
+  return { ok: true, value: notice, valueTruncated: true, ...warningsPart, ...logsPart, truncated: true, metadata: result.metadata }
 }

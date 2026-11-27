@@ -25,16 +25,16 @@ import triage from "./triage.fork"
 import { ForkScript } from "forkscript"
 
 const result = await ForkScript.make().execute(triage, { bindings: { ticket: { id: "T-7", title: "Login fails" } } })
-if (result.ok) result.value.labels // ("bug" | "feature")[]
+if (result.ok && !result.valueTruncated) result.value.labels // ("bug" | "feature")[]
 ```
 
 Inside a `.fork` file:
 
-- The guest built-ins (`defineEffect`, `returns`, `Effect`, `Handlers`, `Continuation`, and the `Cap<E>` and `Continuation` types) are in scope with no reference line, and they stay in that file: a host `.ts` file that names `Effect` without importing it is still an error, and `import { Effect } from "effect"` means what it always did.
-- A top-level `return` and `await` are legal, as they are in the VM. The file's default export is a `ForkProgram<T>`, a plain string at run time, whose `T` is the JSON the top-level `return` becomes; `runtime.execute(program)` resolves with a `Result<T>`. A program that never returns gives its last expression's value, which no type can see, so it types as `ForkProgram<Json>`.
+- The guest built-ins (`defineEffect`, `returns`, `Effect`, `Handlers`, `Continuation`, and the `Cap<E>` and `Continuation` types) are in scope with no reference line, and they stay in that file: a host `.ts` file that names `Effect` without importing it is still an error, and `import { Effect } from "effect"` means what it always did. A standalone guest's `/// <reference types="forkscript/globals" />` (or `import type {} from "forkscript/globals"`) is left out, so moving one in leaks nothing.
+- A top-level `return` and `await` are legal, as they are in the VM. The file's default export is a `ForkProgram<T>`, a plain string at run time, whose `T` is the JSON the top-level `return` becomes; `runtime.execute(program)` resolves with a `Result<T>`. A program that can fall off its end gives its last statement's value when that is an expression, which no type can see, so it types as `ForkProgram<Json>` (`if (flag) return 1` alone is `1 | null`; followed by `"fallback"` it is `Json`).
 - Host globals the VM doesn't have (`fetch`, `process`, `setTimeout`, `globalThis`, `eval`, `Function`, `Proxy`, `Reflect`, `require`, and the rest) are errors that say so, at the line that uses them. A local `const process = 42` still works. `Symbol` has only its well-known symbols (`Symbol.iterator`, ...), as in the VM.
-- `import type` and `declare` statements work at the top of the file (hover, go to definition and rename included), and positions are exact: every error is reported at its line and column in the `.fork` file.
-- The mapper adds its own errors: a program can't `export` anything (it returns its result instead), can't import values from other files (`import type` only, or a host capability), and can't be empty.
+- `import type`, `declare`, `type` and `interface` statements work at the top of the file (hover, go to definition and rename included), so `type Ticket = { id: string }` then `declare const ticket: Ticket` typechecks; a type that names the program's own variables (`ReturnType<typeof Triage.label>`) works too. Positions are exact: every error is reported at its line and column in the `.fork` file.
+- The mapper adds its own errors: a program can't `export` anything (it returns its result instead), can't import values from other files (`import type` only, or a host capability), can't `declare global` or augment a module (either would reach every file in the project), and can't be empty.
 
 ## Setup
 
@@ -71,7 +71,7 @@ TypeScript runs content mappers as separate processes, so the command line asks 
 }]
 ```
 
-A `globalsFile` exports a `ForkScriptGlobals` interface whose properties are the host globals your runtime provides (`Runtime.make({ globals })`). Each becomes a typed global in every `.fork` file, and only there; a name it declares (say a confined `fetch`) is no longer shadowed. TypeScript watches the file and re-checks `.fork` files when it changes.
+A `globalsFile` exports a `ForkScriptGlobals` interface (or `type ForkScriptGlobals = { ... }`) whose properties are the host globals your runtime provides (`Runtime.make({ globals })`); an interface declared more than once counts every declaration, and an alias of another type is an option error. Each becomes a typed global in every `.fork` file, and only there; a name it declares (say a confined `fetch`) is no longer shadowed. TypeScript watches the file and re-checks `.fork` files when it changes.
 
 ```ts
 // src/forkscript-env.d.ts
@@ -98,7 +98,7 @@ Without a loader, read the file yourself and keep its type: `const triage = (awa
 
 ## How it works
 
-For each `.fork` file, the mapper hands TypeScript a virtual TypeScript module. Its preamble declares the guest built-ins and the shadowed host globals at module scope; the file's imports and `declare` statements follow; and the rest of the program goes inside `async function __forkscript_main__() { ... }`, where `return` and `await` are legal and the file's own variables shadow the preamble's. The module ends with `export default` of a `ForkProgram` typed by that function's return type. Every byte of the `.fork` file is copied verbatim and mapped back one to one, and TypeScript's diagnostics in the synthesized code are ignored. The transform is a single pass of a small tokenizer, the same one ForkScript uses to strip types at run time; it needs no dependencies and takes well under a millisecond per file.
+For each `.fork` file, the mapper hands TypeScript a virtual TypeScript module. Its preamble declares the guest built-ins and the shadowed host globals at module scope; the file's imports, `declare` statements, and the top-level types they may name follow; and the rest of the program goes inside `async function __forkscript_main__() { ... }`, where `return` and `await` are legal and the file's own variables shadow the preamble's. The module ends with `export default` of a `ForkProgram` typed by that function's return type. Every byte of the `.fork` file is copied verbatim and mapped back one to one, and TypeScript's diagnostics in the synthesized code are ignored. The transform is a single pass of a small tokenizer, the same one ForkScript uses to strip types at run time; it needs no dependencies and takes well under a millisecond per file.
 
 The mapper speaks TypeScript 7.1's content mapper protocol (JSON-RPC 2.0 over stdio, `Content-Length` framing), declared in this package's `package.json` under `typescript.contentMapper`. Its programmatic pieces are exported too: `transformFork(source, options)` gives the virtual module, its mappings and its diagnostics.
 

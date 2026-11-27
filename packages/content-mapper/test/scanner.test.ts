@@ -68,6 +68,59 @@ return { ticket, later, meta }
     expect(kinds('import x = require("x")')).toEqual([])
   })
 
+  it("takes a default value import named type for one, in step with forkscript's stripper", () => {
+    expect(kinds('import type, { URL } from "url"')).toEqual([["valueImport", 'import type, { URL } from "url"']])
+    expect(kinds('import type, * as ns from "n"').map(([kind]) => kind)).toEqual(["valueImport"])
+    expect(kinds('import type from from "f"').map(([kind]) => kind)).toEqual(["typeImport"])
+  })
+
+  it("lexes a regular expression after a control-flow condition, so its brackets nest nothing", () => {
+    expect(kinds('if (ok) /[{]/.test(text);\ndeclare const a: string')).toEqual([["declare", "declare const a: string"]])
+    expect(kinds('while (x) /[(]/.exec(s)\nfor await (const y of z) /{/.test(y)\ndeclare const b: 1')).toEqual([
+      ["declare", "declare const b: 1"],
+    ])
+    expect(kinds("const q = (a) / 2 / (b)\nx.if (a) / 2\ndeclare const c: 1")).toEqual([["declare", "declare const c: 1"]])
+  })
+
+  it("reads reference directives only from real line comments before the first statement", () => {
+    const code = '/* old header\n/// <reference types="node" />\n*/\n// note\n/// <reference types="forkscript/globals" />\nreturn 1\n/// <reference lib="dom" />'
+    expect(topLevelStatements(code)).toEqual([
+      {
+        kind: "reference",
+        start: code.indexOf('/// <reference types="forkscript'),
+        end: code.indexOf("\nreturn"),
+        specifier: "forkscript/globals",
+      },
+    ])
+    expect(kinds('/** /// <reference types="node" /> */\nreturn 1')).toEqual([])
+  })
+
+  it("finds top-level type aliases and interfaces, and tells declarations that reach other files", () => {
+    const code = `type Ticket = { id: string }
+interface Extra extends Base<1> {
+  n: number
+} const after = 1
+type Pair<T> =
+  | [T, T]
+  | null
+declare global { const g: number }
+declare module "m" { export const x: 1 }
+declare module Inner { const y: 2 }
+const type = 1
+type = 2
+if (x) { type Inner = 1 }
+return type`
+    const found = topLevelStatements(code).map((statement) => [statement.kind, code.slice(statement.start, statement.end), statement.name ?? statement.augments ?? null])
+    expect(found).toEqual([
+      ["type", "type Ticket = { id: string }", "Ticket"],
+      ["type", "interface Extra extends Base<1> {\n  n: number\n}", "Extra"],
+      ["type", "type Pair<T> =\n  | [T, T]\n  | null", "Pair"],
+      ["declare", "declare global { const g: number }", true],
+      ["declare", 'declare module "m" { export const x: 1 }', true],
+      ["declare", "declare module Inner { const y: 2 }", null],
+    ])
+  })
+
   it("finds what forkscript's runtime stripper erases, and nothing else", () => {
     const corpus = [
       'import type {} from "forkscript/globals"\nreturn 1',
@@ -81,6 +134,9 @@ return { ticket, later, meta }
       'const t = `\nimport type {} from "x"\ndeclare const y: number\n`\nreturn t',
       'const s = "import type {} from \'x\'"; /* declare const q: 1 */ function f() {\n  declare const y: number\n}',
       'export const v = 1\nimport type { Z } from "z"\ndeclare let w: Z',
+      'import type, { URL } from "url"\nimport type, * as ns from "n"\nimport type from from "f"\nreturn URL',
+      'if (ok) /[{]/.test(text);\ndeclare const a: string\nwhile (x) /[(]/.exec(s)\ndeclare const b: 1\nconst q = (a) / 2 / (b)\ndeclare const c: 1',
+      'type T = { a: 1 }\ninterface I { b: 2 }\ndeclare const t: T & I\nreturn t',
     ]
     for (const code of corpus) {
       expect(topLevelTypeDeclarations(code)).toEqual(core.topLevelTypeDeclarations(code))

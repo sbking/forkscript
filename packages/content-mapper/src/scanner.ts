@@ -23,12 +23,17 @@ const NAME_PART = /[\w$\\\u0080-\uffff]/
 const BEFORE_EXPRESSION = new Set([
   "return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else", "yield", "await",
 ])
+// The statements whose parenthesized condition is followed by a statement, where `/` begins a regular expression.
+const CONDITION_KEYWORDS = new Set(["if", "while", "for", "with"])
 
 /** Splits code into tokens, skipping whitespace and comments, and tracking bracket and template nesting. */
 export const tokenize = (code: string): Array<Token> => {
   const tokens: Array<Token> = []
-  // Open brackets, and "`" for a template's `${`, whose `}` goes back into the template.
+  // Open brackets ("c(" for the parenthesized condition of `if`, `while`, `for`, or `with`), and "`" for a template's
+  // `${`, whose `}` goes back into the template.
   const open: Array<string> = []
+  // The index of the last token that closed a control-flow condition: a statement, not an expression, follows it.
+  let conditionClose = -1
   let i = 0
   let lineBefore = false
   const push = (kind: Token["kind"], start: number, depth = open.length) => {
@@ -57,8 +62,22 @@ export const tokenize = (code: string): Array<Token> => {
     const previous = tokens.at(-1)
     if (previous === undefined) return true
     if (previous.kind === "name") return BEFORE_EXPRESSION.has(previous.value)
-    if (previous.kind === "punct") return previous.value !== ")" && previous.value !== "]"
+    if (previous.kind === "punct") {
+      if (previous.value === ")") return conditionClose === tokens.length - 1
+      return previous.value !== "]"
+    }
     return false
+  }
+  // Whether a `(` at this point opens a control-flow condition: `if (`, `while (`, `for (`, `for await (`, `with (`.
+  const opensCondition = () => {
+    let keyword = tokens.length - 1
+    if (tokens[keyword]?.value === "await" && tokens[keyword - 1]?.value === "for") keyword--
+    const name = tokens[keyword]
+    return (
+      name?.kind === "name" &&
+      CONDITION_KEYWORDS.has(name.value) &&
+      !(tokens[keyword - 1]?.kind === "punct" && (tokens[keyword - 1]!.value === "." || tokens[keyword - 1]!.value === "?."))
+    )
   }
   while (i < code.length) {
     const c = code[i]!
@@ -109,13 +128,14 @@ export const tokenize = (code: string): Array<Token> => {
       while (i < code.length && NAME_PART.test(code[i]!)) i++
       push("name", start)
     } else if (c === "(" || c === "[" || c === "{") {
+      const condition = c === "(" && opensCondition()
       i++
       push("punct", start)
-      open.push(c)
+      open.push(condition ? "c(" : c)
     } else if (c === ")" || c === "]" || c === "}") {
       i++
       push("punct", start)
-      open.pop()
+      if (open.pop() === "c(" && c === ")") conditionClose = tokens.length - 1
     } else {
       i += code.startsWith("=>", i) ? 2 : 1
       push("punct", start)
@@ -133,6 +153,8 @@ export type StatementKind =
   | "valueImport"
   /** `declare const ...`, `declare function ...`, `declare namespace ...`, ... */
   | "declare"
+  /** A `type X = ...` alias or an `interface X { ... }`. */
+  | "type"
   /** A leading `/// <reference ... />` directive. */
   | "reference"
   /** An `export` statement (only its `export` keyword is located). */
@@ -142,8 +164,15 @@ export type Statement = {
   readonly kind: StatementKind
   readonly start: number
   readonly end: number
-  /** For an import, the module specifier, unquoted. */
+  /** For an import, the module specifier, unquoted; for a reference directive, its `types` package, if any. */
   readonly specifier?: string
+  /** For a `type` or `interface`, the name it declares. */
+  readonly name?: string
+  /**
+   * For a `declare`: it is a `declare global { ... }` or a `declare module "m" { ... }`, which changes types beyond the
+   * file it is in.
+   */
+  readonly augments?: boolean
 }
 
 /**
@@ -164,7 +193,14 @@ export const topLevelStatements = (code: string): Array<Statement> => {
     } else if (token.value === "declare") {
       const end = declareEnd(tokens, at)
       if (end === undefined) continue
-      statements.push({ kind: "declare", start: token.start, end: tokens[end]!.end })
+      const form = tokens[at + 1]!
+      const augments = form.value === "global" || (form.value === "module" && tokens[at + 2]?.kind === "string")
+      statements.push({ kind: "declare", start: token.start, end: tokens[end]!.end, ...(augments ? { augments } : {}) })
+      at = end
+    } else if (token.value === "type" || token.value === "interface") {
+      const end = typeEnd(tokens, at)
+      if (end === undefined) continue
+      statements.push({ kind: "type", start: token.start, end: tokens[end]!.end, name: tokens[at + 1]!.value })
       at = end
     } else if (token.value === "export" && isExport(tokens, at)) {
       statements.push({ kind: "export", start: token.start, end: token.end })
@@ -188,17 +224,35 @@ export const topLevelValueImports = (code: string): Array<readonly [number, numb
     .filter((statement) => statement.kind === "valueImport")
     .map((statement) => [statement.start, statement.end] as const)
 
-// `/// <reference ... />` lines before the first token: TypeScript honors a triple-slash directive only there.
+// `/// <reference ... />` line comments before the first token: TypeScript honors a triple-slash directive only there.
+// Only real `//` comments count; the same text inside a `/* ... */` comment is just a comment.
 const referenceDirectives = (code: string): Array<Statement> => {
-  const head = code.slice(0, tokenize(code)[0]?.start ?? code.length)
-  return [...head.matchAll(/^[ \t]*\/\/\/[ \t]*<reference\b[^\n\r]*?\/>/gm)].map((match) => ({
-    kind: "reference" as const,
-    start: match.index,
-    end: match.index + match[0].length,
-  }))
+  const statements: Array<Statement> = []
+  let i = 0
+  while (i < code.length) {
+    const c = code[i]!
+    if (LINE_BREAK.test(c) || c === " " || c === "\t" || c === "\f" || c === "\v" || c === "\ufeff" || c === "\u00a0") {
+      i++
+    } else if (code.startsWith("/*", i)) {
+      const close = code.indexOf("*/", i + 2)
+      i = close < 0 ? code.length : close + 2
+    } else if (code.startsWith("//", i)) {
+      let end = i
+      while (end < code.length && !LINE_BREAK.test(code[end]!)) end++
+      const directive = /^\/\/\/[ \t]*<reference\b.*?\/>/.exec(code.slice(i, end))
+      if (directive !== null) {
+        const types = /\btypes[ \t]*=[ \t]*(?:"([^"]*)"|'([^']*)')/.exec(directive[0])
+        const specifier = types === null ? undefined : (types[1] ?? types[2])
+        statements.push({ kind: "reference", start: i, end: i + directive[0].length, ...(specifier === undefined ? {} : { specifier }) })
+      }
+      i = end
+    } else break
+  }
+  return statements
 }
 
-const startsStatement = (tokens: ReadonlyArray<Token>, at: number): boolean => {
+/** Whether the token at `at` can start a statement: first, after a `;` or `}`, or on a new line (but not after a `.`). */
+export const startsStatement = (tokens: ReadonlyArray<Token>, at: number): boolean => {
   const previous = tokens[at - 1]
   if (previous === undefined) return true
   if (previous.kind === "punct" && (previous.value === ";" || previous.value === "}")) return true
@@ -234,10 +288,13 @@ const importEnd = (
 }
 
 // Whether an import clause (between `import` and `from`) imports only types: `type ...`, or braces holding only
-// `type X` specifiers. `import type from "m"` imports a value called `type`, and so do `{ type }` and `{ type as t }`.
+// `type X` specifiers. `import type from "m"` and `import type, { A } from "m"` import a value called `type`, and so do
+// `{ type }` and `{ type as t }`.
 const importsOnlyTypes = (clause: ReadonlyArray<Token>): boolean => {
   const [first, second] = clause
-  if (first?.value === "type" && second !== undefined && !(second.kind === "name" && second.value === "from")) return true
+  // `import type X ...`, `import type { ... }`, `import type * as ns`; but `import type, { A } from "m"` imports a
+  // default value called `type`, as `import type from "m"` does. (`import type from from "m"` is a type import.)
+  if (first?.value === "type" && second !== undefined && second.value !== ",") return true
   // A default or namespace import (`A`, `* as ns`) beside the braces imports a value.
   if (clause.some((token) => token.depth === 0 && token.value !== "{" && token.value !== "}" && token.value !== ",")) return false
   const groups: Array<Array<Token>> = [[]]
@@ -290,15 +347,39 @@ const CONTINUES_AFTER = new Set([
 ])
 const CONTINUES_BEFORE = new Set(["|", "&", ".", "=>", ",", "?", ":", "=", "extends", "implements"])
 
-// The index of the last token of the `declare` statement at `at`, or undefined when `declare` doesn't start one. It
-// ends at a top-level `;`, or at a line break neither side of which continues it (TypeScript's own rule, roughly).
+// The index of the last token of the `declare` statement at `at`, or undefined when `declare` doesn't start one.
 const declareEnd = (tokens: ReadonlyArray<Token>, at: number): number | undefined => {
   const form = tokens[at + 1]
   if (form === undefined || form.lineBefore || form.kind !== "name" || !DECLARABLE.has(form.value)) return undefined
-  let needsBody = WITH_BODY.has(form.value)
-  let angles = 0
-  let last = at + 1
+  return declarationEnd(tokens, at + 1)
+}
+
+// The index of the last token of the `type X = ...` or `interface X { ... }` statement at `at`, or undefined when the
+// word is a name there (`type = 1`, `interface(x)`, or the name on the next line, where a line break ends `type`).
+const typeEnd = (tokens: ReadonlyArray<Token>, at: number): number | undefined => {
+  const name = tokens[at + 1]
+  const after = tokens[at + 2]?.value
+  if (name === undefined || name.lineBefore || name.kind !== "name") return undefined
+  if (tokens[at]!.value === "type") return after === "=" || after === "<" ? declarationEnd(tokens, at) : undefined
+  if (after !== "{" && after !== "<" && after !== "extends") return undefined
+  // An interface ends with its body's `}`, whatever follows it on the same line.
   for (let next = at + 2; next < tokens.length; next++) {
+    if (tokens[next]!.depth === 0 && tokens[next]!.value === "{") {
+      let close = next + 1
+      while (close < tokens.length && !(tokens[close]!.depth === 1 && tokens[close]!.value === "}")) close++
+      return close < tokens.length ? close : tokens.length - 1
+    }
+  }
+  return undefined
+}
+
+// The index of the last token of the declaration whose form (`const`, `type`, `class`, ...) is at `form`. It ends at a
+// top-level `;`, or at a line break neither side of which continues it (TypeScript's own rule, roughly).
+const declarationEnd = (tokens: ReadonlyArray<Token>, form: number): number => {
+  let needsBody = WITH_BODY.has(tokens[form]!.value)
+  let angles = 0
+  let last = form
+  for (let next = form + 1; next < tokens.length; next++) {
     const token = tokens[next]!
     if (token.depth === 0) {
       if (token.kind === "punct" && token.value === ";" && angles === 0) return next

@@ -2,11 +2,14 @@
 //
 // The module declares ForkScript's guest built-ins and shadows the host globals the VM lacks, all at module scope, so
 // nothing reaches the project's other files. The program's imports and `declare` statements move up to module scope
-// with them, and the rest of it goes inside `async function __forkscript_main__() { ... }`, where a top-level `return`
-// and `await` are legal and a local `const process = 42` shadows the module's `process` cleanly. The module's default
-// export is a `ForkProgram` typed with what that function returns. Every piece of the program is copied verbatim and
-// mapped back one to one, so positions, hover, rename and the rest work on the `.fork` text itself; TypeScript's
-// diagnostics in the synthesized code around it are ignored.
+// with them, and so do its top-level `type` and `interface` declarations a `declare` may name (unless they name the
+// program's own variables), and the rest of it goes inside `async function __forkscript_main__() { ... }`, where a
+// top-level `return` and `await` are legal and a local `const process = 42` shadows the module's `process` cleanly. The
+// module's default export is a `ForkProgram` typed with what that function returns. Every piece of the program is copied
+// verbatim and mapped back one to one, so positions, hover, rename and the rest work on the `.fork` text itself;
+// TypeScript's diagnostics in the synthesized code around it are ignored. Only what would change types outside the file
+// is left out: a `declare global` or `declare module "m"` (an error the mapper reports) and a reference to
+// `forkscript/globals`, whose guest built-ins the module already declares.
 
 import { FORBIDDEN_GLOBALS, isIdentifier } from "./globals.js"
 import {
@@ -18,7 +21,7 @@ import {
   type SpanMapTuple,
   type TransformResult,
 } from "./protocol.js"
-import { tokenize, topLevelStatements, type Statement } from "./scanner.js"
+import { startsStatement, tokenize, topLevelStatements, type Statement, type Token } from "./scanner.js"
 
 export type TransformOptions = {
   /** Where the ForkScript types come from (default `"forkscript"`). */
@@ -43,16 +46,34 @@ const SYMBOL_KEYS = `"asyncIterator" | "iterator" | "toPrimitive" | "toStringTag
 
 /** The virtual TypeScript module for a `.fork` program, with its mappings, directives, and the mapper's diagnostics. */
 export const transformFork = (content: string, options: TransformOptions = {}): TransformResult => {
+  const sdkModule = options.sdkModule ?? "forkscript"
   const statements = topLevelStatements(content)
-  const hoisted = statements.filter((statement) => statement.kind !== "export")
-  const diagnostics = programDiagnostics(content, statements)
+  const tokens = tokenize(content)
+  const diagnostics = programDiagnostics(content, tokens, statements)
+
+  // Left out of the module: what would reach other files' types, and references to the built-ins it declares anyway.
+  const globalsModules = new Set(["forkscript/globals", `${sdkModule}/globals`])
+  const dropped = statements.filter(
+    (statement) =>
+      (statement.kind === "declare" && statement.augments === true) ||
+      ((statement.kind === "reference" || statement.kind === "typeImport") &&
+        statement.specifier !== undefined &&
+        globalsModules.has(statement.specifier)),
+  )
+  const kept = statements.filter((statement) => statement.kind !== "export" && !dropped.includes(statement))
+  const types = kept.filter((statement) => statement.kind === "type")
+  const unhoisted = typesNamingTheProgram(tokens, kept, types)
+  const hoisted = kept.filter((statement) => !unhoisted.has(statement))
 
   // Names the program binds at module scope itself win over the built-ins and the shadows.
   const own = new Set(hoisted.flatMap((statement) => boundNames(content, statement)))
   const host = (options.hostGlobals?.names ?? []).filter((name) => isIdentifier(name) && !own.has(name))
   const taken = new Set([...own, ...host])
+  const ownTypes = new Set(hoisted.flatMap((statement) => (statement.kind === "type" ? [statement.name!] : [])))
   const forbidden = (options.forbidden ?? FORBIDDEN_GLOBALS).filter((name) => isIdentifier(name) && !taken.has(name))
   const isolated = options.isolatedDeclarations === true
+  const runtimeErased = statements.filter((statement) => statement.kind !== "valueImport")
+  const result = isolated ? "json" : mayEndWithExpression(tokens, runtimeErased) ? "last" : "return"
 
   const out = new VirtualText(content)
   for (const reference of hoisted.filter((statement) => statement.kind === "reference")) {
@@ -60,20 +81,20 @@ export const transformFork = (content: string, options: TransformOptions = {}): 
     out.text("\n")
   }
   // Left outside the ignored preamble, so a project without the SDK installed hears about it.
-  out.text(sdkImport(options.sdkModule ?? "forkscript", taken, isolated))
-  out.ignored(preamble({ taken, forbidden, host, hostGlobals: options.hostGlobals, isolated }))
+  out.text(sdkImport(sdkModule, taken, ownTypes, result))
+  out.ignored(preamble({ taken, ownTypes, forbidden, host, hostGlobals: options.hostGlobals, result }))
   for (const statement of hoisted.filter((statement) => statement.kind !== "reference")) {
     out.verbatim(statement.start, statement.end)
     out.text("\n")
   }
   out.ignored(`async function ${MAIN}() {\n`)
   let at = 0
-  for (const statement of [...hoisted].sort((a, b) => a.start - b.start)) {
+  for (const statement of [...hoisted, ...dropped].sort((a, b) => a.start - b.start)) {
     out.verbatim(at, statement.start)
     at = statement.end
   }
   out.verbatim(at, content.length)
-  out.ignored(epilogue(isolated))
+  out.ignored(epilogue(result))
   // TypeScript's own error on an `export` inside the function is noise beside the mapper's: ignore it.
   for (const statement of statements.filter((statement) => statement.kind === "export")) out.ignoreOriginal(statement)
 
@@ -128,44 +149,58 @@ class VirtualText {
   }
 }
 
-// The SDK types the preamble uses, as `[export, local name, guest name it declares]`. A guest name the program binds
-// itself isn't declared, so its import is left out too (an unused import would trip `noUnusedLocals`).
-const SDK_TYPES: ReadonlyArray<readonly [string, string, string | undefined]> = [
-  ["defineEffect", "__fs_defineEffect", "defineEffect"],
-  ["returns", "__fs_returns", "returns"],
-  ["EffectGlobal", "__fs_EffectGlobal", "Effect"],
-  ["HandlersGlobal", "__fs_HandlersGlobal", "Handlers"],
-  ["ContinuationGlobal", "__fs_ContinuationGlobal", "Continuation"],
-  ["Continuation", "__fs_Continuation", "Continuation"],
-  ["Cap", "__fs_Cap", "Cap"],
-  ["ForkProgram", "__fs_ForkProgram", undefined],
-  ["Json", "__fs_Json", undefined],
-  ["Jsonify", "__fs_Jsonify", undefined],
+// The SDK types the preamble uses, as `[export, local name, guest name it declares, whether that name is a type]`. A
+// guest name the program binds itself isn't declared, so its import is left out too (an unused import would trip
+// `noUnusedLocals`).
+const SDK_TYPES: ReadonlyArray<readonly [string, string, string | undefined, boolean]> = [
+  ["defineEffect", "__fs_defineEffect", "defineEffect", false],
+  ["returns", "__fs_returns", "returns", false],
+  ["EffectGlobal", "__fs_EffectGlobal", "Effect", false],
+  ["HandlersGlobal", "__fs_HandlersGlobal", "Handlers", false],
+  ["ContinuationGlobal", "__fs_ContinuationGlobal", "Continuation", false],
+  ["Continuation", "__fs_Continuation", "Continuation", true],
+  ["Cap", "__fs_Cap", "Cap", true],
+  ["ForkProgram", "__fs_ForkProgram", undefined, false],
+  ["Json", "__fs_Json", undefined, false],
+  ["Jsonify", "__fs_Jsonify", undefined, false],
 ]
 
-const sdkImport = (sdkModule: string, taken: ReadonlySet<string>, isolated: boolean): string => {
-  const used = SDK_TYPES.filter(([name, , guest]) => (guest === undefined || !taken.has(guest)) && !(isolated && name === "Jsonify"))
+/**
+ * How the program's result is typed: by what it returns; by that, or as any JSON when it may instead give its last
+ * expression's value; or as any JSON outright (under `isolatedDeclarations`).
+ */
+type ResultTyping = "return" | "last" | "json"
+
+const sdkImport = (sdkModule: string, taken: ReadonlySet<string>, ownTypes: ReadonlySet<string>, result: ResultTyping): string => {
+  const used = SDK_TYPES.filter(
+    ([name, , guest, type]) =>
+      (guest === undefined || !(taken.has(guest) || (type && ownTypes.has(guest)))) && !(result === "json" && name === "Jsonify"),
+  )
   return `import type { ${used.map(([name, local]) => `${name} as ${local}`).join(", ")} } from ${JSON.stringify(sdkModule)};\n`
 }
 
 const preamble = (options: {
   readonly taken: ReadonlySet<string>
+  readonly ownTypes: ReadonlySet<string>
   readonly forbidden: ReadonlyArray<string>
   readonly host: ReadonlyArray<string>
   readonly hostGlobals: TransformOptions["hostGlobals"]
-  readonly isolated: boolean
+  readonly result: ResultTyping
 }): string => {
   const lines: Array<string> = []
   const unless = (name: string, line: string) => {
     if (!options.taken.has(name)) lines.push(line)
+  }
+  const unlessType = (name: string, line: string) => {
+    if (!options.taken.has(name) && !options.ownTypes.has(name)) lines.push(line)
   }
   unless("defineEffect", "declare const defineEffect: typeof __fs_defineEffect;")
   unless("returns", "declare const returns: typeof __fs_returns;")
   unless("Effect", "declare const Effect: __fs_EffectGlobal;")
   unless("Handlers", "declare const Handlers: __fs_HandlersGlobal;")
   unless("Continuation", "declare const Continuation: __fs_ContinuationGlobal;")
-  unless("Continuation", "type Continuation<Arg = any, Out = any> = __fs_Continuation<Arg, Out>;")
-  unless("Cap", "type Cap<E> = __fs_Cap<E>;")
+  unlessType("Continuation", "type Continuation<Arg = any, Out = any> = __fs_Continuation<Arg, Out>;")
+  unlessType("Cap", "type Cap<E> = __fs_Cap<E>;")
   // `globalThis` itself is shadowed below, so the restricted `Symbol` names the global type, not `typeof globalThis.Symbol`.
   unless("Symbol", `declare const Symbol: Pick<SymbolConstructor, ${SYMBOL_KEYS}>;`)
   if (options.host.length > 0 && options.hostGlobals !== undefined) {
@@ -178,22 +213,32 @@ const preamble = (options: {
       "`'${Name}' isn't available in ForkScript's confined VM; give the program a capability with Host.fn or Host.effect instead` };",
   )
   for (const name of options.forbidden) lines.push(`declare const ${name}: __ForkScriptForbiddenGlobal<"${name}">;`)
-  if (!options.isolated) {
-    // A program that never returns gives its last expression's value, which no type here can see.
+  if (options.result !== "json") {
+    // A program that never returns gives `undefined`, or its last expression's value, which no type here can see.
     lines.push(
       "type __fs_Result<R> = [R] extends [void] ? ([R] extends [undefined] ? __fs_Jsonify<R> : __fs_Json) : __fs_Jsonify<R>;",
     )
   }
+  if (options.result === "last") {
+    // When control can reach the end of a program that ends with an expression, its value is the result, untyped.
+    lines.push("type __fs_ResultOrLast<R> = undefined extends R ? __fs_Json : __fs_Result<R>;")
+  }
   return `${lines.join("\n")}\n`
 }
 
-const epilogue = (isolated: boolean): string =>
-  isolated
-    ? `\n}\nvoid ${MAIN};\ndeclare const ${PROGRAM}: __fs_ForkProgram<__fs_Json>;\nexport default ${PROGRAM};\n`
-    : `\n}\ndeclare const ${PROGRAM}: __fs_ForkProgram<__fs_Result<Awaited<ReturnType<typeof ${MAIN}>>>>;\nexport default ${PROGRAM};\n`
+const epilogue = (result: ResultTyping): string => {
+  if (result === "json") return `\n}\nvoid ${MAIN};\ndeclare const ${PROGRAM}: __fs_ForkProgram<__fs_Json>;\nexport default ${PROGRAM};\n`
+  const typed = result === "last" ? "__fs_ResultOrLast" : "__fs_Result"
+  return `\n}\ndeclare const ${PROGRAM}: __fs_ForkProgram<${typed}<Awaited<ReturnType<typeof ${MAIN}>>>>;\nexport default ${PROGRAM};\n`
+}
 
-// The mapper's own errors: an `export`, a relative value import, or a program with nothing to run.
-const programDiagnostics = (content: string, statements: ReadonlyArray<Statement>): Array<MapperDiagnostic> => {
+// The mapper's own errors: an `export`, a relative value import, a `declare global` or `declare module "m"`, or a
+// program with nothing to run.
+const programDiagnostics = (
+  content: string,
+  tokens: ReadonlyArray<Token>,
+  statements: ReadonlyArray<Statement>,
+): Array<MapperDiagnostic> => {
   const diagnostics: Array<MapperDiagnostic> = []
   for (const statement of statements) {
     const length = statement.end - statement.start
@@ -212,10 +257,20 @@ const programDiagnostics = (content: string, statements: ReadonlyArray<Statement
         length,
         code: DiagnosticCode.RelativeValueImport,
       })
+    } else if (statement.kind === "declare" && statement.augments === true) {
+      const global = /^declare\s+global\b/.test(content.slice(statement.start, statement.end))
+      diagnostics.push({
+        messageText: global
+          ? "A ForkScript program can't declare globals: `declare global` would reach every file in the project. Declare what the program sees with `declare const`, or list host globals in the mapper's `globalsFile`."
+          : "A ForkScript program can't augment a module: `declare module` would reach every file in the project. Declare what the program sees with `declare const` instead.",
+        start: statement.start,
+        length,
+        code: DiagnosticCode.GlobalDeclaration,
+      })
     }
   }
   const erased = statements.filter((statement) => statement.kind !== "valueImport" && statement.kind !== "export")
-  const runs = tokenize(content).some((token) => !erased.some((span) => span.start <= token.start && token.end <= span.end))
+  const runs = tokens.some((token) => !erased.some((span) => span.start <= token.start && token.end <= span.end))
   if (!runs) {
     diagnostics.push({
       messageText: "This ForkScript program is empty: once its types are erased, it has no code to run.",
@@ -225,6 +280,128 @@ const programDiagnostics = (content: string, statements: ReadonlyArray<Statement
     })
   }
   return diagnostics
+}
+
+const inside = (spans: ReadonlyArray<Statement>, token: Token) => spans.some((span) => span.start <= token.start && token.end <= span.end)
+
+// The top-level `type` and `interface` declarations that must stay inside the program's function, because they name
+// (say with `typeof`) one of its variables, functions, classes or enums, or another type that stays there. The rest
+// move up to module scope, where a hoisted `declare` can name them.
+const typesNamingTheProgram = (
+  tokens: ReadonlyArray<Token>,
+  statements: ReadonlyArray<Statement>,
+  types: ReadonlyArray<Statement>,
+): Set<Statement> => {
+  if (types.length === 0) return new Set()
+  const body = tokens.filter((token) => !inside(statements, token))
+  const local = programBindings(body)
+  const stays = new Set<Statement>()
+  for (let changed = true; changed; ) {
+    changed = false
+    for (const type of types) {
+      if (stays.has(type)) continue
+      const own = tokens.filter((token) => type.start <= token.start && token.end <= type.end)
+      if (typeReferences(own).some((name) => local.has(name))) {
+        stays.add(type)
+        local.add(type.name!)
+        changed = true
+      }
+    }
+  }
+  return stays
+}
+
+const DECLARES = new Set(["const", "let", "var", "using"])
+
+// The names the program's own top-level statements declare (generously: a destructuring pattern's every name counts).
+const programBindings = (tokens: ReadonlyArray<Token>): Set<string> => {
+  const names = new Set<string>()
+  // The names a binding at `at` declares: a name, or every name in a pattern other than its property keys.
+  const binding = (at: number) => {
+    const first = tokens[at]
+    if (first === undefined) return
+    if (first.kind === "name") names.add(first.value)
+    if (first.value !== "{" && first.value !== "[") return
+    for (let i = at + 1; i < tokens.length && tokens[i]!.depth > first.depth; i++) {
+      if (tokens[i]!.kind === "name" && tokens[i + 1]?.value !== ":") names.add(tokens[i]!.value)
+    }
+  }
+  for (let at = 0; at < tokens.length; at++) {
+    const token = tokens[at]!
+    if (token.depth !== 0 || token.kind !== "name") continue
+    if (DECLARES.has(token.value)) {
+      const next = tokens[at + 1]?.value === "enum" ? at + 2 : at + 1
+      binding(next)
+      // Further declarators: `const a = 1, b = 2`.
+      for (let i = next + 1; i < tokens.length; i++) {
+        const later = tokens[i]!
+        if (later.depth !== 0) continue
+        if (later.value === ";" || (later.lineBefore && tokens[i - 1]?.value !== ",")) break
+        if (later.value === ",") binding(i + 1)
+      }
+    } else if (token.value === "function" || token.value === "class" || token.value === "enum" || token.value === "namespace") {
+      const name = tokens[at + 1]?.value === "*" ? tokens[at + 2] : tokens[at + 1]
+      if (name?.kind === "name") names.add(name.value)
+    }
+  }
+  return names
+}
+
+// The names a type declaration's tokens refer to: not its own name, a member after `.`, or a property key.
+const typeReferences = (tokens: ReadonlyArray<Token>): Array<string> =>
+  tokens.flatMap((token, at) => {
+    if (at < 2 || token.kind !== "name") return []
+    const previous = tokens[at - 1]!
+    if (previous.value === "." || previous.value === "?.") return []
+    const next = tokens[at + 1]?.value
+    const key =
+      (next === ":" || (next === "?" && tokens[at + 2]?.value === ":")) &&
+      (token.lineBefore || ["{", ",", ";", "(", "readonly"].includes(previous.value))
+    return key ? [] : [token.value]
+  })
+
+// Statements that aren't expression statements: their value is never the program's result.
+const STATEMENT_KEYWORDS = new Set([
+  "if", "for", "while", "do", "switch", "try", "const", "let", "var", "using", "function", "class", "return", "throw",
+  "break", "continue", "import", "export", "debugger", "enum", "declare", "type", "interface", "namespace", "module",
+])
+// Words that carry on the statement before them rather than starting another.
+const CONTINUATIONS = new Set(["else", "catch", "finally"])
+// Punctuation that may start an expression statement after a line break (`(`, `[` and a template continue the line).
+const EXPRESSION_STARTS = new Set(["+", "-", "!", "~", "{"])
+
+/**
+ * Whether the program's last statement may be an expression statement, whose value the VM gives back when control falls
+ * off the end. Statements the run erases (`type`, `declare`, `import type`) don't count. Unsure means yes.
+ */
+const mayEndWithExpression = (all: ReadonlyArray<Token>, erased: ReadonlyArray<Statement>): boolean => {
+  const tokens = all.filter((token) => !inside(erased, token))
+  let open = false
+  for (let at = 0; at < tokens.length; at++) {
+    const token = tokens[at]!
+    if (token.depth !== 0 || !startsStatement(tokens, at)) continue
+    const previous = tokens[at - 1]
+    const afterTerminator = previous === undefined || previous.value === ";" || previous.value === "}"
+    if (token.kind === "punct" && token.value === ";") continue
+    const statement =
+      (token.kind === "name" && STATEMENT_KEYWORDS.has(token.value)) ||
+      (token.kind === "name" && token.value === "async" && tokens[at + 1]?.value === "function") ||
+      (token.kind === "name" && tokens[at + 1]?.value === ":") ||
+      (token.kind === "punct" && token.value === "{")
+    if (statement) {
+      open = false
+      continue
+    }
+    if (token.kind === "name" && CONTINUATIONS.has(token.value)) continue
+    if (!afterTerminator) {
+      // A line break inside an expression: after an operator, or before one (a chained `.call()`, say).
+      if (previous!.kind === "punct" && previous!.value !== ")" && previous!.value !== "]") continue
+      if (token.kind === "punct" && !EXPRESSION_STARTS.has(token.value)) continue
+      if (token.kind === "template") continue
+    }
+    open = true
+  }
+  return open
 }
 
 const isRelative = (specifier: string) => specifier.startsWith("./") || specifier.startsWith("../") || specifier.startsWith("/")

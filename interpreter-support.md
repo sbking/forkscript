@@ -22,8 +22,9 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
 - [x] Top-level `await` and `return` through the program's implicit async-function scope.
 - [x] Explicit `return`, final top-level expression as a REPL-style result, and `null` when no value is produced.
 - [x] The result boundary is `JSON.stringify` plus a short table. The program result crosses as
-      what `JSON.stringify` would serialize: `toJSON` is honored, functions and `undefined` properties vanish,
-      `undefined` array elements and non-finite numbers become `null`, a cyclic value throws the same `TypeError`,
+      what `JSON.stringify` would serialize: `toJSON` is honored (a `Buffer` crosses as `{ type: "Buffer", data }`),
+      functions and `undefined` properties vanish, `undefined` (or function) array elements, non-finite numbers and an
+      invalid `Date` become `null`, a symbol is written as `{}`, a cyclic value throws the same `TypeError`,
       and Map, RegExp, and generators serialize as `{}`. A bare `undefined` result is `null`.
       The table, where a value cannot be JSON but what the program meant is clear: a promise is awaited (a rejection
       fails the program), a Set crosses as an array, a URLSearchParams as its query string, an Error as

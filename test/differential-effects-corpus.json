@@ -263,5 +263,29 @@
       "log": ["finally-throw", "guard:stop"],
       "caught": "Error:async-cleanup-boom"
     }
+  },
+  {
+    "name": "33_json_writes_symbols_as_empty_objects_on_plain_data",
+    "code": "const plain = { a: 1, s: Symbol.iterator, list: [Symbol.iterator] };\nreturn { plain, text: JSON.stringify(plain), root: JSON.stringify(Symbol.iterator) };",
+    "expected": {
+      "plain": { "a": 1, "s": {}, "list": [{}] },
+      "text": "{\"a\":1,\"s\":{},\"list\":[{}]}",
+      "root": "{}"
+    }
+  },
+  {
+    "name": "34_json_writes_symbols_as_empty_objects_through_getters",
+    "code": "const walked = { a: 1, s: Symbol.iterator, list: [Symbol.iterator], get g() { return 2; } };\nreturn [walked, JSON.stringify(walked)];",
+    "expected": [{ "a": 1, "s": {}, "list": [{}], "g": 2 }, "{\"a\":1,\"s\":{},\"list\":[{}],\"g\":2}"]
+  },
+  {
+    "name": "35_result_buffer_dates_and_query_strings",
+    "code": "return { buffer: Buffer.from('hi'), invalid: new Date(NaN), valid: new Date(0), query: new URLSearchParams({ q: 'a b', n: '1' }) };",
+    "expected": {
+      "buffer": { "type": "Buffer", "data": [104, 105] },
+      "invalid": null,
+      "valid": "1970-01-01T00:00:00.000Z",
+      "query": "q=a+b&n=1"
+    }
   }
 ]

@@ -10,7 +10,10 @@ export type ForkScriptVitePlugin = {
   readonly transform: (code: string, id: string) => { readonly code: string; readonly map: null } | null
 }
 
-/** A Vite or Rollup plugin turning each `.fork` file into a module whose default export is its source. */
+/**
+ * A Vite or Rollup plugin turning each `.fork` file into a module whose default export is its source. A module id's
+ * query and hash don't count: `flow.fork?import` is a `.fork` file, and `module.js?fixture=demo.fork` isn't.
+ */
 export const forkscript = (): ForkScriptVitePlugin => ({
   name: "@forkscript/content-mapper",
   enforce: "pre",

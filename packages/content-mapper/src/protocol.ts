@@ -98,6 +98,7 @@ export const DiagnosticCode = {
   Export: 1002,
   RelativeValueImport: 1003,
   EmptyProgram: 1004,
+  GlobalDeclaration: 1005,
 } as const
 
 /** A JSON-RPC 2.0 message as it arrives. */
@@ -121,31 +122,74 @@ export const frame = (message: unknown): Uint8Array => {
 const HEADER_END = [13, 10, 13, 10]
 
 /**
+ * One framed message as it was read: its JSON-RPC message, or why its body isn't one. A body that isn't JSON is a
+ * JSON-RPC parse error (`-32700`); one that is JSON but not an object is an invalid request (`-32600`). Either way the
+ * frame's `Content-Length` said where it ends, so the frames after it are still read.
+ */
+export type Frame =
+  | { readonly ok: true; readonly message: Message }
+  | { readonly ok: false; readonly code: -32700 | -32600; readonly error: string }
+
+/**
  * Splits a byte stream into JSON-RPC messages as chunks arrive: a chunk may hold part of a message, several, or a
- * header split anywhere, including inside a multi-byte character. Throws on a header without a `Content-Length`.
+ * header split anywhere, including inside a multi-byte character. Each complete frame is read on its own, so a bad body
+ * spoils only its own frame. A header without a `Content-Length` leaves no way to find the next frame: `push` throws
+ * then, but only from a later call, after returning every frame before it.
  */
 export class FrameReader {
   private buffer = new Uint8Array(0)
+  private broken: Error | undefined
 
-  push(chunk: Uint8Array): Array<Message> {
+  /** Why the stream can't be read past some point, once a frame without a `Content-Length` has arrived. */
+  get failure(): Error | undefined {
+    return this.broken
+  }
+
+  push(chunk: Uint8Array): Array<Frame> {
+    if (this.broken !== undefined) throw this.broken
     const joined = new Uint8Array(this.buffer.byteLength + chunk.byteLength)
     joined.set(this.buffer, 0)
     joined.set(chunk, this.buffer.byteLength)
     this.buffer = joined
-    const messages: Array<Message> = []
+    const frames: Array<Frame> = []
     for (;;) {
       const end = indexOf(this.buffer, HEADER_END)
-      if (end < 0) return messages
+      if (end < 0) return frames
       const header = new TextDecoder("ascii").decode(this.buffer.subarray(0, end))
       const length = /^content-length:[ \t]*(\d+)[ \t]*$/im.exec(header)
-      if (length === null) throw new Error(`Content mapper message header has no Content-Length: ${JSON.stringify(header)}`)
+      if (length === null) {
+        this.broken = new Error(`Content mapper message header has no Content-Length: ${JSON.stringify(header)}`)
+        if (frames.length === 0) throw this.broken
+        return frames
+      }
       const start = end + HEADER_END.length
       const stop = start + Number(length[1])
-      if (this.buffer.byteLength < stop) return messages
-      messages.push(JSON.parse(new TextDecoder().decode(this.buffer.subarray(start, stop))) as Message)
+      if (this.buffer.byteLength < stop) return frames
+      frames.push(parseFrame(this.buffer.subarray(start, stop)))
       this.buffer = this.buffer.slice(stop)
     }
   }
+
+  /** The messages in a chunk, throwing on any frame that isn't one (for reading a peer known to be well behaved). */
+  messages(chunk: Uint8Array): Array<Message> {
+    return this.push(chunk).map((frame) => {
+      if (!frame.ok) throw new Error(frame.error)
+      return frame.message
+    })
+  }
+}
+
+const parseFrame = (body: Uint8Array): Frame => {
+  let message: unknown
+  try {
+    message = JSON.parse(new TextDecoder().decode(body))
+  } catch (error) {
+    return { ok: false, code: -32700, error: `Parse error: ${error instanceof Error ? error.message : String(error)}` }
+  }
+  if (typeof message !== "object" || message === null || Array.isArray(message)) {
+    return { ok: false, code: -32600, error: "Invalid request: a JSON-RPC message must be an object." }
+  }
+  return { ok: true, message: message as Message }
 }
 
 const indexOf = (bytes: Uint8Array, pattern: ReadonlyArray<number>): number => {

@@ -79,21 +79,21 @@ export const openProject = (params: OpenProjectParams): { project: Project; resu
 
   let globals: Project["globals"]
   let globalsSource = ""
+  let globalsPath: string | undefined
   if (options.globalsFile !== undefined) {
     const file = options.globalsFile
     if (typeof file !== "string" || file.length === 0) fail(["globalsFile"], "The 'globalsFile' option must be a file path.")
     else if (params.configFileName === "" && !path.isAbsolute(file)) {
       fail(["globalsFile"], "A relative 'globalsFile' needs a tsconfig.json to be relative to.")
     } else {
-      const absolute = path.resolve(path.dirname(params.configFileName), file)
+      const absolute = params.configFileName === "" ? path.resolve(file) : path.resolve(path.dirname(params.configFileName), file)
+      globalsPath = absolute
       if (!existsSync(absolute)) fail(["globalsFile"], `The globals file '${file}' doesn't exist.`)
       else {
         globalsSource = readFileSync(absolute, "utf8")
-        const declared = globalNames(globalsSource)
-        if (declared === undefined) {
-          fail(["globalsFile"], `The globals file '${file}' doesn't export a 'ForkScriptGlobals' interface or type.`)
-        }
-        globals = { file: absolute, names: declared ?? [] }
+        const declared = readGlobals(globalsSource)
+        if (declared.error !== undefined) fail(["globalsFile"], `The globals file '${file}' ${declared.error}`)
+        globals = { file: absolute, names: declared.names }
       }
     }
   }
@@ -105,16 +105,17 @@ export const openProject = (params: OpenProjectParams): { project: Project; resu
     isolatedDeclarations,
     ...(globals === undefined ? {} : { globals }),
   }
-  // Everything a transform depends on: TypeScript re-transforms the project's files when this changes.
+  // Everything a transform depends on: TypeScript re-transforms the project's files when this changes. The globals
+  // file's path counts as well as its text, since each `.fork` file imports it by a path relative to itself.
   const configIdentity = createHash("sha256")
-    .update(JSON.stringify({ version: VERSION, options: raw, isolatedDeclarations, globalsSource }))
+    .update(JSON.stringify({ version: VERSION, options: raw, isolatedDeclarations, globalsPath: globalsPath ?? null, globalsSource }))
     .digest("hex")
-  const watched = typeof options.globalsFile === "string" && params.configFileName !== "" ? options.globalsFile : undefined
   return {
     project,
     result: {
       configIdentity,
-      watchedFiles: watched === undefined ? [] : [path.resolve(path.dirname(params.configFileName), watched)],
+      // Watched even while it doesn't exist, so creating it re-checks the project.
+      watchedFiles: globalsPath === undefined ? [] : [globalsPath],
       ...(diagnostics.length > 0 ? { optionDiagnostics: diagnostics } : {}),
     },
   }
@@ -139,18 +140,42 @@ export const defaultProject: Project = {
 
 /**
  * The property names of the `ForkScriptGlobals` interface or object type a globals file exports, or undefined when it
- * exports none. Only its own properties count (not ones it `extends`).
+ * exports none (or declares it in a form the mapper can't read). Only its own properties count (not ones it `extends`);
+ * an interface declared more than once has the properties of every declaration.
  */
 export const globalNames = (source: string): Array<string> | undefined => {
+  const read = readGlobals(source)
+  return read.error === undefined ? read.names : undefined
+}
+
+// The names `ForkScriptGlobals` declares, or why they can't be read.
+const readGlobals = (source: string): { readonly names: Array<string>; readonly error?: string } => {
   const tokens = tokenize(source)
+  const names: Array<string> = []
+  let exported = false
+  let found = false
   for (let at = 0; at < tokens.length; at++) {
     const token = tokens[at]!
     if (token.depth !== 0 || token.value !== "ForkScriptGlobals") continue
     const keyword = tokens[at - 1]?.value
-    if ((keyword !== "interface" && keyword !== "type") || tokens[at - 2]?.value !== "export") continue
+    if (keyword !== "interface" && keyword !== "type") continue
+    found = true
+    if (tokens[at - 2]?.value === "export") exported = true
     let open = at + 1
-    while (open < tokens.length && !(tokens[open]!.depth === 0 && tokens[open]!.value === "{")) open++
-    const names: Array<string> = []
+    if (keyword === "type") {
+      // Only an object type literal can be read: `type ForkScriptGlobals = { ... }`.
+      if (tokens[at + 1]?.value !== "=" || tokens[at + 2]?.value !== "{") {
+        return {
+          names: [],
+          error:
+            "declares 'ForkScriptGlobals' as a type the mapper can't read; declare it as an interface (or `type ForkScriptGlobals = { ... }`) listing each global.",
+        }
+      }
+      open = at + 2
+    } else {
+      // `interface ForkScriptGlobals<...> extends ... {`: its body is the first top-level `{`.
+      while (open < tokens.length && !(tokens[open]!.depth === 0 && tokens[open]!.value === "{")) open++
+    }
     for (let i = open + 1; i < tokens.length && tokens[i]!.depth > 0; i++) {
       const key = tokens[i]!
       if (key.depth !== 1 || (key.kind !== "name" && key.kind !== "string")) continue
@@ -159,19 +184,22 @@ export const globalNames = (source: string): Array<string> | undefined => {
       const after = tokens[i + 1]?.value
       if (!startsMember) continue
       if (after === ":" || after === "?" || after === "(" || after === "<") {
-        names.push(key.kind === "string" ? key.value.slice(1, -1) : key.value)
+        const name = key.kind === "string" ? key.value.slice(1, -1) : key.value
+        if (!names.includes(name)) names.push(name)
       }
     }
-    return names
+    if (keyword === "type") break
   }
-  return undefined
+  if (!found || !exported) return { names: [], error: "doesn't export a 'ForkScriptGlobals' interface or type." }
+  return { names }
 }
 
 // The specifier a `.fork` file imports a TypeScript file by: relative, with the extension TypeScript resolves to it.
 const importSpecifier = (fromFile: string, toFile: string): string => {
   let relative = path.relative(path.dirname(fromFile), toFile).split(path.sep).join("/")
   relative = relative.replace(/\.d\.(m|c)?ts$|\.(m|c)?tsx?$/, (_, d?: string, m?: string) => `.${d ?? m ?? ""}js`)
-  return relative.startsWith(".") ? relative : `./${relative}`
+  // A path into a dot-directory (`.config/env.js`) isn't relative to TypeScript: only `./` and `../` are.
+  return relative.startsWith("./") || relative.startsWith("../") ? relative : `./${relative}`
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>

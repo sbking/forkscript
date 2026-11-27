@@ -47,20 +47,30 @@ return { id: ticket.id, labels, checked }
 `,
   // A host importing the program beside Effect TS's own \`Effect\`.
   "host.ts": `import flow from "./flow.fork"
+import fallback from "./fallback.fork"
 import { Effect } from "effect"
-import { ForkScript, type ForkProgram } from "forkscript"
+import { ForkScript, type ForkProgram, type Json } from "forkscript"
 
 type Equal<A, B> = (<X>() => X extends A ? 1 : 2) extends <X>() => X extends B ? 1 : 2 ? true : false
 const exact: Equal<typeof flow, ForkProgram<{ id: string; labels: Array<"bug" | "feature">; checked: boolean }>> = true
+// fallback.fork gives "fallback" when it falls through, which no type can see: it is any JSON, never \`1 | null\`.
+const untyped: Equal<typeof fallback, ForkProgram<Json>> = true
+// @ts-expect-error fallback.fork's result isn't narrowed to its one return
+const narrowed: ForkProgram<1 | null> = fallback
+void narrowed
 
 const runtime = ForkScript.make()
 const res = await runtime.execute(flow, { bindings: { ticket: { id: "T-7", title: "Login fails" } } })
 if (!res.ok) throw new Error(res.error.message)
+// @ts-expect-error a value cut short by maxOutputBytes is a string: check valueTruncated first
+void res.value.labels
+if (res.valueTruncated) throw new Error(res.value)
 const labels: Array<"bug" | "feature"> = res.value.labels
 // @ts-expect-error flow.fork's result has no such field
 void res.value.missing
 const summary = await Effect.runPromise(Effect.succeed(\`\${res.value.id}: \${labels.join(", ")}\`))
-console.log(JSON.stringify({ exact, summary, value: res.value }))
+const fell = await runtime.execute(fallback, { bindings: { flag: false } })
+console.log(JSON.stringify({ exact, untyped, summary, value: res.value, fallback: fell.ok ? fell.value : null }))
 `,
   // A host file in the same program naming the guest \`Effect\` without importing it.
   "leak.ts": `export const leaked = Effect.perform("x")
@@ -97,6 +107,57 @@ return Handlers.run(() => typeof line)
   "partial.fork": `declare const flag: boolean
 if (flag) return 1
 `,
+  // Returns on one path only, and otherwise falls through to an expression, whose value is the result.
+  "fallback.fork": `declare const flag: boolean
+if (flag) return 1
+"fallback"
+`,
+  // Top-level types a declare names, hoisted beside it; one naming the program's own value stays inside; a regular
+  // expression after a condition, whose brackets mustn't swallow the declare after it.
+  "types.fork": `type Ticket = { readonly id: string }
+interface Extra {
+  readonly n: number
+}
+declare const ticket: Ticket & Extra
+declare const text: string
+let hits = 0
+if (text.length > 0) /[{(]/.test(text) && hits++
+declare const more: number
+const Triage = defineEffect("Triage", { label: (_title: string) => returns<"bug" | "feature">() })
+type Label = ReturnType<typeof Triage.label>
+const label: Label = "bug"
+return { id: ticket.id, n: ticket.n + more, hits, label }
+`,
+  // A standalone guest moved in as it was: its forkscript/globals reference and import leak nothing.
+  "migrated.fork": `/// <reference types="forkscript/globals" />
+import type {} from "forkscript/globals"
+
+const Log = defineEffect("Log", { line: (_text: string) => returns<void>() })
+return typeof Log
+`,
+  "declare-global.fork": `declare global {
+  const leakedFromFork: number
+}
+return 1
+`,
+  // Merged declarations of ForkScriptGlobals in a dot-directory.
+  ".config/env.d.ts": `export interface ForkScriptGlobals {
+  readonly db: { query(sql: string): Promise<Array<{ readonly id: number }>> }
+}
+export interface ForkScriptGlobals {
+  readonly fetch: (url: string) => Promise<string>
+}
+`,
+  "alias-env.d.ts": `type Env = { readonly db: number }
+export type ForkScriptGlobals = Env
+export interface Unrelated {
+  readonly wrong: number
+}
+`,
+  // ForkProgramBrand exists only in types.
+  "brand.ts": `import { ForkProgramBrand } from "forkscript/sdk"
+console.log(ForkProgramBrand)
+`,
   "bunfig.toml": `preload = ["@forkscript/content-mapper/bun"]
 `,
 }
@@ -126,12 +187,12 @@ const configs: Record<string, object> = {
       erasableSyntaxOnly: true,
     },
     contentMappers: mapper(),
-    include: ["types.ts", "flow.fork", "own.fork", "host.ts"],
+    include: ["types.ts", "flow.fork", "own.fork", "fallback.fork", "types.fork", "migrated.fork", "host.ts"],
   },
   bundler: {
     compilerOptions: { ...base, module: "ESNext", moduleResolution: "Bundler" },
     contentMappers: mapper(),
-    include: ["types.ts", "flow.fork", "host.ts"],
+    include: ["types.ts", "flow.fork", "fallback.fork", "host.ts"],
   },
   declaration: {
     compilerOptions: { ...base, noEmit: false, declaration: true, emitDeclarationOnly: true, outDir: "out/declaration" },
@@ -157,6 +218,17 @@ const configs: Record<string, object> = {
   export: { compilerOptions: base, contentMappers: mapper(), include: ["bad-export.fork"] },
   noGlobals: { compilerOptions: base, contentMappers: mapper(), include: ["globals.fork"] },
   noSdk: { compilerOptions: base, contentMappers: mapper({ sdkModule: "forkscript-not-installed" }), include: ["flow.fork"] },
+  migratedLeak: { compilerOptions: base, contentMappers: mapper(), include: ["migrated.fork", "leak.ts"] },
+  // The mapper's error is a syntactic one, after which tsc reports no semantic errors: declaration emit shows instead
+  // that the module it checks holds no global.
+  declareGlobal: {
+    compilerOptions: { ...base, noEmit: false, declaration: true, emitDeclarationOnly: true, outDir: "out/declare-global" },
+    contentMappers: mapper(),
+    include: ["declare-global.fork"],
+  },
+  dotGlobals: { compilerOptions: base, contentMappers: mapper({ globalsFile: "./.config/env.d.ts" }), include: ["globals.fork"] },
+  aliasGlobals: { compilerOptions: base, contentMappers: mapper({ globalsFile: "./alias-env.d.ts" }), include: ["globals.fork"] },
+  brand: { compilerOptions: base, include: ["brand.ts"] },
 }
 
 const consumer = await mkdtemp(path.join(tmpdir(), "forkscript-content-mapper-"))
@@ -266,7 +338,70 @@ try {
     exportError.output,
   )
 
-  const expected = { exact: true, summary: "T-7: bug, feature", value: { id: "T-7", labels: ["bug", "feature"], checked: true } }
+  const migratedLeak = await typecheck("migratedLeak")
+  check(
+    "a .fork file referencing forkscript/globals leaks no guest Effect into a host .ts file",
+    migratedLeak.exitCode !== 0 &&
+      /leak\.ts\(1,\d+\): error TS2304: Cannot find name 'Effect'/.test(migratedLeak.output) &&
+      !migratedLeak.output.includes("migrated.fork"),
+    migratedLeak.output,
+  )
+
+  const declareGlobal = await typecheck("declareGlobal")
+  const declareGlobalEmitted = await Bun.file(path.join(consumer, "out/declare-global/declare-global.d.fork.ts")).text().catch(() => "")
+  check(
+    "declare global in a .fork file is the mapper's own error, and the module tsc checks declares no global",
+    declareGlobal.exitCode !== 0 &&
+      declareGlobal.output.includes("declare-global.fork(1,1): error") &&
+      declareGlobal.output.includes("can't declare globals") &&
+      declareGlobalEmitted.includes("ForkProgram") &&
+      !declareGlobalEmitted.includes("leakedFromFork") &&
+      !declareGlobalEmitted.includes("declare global"),
+    `${declareGlobal.output}\n${declareGlobalEmitted}`.trim(),
+  )
+
+  const dotGlobals = await typecheck("dotGlobals")
+  check("a globalsFile in a dot-directory, merging two ForkScriptGlobals declarations, types both globals", dotGlobals.exitCode === 0 && dotGlobals.output === "", dotGlobals.output)
+
+  const aliasGlobals = await typecheck("aliasGlobals")
+  check(
+    "a ForkScriptGlobals alias is an option error, not the next declaration's members",
+    aliasGlobals.exitCode !== 0 && aliasGlobals.output.includes("can't read") && !aliasGlobals.output.includes("wrong"),
+    aliasGlobals.output,
+  )
+
+  const brand = await typecheck("brand", [])
+  check(
+    "ForkProgramBrand can't be imported from forkscript/sdk as a value",
+    brand.exitCode !== 0 && /brand\.ts\(\d+,\d+\): error/.test(brand.output) && brand.output.includes("ForkProgramBrand"),
+    brand.output,
+  )
+  const sdkValue = await $`node -e ${'import("forkscript/sdk").then((sdk) => console.log("ForkProgramBrand" in sdk))'}`.cwd(consumer).nothrow().quiet()
+  check("forkscript/sdk exports no ForkProgramBrand value at run time", sdkValue.stdout.toString().trim() === "false", `${sdkValue.stdout}${sdkValue.stderr}`)
+
+  // The mapper drains its replies before exiting, however large, when its input closes right after the requests.
+  const bigContent = `return "${"x".repeat(300_000)}".length`
+  const requests = [1, 2, 3].map((id) => ({ jsonrpc: "2.0", id, method: "transform", params: { fileName: "/big.fork", content: bigContent, projectHandle: "?" } }))
+  const input = requests.map((request) => {
+    const body = JSON.stringify(request)
+    return `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`
+  })
+  const serverPath = path.join(consumer, "node_modules/@forkscript/content-mapper/dist/server.js")
+  const drained = Bun.spawnSync(["node", serverPath], { stdin: Buffer.from(input.join("")), stdout: "pipe", stderr: "pipe" })
+  const replyIds = [...drained.stdout.toString().matchAll(/"id":(\d+)/g)].map((match) => Number(match[1]))
+  check(
+    "node runs the mapper server, which writes every large reply before it exits at EOF",
+    drained.exitCode === 0 && replyIds.join(",") === "1,2,3" && drained.stdout.length > 900_000,
+    `exit ${drained.exitCode}; ${drained.stdout.length} bytes; ids ${replyIds.join(",")}; ${drained.stderr}`,
+  )
+
+  const expected = {
+    exact: true,
+    untyped: true,
+    summary: "T-7: bug, feature",
+    value: { id: "T-7", labels: ["bug", "feature"], checked: true },
+    fallback: "fallback",
+  }
   const bun = await $`bun host.ts`.cwd(consumer).nothrow().quiet()
   check(
     "Bun runs host.ts, importing flow.fork through @forkscript/content-mapper/bun (bunfig.toml preload)",

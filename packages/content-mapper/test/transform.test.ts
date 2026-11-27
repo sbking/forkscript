@@ -2,6 +2,8 @@ import { describe, expect, it } from "bun:test"
 import { DiagnosticCode, SpanMapKind, type TransformResult } from "../src/protocol.js"
 import { MAIN, PROGRAM, transformFork } from "../src/transform.js"
 
+const text = (content: string) => transformFork(content).text
+
 // The SpanMap and directive invariants TypeScript's `SpanMap.Validate` and directive checks enforce, plus this mapper's
 // own promise: every character of the `.fork` file is copied verbatim exactly once.
 const checkInvariants = (content: string, result: TransformResult) => {
@@ -33,7 +35,10 @@ const checkInvariants = (content: string, result: TransformResult) => {
     for (let i = originalStart; i < originalStart + originalLength; i++) covered[i]!++
     virtualEnd = virtualStart + virtualLength
   }
-  expect(covered.every((count) => count === 1)).toBe(true)
+  // Every character is copied exactly once, but those of a statement the mapper leaves out (`declare global`, or a
+  // reference to forkscript/globals), which are copied not at all.
+  const left = [...content.matchAll(DROPPED)].map((match) => [match.index, match.index + match[0].length] as const)
+  covered.forEach((count, at) => expect([at, count]).toEqual([at, left.some(([start, end]) => start <= at && at < end) ? 0 : 1]))
   // Directives: non-overlapping virtual ranges, each in bounds, none over mapped user code but an `export` keyword.
   const directives = [...result.diagnosticDirectives.directives].sort((a, b) => a[2] - b[2])
   let directiveEnd = 0
@@ -45,6 +50,8 @@ const checkInvariants = (content: string, result: TransformResult) => {
     directiveEnd = end
   }
 }
+
+const DROPPED = /\/\/\/ <reference types="forkscript\/globals" \/>|import type \{\} from "forkscript\/globals"|declare global \{[^}]*\}/g
 
 const corpus: Record<string, string> = {
   simple: "const x = 1\nreturn x\n",
@@ -64,6 +71,9 @@ return enriched`,
   exported: "export const a = 1\nreturn a",
   crlf: 'import type { T } from "t"\r\ndeclare const t: T\r\nreturn t\r\n',
   empty: "",
+  types: "type Ticket = { id: string }\ninterface Extra {\n  n: number\n}\ndeclare const ticket: Ticket & Extra\nreturn ticket.id",
+  migrated: '/// <reference types="forkscript/globals" />\nimport type {} from "forkscript/globals"\ndeclare global { const g: number }\nreturn 1',
+  fallthrough: 'declare const flag: boolean\nif (flag) return 1\n"fallback"',
 }
 
 describe("transformFork", () => {
@@ -123,6 +133,7 @@ describe("transformFork", () => {
   })
 
   it("reports exports, relative value imports, and empty programs", () => {
+    expect(transformFork("type T = 1\ninterface I { a: 1 }").diagnostics.map((d) => d.code)).toEqual([DiagnosticCode.EmptyProgram])
     const codes = (content: string) => transformFork(content).diagnostics.map((d) => [d.code, content.slice(d.start, d.start + d.length)])
     expect(codes("export const a = 1\nreturn a")).toEqual([[DiagnosticCode.Export, "export"]])
     expect(codes('import { helper } from "./helper.js"\nimport { URL } from "url"\nreturn helper')).toEqual([
@@ -135,6 +146,77 @@ describe("transformFork", () => {
     const exported = transformFork(corpus.exported!)
     const ignored = exported.diagnosticDirectives.directives.filter(([, length]) => length > 0)
     expect(ignored.map(([, , start, end]) => exported.text.slice(start, end))).toEqual(["export"])
+  })
+
+  it("hoists top-level types beside the declare statements that name them, unless they name the program's own values", () => {
+    const content = `type Ticket = { id: string }
+interface Extra extends Base {
+  n: number
+}
+declare const ticket: Ticket & Extra
+const Triage = defineEffect("Triage", { label: (_t: string) => returns<"a" | "b">() })
+type Label = ReturnType<typeof Triage.label>
+type Labels = Array<Label>
+type Plain = { label: string; Triage: number }
+const labels: Labels = [Triage.label(ticket.id)]
+return labels`
+    const result = transformFork(content)
+    checkInvariants(content, result)
+    const main = result.text.indexOf(`async function ${MAIN}() {`)
+    for (const hoisted of ["type Ticket = { id: string }", "interface Extra extends Base {", "declare const ticket", "type Plain ="]) {
+      expect([hoisted, result.text.indexOf(hoisted) < main && result.text.indexOf(hoisted) >= 0]).toEqual([hoisted, true])
+    }
+    // `Label` names the program's `Triage`, and `Labels` names `Label`: both stay inside the function.
+    for (const kept of ["type Label = ReturnType", "type Labels = Array<Label>"]) {
+      expect([kept, result.text.indexOf(kept) > main]).toEqual([kept, true])
+    }
+    // A program's own `Cap` or `Continuation` type replaces the preamble's.
+    const own = transformFork("type Cap<E> = { e: E }\ninterface Continuation { x: 1 }\nreturn 1")
+    expect(own.text).not.toContain("type Cap<E> = __fs_Cap<E>;")
+    expect(own.text).not.toContain("type Continuation<Arg = any, Out = any>")
+    expect(own.text).toContain("declare const Continuation: __fs_ContinuationGlobal;")
+    expect(own.text).not.toContain("Cap as __fs_Cap")
+  })
+
+  it("types a program that may end with an expression by its returns or as any JSON", () => {
+    const typing = (content: string) => {
+      const { text } = transformFork(content)
+      return text.includes("__fs_ForkProgram<__fs_ResultOrLast<") ? "last" : text.includes("__fs_ForkProgram<__fs_Result<") ? "return" : "?"
+    }
+    // Falling through runs into an expression statement, whose value the VM gives back: no type can see it.
+    expect(typing('declare const flag: boolean\nif (flag) return 1\n"fallback"')).toBe("last")
+    expect(typing('declare const flag: boolean\nif (flag) return 1; "fallback";')).toBe("last")
+    expect(typing("const x = 1\nx\ntype T = 1\ndeclare const y: T")).toBe("last")
+    expect(typing("const x = 1\nfoo()\n  .bar()")).toBe("last")
+    expect(typing("if (a) {\n  return 1\n}\n(b)")).toBe("last")
+    // Falling through ends in a statement whose value is never the result: undefined, typed as such.
+    expect(typing("declare const flag: boolean\nif (flag) return 1\n")).toBe("return")
+    expect(typing("if (flag) return 1\nelse {\n  log()\n}")).toBe("return")
+    expect(typing("const items = [1]\nreturn items\n  .map((n) => n + 1)\n  .filter(Boolean)")).toBe("return")
+    expect(typing("const x = 1\nconst y = {\n  x,\n}")).toBe("return")
+    expect(typing("try {\n  a()\n} catch {\n  b()\n} finally {\n  c()\n}")).toBe("return")
+    expect(typing("for (const x of y) /[{]/.test(x)")).toBe("return")
+    expect(text("return 1")).toContain("type __fs_Result<R>")
+    expect(text("return 1")).not.toContain("__fs_ResultOrLast")
+  })
+
+  it("leaves out what would change other files' types, and reports declare global", () => {
+    const content = corpus.migrated!
+    const result = transformFork(content)
+    checkInvariants(content, result)
+    expect(result.text).not.toContain("forkscript/globals")
+    expect(result.text).not.toContain("declare global")
+    expect(result.text).not.toContain("const g: number")
+    expect(result.diagnostics.map((d) => [d.code, content.slice(d.start, d.start + d.length)])).toEqual([
+      [DiagnosticCode.GlobalDeclaration, "declare global { const g: number }"],
+    ])
+    const augment = transformFork('declare module "effect" {\n  const extra: 1\n}\nreturn 1')
+    expect(augment.diagnostics.map((d) => d.code)).toEqual([DiagnosticCode.GlobalDeclaration])
+    expect(augment.text).not.toContain('declare module "effect"')
+    // Other references, and the SDK's own globals module under another name, are kept or left out to match.
+    expect(transformFork('/// <reference lib="esnext" />\nreturn 1').text.startsWith('/// <reference lib="esnext" />')).toBe(true)
+    const renamed = transformFork('/// <reference types="my-forkscript/globals" />\nreturn 1', { sdkModule: "my-forkscript" })
+    expect(renamed.text).not.toContain("my-forkscript/globals")
   })
 
   it("transforms a large file in well under a millisecond per kilobyte", () => {

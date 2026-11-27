@@ -22,6 +22,62 @@ interface Other { nope: 1 }
     ).toEqual(["db", "slack", "fetch", "log"])
     expect(globalNames("export type ForkScriptGlobals = { a: 1; b: { c: 2 } }")).toEqual(["a", "b"])
     expect(globalNames("interface ForkScriptGlobals { a: 1 }")).toBeUndefined()
+    // An interface declared more than once has every declaration's properties.
+    expect(
+      globalNames(`export interface ForkScriptGlobals {
+  readonly db: number
+}
+interface Unrelated { other: 1 }
+export interface ForkScriptGlobals {
+  fetch(url: string): Promise<string>
+  db: number
+}
+`),
+    ).toEqual(["db", "fetch"])
+    // An alias of another type can't be read: never the members of whatever declaration comes next.
+    expect(globalNames("type Env = { a: 1 }\nexport type ForkScriptGlobals = Env\ninterface Next { wrong: 1 }")).toBeUndefined()
+    expect(globalNames("export type ForkScriptGlobals = Pick<Env, 'a'>;\nexport interface Next { wrong: 1 }")).toBeUndefined()
+  })
+
+  it("explains a ForkScriptGlobals it can't read, and imports a globals file in a dot-directory relatively", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "forkscript-project-"))
+    try {
+      const configFileName = path.join(dir, "tsconfig.json")
+      await Bun.write(path.join(dir, "alias.d.ts"), "type Env = { a: 1 }\nexport type ForkScriptGlobals = Env\n")
+      await Bun.write(path.join(dir, ".config", "env.d.ts"), "export interface ForkScriptGlobals { db: number }\n")
+      const alias = openProject({ configFileName, projectHandle: "p", options: { globalsFile: "./alias.d.ts" } })
+      expect(alias.result.optionDiagnostics?.[0]?.messageText).toContain("can't read")
+      expect(alias.project.globals?.names).toEqual([])
+      const dotted = openProject({ configFileName, projectHandle: "p", options: { globalsFile: "./.config/env.d.ts" } })
+      expect(transformOptions(dotted.project, path.join(dir, "a.fork")).hostGlobals?.specifier).toBe("./.config/env.js")
+      expect(transformOptions(dotted.project, path.join(dir, "flows", "a.fork")).hostGlobals?.specifier).toBe("../.config/env.js")
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("tells apart projects whose globals files match but live in different places, and watches an absolute one", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "forkscript-project-"))
+    try {
+      const source = "export interface ForkScriptGlobals { db: number }\n"
+      await Bun.write(path.join(dir, "a", "env.d.ts"), source)
+      await Bun.write(path.join(dir, "b", "env.d.ts"), source)
+      const open = (configFileName: string, globalsFile: string) =>
+        openProject({ configFileName, projectHandle: "p", options: { globalsFile } })
+      const a = open(path.join(dir, "a", "tsconfig.json"), "./env.d.ts")
+      const b = open(path.join(dir, "b", "tsconfig.json"), "./env.d.ts")
+      expect(a.result.configIdentity).not.toBe(b.result.configIdentity)
+      // No tsconfig.json: an absolute globals file is still read and watched.
+      const absolute = path.join(dir, "a", "env.d.ts")
+      const inferred = open("", absolute)
+      expect(inferred.result.watchedFiles).toEqual([absolute])
+      expect(inferred.project.globals).toEqual({ file: absolute, names: ["db"] })
+      // A missing file is watched too, so creating it re-checks the project.
+      const missing = open(path.join(dir, "tsconfig.json"), "./later.d.ts")
+      expect(missing.result.watchedFiles).toEqual([path.join(dir, "later.d.ts")])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   it("hashes everything a transform depends on, and watches the globals file", async () => {

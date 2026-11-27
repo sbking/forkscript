@@ -11,6 +11,7 @@ export {
   DiagnosticCode,
   DiagnosticDirectivePolicy,
   FrameReader,
+  type Frame,
   SpanMapKind,
   frame,
   type DiagnosticDirectiveTuple,

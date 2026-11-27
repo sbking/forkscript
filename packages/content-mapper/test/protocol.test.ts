@@ -6,10 +6,21 @@ import { FrameReader, frame, type Message } from "../src/protocol.js"
 
 const server = new URL("../src/server.ts", import.meta.url).pathname
 
-// Talks to a real server process over stdio, as TypeScript does, keeping every byte it writes to stdout.
-const session = async (messages: ReadonlyArray<unknown>, chunkSize?: number) => {
+// A raw frame around any body, JSON or not.
+const rawFrame = (body: string) => {
+  const bytes = new TextEncoder().encode(body)
+  return Buffer.concat([new TextEncoder().encode(`Content-Length: ${bytes.byteLength}\r\n\r\n`), bytes])
+}
+
+// Talks to a real server process over stdio, as TypeScript does, keeping every byte it writes to stdout. A string
+// message is sent as a frame's raw body, and bytes as they are.
+const session = async (messages: ReadonlyArray<unknown>, chunkSize?: number, exitCode = 0) => {
   const child = Bun.spawn([process.execPath, server], { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
-  const bytes = Buffer.concat(messages.map((message) => frame(message)))
+  const bytes = Buffer.concat(
+    messages.map((message) =>
+      typeof message === "string" ? rawFrame(message) : message instanceof Uint8Array ? Buffer.from(message) : frame(message),
+    ),
+  )
   // Arbitrary chunk boundaries: inside headers, inside multi-byte characters, across messages.
   for (let at = 0; at < bytes.length; at += chunkSize ?? bytes.length) {
     child.stdin.write(bytes.subarray(at, at + (chunkSize ?? bytes.length)))
@@ -18,8 +29,8 @@ const session = async (messages: ReadonlyArray<unknown>, chunkSize?: number) => 
   child.stdin.end()
   const stdout = new Uint8Array(await new Response(child.stdout).arrayBuffer())
   const stderr = await new Response(child.stderr).text()
-  expect(await child.exited).toBe(0)
-  const replies = new FrameReader().push(stdout)
+  expect(await child.exited).toBe(exitCode)
+  const replies = new FrameReader().messages(stdout)
   // stdout held nothing but those frames.
   expect(Buffer.concat(replies.map((reply) => frame(reply))).length).toBe(stdout.length)
   return { replies: replies as Array<Message & { result?: any; error?: { code: number; message: string } }>, stderr }
@@ -101,9 +112,49 @@ describe("content mapper server", () => {
     for (let size = 1; size <= bytes.length; size++) {
       const reader = new FrameReader()
       const seen: Array<Message> = []
-      for (let at = 0; at < bytes.length; at += size) seen.push(...reader.push(bytes.subarray(at, at + size)))
+      for (let at = 0; at < bytes.length; at += size) seen.push(...reader.messages(bytes.subarray(at, at + size)))
       expect(seen).toEqual([{ id: 1, text: "é🦀" } as Message, { id: 2 }])
     }
     expect(() => new FrameReader().push(new TextEncoder().encode("Content-Type: x\r\n\r\n{}"))).toThrow("Content-Length")
+  })
+
+  it("reads each frame on its own: a bad body spoils only its own frame", () => {
+    const reader = new FrameReader()
+    const frames = reader.push(Buffer.concat([frame({ id: 1 }), rawFrame("{not json"), rawFrame("null"), frame({ id: 2 })]))
+    expect(frames.map((item) => (item.ok ? item.message.id : item.code))).toEqual([1, -32700, -32600, 2])
+    // A header with no length leaves no way to the next frame: the frames before it come first, then the failure.
+    const broken = new FrameReader()
+    const before = broken.push(Buffer.concat([frame({ id: 3 }), new TextEncoder().encode("X-Nope: 1\r\n\r\n{}"), frame({ id: 4 })]))
+    expect(before.map((item) => item.ok && item.message.id)).toEqual([3])
+    expect(broken.failure?.message).toContain("Content-Length")
+    expect(() => broken.push(new Uint8Array(0))).toThrow("Content-Length")
+  })
+
+  it("answers malformed JSON with a parse error and keeps the frames around it", async () => {
+    const transform = { jsonrpc: "2.0", id: 2, method: "transform", params: { fileName: "/x.fork", content: "return 1", projectHandle: "?" } }
+    const { replies } = await session([{ jsonrpc: "2.0", id: 1, method: "nope" }, "{not json", "[1]", transform])
+    expect(replies.map((reply) => [reply.id, reply.error?.code ?? "ok"])).toEqual([
+      [1, -32601],
+      [null, -32700],
+      [null, -32600],
+      [2, "ok"],
+    ])
+    // A frame with no Content-Length ends the session once everything before it is answered.
+    const { replies: answered, stderr } = await session(
+      [{ jsonrpc: "2.0", id: 3, method: "nope" }, new TextEncoder().encode("X-Nope: 1\r\n\r\n{}"), { jsonrpc: "2.0", id: 4, method: "nope" }],
+      undefined,
+      1,
+    )
+    expect(answered.map((reply) => reply.id)).toEqual([3])
+    expect(stderr).toContain("Content-Length")
+  })
+
+  it("writes every reply before it exits, however much is still queued when its input ends", async () => {
+    // Replies far bigger than a pipe's buffer, the input closed right after the requests.
+    const content = `const s = "${"x".repeat(400_000)}"\nreturn s.length`
+    const requests = [1, 2, 3].map((id) => ({ jsonrpc: "2.0", id, method: "transform", params: { fileName: "/big.fork", content, projectHandle: "?" } }))
+    const { replies } = await session(requests)
+    expect(replies.map((reply) => reply.id)).toEqual([1, 2, 3])
+    expect(replies.every((reply) => reply.result.text.includes(content))).toBe(true)
   })
 })

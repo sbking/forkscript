@@ -4,8 +4,11 @@
 /** The JavaScript module a `.fork` file loads as: `export default "<its source>"`. */
 export const forkModule = (source: string): string => `export default ${JSON.stringify(source)};\n`
 
-/** Whether a path, module id, or URL (with any query or hash) names a `.fork` file. */
-export const isForkFile = (id: string): boolean => /\.fork(?:[?#].*)?$/.test(id)
-
 /** A path, module id, or URL without its query and hash. */
-export const withoutQuery = (id: string): string => id.replace(/[?#].*$/, "")
+export const withoutQuery = (id: string): string => id.replace(/[?#].*$/s, "")
+
+/**
+ * Whether a path, module id, or URL names a `.fork` file. Its query and hash are ignored, so `/a/b.fork?raw` is one
+ * and `/a/module.js?fixture=demo.fork` isn't.
+ */
+export const isForkFile = (id: string): boolean => withoutQuery(id).endsWith(".fork")

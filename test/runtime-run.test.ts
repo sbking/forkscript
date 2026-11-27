@@ -500,6 +500,22 @@ totals
     ])
     // `declare` as a name, or alone on its line, isn't a declaration.
     expect(blanked("const declare = 1\ndeclare\nconst z = 2")).toEqual([])
+    // A default value import named `type` beside braces or before `from` is a value import; `import type from from` isn't.
+    expect(blanked('import type, { URL } from "url"\nimport type, * as ns from "n"\nimport type from from "f"')).toEqual([
+      'import type from from "f"',
+    ])
+    expect(values('import type, { URL } from "url"\nimport type, * as ns from "n"')).toEqual([
+      'import type, { URL } from "url"',
+      'import type, * as ns from "n"',
+    ])
+    // A regular expression right after a control-flow condition's `)` is one, not a division: its `{` opens nothing.
+    expect(blanked('if (ok) /[{]/.test(text);\ndeclare const a: string')).toEqual(["declare const a: string"])
+    expect(blanked('while (x) /[(]/.exec(s)\nfor (;;) /[[]/u.test(s)\nfor await (const y of z) /{/.test(y)\ndeclare const b: 1')).toEqual([
+      "declare const b: 1",
+    ])
+    // After any other `)` a `/` divides.
+    expect(blanked('const q = (a) / 2 / (b)\ndeclare const c: 1')).toEqual(["declare const c: 1"])
+    expect(blanked('x.if (a) / 2; declare const d: 1')).toEqual(["declare const d: 1"])
     // Blanking keeps every line break, so the rest of the program keeps its lines and columns.
     const code = 'import type {\n  A,\n} from "a"\nreturn 1'
     const out = blankTopLevelTypeDeclarations(code)
@@ -540,6 +556,10 @@ return [text, n + 1, shape.label]
       'import type {} from "forkscript/globals"\nconst t: number[] = [1]\nt\n',
       // Value imports, and a braced type-only one, above a top-level return: a function can't hold an import.
       'import { type Cap } from "forkscript"\nimport { URL as U, type URLSearchParams } from "url"\nconst host: string = new U("http://a.b/").host\nreturn host\n',
+      // A default value import named `type`, which must survive the wrapping.
+      'import type, { URL } from "url"\nconst host: string = new URL("http://a.b/").host\nreturn [typeof type.URLSearchParams, host]\n',
+      // A regular expression after a condition, whose `{` mustn't hide the declare after it.
+      'declare const text: string\nlet hits = 0\nif (text.length > 0) /[{]/.test(text) && hits++\ndeclare const more: number\nreturn [hits, more]\n',
     ]
     const script = `const { stripTypeScript } = await import(process.argv[2])
 const sources = JSON.parse(process.argv[3])
@@ -559,6 +579,15 @@ console.log(JSON.stringify(sources.map((source) => stripTypeScript(source))))
     expect(valueOf(await plain.execute(stripped[1]!))).toEqual([1])
     expect(valueOf(await plain.execute(stripped[2]!))).toBe("a.b")
     expect(stripped[2]!.startsWith(" ".repeat('import { type Cap } from "forkscript"'.length) + "\nimport {")).toBe(true)
+    expect(valueOf(await plain.execute(stripped[3]!))).toEqual(["function", "a.b"])
+    expect(valueOf(await plain.execute(stripped[4]!, { bindings: { text: "a{b", more: 7 } }))).toEqual([1, 7])
+  })
+
+  it("keeps a default import named type and a regex after a condition under Bun's stripping too", async () => {
+    const named = 'import type, { URL } from "url"\nconst host: string = new URL("http://a.b/").host\nreturn [typeof type.URLSearchParams, host]\n'
+    expect(valueOf(await runtime.execute(named))).toEqual(["function", "a.b"])
+    const regex = 'declare const text: string\nlet hits = 0\nif (text.length > 0) /[{]/.test(text) && hits++\ndeclare const more: number\nreturn [hits, more]\n'
+    expect(valueOf(await runtime.execute(regex, { bindings: { text: "a{b", more: 7 } }))).toEqual([1, 7])
   })
 
   it("strips a type-only import above a top-level return", async () => {
