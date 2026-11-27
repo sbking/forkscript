@@ -1154,7 +1154,7 @@ impl HostContinuation {
         &self.snapshot
     }
 
-    /// Serializes this host continuation into an authenticated, encrypted `EFFSEAL2` byte envelope sealed with the
+    /// Serializes this host continuation into an authenticated, encrypted byte envelope sealed with the
     /// runtime's continuation key (`Runtime::continuation_key`). Transfers ownership of any captured durable calls.
     /// Resume later (even in another process or with hot-swapped `HostEffect` handlers) via
     /// [`Runtime::resume_continuation`](crate::Runtime::resume_continuation),

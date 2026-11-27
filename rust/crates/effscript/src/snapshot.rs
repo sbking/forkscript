@@ -2484,7 +2484,7 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
     let expected = build_id();
     if build != expected {
         return Err(SnapshotError::new(format!(
-            "This state was saved by another psychoscript build ({build}); this runtime is {expected}, so it can't resume it."
+            "This state was saved by another effscript build ({build}); this runtime is {expected}, so it can't resume it."
         )));
     }
     let source = field(header, "source")?;
@@ -4531,7 +4531,7 @@ enum ObjRefCode {
 }
 
 /// Serializes guest continuation `root_k` (including its capture-time trail view, worlds, closures, async coroutines,
-/// and guards) into an authenticated, encrypted `EFFSEAL2` envelope sealed with `vm.host.continuation_key`.
+/// and guards) into an authenticated, encrypted continuation envelope sealed with `vm.host.continuation_key`.
 pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, ContSerErr> {
     let (op_name, root_trail, root_settlings) = match vm.heap.get(root_k as usize).map(|o| &o.kind)
     {
@@ -5838,7 +5838,7 @@ fn validate_cont_record(
     Ok(())
 }
 
-/// Authenticates, validates, and atomically restores an `EFFSEAL2` guest continuation (`k.toBytes()`) into `vm`.
+/// Authenticates, validates, and atomically restores a sealed guest continuation (`k.toBytes()`) into `vm`.
 pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id, String> {
     fn fail(msg: impl fmt::Display) -> String {
         format!("Invalid continuation: {msg}")

@@ -14,8 +14,8 @@ import { HostWork } from "../src/runtime/contract.js"
 import { deserializeContinuation } from "../src/effects.js"
 import { hostsId } from "../src/snapshot/snapshot.js"
 
-const CONTINUATION_FORMAT = "effscript-continuation-v3"
-const SHARED_KEY = "audit-shared-continuation-key"
+const CONTINUATION_FORMAT = "effscript-continuation-v1"
+const SHARED_KEY = "shared-continuation-test-key"
 const sharedKeyBytes = new TextEncoder().encode(SHARED_KEY)
 
 /** Seals an arbitrary continuation payload with `SHARED_KEY`, as a runtime holding that key would. */
@@ -42,8 +42,8 @@ const runTS = async (
   return result.value
 }
 
-describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
-  it("1. isolates guest Effect.deserialize from live intrinsics, anchors, and code cache on malformed payloads", async () => {
+describe("Continuation deserialization, transactional worlds, guards, and SDK invariants", () => {
+  it("isolates guest Effect.deserialize from live intrinsics, anchors, and code cache on malformed payloads", async () => {
     // Defense in depth: payloads sealed with the runtime's own key still go through every structural check.
     const forged = {
       // (a) Attempt to overwrite live Array.prototype via '@' record
@@ -106,8 +106,8 @@ describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
       const out: Record<string, string> = {}
       for (const name of Object.keys(forged)) out[name] = testReject(forged[name])
 
-      // Unauthenticated bytes (the old unsealed JSON format) are refused before anything is parsed
-      out.unsealed = testReject(Array.from(new TextEncoder().encode(JSON.stringify({ format: "effscript-continuation-v2" }))))
+      // Unauthenticated bytes (plain unsealed JSON) are refused before anything is parsed
+      out.unsealed = testReject(Array.from(new TextEncoder().encode(JSON.stringify({ format: "effscript-continuation-v1" }))))
 
       // Verify live Array.prototype and Promise scheduler are 100% unharmed!
       const mapped = [1, 2, 3].map((x) => x * 10)
@@ -130,7 +130,7 @@ describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
     expect(v.asyncOk).toBe("scheduler-alive")
   })
 
-  it("2. preserves nested handler transactional isolation ([1, 1] after outer + inner multi-shot)", async () => {
+  it("preserves nested handler transactional isolation ([1, 1] after outer + inner multi-shot)", async () => {
     const val = await runTS(`
       const Outer = Effect.op("Outer")
       const Inner = Effect.op("Inner")
@@ -155,7 +155,7 @@ describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
     expect(val).toEqual([1, 1])
   })
 
-  it("3. isolates answer promises across async multi-shot resumptions ([6, 10])", async () => {
+  it("isolates answer promises across async multi-shot resumptions ([6, 10])", async () => {
     const runtime = EffScript.make({
       globals: () => ({
         tick: Host.fn(async () => {
@@ -183,7 +183,7 @@ describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
     if (res.ok) expect(res.value).toEqual([6, 10])
   })
 
-  it("4. propagates handlers across await 0 (already-settled), .then(), .catch(), and .finally()", async () => {
+  it("propagates handlers across await 0 (already-settled), .then(), .catch(), and .finally()", async () => {
     const val = await runTS(`
       const Add = Effect.op("Add")
       const Log = Effect.op("Log")
@@ -230,7 +230,7 @@ describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
     })
   })
 
-  it("5. restores outer scheduler when abandoning an Effect.runDelimited computation without resuming k", async () => {
+  it("restores outer scheduler when abandoning an Effect.runDelimited computation without resuming k", async () => {
     const val = await runTS(`
       const Stop = Effect.op("Stop")
       const inner = Effect.handle(() => {
@@ -249,7 +249,7 @@ describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
     expect(val).toEqual({ inner: 7, outer: 3 })
   })
 
-  it("6 & 16. preserves closures created after cross-program deserialization AND BigInt / special number constants", async () => {
+  it("preserves closures created after cross-program deserialization AND BigInt / special number constants", async () => {
     const runtime = EffScript.make()
     const progA = await runtime.execute(`
       const Pause = Effect.op("Pause")
@@ -289,7 +289,7 @@ describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
     }
   })
 
-  it("7. enforces linear guards across k.clone(), sequential linear performs, and second-perform forks", async () => {
+  it("enforces linear guards across k.clone(), sequential linear performs, and second-perform forks", async () => {
     const val = await runTS(`
       const Step = Effect.op("Step")
 
@@ -367,7 +367,7 @@ describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
     })
   })
 
-  it("8. runs onAbort hooks even when a finally block throws or returns during k.abort()", async () => {
+  it("runs onAbort hooks even when a finally block throws or returns during k.abort()", async () => {
     const val = await runTS(`
       const Pause = Effect.op("Pause")
       const log: string[] = []
@@ -427,7 +427,7 @@ describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
     })
   })
 
-  it("9 & 10. enforces suspend eligibility on Host.effect, replays idempotent calls, and cancels hung Host.effect on timeout/signal", async () => {
+  it("enforces suspend eligibility on Host.effect, replays idempotent calls, and cancels hung Host.effect on timeout/signal", async () => {
     // (a) Non-suspendable in-flight host call blocks Host.effect capture with SuspendError
     const blockingRuntime = EffScript.make({
       globals: () => ({
@@ -516,7 +516,7 @@ describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
     expect(elapsed).toBeLessThan(1500)
   })
 
-  it("11. makes lexical Effect.op genuinely unforgeable by plain strings and hides nonce from .key", async () => {
+  it("makes lexical Effect.op genuinely unforgeable by plain strings and hides nonce from .key", async () => {
     const val = await runTS(`
       const Secret = Effect.op("Secret")
       const leakedKey = Secret.key
@@ -570,7 +570,7 @@ describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
     expect(v.reserved).toContain("reserved lexical capability prefix")
   })
 
-  it("12. clones exotic built-ins (URL, URLSearchParams, Headers, Buffer, TextDecoder) across transactional branches", async () => {
+  it("clones exotic built-ins (URL, URLSearchParams, Headers, Buffer, TextDecoder) across transactional branches", async () => {
     const val = await runTS(`
       const Branch = Effect.op("Branch")
       return Effect.handle(() => {
@@ -608,7 +608,7 @@ describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
     ])
   })
 
-  it("13. preserves k.throw() semantics when a resource guard onFork hook runs on the 2nd shot", async () => {
+  it("preserves k.throw() semantics when a resource guard onFork hook runs on the 2nd shot", async () => {
     const val = await runTS(`
       const Pause = Effect.op("Pause")
       const events: string[] = []
@@ -641,7 +641,7 @@ describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
     })
   })
 
-  it("14 & 15. preserves exact arities in defineEffect (0-arg, defaults, rest, array-arg) and Effect.collector default return", async () => {
+  it("preserves exact arities in defineEffect (0-arg, defaults, rest, array-arg) and Effect.collector default return", async () => {
     const val = await runTS(`
       const Ops = defineEffect("Ops", {
         zero: () => returns<number>(),
@@ -707,7 +707,7 @@ describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
     })
   })
 
-  it("17. installs from a real packed tarball and runs with no 'effect' package present", async () => {
+  it("installs from a real packed tarball and runs with no 'effect' package present", async () => {
     const root = path.resolve(import.meta.dir, "..")
     const work = await mkdtemp(path.join(tmpdir(), "effscript-pack-"))
     try {
@@ -761,7 +761,7 @@ describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
   }, 120_000)
 })
 
-// --- Re-audit of 2bed1b9: authenticated continuation envelopes, atomic import, async multi-shot, scheduler ownership,
+// --- Authenticated continuation envelopes, atomic import, async multi-shot, scheduler ownership,
 // --- linear guards, host-effect durability, and SDK typing.
 
 
@@ -797,8 +797,8 @@ const EXPORT_NESTED = `
   })
 `
 
-describe("Re-audit hardening of 2bed1b9", () => {
-  it("R1. authenticates continuation bytes: tampered, truncated, and foreign-key bytes are refused; a shared key migrates", async () => {
+describe("Authenticated continuation envelopes, atomic import, and async/guard isolation", () => {
+  it("authenticates continuation bytes: tampered, truncated, and foreign-key bytes are refused; a shared key migrates", async () => {
     const exporter = EffScript.make({ continuationKey: SHARED_KEY })
     const exported = await exporter.execute(EXPORT_NESTED)
     expect(exported.ok).toBe(true)
@@ -831,7 +831,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
     expect(() => EffScript.make({ continuationKey: "" })).toThrow(RangeError)
   })
 
-  it("R1. rejects an import atomically: code caches, worlds, and scheduler counters are unchanged", async () => {
+  it("rejects an import atomically: code caches, worlds, and scheduler counters are unchanged", async () => {
     const exporter = EffScript.make({ continuationKey: SHARED_KEY })
     const exported = await exporter.execute(EXPORT_NESTED)
     if (!exported.ok) throw new Error(exported.error.message)
@@ -901,7 +901,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
     expect(vm.sourceCodes.size).toBeGreaterThan(before.sources.length)
   })
 
-  it("R1. full-snapshot restore re-validates and re-hashes imported bytecode units", async () => {
+  it("full-snapshot restore re-validates and re-hashes imported bytecode units", async () => {
     const exporter = EffScript.make({ continuationKey: SHARED_KEY })
     const exported = await exporter.execute(EXPORT_NESTED)
     if (!exported.ok) throw new Error(exported.error.message)
@@ -962,7 +962,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
     expect(await resumed).toMatchObject({ ok: true, value: "go:1" })
   })
 
-  it("R1. the writer enforces the reader's limits, and k.used survives a round trip", async () => {
+  it("the writer enforces the reader's limits, and k.used survives a round trip", async () => {
     const val = await runTS(`
       const Pause = Effect.op("Pause")
       const tooBig = Effect.handle(() => {
@@ -1009,7 +1009,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
     expect(v.oneShot).toBe("TypeError:Cannot serialize consumed one-shot continuation for 'Pause'.")
   })
 
-  it("R2. remaps donor worlds in their own namespace: colliding receiver world ids keep multi-shot isolation", async () => {
+  it("remaps donor worlds in their own namespace: colliding receiver world ids keep multi-shot isolation", async () => {
     const exporter = EffScript.make({ continuationKey: SHARED_KEY })
     const exported = await exporter.execute(EXPORT_NESTED)
     if (!exported.ok) throw new Error(exported.error.message)
@@ -1026,7 +1026,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
     expect(val).toEqual(["a:1", "b:1", "c:1"])
   })
 
-  it("R3. an awaited helper performing after it wakes keeps the async body's post-await work on every shot", async () => {
+  it("an awaited helper performing after it wakes keeps the async body's post-await work on every shot", async () => {
     const runtime = EffScript.make({
       globals: () => ({
         tick: Host.fn(async () => {
@@ -1057,7 +1057,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
     expect(res).toMatchObject({ ok: true, value: [16, 20] })
   })
 
-  it("R4. a user-defined thenable's then (method or getter) runs under the active effect handlers", async () => {
+  it("a user-defined thenable's then (method or getter) runs under the active effect handlers", async () => {
     const val = await runTS(`
       const Ask = Effect.op("Ask")
       const handlers = { [Ask](n: number, k: any) { return k.resume(n + 1) } }
@@ -1079,7 +1079,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
     expect(val).toEqual({ method: 30, getter: 50 })
   })
 
-  it("R5. a reaction runs in the scheduler it was registered in, not the one that settles its promise", async () => {
+  it("a reaction runs in the scheduler it was registered in, not the one that settles its promise", async () => {
     const val = await runTS(`
       let resolveOuter: (v: number) => void = () => {}
       const outer = new Promise<number>((r) => { resolveOuter = r })
@@ -1097,7 +1097,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
     expect(val).toEqual({ inside: 0, log: ["outer-reaction:1"] })
   })
 
-  it("R5. waking cloned frames in forked delimited queues clears their parked entries", () => {
+  it("waking cloned frames in forked delimited queues clears their parked entries", () => {
     const ctx = new Interpreter<never>({ builtins: createBuiltins() })
     const value = runOnVm(
       ctx,
@@ -1119,7 +1119,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
     expect(ctx.vm.scheduler.parked.size).toBe(0)
   })
 
-  it("R7. a guard keeps its owning world through outer resume, inner capture, and abort", async () => {
+  it("a guard keeps its owning world through outer resume, inner capture, and abort", async () => {
     const val = await runTS(`
       const Outer = Effect.op("Outer")
       const Inner = Effect.op("Inner")
@@ -1145,7 +1145,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
     expect(val).toEqual({ result: "inner-aborted", log: ["abort:inner-cancel"] })
   })
 
-  it("R8. k.abort() sees branch-local releases, and every onAbort hook runs even when one throws", async () => {
+  it("k.abort() sees branch-local releases, and every onAbort hook runs even when one throws", async () => {
     const val = await runTS(`
       const Pause = Effect.op("Pause")
       const log: string[] = []
@@ -1192,7 +1192,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
     })
   })
 
-  it("R9. a durable call started before a Host.effect capture belongs to the exported continuation", async () => {
+  it("a durable call started before a Host.effect capture belongs to the exported continuation", async () => {
     let cancels = 0
     let starts = 0
     const pending = Promise.withResolvers<number>()
@@ -1233,7 +1233,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
     expect(cancels).toBe(0)
   })
 
-  it("R10. an abort that arrives while Host.effect work starts still stops that work", async () => {
+  it("an abort that arrives while Host.effect work starts still stops that work", async () => {
     const controller = new AbortController()
     let stopped = false
     let handlerCalls = 0
@@ -1263,7 +1263,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
     expect(stopped).toBe(true)
   })
 
-  it("R-host-globals. snapshot fingerprints cover every real host global, whatever its name, but not effect comodels", () => {
+  it("snapshot fingerprints cover every real host global, whatever its name, but not effect comodels", () => {
     const make = (globals: Record<string, unknown>, effects: Array<readonly [string, unknown]> = []) =>
       new Interpreter<never>({
         builtins: createBuiltins(),
@@ -1277,7 +1277,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
     expect(hostsId(make({}, [["Log.write", Host.fn(() => 2)]]) as any)).toBe(plain)
   })
 
-  it("R12. URL and searchParams clone as one pair whichever is reached first", async () => {
+  it("URL and searchParams clone as one pair whichever is reached first", async () => {
     const val = await runTS(`
       const Branch = Effect.op("Branch")
       return Effect.handle(() => {
@@ -1298,7 +1298,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
     expect(val).toEqual(["https://effscript.dev/p?a=LEFT", "https://effscript.dev/p?a=RIGHT"])
   })
 
-  it("R14. defineEffect pads defaulted spec parameters so k never shifts into one", async () => {
+  it("defineEffect pads defaulted spec parameters so k never shifts into one", async () => {
     const val = await runTS(`
       const Ops = defineEffect("Ops", {
         sum: (a = 1, b = 2) => returns<number>(),
@@ -1319,9 +1319,8 @@ describe("Re-audit hardening of 2bed1b9", () => {
   })
 })
 
-// --- Sign-off audit of 75e2a3a: private envelope bytes and keys with encrypt-then-MAC, `isolate: false` control flow
-// --- and guard ownership, explicit durable handoff, staged cursors, async-generator reactions, hash coverage, writer
-// --- parity, and host-global fingerprints.
+// --- Encrypt-then-MAC envelope security, unisolated control flow and guard ownership, explicit durable handoff,
+// --- staged cursors, async-generator reactions, hash coverage, writer parity, and host-global fingerprints.
 
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex")
 const ascii = (text: string) => new TextEncoder().encode(text)
@@ -1354,8 +1353,8 @@ const durableRuntime = (handler: (arg: unknown, k: any) => unknown) => {
   return { runtime, counts, pending }
 }
 
-describe("Sign-off hardening of 75e2a3a", () => {
-  it("S1. HMAC-SHA256 matches the RFC 4231 known-answer vectors (and SHA-256 its FIPS 180 vector)", () => {
+describe("Encrypt-then-MAC envelope security, unisolated control flow, and durable handoff", () => {
+  it("HMAC-SHA256 matches the RFC 4231 known-answer vectors (and SHA-256 its FIPS 180 vector)", () => {
     expect(hex(sha256(ascii("abc")))).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     const vectors: Array<readonly [Uint8Array, Uint8Array, string]> = [
       // Test case 1
@@ -1398,7 +1397,7 @@ describe("Sign-off hardening of 75e2a3a", () => {
     )
   })
 
-  it("S1. copies the caller's key bytes (a Buffer's slice would alias them) and opens a private copy of the envelope", async () => {
+  it("copies the caller's key bytes (a Buffer's slice would alias them) and opens a private copy of the envelope", async () => {
     // Node's Buffer#slice aliases its buffer: the runtime's key must not change when the caller's Buffer does.
     const keyBuffer = Buffer.from("buffer-held-continuation-key")
     const keyBytes = continuationKeyBytes(keyBuffer)
@@ -1426,7 +1425,7 @@ describe("Sign-off hardening of 75e2a3a", () => {
     expect(new TextDecoder().decode(opened.payload)).toBe(JSON.stringify({ hello: "world" }))
   })
 
-  it("S6. sealed bytes are encrypted: no lexical capability key or readable handler text, and any tampering fails first", async () => {
+  it("sealed bytes are encrypted: no lexical capability key or readable handler text, and any tampering fails first", async () => {
     const exporter = EffScript.make({ continuationKey: SHARED_KEY })
     const exported = await exporter.execute(`
       const Secret = Effect.op("Secret")
@@ -1469,7 +1468,7 @@ describe("Sign-off hardening of 75e2a3a", () => {
     expect(deserializeContinuation(ctx.vm, new Uint8Array(bytes)).opName).toBe("Secret")
   })
 
-  it("S2. isolate: false keeps an awaited helper's multi-shot answers per shot while program objects stay shared", async () => {
+  it("isolate: false keeps an awaited helper's multi-shot answers per shot while program objects stay shared", async () => {
     const runtime = EffScript.make({
       globals: () => ({
         tick: Host.fn(async () => {
@@ -1504,7 +1503,7 @@ describe("Sign-off hardening of 75e2a3a", () => {
     expect(res).toMatchObject({ ok: true, value: [[16, [3]], [20, [3, 5]]] })
   })
 
-  it("S3. isolate: false keeps each guard's logical owner through outer resume, inner capture, and abort", async () => {
+  it("isolate: false keeps each guard's logical owner through outer resume, inner capture, and abort", async () => {
     const val = await runTS(`
       const Outer = Effect.op("Outer")
       const Inner = Effect.op("Inner")
@@ -1554,7 +1553,7 @@ describe("Sign-off hardening of 75e2a3a", () => {
     })
   })
 
-  it("S4. a Host.effect handler that exports k keeps the durable call alive for the restored continuation", async () => {
+  it("a Host.effect handler that exports k keeps the durable call alive for the restored continuation", async () => {
     const { runtime, counts, pending } = durableRuntime((_arg, k) => ({ exported: Array.from(k.toBytes()) }))
     const first = await runtime.execute(`
       const p = job()
@@ -1571,7 +1570,7 @@ describe("Sign-off hardening of 75e2a3a", () => {
     expect(counts).toEqual({ starts: 1, cancels: 0 })
   })
 
-  it("S4. a Host.effect handler that returns or throws without handing k on leaves the durable call to teardown", async () => {
+  it("a Host.effect handler that returns or throws without handing k on leaves the durable call to teardown", async () => {
     const program = `
       const p = job()
       await fastTick()
@@ -1599,7 +1598,7 @@ describe("Sign-off hardening of 75e2a3a", () => {
     expect(throwing.counts).toEqual({ starts: 1, cancels: 1 })
   })
 
-  it("S5. a failed import never leaves a cursor registered on a live host Map", async () => {
+  it("a failed import never leaves a cursor registered on a live host Map", async () => {
     const hostMap = () => new Map([["a", 1], ["b", 2], ["c", 3]])
     const exporter = EffScript.make({ continuationKey: SHARED_KEY, globals: () => ({ hostMap: hostMap() }) })
     const exported = await exporter.execute(`
@@ -1643,7 +1642,7 @@ describe("Sign-off hardening of 75e2a3a", () => {
     expect(live.cursors.length).toBe(cursorsBefore + 1)
   })
 
-  it("S7. forked async generators and async-from-sync iteration settle each branch's own state", async () => {
+  it("forked async generators and async-from-sync iteration settle each branch's own state", async () => {
     const val = await runTS(`
       // return(value) on an unstarted async generator waits on value (an awaitReturn reaction).
       const generators = Effect.explorePromises(async () => {
@@ -1681,7 +1680,7 @@ describe("Sign-off hardening of 75e2a3a", () => {
     expect(new Set(v.adapters)).toEqual(new Set(["1+2,a"]))
   })
 
-  it("S8. a Code's content hash covers finallyOffsets, so a swapped finally table fails import", async () => {
+  it("a Code's content hash covers finallyOffsets, so a swapped finally table fails import", async () => {
     const exporter = EffScript.make({ continuationKey: SHARED_KEY })
     const exported = await exporter.execute(`
       const Pause = Effect.op("Pause")
@@ -1723,7 +1722,7 @@ describe("Sign-off hardening of 75e2a3a", () => {
     expect(deserializeContinuation(ctx.vm, new Uint8Array(bytes)).opName).toBe("Pause")
   })
 
-  it("S10. toBytes() refuses a continuation the reader would refuse (a host function's hooked result)", async () => {
+  it("toBytes() refuses a continuation the reader would refuse (a host function's hooked result)", async () => {
     const runtime = EffScript.make({
       globals: () => ({
         mk: Host.fn(() => ({ greet: () => "hi" }), {
@@ -1755,7 +1754,7 @@ describe("Sign-off hardening of 75e2a3a", () => {
     expect(res.value).toMatch(/forbidden type 'Host(Function|Value)'/)
   })
 
-  it("S11. the host fingerprint covers every registered global by name, primitives and second names included", async () => {
+  it("the host fingerprint covers every registered global by name, primitives and second names included", async () => {
     const make = (globals: Record<string, unknown>) =>
       new Interpreter<never>({ builtins: createBuiltins(), globals: (ctx) => hostGlobals(ctx, globals) })
     const tool = Host.fn(() => 1)
@@ -1792,8 +1791,8 @@ describe("Sign-off hardening of 75e2a3a", () => {
   })
 })
 
-describe("Sign-off hardening of ea4b166", () => {
-  it("T1. isolate: false keeps a resumed shot's guard owner: inner resume, outer resume, then inner abort runs onAbort", async () => {
+describe("Guard ownership, failed resume cleanup, deep cloning, and wire conformance", () => {
+  it("isolate: false keeps a resumed shot's guard owner: inner resume, outer resume, then inner abort runs onAbort", async () => {
     const val = await runTS(`
       const Outer = Effect.op("Outer")
       const Inner = Effect.op("Inner")
@@ -1824,7 +1823,7 @@ describe("Sign-off hardening of ea4b166", () => {
     })
   })
 
-  it("T2. a Host.effect resume that fails before its restored run starts leaves the durable call to teardown", async () => {
+  it("a Host.effect resume that fails before its restored run starts leaves the durable call to teardown", async () => {
     const program = `
       const p = job()
       await fastTick()
@@ -1869,7 +1868,7 @@ describe("Sign-off hardening of ea4b166", () => {
     expect(throwing.counts).toEqual({ starts: 1, cancels: 1 })
   })
 
-  it("T3. isolate: false forks an async generator's pending return(): each shot settles its own result promise", async () => {
+  it("isolate: false forks an async generator's pending return(): each shot settles its own result promise", async () => {
     const val = await runTS(`
       const Choose = Effect.op("Choose")
       return await Effect.handle(async () => {
@@ -1892,7 +1891,7 @@ describe("Sign-off hardening of ea4b166", () => {
     expect(val).toEqual(["A:true", "B:true"])
   })
 
-  it("T4. an isolated fork inside for await over a stateful program sync iterator gives each shot the same remaining sequence", async () => {
+  it("an isolated fork inside for await over a stateful program sync iterator gives each shot the same remaining sequence", async () => {
     const val = await runTS(`
       const Choose = Effect.op("Choose")
       return await Effect.handle(async () => {
@@ -1924,7 +1923,7 @@ describe("Sign-off hardening of ea4b166", () => {
     expect(val).toEqual(["1,2,A,3,4,5", "1,2,B,3,4,5"])
   })
 
-  it("T6. a deep linked chain within budget round-trips through toBytes() and fromBytes() without exhausting the stack", async () => {
+  it("a deep linked chain within budget round-trips through toBytes() and fromBytes() without exhausting the stack", async () => {
     const roundTrip = async (depth: number) =>
       runTS(`
         const Pause = Effect.op("Pause")
@@ -1952,7 +1951,7 @@ describe("Sign-off hardening of ea4b166", () => {
     expect(await roundTrip(20000)).toEqual([`a:20000:${sum(20000)}`, `b:20000:${sum(20000)}`, `live:20000:${sum(20000)}`])
   })
 
-  it("T7. the host fingerprint does not depend on the order globals (or their properties) were added in", () => {
+  it("the host fingerprint does not depend on the order globals (or their properties) were added in", () => {
     const make = (globals: Record<string, unknown>) =>
       new Interpreter<never>({ builtins: createBuiltins(), globals: (ctx) => hostGlobals(ctx, globals) })
     const tool = Host.fn(() => 1)
@@ -1965,17 +1964,17 @@ describe("Sign-off hardening of ea4b166", () => {
     expect(hostsId(make({ tool, limit: 1, alias: tool, tools: { a, b } }) as any)).not.toBe(forward)
   })
 
-  it("T7. EFFSEAL2 full-envelope conformance vector: fixed key, nonce and plaintext give these exact bytes", () => {
+  it("EFFSEAL1 full-envelope conformance vector: fixed key, nonce and plaintext give these exact bytes", () => {
     const key = Uint8Array.from({ length: 32 }, (_, i) => i)
     const nonce = Uint8Array.from({ length: 16 }, (_, i) => 0xa0 + i)
     const domain = CONTINUATION_FORMAT
-    const plaintext = ascii('{"format":"effscript-continuation-v3","vector":"EFFSEAL2 wire conformance"}')
+    const plaintext = ascii('{"format":"effscript-continuation-v1","vector":"EFFSEAL1 wire conformance"}')
     // Computed independently (Python hashlib/hmac) from the format in seal.ts; a Rust port must produce these bytes.
     const expected =
-      "4546465345414c32" + // "EFFSEAL2"
+      "4546465345414c31" + // "EFFSEAL1"
       "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf" + // nonce
-      "341b9982f26a6c9bf280b849163862bcce39f1fdf199f53f262ad4f618df0705" + // tag
-      "5e67a8b2bbd6dd6dc3fa428cfce6db41ab82ca554c2bc2960f1a181dcf332a78dc05e997ef8512925ce7ee8d7e4f100acf5949b22ddd0a0da3d6accfae029fd30f01a3a3e1e4b6d3535952" // ciphertext
+      "6b7a170f3b101f88e0efecbf70d6b47c3281a9808a02218292d0b0a8070225db" + // tag
+      "b9458b2bc858472dbd41caadc054164b010d47ad9dad817c2675467cb19a782a572fb997a7dc5f7540d94f6b53d3fde02862416b82e2f333ea5b7528dcc55fbb61ff64748bb427e65b61ea" // ciphertext
 
     // node:crypto, from the documented construction: SHA-256-CTR under encKey, then HMAC-SHA256 under macKey.
     const nodeHmac = (k: Uint8Array, ...parts: Array<Uint8Array>) => {
@@ -1983,8 +1982,8 @@ describe("Sign-off hardening of ea4b166", () => {
       for (const part of parts) mac.update(part)
       return new Uint8Array(mac.digest())
     }
-    const encKey = nodeHmac(key, ascii("effscript-seal-v2 encryption\0"))
-    const macKey = nodeHmac(key, ascii("effscript-seal-v2 authentication\0"))
+    const encKey = nodeHmac(key, ascii("effscript-seal-v1 encryption\0"))
+    const macKey = nodeHmac(key, ascii("effscript-seal-v1 authentication\0"))
     const ciphertext = new Uint8Array(plaintext.byteLength)
     for (let block = 0; block * 32 < plaintext.byteLength; block++) {
       const counter = new Uint8Array(4)
@@ -1994,7 +1993,7 @@ describe("Sign-off hardening of ea4b166", () => {
         ciphertext[block * 32 + i] = plaintext[block * 32 + i]! ^ stream[i]!
       }
     }
-    const magic = ascii("EFFSEAL2")
+    const magic = ascii("EFFSEAL1")
     const tag = nodeHmac(macKey, magic, ascii(domain + "\0"), nonce, ciphertext)
     const independent = hex(magic) + hex(nonce) + hex(tag) + hex(ciphertext)
     expect(independent).toBe(expected)
@@ -2005,12 +2004,12 @@ describe("Sign-off hardening of ea4b166", () => {
     const opened = openSealed(key, domain, Uint8Array.from(Buffer.from(expected, "hex")))
     expect(opened.ok).toBe(true)
     if (opened.ok) expect(hex(opened.payload)).toBe(hex(plaintext))
-    expect(openSealed(key, "effscript-host-continuation", sealed).ok).toBe(false)
+    expect(openSealed(key, "effscript-host-continuation-v1", sealed).ok).toBe(false)
     expect(() => sealWithNonce(key, domain, plaintext, nonce.subarray(1))).toThrow("16 bytes")
   })
 })
 
-// --- Sign-off audit of 508e1c4: under `isolate: false` a generator is one shared object however the program reaches
+// --- Under `isolate: false` a generator is one shared object however the program reaches
 // --- it, with each shot answering its own copies of the requests pending at capture; every container a clone copies
 // --- fills in bounded stack.
 
@@ -2023,8 +2022,8 @@ const sharedChoose = `{
   },
 }, { isolate: false })`
 
-describe("508e1c4 sign-off: shared generators and bounded clone fills", () => {
-  it("U1. isolate: false keeps one generator however the program reaches it (box.it === it), async and sync", async () => {
+describe("Shared generators under isolate: false and stack-bounded container cloning", () => {
+  it("isolate: false keeps one generator however the program reaches it (box.it === it), async and sync", async () => {
     const atRest = (star: string, step: string) =>
       runTS(`
         const Choose = Effect.op("Choose")
@@ -2044,7 +2043,7 @@ describe("508e1c4 sign-off: shared generators and bounded clone fills", () => {
     expect(await atRest("function*", "")).toEqual(["A:true:2", "B:true:3"])
   })
 
-  it("U2. isolate: false forks a generator body captured mid-run: each shot runs its copy and settles its own requests", async () => {
+  it("isolate: false forks a generator body captured mid-run: each shot runs its copy and settles its own requests", async () => {
     // An effect performed inside the body, with two requests in flight (the second queued behind the first).
     const inBody = await runTS(`
       const Choose = Effect.op("Choose")
@@ -2109,7 +2108,7 @@ describe("508e1c4 sign-off: shared generators and bounded clone fills", () => {
     expect(parked).toEqual(["Ax:y:true", "Bx:y:true"])
   })
 
-  it("U3. isolate: false forks a pending return() and the requests queued behind it, and keeps box.it === it", async () => {
+  it("isolate: false forks a pending return() and the requests queued behind it, and keeps box.it === it", async () => {
     const val = await runTS(`
       const Choose = Effect.op("Choose")
       return await Effect.handle(async () => {
@@ -2130,7 +2129,7 @@ describe("508e1c4 sign-off: shared generators and bounded clone fills", () => {
     expect(val).toEqual(["A:true:true:true:true", "B:true:true:true:true"])
   })
 
-  it("U4. a forked async generator body's own requests round-trip through toBytes() and fromBytes()", async () => {
+  it("a forked async generator body's own requests round-trip through toBytes() and fromBytes()", async () => {
     // Captured mid-body with a second request queued: the continuation's body carries its own copies of both.
     const program = (iso: string) =>
       runTS(`
@@ -2157,7 +2156,7 @@ describe("508e1c4 sign-off: shared generators and bounded clone fills", () => {
     expect(await program("{}")).toEqual(expected)
   })
 
-  it("U5. a deep WeakMap chain clones in bounded stack: toBytes() and fromBytes() under isolate: false, and live", async () => {
+  it("a deep WeakMap chain clones in bounded stack: toBytes() and fromBytes() under isolate: false, and live", async () => {
     const chain = (depth: number) => `
       const K = {}
       let head: any = undefined

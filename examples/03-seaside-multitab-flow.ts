@@ -3,7 +3,7 @@
  *
  * Demonstrates:
  *  - Straight-line imperative wizard/checkout code with ordinary mutable local variables (`cart`, `total`, `prefs` Map)
- *  - Host `UI.render` (`Host.effect`) captures live execution frames as URL-safe `EFFSEAL2` tokens (`?k=...`)
+ *  - Host `UI.render` (`Host.effect`) captures live execution frames as URL-safe continuation tokens (`?k=...`)
  *  - Cloning/forking a live wizard into Tab B mid-flow without leaking Tab A's subsequent mutations
  *  - Clicking the browser Back button (resuming an earlier step's sealed continuation token)
  *  - Tampered URL token rejection before deserialization

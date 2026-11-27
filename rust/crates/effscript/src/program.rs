@@ -984,7 +984,7 @@ fn restore(
     Ok(r)
 }
 
-/// Seals a [`HostContinuation`](crate::HostContinuation) snapshot into an authenticated `EFFSEAL2` envelope.
+/// Seals a [`HostContinuation`](crate::HostContinuation) snapshot into an authenticated, encrypted continuation envelope.
 pub(crate) fn encode_host_continuation(key: &[u8], op: &str, snapshot: &Snapshot) -> Vec<u8> {
     let payload = serde_json::json!({
         "format": crate::seal::HOST_CONTINUATION_DOMAIN,
@@ -1002,7 +1002,7 @@ pub(crate) fn encode_host_continuation(key: &[u8], op: &str, snapshot: &Snapshot
 /// Maximum accepted sealed host continuation envelope size (64 MiB).
 const MAX_HOST_CONTINUATION_BYTES: usize = 64 * 1024 * 1024;
 
-/// Authenticates and decrypts an `EFFSEAL2` host continuation envelope back into its [`Snapshot`].
+/// Authenticates and decrypts a sealed host continuation envelope back into its [`Snapshot`].
 pub(crate) fn decode_host_continuation(
     key: &[u8],
     bytes: &[u8],
@@ -1136,10 +1136,13 @@ fn round_trips(shared: &Shared) -> bool {
 
 /// Whether the round-trip test mode is on: every run is saved to bytes and restored into a brand-new VM at every
 /// host stop and after 64 loop iterations, then 128, 256 and so on, proving its state is plain data. Internal; tests turn it on with
-/// `PSYCHOSCRIPT_ROUNDTRIP=1`.
+/// `EFFSCRIPT_ROUNDTRIP=1` (or `PSYCHOSCRIPT_ROUNDTRIP=1`).
 fn roundtrip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("PSYCHOSCRIPT_ROUNDTRIP").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var_os("EFFSCRIPT_ROUNDTRIP").is_some_and(|v| v == "1")
+            || std::env::var_os("PSYCHOSCRIPT_ROUNDTRIP").is_some_and(|v| v == "1")
+    })
 }
 
 const ROUNDTRIP_TICKS: u32 = 64;

@@ -96,7 +96,7 @@ impl Worker {
             waker: waker.clone(),
         };
         let thread = std::thread::Builder::new()
-            .name("psychoscript-run".into())
+            .name("effscript-run".into())
             .stack_size(RUN_STACK_BUDGET + THREAD_STACK_BASE)
             .spawn(move || {
                 while let Ok(mut r) = runs.recv() {

@@ -71,16 +71,19 @@ fn same(a: &Json, b: &Json) -> bool {
 }
 
 /// Runs the test `name` of this test binary again, in a child process in the round-trip test mode
-/// (`PSYCHOSCRIPT_ROUNDTRIP=1`, which the runtime reads once per process): every run is saved to bytes and restored in
-/// a brand-new VM at each host stop and every so many loop iterations. Nothing to do when this process is in it.
+/// (`EFFSCRIPT_ROUNDTRIP=1` / `PSYCHOSCRIPT_ROUNDTRIP=1`, which the runtime reads once per process): every run is saved
+/// to bytes and restored in a brand-new VM at each host stop and every so many loop iterations. Nothing to do when
+/// this process is in it.
 pub fn in_round_trip_mode(name: &str) {
-    if std::env::var_os("PSYCHOSCRIPT_ROUNDTRIP").is_some_and(|v| v == "1") {
+    if std::env::var_os("EFFSCRIPT_ROUNDTRIP").is_some_and(|v| v == "1")
+        || std::env::var_os("PSYCHOSCRIPT_ROUNDTRIP").is_some_and(|v| v == "1")
+    {
         return;
     }
     let exe = std::env::current_exe().expect("the test binary");
     let out = Command::new(exe)
         .args([name, "--exact", "--test-threads=1"])
-        .env("PSYCHOSCRIPT_ROUNDTRIP", "1")
+        .env("EFFSCRIPT_ROUNDTRIP", "1")
         .output()
         .expect("the test binary runs");
     let stdout = String::from_utf8_lossy(&out.stdout);

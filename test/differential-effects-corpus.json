@@ -156,7 +156,7 @@
     "name": "21_guest_to_bytes_from_bytes_multishot_and_trail",
     "code": "const Pause = Effect.op('Pause');\nconst Inner = Effect.op('Inner');\nlet leak;\nconst bytes = Effect.handle(() => {\n  const box = { n: 10 };\n  const big = 9007199254740993n;\n  const arr = new Uint8Array([3, 4]);\n  const m = new Map([['k', 7]]);\n  leak = box;\n  return Effect.handle(() => {\n    const x = Effect.perform(Pause, 0);\n    const y = Effect.perform(Inner, x);\n    box.n += x;\n    arr[0] += x;\n    return [box.n, String(big + BigInt(x)), arr[0], m.get('k'), y];\n  }, {\n    [Inner](v, k) { return k.resume(v * 3); },\n  });\n}, {\n  [Pause](_v, k) {\n    leak.n = 999;\n    return k.toBytes();\n  },\n});\nconst magic = Array.from(bytes.slice(0, 8)).map((c) => String.fromCharCode(c)).join('');\nconst k2 = Continuation.fromBytes(bytes);\nreturn { magic, s1: k2.resume(2), s2: k2.resume(5) };",
     "expected": {
-      "magic": "EFFSEAL2",
+      "magic": "EFFSEAL1",
       "s1": [12, "9007199254740995", 5, 7, 6],
       "s2": [15, "9007199254740998", 8, 7, 15]
     }

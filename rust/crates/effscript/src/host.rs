@@ -296,7 +296,7 @@ pub struct RunHost {
     pub(crate) globals: Globals,
     /// Host handlers for unhandled named algebraic effects.
     pub(crate) effects: HostEffects,
-    /// Secret key authenticating and encrypting `EFFSEAL2` continuation envelopes for this runtime.
+    /// Secret key authenticating and encrypting continuation envelopes for this runtime.
     pub(crate) continuation_key: Arc<[u8]>,
     /// Module names that load a global, beyond its own name.
     pub(crate) modules: Arc<[(String, String)]>,

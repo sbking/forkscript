@@ -1,12 +1,12 @@
 /**
- * Flagship Demo 1: Durable Branching AI Agent + EFFSEAL2 Continuation Teleportation
+ * Flagship Demo 1: Durable Branching AI Agent + Portable Continuation Teleportation
  *
  * Demonstrates:
  *  - Level 1 (`Effect.intercept`), Level 2 (`Effect.collector`), and flat `Handlers` pipelines
  *  - Isolated transactional worlds per candidate branch (failed/pruned mutations vanish cleanly)
  *  - Shared `Effect.shared` dollar budget across branches
  *  - `k.abort()` unwinding `finally` resource cleanup while skipping `catch`
- *  - `Host.effect` pausing mid-workflow and sealing live execution state to `EFFSEAL2` bytes (`k.toBytes()`)
+ *  - `Host.effect` pausing mid-workflow and sealing live execution state to authenticated bytes (`k.toBytes()`)
  *  - Cryptographic rejection of wrong keys and 1-bit tampering
  *  - Resuming the exact same bytes in a brand-new runtime with a hot-swapped production LLM handler
  *  - Optional `effscript/effect` Effect TS `Layer` / `Context.Service` variant
@@ -136,7 +136,7 @@ const candidates = Handlers
 
 const winner = candidates.reduce((best, cur) => (cur.score > best.score ? cur : best))
 
-// Unhandled effect handled on the host by Host.effect -> captures EFFSEAL2 bytes and suspends!
+// Unhandled effect handled on the host by Host.effect -> captures authenticated continuation bytes and suspends!
 const decision = Approval.request({
   ticketId: "CHG-409",
   winner,
@@ -186,7 +186,7 @@ export async function runDurableBranchingAgent(): Promise<DurableAgentDemoOutput
   const continuationKey = crypto.getRandomValues(new Uint8Array(32))
   let sealedBytes: Uint8Array | undefined
 
-  // Runtime V1: Draft model + Approval gate that freezes the continuation to EFFSEAL2 bytes
+  // Runtime V1: Draft model + Approval gate that freezes the continuation to authenticated bytes
   const runtimeV1 = EffScript.make({
     continuationKey,
     effects: () => ({
@@ -208,7 +208,7 @@ export async function runDurableBranchingAgent(): Promise<DurableAgentDemoOutput
     throw new Error(`Demo 1 pause failed (${pausedRes.error.kind}): ${pausedRes.error.message}`)
   }
   if (!sealedBytes) {
-    throw new Error("Expected Host.effect to capture sealed EFFSEAL2 continuation bytes.")
+    throw new Error("Expected Host.effect to capture sealed continuation bytes.")
   }
 
   const magic = new TextDecoder().decode(sealedBytes.subarray(0, 8))

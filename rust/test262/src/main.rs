@@ -1,8 +1,8 @@
-//! Runs the reference's pinned test262 file set through PsychoScript with the reference harness semantics
+//! Runs the reference's pinned test262 file set through EffScript with the reference harness semantics
 //! (`test/test262/run.ts`) and checks the outcome in both directions: against
 //! `test262/rust-skipped.txt` (gaps here) and `test262/reference-gaps.txt` (gaps in the reference).
 //!
-//! Usage: psychoscript-test262 --root DIR --reference-skipped FILE --skipped FILE --reference-gaps FILE
+//! Usage: effscript-test262 --root DIR --reference-skipped FILE --skipped FILE --reference-gaps FILE
 //!        [--write] [--jobs N] [prefix]
 //!
 //! - `--root` is the synced tree holding `built-ins/` and `language/`; see `test262/run.sh`.
@@ -274,7 +274,7 @@ fn main() -> ExitCode {
 fn usage(problem: &str) -> ExitCode {
     eprintln!("{problem}");
     eprintln!(
-        "usage: psychoscript-test262 --root DIR --reference-skipped FILE --skipped FILE --reference-gaps FILE [--write] [--jobs N] [prefix]"
+        "usage: effscript-test262 --root DIR --reference-skipped FILE --skipped FILE --reference-gaps FILE [--write] [--jobs N] [prefix]"
     );
     ExitCode::FAILURE
 }

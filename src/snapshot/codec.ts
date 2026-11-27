@@ -188,7 +188,7 @@ const symbolNames = new Map([...symbols].map(([name, symbol]) => [symbol, name])
 
 /** How one class saves: its own fields in order, and how a restored instance is made whole. */
 /** What `DecodeEnv.external` returns for an external value that decodes to `undefined` (a dropped source site). */
-export const EXTERNAL_UNDEFINED: unique symbol = Symbol("psychoscript.externalUndefined")
+export const EXTERNAL_UNDEFINED: unique symbol = Symbol("effscript.externalUndefined")
 
 export type ClassSpec = {
   readonly name: string

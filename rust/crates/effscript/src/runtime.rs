@@ -185,7 +185,7 @@ pub(crate) struct Setup {
     pub modules: Arc<[(String, String)]>,
     pub limits: Limits,
     pub translate: Translate,
-    /// Secret key authenticating and encrypting `EFFSEAL2` continuation envelopes (`k.toBytes()` / `HostContinuation::to_bytes()`).
+    /// Secret key authenticating and encrypting continuation envelopes (`k.toBytes()` / `HostContinuation::to_bytes()`).
     pub continuation_key: Arc<[u8]>,
 }
 
@@ -386,7 +386,7 @@ impl Runtime {
         Program::resume(self, &state)
     }
 
-    /// Resumes an authenticated `EFFSEAL2` [`HostContinuation::to_bytes`](crate::HostContinuation::to_bytes)
+    /// Resumes an authenticated [`HostContinuation::to_bytes`](crate::HostContinuation::to_bytes)
     /// envelope synchronously with `value`, allowing hot-swapped `HostEffect` handlers on this runtime.
     pub fn resume_continuation(
         &self,
@@ -405,7 +405,7 @@ impl Runtime {
         })
     }
 
-    /// Resumes an authenticated `EFFSEAL2` [`HostContinuation::to_bytes`](crate::HostContinuation::to_bytes)
+    /// Resumes an authenticated [`HostContinuation::to_bytes`](crate::HostContinuation::to_bytes)
     /// envelope asynchronously with `value`.
     pub async fn resume_continuation_async(
         &self,
@@ -424,7 +424,7 @@ impl Runtime {
         })
     }
 
-    /// Throws `error` into an authenticated `EFFSEAL2` host continuation envelope synchronously.
+    /// Throws `error` into an authenticated host continuation envelope synchronously.
     pub fn throw_continuation(
         &self,
         bytes: &[u8],
@@ -442,7 +442,7 @@ impl Runtime {
         })
     }
 
-    /// Throws `error` into an authenticated `EFFSEAL2` host continuation envelope asynchronously.
+    /// Throws `error` into an authenticated host continuation envelope asynchronously.
     pub async fn throw_continuation_async(
         &self,
         bytes: &[u8],
@@ -460,7 +460,7 @@ impl Runtime {
         })
     }
 
-    /// Aborts an authenticated `EFFSEAL2` host continuation envelope synchronously (unwinding `finally` blocks and
+    /// Aborts an authenticated host continuation envelope synchronously (unwinding `finally` blocks and
     /// running unreleased `ResourceGuard` `onAbort` hooks).
     pub fn abort_continuation(
         &self,
@@ -479,7 +479,7 @@ impl Runtime {
         })
     }
 
-    /// Aborts an authenticated `EFFSEAL2` host continuation envelope asynchronously.
+    /// Aborts an authenticated host continuation envelope asynchronously.
     pub async fn abort_continuation_async(
         &self,
         bytes: &[u8],

@@ -1,4 +1,4 @@
-//! PsychoScript: a confined, JavaScript-like language whose programs call the host's functions, embeddable in Rust.
+//! EffScript: a confined, JavaScript/TypeScript bytecode VM with algebraic effects, multi-shot transactional worlds, and authenticated portable continuations, embeddable in Rust.
 //!
 //! This crate is the Rust implementation of the language whose reference is the TypeScript package in `src/` of
 //! this repository: [`Runtime`] is `Runtime.make`, [`HostFunction`] is `Host.fn`, [`DurableFunction`] is `Host.durableFn`,

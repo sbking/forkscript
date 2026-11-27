@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the reference's pinned test262 file set through PsychoScript and checks both gap lists:
+# Runs the reference's pinned test262 file set through EffScript and checks both gap lists:
 # test262/rust-skipped.txt (fails here, passes in the reference) and test262/reference-gaps.txt (passes here, skipped by
 # the reference, and still failing when the reference runs it).
 # Usage: bash test262/run.sh [--write] [prefix]. Extra arguments go to the runner; see test262/src/main.rs.
@@ -7,12 +7,13 @@
 # - Clones tc39/test262 at the reference manifest's revision into TEST262_CHECKOUT (default: a cache directory).
 # - Runs the reference's own sync script into TEST262_FILES (default: target/test262), so the file set and its
 #   filters are exactly the reference's.
-# - The reference is the repository root; set PSYCHOSCRIPT_REF to another package directory to override it.
+# - The reference is the repository root; set EFFSCRIPT_REF (or PSYCHOSCRIPT_REF) to another package directory to override it.
 # Needs git, bun, cargo, and the reference package's dependencies installed (bun install).
 set -euo pipefail
-[ -n "${PSYCHOSCRIPT_REF:-}" ] && PSYCHOSCRIPT_REF=$(cd "$PSYCHOSCRIPT_REF" && pwd)
+REF_OVERRIDE=${EFFSCRIPT_REF:-${PSYCHOSCRIPT_REF:-}}
+[ -n "$REF_OVERRIDE" ] && REF_OVERRIDE=$(cd "$REF_OVERRIDE" && pwd)
 cd "$(dirname "$0")/.."
-REF_PKG=${PSYCHOSCRIPT_REF:-..}
+REF_PKG=${REF_OVERRIDE:-..}
 MANIFEST=$REF_PKG/test/test262/manifest.json
 [ -f "$MANIFEST" ] || { echo "reference test262 manifest not found at $MANIFEST" >&2; exit 1; }
 REVISION=$(sed -nE 's/^ *"revision": *"([0-9a-f]+)".*/\1/p' "$MANIFEST")
@@ -42,9 +43,9 @@ if [ "$(cat "$FILES/stamp" 2>/dev/null)" != "$REVISION $(cksum <"$MANIFEST") $(c
   echo "$REVISION $(cksum <"$MANIFEST") $(cksum <"$REF_PKG/script/sync-test262.ts")" >"$FILES/stamp"
 fi
 
-cargo build --release --locked -p psychoscript-test262 >&2
+cargo build --release --locked -p effscript-test262 >&2
 status=0
-target/release/psychoscript-test262 \
+target/release/effscript-test262 \
   --root "$SYNCED" \
   --reference-skipped "$REF_PKG/test/test262/skipped.txt" \
   --skipped test262/rust-skipped.txt \

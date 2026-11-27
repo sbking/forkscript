@@ -14,12 +14,12 @@ function assert(cond: unknown, msg: string): asserts cond {
 async function main() {
   const startAll = performance.now()
 
-  // 1. Durable Branching Agent + EFFSEAL2 + Effect Layer variant
+  // 1. Durable Branching Agent + Sealed Continuations + Effect Layer variant
   const t1 = performance.now()
   const d1 = await runDurableBranchingAgent()
   const d1Fx = await runEffectLayerVariant()
   assert(d1.paused.status === "awaiting_approval", "Demo 1 paused status")
-  assert(d1.paused.magic === "EFFSEAL2", "Demo 1 EFFSEAL2 envelope header")
+  assert(d1.paused.magic === "EFFSEAL1", "Demo 1 continuation envelope header")
   assert(d1.paused.sealedBytesLength > 100, "Demo 1 sealed byte count")
   assert(d1.security.wrongKeyRejected.includes("authentication failed"), "Demo 1 wrong-key rejection")
   assert(d1.security.tamperedBitRejected.includes("authentication failed"), "Demo 1 bit-flip rejection")
@@ -36,7 +36,7 @@ async function main() {
   assert(d1.deniedOutcome.status === "cancelled", "Demo 1 counterfactual denied branch")
   assert((d1Fx.resumed as { status: string }).status === "shipped", "Demo 1 Effect TS Layer variant")
   console.log(
-    `[PASS] Demo 1: Durable Branching Agent (${d1.paused.sealedBytesLength}B EFFSEAL2, ${(performance.now() - t1).toFixed(1)}ms)`,
+    `[PASS] Demo 1: Durable Branching Agent (${d1.paused.sealedBytesLength}B sealed, ${(performance.now() - t1).toFixed(1)}ms)`,
   )
 
   // 2. Deterministic Simulation & Exhaustive Fault Injection

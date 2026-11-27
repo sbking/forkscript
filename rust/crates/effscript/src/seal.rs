@@ -1,18 +1,18 @@
-//! Authenticated, encrypted continuation envelopes (`EFFSEAL2` — Encrypt-then-MAC), wire-compatible byte-for-byte
+//! Authenticated, encrypted continuation envelopes (Encrypt-then-MAC), wire-compatible byte-for-byte
 //! with the TypeScript reference implementation in `src/runtime/seal.ts`.
 //!
 //! Layout:
-//! - `MAGIC`: `"EFFSEAL2"` (8 bytes)
+//! - `MAGIC`: `"EFFSEAL1"` (8 bytes)
 //! - `nonce`: 16 random bytes
 //! - `tag`: 32-byte `HMAC-SHA256(macKey, MAGIC || domain || "\0" || nonce || ciphertext)`
 //! - `ciphertext`: `payload XOR SHA-256-CTR(encKey, nonce)`
 //!
-//! `encKey = HMAC-SHA256(key, "effscript-seal-v2 encryption\0")`
-//! `macKey = HMAC-SHA256(key, "effscript-seal-v2 authentication\0")`
+//! `encKey = HMAC-SHA256(key, "effscript-seal-v1 encryption\0")`
+//! `macKey = HMAC-SHA256(key, "effscript-seal-v1 authentication\0")`
 
 use std::hint::black_box;
 
-pub const MAGIC: &[u8; 8] = b"EFFSEAL2";
+pub const MAGIC: &[u8; 8] = b"EFFSEAL1";
 pub const NONCE_BYTES: usize = 16;
 pub const TAG_BYTES: usize = 32;
 pub const NONCE_AT: usize = MAGIC.len();
@@ -20,12 +20,12 @@ pub const TAG_AT: usize = NONCE_AT + NONCE_BYTES;
 pub const HEADER_BYTES: usize = TAG_AT + TAG_BYTES;
 
 /// Domain tag for guest continuations (`k.toBytes()` / `Continuation.fromBytes()`).
-pub const GUEST_CONTINUATION_DOMAIN: &str = "effscript-continuation-v3";
+pub const GUEST_CONTINUATION_DOMAIN: &str = "effscript-continuation-v1";
 /// Domain tag for host continuations (`HostContinuation::to_bytes()` / `Runtime::resume_continuation()`).
 pub const HOST_CONTINUATION_DOMAIN: &str = "effscript-host-continuation-v1";
 
-const ENC_LABEL: &[u8] = b"effscript-seal-v2 encryption\0";
-const MAC_LABEL: &[u8] = b"effscript-seal-v2 authentication\0";
+const ENC_LABEL: &[u8] = b"effscript-seal-v1 encryption\0";
+const MAC_LABEL: &[u8] = b"effscript-seal-v1 authentication\0";
 
 #[rustfmt::skip]
 const K: [u32; 64] = [
@@ -241,7 +241,7 @@ pub fn seal(key: &[u8], domain: &str, payload: &[u8]) -> Vec<u8> {
     seal_with_nonce(key, domain, payload, &nonce)
 }
 
-/// Deterministic `EFFSEAL2` seal with an explicit 16-byte nonce (for wire-format conformance vectors).
+/// Deterministic `EFFSEAL1` seal with an explicit 16-byte nonce (for wire-format conformance vectors).
 pub fn seal_with_nonce(
     key: &[u8],
     domain: &str,
@@ -259,7 +259,7 @@ pub fn seal_with_nonce(
     out
 }
 
-/// Authenticates (in constant time over a private copy) and decrypts an `EFFSEAL2` envelope for `domain`.
+/// Authenticates (in constant time over a private copy) and decrypts a continuation envelope for `domain`.
 pub fn open_sealed(key: &[u8], domain: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
     let own = bytes.to_vec();
     if own.len() < HEADER_BYTES || &own[..MAGIC.len()] != MAGIC {
@@ -321,19 +321,19 @@ mod tests {
     }
 
     #[test]
-    fn effseal2_wire_conformance_vector_matches_typescript_byte_for_byte() {
+    fn effseal1_wire_conformance_vector_matches_typescript_byte_for_byte() {
         let key: Vec<u8> = (0u8..32).collect();
         let nonce: [u8; 16] = std::array::from_fn(|i| 0xa0 + i as u8);
         let domain = GUEST_CONTINUATION_DOMAIN;
         let plaintext =
-            br#"{"format":"effscript-continuation-v3","vector":"EFFSEAL2 wire conformance"}"#;
+            br#"{"format":"effscript-continuation-v1","vector":"EFFSEAL1 wire conformance"}"#;
         let expected = concat!(
-            "4546465345414c32",
+            "4546465345414c31",
             "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
-            "341b9982f26a6c9bf280b849163862bcce39f1fdf199f53f262ad4f618df0705",
-            "5e67a8b2bbd6dd6dc3fa428cfce6db41ab82ca554c2bc2960f1a181dcf332a78",
-            "dc05e997ef8512925ce7ee8d7e4f100acf5949b22ddd0a0da3d6accfae029fd3",
-            "0f01a3a3e1e4b6d3535952"
+            "6b7a170f3b101f88e0efecbf70d6b47c3281a9808a02218292d0b0a8070225db",
+            "b9458b2bc858472dbd41caadc054164b010d47ad9dad817c2675467cb19a782a",
+            "572fb997a7dc5f7540d94f6b53d3fde02862416b82e2f333ea5b7528dcc55fbb",
+            "61ff64748bb427e65b61ea"
         );
 
         let sealed = seal_with_nonce(&key, domain, plaintext, &nonce);

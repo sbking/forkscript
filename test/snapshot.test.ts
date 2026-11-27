@@ -239,7 +239,7 @@ describe("snapshots", () => {
 
   test("are refused by another build, or when a source compiles to other bytecode", () => {
     expect(refusal({ ...sliced(), header: { ...sliced().header, build: "0.0.0+0" } })).toContain(
-      "another psychoscript build",
+      "another effscript build",
     )
     const snapshot = sliced()
     const sources = [{ ...snapshot.header.sources[0]!, bytecode: "0000000000000000" }]

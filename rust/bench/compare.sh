@@ -2,15 +2,16 @@
 # Measures the Rust implementation against the reference (`Runtime.make` from `src/` of this repository) and writes
 # bench/RESULTS.md. Both sides run the programs with the same host global, the `tools` namespace
 # of conformance/reference.ts and conformance/reference.rs.
-# Usage: bash bench/compare.sh. The reference is the repository root; set PSYCHOSCRIPT_REF to another package
+# Usage: bash bench/compare.sh. The reference is the repository root; set EFFSCRIPT_REF (or PSYCHOSCRIPT_REF) to another package
 # directory to override it.
 # Needs bun, cargo, jq, strip and /usr/bin/time; runs on Linux and macOS. Rust columns read "n/a" while the core cannot
 # run a case.
 # ITERATIONS (11), COLD_RUNS (20) and PLUGIN_RUNS (2000) scale the run; CI uses smaller values.
 set -uo pipefail
-[ -n "${PSYCHOSCRIPT_REF:-}" ] && PSYCHOSCRIPT_REF=$(cd "$PSYCHOSCRIPT_REF" && pwd)
+REF_OVERRIDE=${EFFSCRIPT_REF:-${PSYCHOSCRIPT_REF:-}}
+[ -n "$REF_OVERRIDE" ] && REF_OVERRIDE=$(cd "$REF_OVERRIDE" && pwd)
 cd "$(dirname "$0")/.."
-REF_PKG=${PSYCHOSCRIPT_REF:-..}
+REF_PKG=${REF_OVERRIDE:-..}
 [ -f "$REF_PKG/src/index.ts" ] || { echo "reference package not found at $REF_PKG" >&2; exit 1; }
 ITERATIONS=${ITERATIONS:-11}
 COLD_RUNS=${COLD_RUNS:-20}
@@ -26,7 +27,7 @@ TYPED_SLUGS=(typed-fill plain-fill typed-matrix plain-matrix vertex-transform ho
 TYPED_NAMES=("Float32Array fill (100k x10)" "plain array fill (100k x10)" "Float32Array 4x4 multiply (10k)" "plain array 4x4 multiply (10k)" "vertex transform (1k x60)" "host bytes, Float32Array (60)" "host bytes, plain array (60)")
 A_SLUGS=("${SLUGS[@]}" "${TYPED_SLUGS[@]}")
 A_NAMES=("${NAMES[@]}" "${TYPED_NAMES[@]}")
-BENCH=target/release/psychoscript-bench
+BENCH=target/release/effscript-bench
 EMBED=target/release/examples/embed
 
 median() { sort -g | awk '{ v[NR] = $1 } END { print v[int(NR / 2) + 1] }'; }
@@ -37,7 +38,7 @@ ratio() { # numerator, denominator, [printf format]
 }
 
 echo "building release binaries" >&2
-cargo build --release --locked -p psychoscript-bench --bin psychoscript-bench --example embed >&2 || echo "Rust build failed" >&2
+cargo build --release --locked -p effscript-bench --bin effscript-bench --example embed >&2 || echo "Rust build failed" >&2
 
 # (a) Per-case median and min.
 echo "(a) reference bench" >&2
@@ -192,8 +193,8 @@ mins and means are shown for spread, never compared.
 ## Environment
 
 - CPU: $CPU, $CORES cores, $MEM RAM, $OS
-- Reference: anomalyco/psychoscript $(git -C "$REF_PKG" rev-parse HEAD), \`src/\`
-- PsychoScript: $(git rev-parse HEAD)$(git diff --quiet HEAD -- crates bench conformance ':!bench/RESULTS.md' || echo " (with uncommitted changes)")
+- Reference: effscript $(git -C "$REF_PKG" rev-parse HEAD), \`src/\`
+- EffScript: $(git rev-parse HEAD)$(git diff --quiet HEAD -- crates bench conformance ':!bench/RESULTS.md' || echo " (with uncommitted changes)")
 - bun $(bun --version); $(rustc --version); $(cargo --version)
 
 ## (a) Per-case wall time, $ITERATIONS iterations after one warm-up
@@ -240,26 +241,26 @@ $TABLE_F_COMPILED
 ## Commands
 
 \`\`\`sh
-bash bench/compare.sh  # reference at the repository root, or PSYCHOSCRIPT_REF=<package dir>
-cargo build --release --locked -p psychoscript-bench --bin psychoscript-bench --example embed
+bash bench/compare.sh  # reference at the repository root, or EFFSCRIPT_REF=<package dir>
+cargo build --release --locked -p effscript-bench --bin effscript-bench --example embed
 # (a)
 bun bench/ref/bench.ts --iterations $ITERATIONS <slug>...
-target/release/psychoscript-bench --filter <slug> --iterations $ITERATIONS --json
+target/release/effscript-bench --filter <slug> --iterations $ITERATIONS --json
 # (b) $COLD_RUNS timed runs each after one untimed run, wall time from bash \$EPOCHREALTIME (perl's clock without it)
 bun bench/ref/embed.ts
 target/release/examples/embed
 # (c) -l instead of -v on macOS
 /usr/bin/time -v bun bench/ref/run-case.ts <slug>
-/usr/bin/time -v target/release/psychoscript-bench --filter <slug> --iterations 0
+/usr/bin/time -v target/release/effscript-bench --filter <slug> --iterations 0
 # (d) stat -f %z on macOS
 strip -o embed target/release/examples/embed && stat -c %s embed
 stat -c %s "\$(readlink -f "\$(command -v bun)")"
 # (e) values must match their originals, on both sides
 bun bench/ref/variants.ts --iterations $ITERATIONS <slug>...
-target/release/psychoscript-bench --cases bench/variants --filter <slug> --iterations $ITERATIONS --json
+target/release/effscript-bench --cases bench/variants --filter <slug> --iterations $ITERATIONS --json
 # (f)
 bun bench/ref/plugin.ts --runs $PLUGIN_RUNS bench/plugin/reducer.js bench/plugin/reducer-padded.js bench/plugin/reducer-100k.js
-target/release/psychoscript-bench --plugin --runs $PLUGIN_RUNS bench/plugin/reducer.js bench/plugin/reducer-padded.js bench/plugin/reducer-100k.js
+target/release/effscript-bench --plugin --runs $PLUGIN_RUNS bench/plugin/reducer.js bench/plugin/reducer-padded.js bench/plugin/reducer-100k.js
 \`\`\`
 EOF
 echo "wrote $OUT" >&2

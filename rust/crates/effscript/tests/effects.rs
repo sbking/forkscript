@@ -1,5 +1,5 @@
 //! Algebraic effects: `Effect.op`/`named`/`perform`/`handle`/`shallow`/`shared` and continuations, checked against the
-//! semantics of the TypeScript implementation (its `algebraic-effects` and audit-regression suites) plus the cases only
+//! semantics of the TypeScript implementation (its `algebraic-effects` and `effects-security` suites) plus the cases only
 //! the Rust VM has: the write-barrier trail that keeps capture-time isolation without copying at capture, copying
 //! every built-in kind per shot, and refusing to capture across a native call. Every case runs blocking and as a
 //! future; `effect_cases_in_round_trip_mode` and `effect_cases_under_gc_stress` run them all again in a child process
@@ -942,7 +942,7 @@ fn a_suspended_run_resumes_its_continuations() {
     assert_eq!(across_a_suspend(code), json!([712, 812, 5, 9]));
 }
 
-// ---------- regressions from the audit of the first port ----------
+// ---------- One-shot consumption, trail recovery, and heap limits ----------
 
 /// A one-shot continuation an outer multi-shot fork copies is still one continuation: the copies share its
 /// consumption token, so once any of them (or the original) resumes, every other one is used up.
@@ -1393,8 +1393,10 @@ fn case_resuming_at_the_stack_limit_is_a_range_error_and_uses_nothing() {
 }
 
 /// Runs every `case_` test of this binary again in a child process with `var=1` set.
-fn cases_again_with(var: &str) {
-    if std::env::var_os(var).is_some_and(|v| v == "1") {
+fn cases_again_with(var: &str, legacy_var: &str) {
+    if std::env::var_os(var).is_some_and(|v| v == "1")
+        || std::env::var_os(legacy_var).is_some_and(|v| v == "1")
+    {
         return;
     }
     let exe = std::env::current_exe().expect("the test binary");
@@ -1413,7 +1415,7 @@ fn cases_again_with(var: &str) {
 
 #[test]
 fn effect_cases_in_round_trip_mode() {
-    cases_again_with("PSYCHOSCRIPT_ROUNDTRIP");
+    cases_again_with("EFFSCRIPT_ROUNDTRIP", "PSYCHOSCRIPT_ROUNDTRIP");
 }
 
 #[test]
@@ -1423,7 +1425,7 @@ fn a_suspended_run_resumes_its_continuations_in_round_trip_mode() {
 
 #[test]
 fn effect_cases_under_gc_stress() {
-    cases_again_with("PSYCHOSCRIPT_GC_STRESS");
+    cases_again_with("EFFSCRIPT_GC_STRESS", "PSYCHOSCRIPT_GC_STRESS");
 }
 
 /// A before-image of a nested continuation carries its own frames, worlds and nested trail (including copied typed
@@ -1654,7 +1656,7 @@ fn handler_throw_clause_receives_host_failure_as_program_error() {
     );
 }
 
-// ---------- Wave R2a: k.abort(), finally unwinding, ResourceGuard & shared shotState ----------
+// ---------- k.abort(), finally unwinding, ResourceGuard & shared shotState ----------
 
 /// `k.abort(reason)` skips user `catch` blocks, runs inner and outer `finally` blocks (and `for...of` iterator
 /// cleanup), restores nested `Effect.handle` worlds without firing their `throw` clauses, and runs remaining
@@ -1893,7 +1895,7 @@ fn guards_and_abort_survive_a_suspend() {
     );
 }
 
-// ---------- Wave R2b: async HandlerEnv, .then/thenable propagation, DelimitedScheduler & explorePromises ----------
+// ---------- Async HandlerEnv, .then/thenable propagation, DelimitedScheduler & explorePromises ----------
 
 /// `Effect.perform` after `await` keeps its enclosing dynamic handlers for both one-shot and multi-shot resumes,
 /// including multi-shot cloning across nested async helper chains and isolated per-shot state.
@@ -2160,7 +2162,7 @@ fn async_effects_and_delimited_scheduler_survive_a_suspend() {
     );
 }
 
-// ---------- Wave R2c: Guest 3-level progressive SDK & HostEffect / HostContinuation ----------
+// ---------- Guest 3-level progressive SDK & HostEffect / HostContinuation ----------
 
 /// Full 3-level progressive SDK (`defineEffect`, `returns`, `Effect.intercept`, `Effect.handler`, `Effect.collector`,
 /// `Handlers.use/provide/stack/run/runWith`), including defaulted-parameter arity padding, factories, middleware `next`,
@@ -2468,12 +2470,12 @@ fn host_effects_comodels_and_continuations() {
     );
 }
 
-/// Wave R2 Council regressions: shallow handlers stay shallow after await, async body return clauses preserve outer
+/// Guest semantics edge cases: shallow handlers stay shallow after await, async body return clauses preserve outer
 /// handler scope, woken coroutines clear stale `is_base`, `runDelimited` cleans up on throws/abort, `await` inside
 /// `finally` defers `onAbort` hooks, one-shot `k.abort()` bumps shared `shot_state`, and SDK arity/`$effTuple`
 /// tampering is blocked.
 #[test]
-fn wave_r2_council_regressions_guest_semantics() {
+fn guest_async_handler_guard_and_sdk_regressions() {
     // 1. Shallow handler stays shallow after `await` (H_OPS_OFF preserved in HandlerEnv).
     case(
         "shallow across await",
@@ -2730,10 +2732,10 @@ fn wave_r2_council_regressions_guest_semantics() {
     );
 }
 
-/// Wave R2 Council regressions for HostEffect & HostContinuation: terminal/idempotent abort, timeout & Suspender
-/// handling on pending HostEffect futures, offload dispatch, nested-Rust boundary refusal, and getter payloads.
+/// HostEffect & HostContinuation edge cases: terminal/idempotent abort, timeout & Suspender handling on pending
+/// HostEffect futures, offload dispatch, nested-Rust boundary refusal, and getter payloads.
 #[test]
-fn wave_r2_council_regressions_host_effects() {
+fn host_effect_abort_timeout_suspender_and_boundary_regressions() {
     use std::sync::{Arc, Mutex};
 
     let log = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -2910,15 +2912,15 @@ fn wave_r2_council_regressions_host_effects() {
     assert_eq!(offload_out.json().unwrap(), json!(140_000));
 }
 
-// ---------- Wave R3: EFFSEAL2 authenticated continuations (guest & host) ----------
+// ---------- Authenticated portable continuations (guest & host) ----------
 
 /// Guest `k.toBytes()` / `Continuation.fromBytes(bytes)` (and `Effect.serialize` / `Effect.deserialize`) preserve
 /// capture-time trail isolation, nested handler markers, async frames, BigInts, typed arrays, lexical ops, and
 /// `ResourceGuard` `allowSerialize` / `onSuspend` contracts.
 #[test]
-fn case_wave_r3_guest_continuation_to_bytes_and_from_bytes() {
+fn case_guest_continuation_to_bytes_and_from_bytes() {
     case(
-        "wave r3 guest serialization",
+        "guest continuation serialization",
         r#"
           const Pause = Effect.op("Pause")
           const Inner = Effect.op("Inner")
@@ -2954,7 +2956,7 @@ fn case_wave_r3_guest_continuation_to_bytes_and_from_bytes() {
             },
           })
 
-          // Check EFFSEAL2 header magic ("EFFSEAL2" = [69,70,70,83,69,65,76,50]).
+          // Check EFFSEAL1 header magic ("EFFSEAL1" = [69,70,70,83,69,65,76,49]).
           const magic = Array.from(savedBytes.slice(0, 8)).map((c) => String.fromCharCode(c)).join("")
 
           // Restore and resume twice (isolated multi-shot!).
@@ -3048,7 +3050,7 @@ fn case_wave_r3_guest_continuation_to_bytes_and_from_bytes() {
           }
         "#,
         json!({
-            "magic": "EFFSEAL2",
+            "magic": "EFFSEAL1",
             "shot1": [13, 5, "9007199254740996", 4, 1, 6, 8],
             "shot2": [14, 5, "9007199254740997", 5, 1, 8, 8],
             "tamperErr": "SnapshotError",
@@ -3065,7 +3067,7 @@ fn case_wave_r3_guest_continuation_to_bytes_and_from_bytes() {
 /// Guest continuation bytes migrate across separate `Runtime` instances sharing `continuation_key`, while rejecting
 /// mismatched keys, mismatched bytecode, host-function captures, and cross-domain envelopes.
 #[test]
-fn wave_r3_guest_continuation_cross_run_and_security() {
+fn guest_continuation_cross_run_and_security() {
     use effscript::Data;
     let key = b"shared-effscript-continuation-key-32b!";
     let program = r#"
@@ -3092,7 +3094,7 @@ fn wave_r3_guest_continuation_cross_run_and_security() {
         .iter()
         .map(|v| v.as_u64().unwrap() as u8)
         .collect();
-    assert_eq!(&raw_bytes[..8], b"EFFSEAL2");
+    assert_eq!(&raw_bytes[..8], b"EFFSEAL1");
 
     // 1. Fresh runtime with SAME key restores and resumes multi-shot!
     let rt2 = Runtime::make().continuation_key(key);
@@ -3157,7 +3159,7 @@ fn wave_r3_guest_continuation_cross_run_and_security() {
 /// `abort_continuation` (sync & async) with hot-swapped `HostEffect` handlers on Runtime V2, wrong-key/tamper
 /// rejection, and cross-domain rejection.
 #[test]
-fn wave_r3_host_continuation_to_bytes_and_hot_swap() {
+fn host_continuation_to_bytes_and_hot_swap() {
     use effscript::Data;
     use std::sync::Arc;
     let key = b"durable-host-cont-key-32-bytes!!";
@@ -3202,7 +3204,7 @@ fn wave_r3_host_continuation_to_bytes_and_hot_swap() {
       }
     "#;
 
-    // Runtime V1: LLM.gen returns "v1:<prompt>", Gate.approve pauses & exports EFFSEAL2 bytes!
+    // Runtime V1: LLM.gen returns "v1:<prompt>", Gate.approve pauses & exports sealed continuation bytes!
     let rt1 = Runtime::make()
         .continuation_key(key)
         .globals(make_globals())
@@ -3235,7 +3237,7 @@ fn wave_r3_host_continuation_to_bytes_and_hot_swap() {
     let paused = rt1.execute(code).json().unwrap();
     assert_eq!(paused, json!({ "status": "paused", "draft": "v1:hello" }));
     let bytes = saved_bytes.lock().unwrap().clone().expect("saved bytes");
-    assert_eq!(&bytes[..8], b"EFFSEAL2");
+    assert_eq!(&bytes[..8], b"EFFSEAL1");
 
     // Runtime V2: HOT-SWAPPED LLM.gen ("v2:<prompt>") and NO Gate.approve handler needed!
     let rt2 = Runtime::make()
@@ -3340,14 +3342,14 @@ fn wave_r3_host_continuation_to_bytes_and_hot_swap() {
     assert_eq!(cross_domain, json!("SnapshotError"));
 }
 
-/// Regression tests for the Rust Wave R3 Three-Model Audit Council findings (guest semantics:
-/// captured-local cell slots, nested multi-shot `trail.armed` re-arming & sweep safety, preserved root `used` and
-/// `shot_state` across `toBytes()`/`fromBytes()`, top-level & awaited `async` handler `async_settling` stripping,
-/// post-`onSuspend` `aborted` re-check, and enclosing-world isolation on restore).
+/// Guest continuation serialization edge cases: captured-local cell slots, nested multi-shot `trail.armed`
+/// re-arming & sweep safety, preserved root `used` and `shot_state` across `toBytes()`/`fromBytes()`, top-level &
+/// awaited `async` handler `async_settling` stripping, post-`onSuspend` `aborted` re-check, and enclosing-world
+/// isolation on restore.
 #[test]
-fn case_wave_r3_council_regressions_guest() {
+fn case_guest_continuation_serialization_edge_cases() {
     case(
-        "wave r3 council guest regressions",
+        "guest continuation serialization edge cases",
         r#"
           const Op = Effect.op("Op")
           const Inner = Effect.op("Inner")
@@ -3500,16 +3502,16 @@ fn case_wave_r3_council_regressions_guest() {
     );
 }
 
-/// Regression tests for the Rust Wave R3 Three-Model Audit Council findings (host & security:
-/// same-width literal substitution rejection, hot-swap in-flight replay incompatibility, receiver limit enforcement,
-/// failed `install_host_action` non-reentry, and `HostContinuation::abort` single-cancel without hanging).
+/// Host and security continuation edge cases: same-width literal substitution rejection, hot-swap in-flight replay
+/// incompatibility, receiver limit enforcement, failed `install_host_action` non-reentry, and
+/// `HostContinuation::abort` single-cancel without hanging.
 #[test]
-fn wave_r3_council_regressions_host_and_security() {
+fn host_continuation_security_and_isolation() {
     use effscript::{Data, DurableFunction, Limits};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let key = b"council-r3-security-key-32bytes!";
+    let key = b"host-cont-security-key-32bytes!!";
 
     // 1. Same-width literal substitution (+10 vs +20) MUST be rejected by `vm_program_digest`.
     let prog_a = r#"

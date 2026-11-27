@@ -9,7 +9,7 @@ export type { Json } from "./data.js"
 export { parseProgram, type Run } from "./runtime/execute.js"
 export { formatLocation, HostFailure } from "./runtime/model.js"
 export { moduleName } from "./runtime/modules.js"
-// The typed SDK for guest programs written in TypeScript: the same names and types as `psychoscript/effect`.
+// The typed SDK for guest programs written in TypeScript: the same names and types as `effscript/effect`.
 export {
   defineEffect,
   EffScript,

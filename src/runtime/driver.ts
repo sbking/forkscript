@@ -16,10 +16,10 @@ import type { Vm } from "../vm.js"
 import { abrupt, type Completion, Interruption, normal } from "./signals.js"
 
 /** What `Driver.run` returns once the run was suspended: its state is saved, and the VM stopped. */
-export const SUSPENDED: unique symbol = Symbol("psychoscript.suspended")
+export const SUSPENDED: unique symbol = Symbol("effscript.suspended")
 
 /** What `Driver.run` returns once `cancel` stopped it (a timeout, or the caller interrupting the run). */
-export const CANCELLED: unique symbol = Symbol("psychoscript.cancelled")
+export const CANCELLED: unique symbol = Symbol("effscript.cancelled")
 
 /** For tests: `onPark` is called each time a run has nothing to do but wait on host calls in flight. */
 export const parking: { onPark?: () => void } = {}

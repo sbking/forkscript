@@ -1,9 +1,9 @@
 //! Interpreter benchmarks, mirroring the reference `script/bench.ts`: median and fastest wall-clock milliseconds per
 //! program. Each iteration calls `execute` on the source, with one warm-up run that also checks the program succeeds.
-//! Usage: psychoscript-bench [--iterations N] [--filter name] [--json] [--cases DIR] [--async]
+//! Usage: effscript-bench [--iterations N] [--filter name] [--json] [--cases DIR] [--async]
 //! `--iterations 0` runs only the warm-up, for one-shot measurements such as peak RSS.
 //!
-//! `psychoscript-bench --plugin [--runs N] SOURCE...` is the plugin-event benchmark instead: the conformance
+//! `effscript-bench --plugin [--runs N] SOURCE...` is the plugin-event benchmark instead: the conformance
 //! reducer handling a `git.status` command, N warm-up runs then N timed runs, as JSON lines of µs per execute: from
 //! the source, and from the program `Runtime::compile` made of it once (`compiled_*`).
 //!

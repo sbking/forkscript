@@ -445,7 +445,8 @@ fn fixture() -> Json {
 }
 
 fn roundtrip() -> bool {
-    std::env::var_os("PSYCHOSCRIPT_ROUNDTRIP").is_some_and(|v| v == "1")
+    std::env::var_os("EFFSCRIPT_ROUNDTRIP").is_some_and(|v| v == "1")
+        || std::env::var_os("PSYCHOSCRIPT_ROUNDTRIP").is_some_and(|v| v == "1")
 }
 
 /// What an `executes` entry gives, as the recording has it: `compile` and `again` for a compiled one, `outcome` and

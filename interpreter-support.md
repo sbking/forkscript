@@ -1,5 +1,7 @@
 # Psychoscript Interpreter Support
 
+> **Note:** EffScript builds on this confined JavaScript interpreter matrix with first-class algebraic effects, delimited continuations, multi-shot transactional worlds, delimited Promise sub-schedulers, resource guards, optional TypeScript type stripping, and authenticated portable continuations. See [README.md](README.md) and [rust/README.md](rust/README.md) for EffScript's additions.
+
 This is the checkable support matrix for psychoscript's confined JavaScript interpreter. It tracks the language and
 standard-library surface that programs can use today, plus concrete gaps that may be implemented later.
 

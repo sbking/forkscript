@@ -1,6 +1,6 @@
 # EffScript
 
-A confined, resumable JavaScript/TypeScript bytecode VM with **algebraic effects**, **multi-shot transactional worlds**, **delimited Promise sub-schedulers**, **linear/affine resource guards**, and **authenticated portable continuations** (`EFFSEAL2`) — implemented in both **TypeScript** and **pure Rust**, verified against a shared 32-case differential conformance suite, with **zero runtime tax** on non-effect JavaScript.
+A confined, resumable JavaScript/TypeScript bytecode VM with **algebraic effects**, **multi-shot transactional worlds**, **delimited Promise sub-schedulers**, **linear/affine resource guards**, and **authenticated portable continuations** — implemented in both **TypeScript** and **pure Rust**, verified against a shared 32-case differential conformance suite, with **zero runtime tax** on non-effect JavaScript.
 
 Built as a fork of [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly), EffScript keeps PsychoScript's confined security model (no ambient I/O, no `eval`, no prototype mutation, deterministic snapshots) and adds first-class delimited continuations without introducing any non-standard syntax. Guest programs are **100% valid TypeScript**.
 
@@ -102,7 +102,7 @@ import { Host, Runtime } from "effscript"
 const key = crypto.getRandomValues(new Uint8Array(32))
 let saved: Uint8Array | undefined
 
-// Worker A: pause mid-execution to authenticated EFFSEAL2 bytes
+// Worker A: pause mid-execution to authenticated, encrypted continuation bytes
 const workerA = Runtime.make({
   continuationKey: key,
   effects: () => ({
@@ -133,9 +133,9 @@ const resumed = await workerB.resumeContinuation(saved!, true)
 
 When using [Effect](https://effect.website) as your host control plane, import from `effscript/effect`: `Host.effect` handlers return `Effect<A, E, R>`, service requirements flow into `Runtime<R>`, `HostContinuation` methods (`resume`, `throw`, `abort`) return native `Effect`s wired to the resuming fiber's context and abort signal, and fiber interruption cancels in-flight VM host work.
 
-## Authenticated Portable Continuations (`EFFSEAL2`)
+## Authenticated Portable Continuations
 
-Both guest continuations (`k.toBytes()` / `Continuation.fromBytes(bytes)`) and host continuations (`k.toBytes()` / `runtime.resumeContinuation(bytes, value)`) are wrapped in a zero-dependency synchronous Encrypt-then-MAC envelope (`EFFSEAL2`):
+Both guest continuations (`k.toBytes()` / `Continuation.fromBytes(bytes)`) and host continuations (`k.toBytes()` / `runtime.resumeContinuation(bytes, value)`) are wrapped in a zero-dependency synchronous Encrypt-then-MAC envelope (`EFFSEAL1` wire header):
 
 - Domain-separated encryption and authentication keys derived from `continuationKey` (ephemeral per-runtime CSPRNG key by default; pass a shared 32-byte key for cross-process / cross-worker migration).
 - 16-byte CSPRNG nonce, SHA-256-CTR encryption, constant-time HMAC-SHA256 verification over header + domain + nonce + ciphertext, and private byte-copying before MAC verification.
@@ -185,17 +185,17 @@ Non-effect JavaScript pays zero overhead: `Effect` globals initialize lazily on 
 | Level 1 `Effect.intercept` | **1.11M ops/s** (`901 ns/op`) | — |
 | Transactional worlds (`isolate: true`, 200-obj graph, 64 leaves) | **2.84 ms** (**1.32× faster** than manual `structuredClone` at `3.76 ms`) | **13.07 ms** |
 | Outer-world shared catalog + local transactional world (64 leaves) | **0.21 ms** (**17.9× faster** than `structuredClone`) | — |
-| Guest `EFFSEAL2` `toBytes` + `fromBytes` + `resume` (small frame) | **54 µs/rt** (`921 B`) | **189 µs/rt** (`2,860 B`, bundles bytecode) |
-| Guest `EFFSEAL2` `toBytes` + `fromBytes` + `resume` (100-obj state) | **318 µs/rt** (`6,202 B`) | — |
+| Guest continuation `toBytes` + `fromBytes` + `resume` (small frame) | **54 µs/rt** (`921 B`) | **189 µs/rt** (`2,860 B`, bundles bytecode) |
+| Guest continuation `toBytes` + `fromBytes` + `resume` (100-obj state) | **318 µs/rt** (`6,202 B`) | — |
 | Host cross-runtime `pause -> to_bytes -> resume_continuation` | **391 µs/rt** (`1,896 B`) | — |
 
 ## Flagship Demos & Interactive Website
 
 Run all four 100%-valid-TypeScript demos against the real EffScript VM with `bun run examples/verify.ts`:
 
-- [`examples/01-durable-branching-agent.ts`](examples/01-durable-branching-agent.ts) — Tree-of-thought AI agent with isolated transactional worlds, shared token budget, `k.abort()` lock cleanup, `EFFSEAL2` pause/tamper-rejection/resume across runtimes, and an `effscript/effect` `Layer` variant.
+- [`examples/01-durable-branching-agent.ts`](examples/01-durable-branching-agent.ts) — Tree-of-thought AI agent with isolated transactional worlds, shared token budget, `k.abort()` lock cleanup, continuation pause/tamper-rejection/resume across runtimes, and an `effscript/effect` `Layer` variant.
 - [`examples/02-deterministic-fault-simulation.ts`](examples/02-deterministic-fault-simulation.ts) — Exhaustive interleaving exploration and deterministic multi-shot fault injection over `async/await` + `Promise.all`.
-- [`examples/03-seaside-multitab-flow.ts`](examples/03-seaside-multitab-flow.ts) — Seaside-style multi-tab / back-button checkout flow driven by straight-line code and portable `EFFSEAL2` continuation tokens.
+- [`examples/03-seaside-multitab-flow.ts`](examples/03-seaside-multitab-flow.ts) — Seaside-style multi-tab / back-button checkout flow driven by straight-line code and portable continuation tokens.
 - [`examples/04-smc-probabilistic-and-sandbox.ts`](examples/04-smc-probabilistic-and-sandbox.ts) — Sequential Monte Carlo particle filtering (`k.clone()` / `k.abort()`) and attenuated lexical capability sandboxes (`{ lexical: true }`, `oneShotOnly` `ResourceGuard`).
 
 The [`website/`](website/) directory contains the **Chrono-Prism** interactive showcase and live in-browser EffScript VM workbench (WebGPU + Canvas2D fallback, Web Audio synthesis, and four editable playgrounds running the real EffScript VM in-browser).
@@ -207,7 +207,7 @@ EffScript inherits PsychoScript's strict confinement guarantees:
 - **No ambient I/O:** No `fetch`, `fs`, `process`, timers, or host globals; programs only reach capabilities passed explicitly in `globals` or `effects`.
 - **No dynamic code or prototype mutation:** Strict mode only; no `eval`, `Function`, `with`, `Object.setPrototypeOf`, `__proto__`, `Proxy`, or `Reflect`.
 - **Unforgeable lexical capabilities:** `Effect.op("Name")` creates lexically scoped capabilities that cannot be intercepted by string name or wildcard handlers.
-- **Authenticated continuation envelopes:** `EFFSEAL2` rejects tampered or wrong-key bytes before decoding any record; Rust additionally binds continuations with a SHA-256 program digest over source + compiled templates.
+- **Authenticated continuation envelopes:** Encrypted Encrypt-then-MAC envelopes reject tampered or wrong-key bytes before decoding any record; Rust additionally binds continuations with a SHA-256 program digest over source + compiled templates.
 - **Resource bounds:** `limits.timeoutMs`, `limits.maxOutputBytes`, and (in Rust) `Limits::max_heap_bytes`, `Limits::clock` (`Clock::ThreadCpu`), `Limits::slice_ms`, and `Limits::max_value_depth`. See [`rust/README.md`](rust/README.md) for Rust-specific options and [`interpreter-support.md`](interpreter-support.md) for the JavaScript language support matrix.
 
 ## Attribution & License

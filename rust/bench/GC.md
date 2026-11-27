@@ -6,7 +6,7 @@ reducer event, but it killed a long-lived plugin loop: a palette-style loop died
 
 ## Design
 
-`crates/psychoscript/src/collector.rs` is an incremental, non-moving mark-sweep collector, in the style of Lua 5.1
+`crates/effscript/src/collector.rs` is an incremental, non-moving mark-sweep collector, in the style of Lua 5.1
 and gc-arena.
 
 - **What it frees:** objects, closure cells, strings and atoms. A freed slot goes on a free list for the next
@@ -54,14 +54,14 @@ Still unbounded:
 
 - **Machine:** Apple M5 Max, 18 cores, 48 GiB, macOS 26.7.1; rustc 1.100.0, release profile.
 - **Comparison:** the collector, against its parent commit without it.
-- **Throughput:** `psychoscript-bench --iterations 21 --json`.
+- **Throughput:** `effscript-bench --iterations 21 --json`.
   - It reports the median instructions retired per run of each of the nine programs (`proc_pid_rusage`,
     `bench/src/counters.rs`), and the median wall time.
   - Instruction counts are the comparison.
   - Tool fan-out and promise fan-out vary by up to ±5% between runs of the same binary.
-- **Plugin event:** `psychoscript-bench --plugin --runs 3000 bench/plugin/reducer.js bench/plugin/reducer-padded.js`,
+- **Plugin event:** `effscript-bench --plugin --runs 3000 bench/plugin/reducer.js bench/plugin/reducer-padded.js`,
   five alternating runs of each binary, median of their mean instructions per `execute`.
-- **Long-lived runs:** `cargo build --release -p psychoscript-bench --features gc-stats --example gc_bench`, then:
+- **Long-lived runs:** `cargo build --release -p effscript-bench --features gc-stats --example gc_bench`, then:
   - `gc_bench all --events 20000 --frames 4000`;
   - `gc_bench loop palette --events 100000`;
   - `gc_bench loop large --events 20000`.

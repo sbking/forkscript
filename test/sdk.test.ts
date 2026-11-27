@@ -75,7 +75,7 @@ describe("SDK hardening", () => {
     ])
   })
 
-  it("exports the same SDK names from the package root and psychoscript/effect", () => {
+  it("exports the same SDK names from the package root and effscript/effect", () => {
     for (const name of ["defineEffect", "returns", "EffScript", "Host", "Runtime", "toBytes", "fromBytes"]) {
       expect(name in Index).toBe(true)
       expect(name in EffectIndex).toBe(true)

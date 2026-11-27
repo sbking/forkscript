@@ -1,6 +1,6 @@
 # effscript (Rust)
 
-The pure-Rust embeddable VM for **EffScript**: a confined, resumable JavaScript bytecode interpreter with **algebraic effects**, **multi-shot transactional worlds**, **async handler propagation**, **delimited Promise sub-schedulers**, **linear/affine resource guards**, **host effect comodels**, and **authenticated portable continuations (`EFFSEAL2`)** — with no Bun, Node, or other JS engine at build or run time.
+The pure-Rust embeddable VM for **EffScript**: a confined, resumable JavaScript bytecode interpreter with **algebraic effects**, **multi-shot transactional worlds**, **async handler propagation**, **delimited Promise sub-schedulers**, **linear/affine resource guards**, **host effect comodels**, and **authenticated portable continuations** — with no Bun, Node, or other JS engine at build or run time.
 
 Built on [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly), verified against EffScript's TypeScript reference oracle via a shared 32-case differential conformance suite (normal + round-trip modes), with **zero runtime tax** (`-1.31%` wall-clock / `-0.21%` retired instructions across 16 non-effect benchmarks vs upstream PsychoScript).
 
@@ -28,9 +28,9 @@ let runtime = Runtime::make()
 let outcome = runtime.execute("return double(Effect.perform('Ask', 2.1))");
 ```
 
-### Portable Host Continuations (`EFFSEAL2`)
+### Portable Host Continuations
 
-Host effect handlers receive a `HostContinuation` handle supporting `.resume(val)`, `.throw(err)`, `.abort(reason)`, `.clone()` (plus async variants), and `.to_bytes()`, which seals the suspended run into an authenticated `EFFSEAL2` envelope. Another `Runtime` sharing the same `continuation_key` and compiled program can resume it with hot-swapped `effects` via `Runtime::resume_continuation`, `throw_continuation`, or `abort_continuation`.
+Host effect handlers receive a `HostContinuation` handle supporting `.resume(val)`, `.throw(err)`, `.abort(reason)`, `.clone()` (plus async variants), and `.to_bytes()`, which seals the suspended run into an authenticated, encrypted continuation envelope. Another `Runtime` sharing the same `continuation_key` and compiled program can resume it with hot-swapped `effects` via `Runtime::resume_continuation`, `throw_continuation`, or `abort_continuation`.
 
 ### API Mapping
 
@@ -50,7 +50,7 @@ Host effect handlers receive a `HostContinuation` handle supporting `.resume(val
 
 - **Full algebraic effects parity with TypeScript:** `Effect.op` (unforgeable lexical keys), `Effect.named`, `Effect.perform`, `Effect.handle` (`shallow`, `oneShot`, `isolate`), `Effect.shallow`, `Effect.shared`, `Effect.guard` (`oneShotOnly`, `allowSerialize`, `onFork`, `onSuspend`, `onAbort`), `Effect.runDelimited`, `Effect.explorePromises`, `Effect.serialize`/`deserialize`, `Continuation.fromBytes`, `k.resume`/`resumeShallow`/`throw`/`abort`/`clone`/`toBytes`, and the 3-level progressive SDK (`defineEffect`, `returns`, `Effect.intercept`/`handler`/`collector`, `Handlers.*`).
 - **Write-barrier trail-based CoW worlds:** `Heap::world` is packed alongside the single-byte GC+trail write barrier so non-effect JS runs at zero extra cost while multi-shot continuations preserve capture-time state in O(mutated objects) with incremental GC reclamation.
-- **Zero-new-dependency `EFFSEAL2`:** Pure safe Rust SHA-256, HMAC-SHA256, and SHA-256-CTR verified byte-for-byte against RFC 4231 and the TypeScript `EFFSEAL2` wire vector, with fail-closed OS CSPRNG key/nonce generation and SHA-256 program digest binding.
+- **Zero-new-dependency continuation sealing:** Pure safe Rust SHA-256, HMAC-SHA256, and SHA-256-CTR verified byte-for-byte against RFC 4231 and the TypeScript wire conformance vector (`EFFSEAL1` header), with fail-closed OS CSPRNG key/nonce generation and SHA-256 program digest binding.
 - **Rust-only capabilities:** `Limits::max_heap_bytes` (including trail & before-image accounting), `Clock::ThreadCpu`, `Limits::slice_ms`, `TranslateFunctions::Mark`, `Limits::max_value_depth`, zero-copy borrowed `TypedArray` views for sync host calls, and lazy built-in groups (`LAZY_EFFECTS`).
 - **Known intentional differences from TypeScript:**
   - Performing or resuming an effect across an implicit native coercion (`valueOf`, `toString`, computed property key) throws a `TypeError` (matching PsychoScript Rust's `parkable()` rule for host calls).
@@ -65,8 +65,8 @@ Run from `rust/`:
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace                                   # includes 32-case TS <-> Rust differential suite & all conformance recordings
-PSYCHOSCRIPT_ROUNDTRIP=1 cargo test --locked -p effscript --test effects
-PSYCHOSCRIPT_GC_STRESS=1 cargo test --locked -p effscript --test effects
+EFFSCRIPT_ROUNDTRIP=1 cargo test --locked -p effscript --test effects
+EFFSCRIPT_GC_STRESS=1 cargo test --locked -p effscript --test effects
 ```
 
 ## Attribution & License

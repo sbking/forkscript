@@ -71,7 +71,7 @@ describe("synchronous host calls", () => {
   }
 
   // Round-trip mode also yields at every host stop, where a suspend lands mid-call and is rightly refused.
-  test.skipIf(process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")(
+  test.skipIf(process.env.EFFSCRIPT_ROUNDTRIP === "1" || process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")(
     "a loop of sync host calls can be suspended and resumed",
     async () => {
       const draw = counter()

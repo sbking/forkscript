@@ -275,7 +275,7 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
   const expected = buildId()
   if (snapshot.format !== FORMAT || header.build !== expected) {
     throw new SnapshotError(
-      `This state was saved by another psychoscript build (${header.build}); this runtime is ${expected}, so it can't resume it.`,
+      `This state was saved by another effscript build (${header.build}); this runtime is ${expected}, so it can't resume it.`,
     )
   }
   if (header.hosts !== hostsId(ctx)) {

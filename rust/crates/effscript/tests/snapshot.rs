@@ -540,9 +540,9 @@ fn a_state_is_refused_by_another_build_other_host_globals_or_a_changed_source() 
     other.0["header"]["build"] = json!("0.0.0+0");
     let e = rt.resume(&other).err().unwrap();
     assert!(
-        e.message.starts_with("This state was saved by another ")
-            && e.message.contains(" build (0.0.0+0); this runtime is ")
-            && e.message.ends_with(", so it can't resume it."),
+        e.message.starts_with(
+            "This state was saved by another effscript build (0.0.0+0); this runtime is "
+        ) && e.message.ends_with(", so it can't resume it."),
         "{}",
         e.message
     );

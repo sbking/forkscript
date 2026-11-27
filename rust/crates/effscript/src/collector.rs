@@ -81,10 +81,13 @@ pub(crate) enum Phase {
 }
 
 /// Whether the stress mode is on: a cycle runs all the time, in tiny steps at every safe point the run reaches while
-/// it allocates. Internal; tests turn it on with `PSYCHOSCRIPT_GC_STRESS=1` to find missing roots and barriers.
+/// it allocates. Internal; tests turn it on with `EFFSCRIPT_GC_STRESS=1` (or `PSYCHOSCRIPT_GC_STRESS=1`) to find missing roots and barriers.
 fn stress() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var_os("EFFSCRIPT_GC_STRESS").is_some_and(|v| v == "1")
+            || std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1")
+    })
 }
 
 pub(crate) fn first_limit() -> usize {

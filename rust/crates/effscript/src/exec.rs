@@ -283,7 +283,7 @@ pub fn wake_at(at: Instant, waker: &Waker) {
         });
         let worker = timer.clone();
         std::thread::Builder::new()
-            .name("psychoscript-timer".into())
+            .name("effscript-timer".into())
             .spawn(move || run_timer(&worker))
             .ok()
             .map(|_| timer)

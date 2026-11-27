@@ -321,7 +321,7 @@ const continuationShots = new WeakMap<
 
 /**
  * Runs a shot of a `Host.effect` continuation `k` under `options` rather than the run that made it: the Effect adapter
- * (`psychoscript/effect`) runs each shot with the resuming fiber's abort signal and services. Counts shots, refuses an
+ * (`effscript/effect`) runs each shot with the resuming fiber's abort signal and services. Counts shots, refuses an
  * aborted continuation, and hands durable work over, as `k.resume`/`k.throw`/`k.abort` do. An abort (or a repeated
  * one) gives no result.
  */
