@@ -395,7 +395,6 @@ pub fn setup(vm: &mut Vm) {
             ("op", 1, effect_op),
             ("named", 1, effect_named),
             ("perform", 2, effect_perform),
-            ("_performTuple", 2, effect_perform_tuple),
             ("handle", 3, effect_handle),
             ("shallow", 2, effect_shallow),
             ("shared", 1, effect_shared),
@@ -445,13 +444,12 @@ pub fn setup(vm: &mut Vm) {
 
 /// Internal native functions created at run time by `Effect.explorePromises`, `Effect.runDelimited`, `k.abort()`,
 /// `HostEffect`, and the 3-level progressive SDK (`defineEffect`, `Effect.intercept`/`handler`/`collector`, `Handlers`).
-pub(crate) fn snapshot_natives() -> [crate::vm::NativeFn; 19] {
+pub(crate) fn snapshot_natives() -> [crate::vm::NativeFn; 18] {
     [
         explore_body,
         explore_return,
         explore_schedule,
         effect_perform,
-        effect_perform_tuple,
         sdk_perform_op_method,
         sdk_handler_apply,
         sdk_clause_handler,
@@ -1863,17 +1861,17 @@ fn explore_schedule_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, V
         Value::Num(n) => n,
         _ => 1024.0,
     };
-    if let Some(seen_id) = fr.get(vm, ES_SEEN).as_obj() {
+    if idx > 0
+        && let Some(seen_id) = fr.get(vm, ES_SEEN).as_obj()
+    {
         let cur = match &vm.heap[seen_id as usize].kind {
             Kind::SharedCell(Value::Num(n)) => *n,
             _ => 0.0,
         };
-        if cur >= max_branches {
+        if cur + 1.0 >= max_branches {
             return Ok(Step::Done(out));
         }
-        if idx > 0
-            && let Kind::SharedCell(v) = &mut vm.heap[seen_id as usize].kind
-        {
+        if let Kind::SharedCell(v) = &mut vm.heap[seen_id as usize].kind {
             *v = Value::Num(cur + 1.0);
         }
     }
@@ -1950,10 +1948,6 @@ fn unhandled(vm: &mut Vm, name: Atom) -> Value {
 
 fn effect_perform(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     effect_perform_impl(vm, arg(args, 0), arg(args, 1), false)
-}
-
-fn effect_perform_tuple(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
-    effect_perform_impl(vm, arg(args, 0), arg(args, 1), true)
 }
 
 fn unwrap_host_arg(vm: &Vm, payload: Value, is_tuple: bool) -> Value {

@@ -247,5 +247,21 @@
         3
       ]
     }
+  },
+  {
+    "name": "31_explore_promises_max_branches_cap_and_no_perform_tuple",
+    "code": "const capped = Effect.explorePromises(async () => {\n  const out = [];\n  async function step(tag) {\n    await Promise.resolve();\n    out.push(tag);\n  }\n  await Promise.all([step('a'), step('b'), step('c')]);\n  return out.join('');\n}, { maxBranches: 3 });\nreturn { count: capped.length, hasPerformTuple: '_performTuple' in Effect };",
+    "expected": {
+      "count": 3,
+      "hasPerformTuple": false
+    }
+  },
+  {
+    "name": "32_async_finally_throw_on_abort_surfaces_program_error",
+    "code": "const Ask = Effect.op('Ask');\nconst log = [];\nlet saved;\nEffect.handle(async () => {\n  Effect.guard({ name: 'tx', onAbort(r) { log.push('guard:' + r); } });\n  try {\n    Effect.perform(Ask, 1);\n  } finally {\n    await null;\n    log.push('finally-throw');\n    throw new Error('async-cleanup-boom');\n  }\n}, { [Ask](_v, k) { saved = k; return 'parked'; } });\nlet caught = '';\ntry {\n  await saved.abort('stop');\n} catch (e) {\n  caught = e.name + ':' + e.message;\n}\nreturn { log, caught };",
+    "expected": {
+      "log": ["finally-throw", "guard:stop"],
+      "caught": "Error:async-cleanup-boom"
+    }
   }
 ]
