@@ -3,7 +3,7 @@
 
 mod support;
 
-use psychoscript::Runtime;
+use effscript::Runtime;
 use serde_json::Value as Json;
 
 fn corpus() -> Vec<(String, String, Json)> {

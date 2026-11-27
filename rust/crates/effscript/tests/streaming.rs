@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use std::thread;
 use std::time::Duration;
 
-use psychoscript::{
+use effscript::{
     Failure, HostError, HostFunction, HostValue, HttpBody, Json, Program, ProgramOptions,
     RunOutcome, Runtime, StreamingResponse, Suspender, Translate, TranslateFunctions,
     TranslatePromises,
@@ -207,7 +207,7 @@ fn cancels(log: &Json) -> Json {
     )
 }
 
-fn outcome(o: &psychoscript::Outcome) -> Json {
+fn outcome(o: &effscript::Outcome) -> Json {
     match &o.result {
         Ok(value) if o.logs.is_empty() => json!({ "ok": true, "value": value.to_json() }),
         Ok(value) => json!({ "ok": true, "value": value.to_json(), "logs": o.log_lines() }),
@@ -216,7 +216,7 @@ fn outcome(o: &psychoscript::Outcome) -> Json {
 }
 
 /// A finished run's outcome as the reference's result object writes it.
-fn ended(o: &psychoscript::Outcome) -> Json {
+fn ended(o: &effscript::Outcome) -> Json {
     let mut out = match &o.result {
         Ok(value) => json!({ "ok": true, "value": value.to_json() }),
         Err(d) => {
@@ -349,7 +349,7 @@ fn suspending_a_run_that_holds_a_streaming_response_matches_the_reference() {
         };
         if let RunOutcome::Suspended(s) = run {
             waiting.0.2.store(true, Ordering::SeqCst);
-            let bytes = psychoscript::to_bytes(&s.state);
+            let bytes = effscript::to_bytes(&s.state);
             actual["resume"] = match rt.resume_bytes(&bytes) {
                 Err(e) => json!({ "ok": false, "message": e.to_string() }),
                 Ok(program) => match program.run_resumable().expect("not interrupted") {

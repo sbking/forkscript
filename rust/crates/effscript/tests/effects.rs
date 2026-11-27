@@ -11,7 +11,7 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
-use psychoscript::{
+use effscript::{
     HostEffect, HostError, HostFunction, HostValue, ProgramOptions, RunOutcome, Runtime,
 };
 use serde_json::{Value as Json, json};
@@ -904,7 +904,7 @@ fn across_a_suspend(code: &str) -> Json {
         running.join().unwrap();
         state
     });
-    let bytes = psychoscript::to_bytes(&state);
+    let bytes = effscript::to_bytes(&state);
     let resumed = Runtime::make().globals(|_| {
         [(
             "wait",
@@ -1024,8 +1024,8 @@ fn copies_of_a_one_shot_continuation_stay_used_across_a_suspend() {
 #[test]
 fn case_a_failed_fork_leaves_other_trails_armed() {
     let rt = Runtime::make()
-        .translate(psychoscript::Translate {
-            promises: psychoscript::TranslatePromises::Await,
+        .translate(effscript::Translate {
+            promises: effscript::TranslatePromises::Await,
             ..Default::default()
         })
         .globals(|_| {
@@ -1085,8 +1085,8 @@ fn case_a_failed_fork_leaves_other_trails_armed() {
 #[test]
 fn case_a_failed_fork_frees_only_its_own_coroutine_records() {
     let rt = Runtime::make()
-        .translate(psychoscript::Translate {
-            promises: psychoscript::TranslatePromises::Await,
+        .translate(effscript::Translate {
+            promises: effscript::TranslatePromises::Await,
             ..Default::default()
         })
         .globals(|_| {
@@ -1206,9 +1206,9 @@ fn case_isolate_false_copies_promises_with_their_resolvers() {
 }
 
 fn capped(bytes: u64) -> Runtime {
-    Runtime::make().limits(psychoscript::Limits {
+    Runtime::make().limits(effscript::Limits {
         max_heap_bytes: Some(bytes),
-        ..psychoscript::Limits::default()
+        ..effscript::Limits::default()
     })
 }
 
@@ -1238,7 +1238,7 @@ fn a_trail_counts_toward_the_heap_limit() {
         &rt,
         "kept",
         &code("k = kk;"),
-        Err(psychoscript::DiagnosticKind::MemoryLimitExceeded),
+        Err(effscript::DiagnosticKind::MemoryLimitExceeded),
         &[],
     );
 }
@@ -1461,7 +1461,7 @@ fn nested_trailed_continuation_counts_toward_the_heap_limit() {
         &rt,
         "nested kept",
         &code("outer = kk;"),
-        Err(psychoscript::DiagnosticKind::MemoryLimitExceeded),
+        Err(effscript::DiagnosticKind::MemoryLimitExceeded),
         &[],
     );
 }
@@ -1490,7 +1490,7 @@ fn parked_frame_extra_args_count_toward_the_heap_limit() {
         &rt,
         "extra kept",
         &code("k = kk;"),
-        Err(psychoscript::DiagnosticKind::MemoryLimitExceeded),
+        Err(effscript::DiagnosticKind::MemoryLimitExceeded),
         &[],
     );
 }
@@ -1628,7 +1628,7 @@ fn handler_throw_clause_receives_host_failure_as_program_error() {
         [(
             "boom",
             HostValue::from(HostFunction::new(|_, _| -> Result<HostValue, HostValue> {
-                Err(psychoscript::Failure::new("Refused", "Not today").into())
+                Err(effscript::Failure::new("Refused", "Not today").into())
             })),
         )]
     });
@@ -1637,7 +1637,7 @@ fn handler_throw_clause_receives_host_failure_as_program_error() {
         &rt,
         "uncaught host failure",
         "return Effect.handle(() => boom(), {})",
-        Err(psychoscript::DiagnosticKind::Host("Refused".into())),
+        Err(effscript::DiagnosticKind::Host("Refused".into())),
         &[],
     );
     // Caught and rethrown inside `throw(e)`, it becomes an ordinary ExecutionFailure.
@@ -1649,7 +1649,7 @@ fn handler_throw_clause_receives_host_failure_as_program_error() {
             throw(e) { throw e },
           })
         "#,
-        Err(psychoscript::DiagnosticKind::ExecutionFailure),
+        Err(effscript::DiagnosticKind::ExecutionFailure),
         &[],
     );
 }
@@ -2740,9 +2740,9 @@ fn wave_r2_council_regressions_host_effects() {
     let log_for_rt = log.clone();
 
     let rt = Runtime::make()
-        .limits(psychoscript::Limits {
+        .limits(effscript::Limits {
             timeout_ms: Some(150),
-            ..psychoscript::Limits::default()
+            ..effscript::Limits::default()
         })
         .globals(move |_run| {
             let log = log_for_rt.clone();
@@ -2819,13 +2819,13 @@ fn wave_r2_council_regressions_host_effects() {
     let timed_out = rt.execute(r#"return Effect.perform("Ctrl.hang", 0)"#);
     assert_eq!(
         timed_out.result.unwrap_err().kind,
-        psychoscript::DiagnosticKind::TimeoutExceeded
+        effscript::DiagnosticKind::TimeoutExceeded
     );
 
     // 3. Pending HostEffect::new_async answers Suspender cleanly instead of stranding it.
     let prog = rt.program(
         r#"return Effect.perform("Ctrl.hang", 0)"#,
-        &psychoscript::ProgramOptions::default(),
+        &effscript::ProgramOptions::default(),
     );
     let susp = prog.suspender();
     let susp_thread = std::thread::spawn(move || {
@@ -2896,7 +2896,7 @@ fn wave_r2_council_regressions_host_effects() {
     use std::future::Future;
     let mut fut = Box::pin(
         rt_long
-            .program(offload_code, &psychoscript::ProgramOptions::default())
+            .program(offload_code, &effscript::ProgramOptions::default())
             .run_async(),
     );
     let waker = std::task::Waker::from(Arc::new(ThreadWake(std::thread::current())));
@@ -3066,7 +3066,7 @@ fn case_wave_r3_guest_continuation_to_bytes_and_from_bytes() {
 /// mismatched keys, mismatched bytecode, host-function captures, and cross-domain envelopes.
 #[test]
 fn wave_r3_guest_continuation_cross_run_and_security() {
-    use psychoscript::Data;
+    use effscript::Data;
     let key = b"shared-effscript-continuation-key-32b!";
     let program = r#"
       const Pause = Effect.op("Pause")
@@ -3085,8 +3085,7 @@ fn wave_r3_guest_continuation_cross_run_and_security() {
     "#;
 
     let rt1 = Runtime::make().continuation_key(key);
-    let save_opts =
-        psychoscript::ProgramOptions::default().bindings([("mode", Data::from("save"))]);
+    let save_opts = effscript::ProgramOptions::default().bindings([("mode", Data::from("save"))]);
     let saved = rt1.execute_with(program, &save_opts).json().unwrap();
     let saved_arr = saved.as_array().expect("byte array");
     let raw_bytes: Vec<u8> = saved_arr
@@ -3097,7 +3096,7 @@ fn wave_r3_guest_continuation_cross_run_and_security() {
 
     // 1. Fresh runtime with SAME key restores and resumes multi-shot!
     let rt2 = Runtime::make().continuation_key(key);
-    let load_opts = psychoscript::ProgramOptions::default().bindings([
+    let load_opts = effscript::ProgramOptions::default().bindings([
         ("mode", Data::from("load")),
         ("saved", Data::from_json(&saved)),
     ]);
@@ -3159,7 +3158,7 @@ fn wave_r3_guest_continuation_cross_run_and_security() {
 /// rejection, and cross-domain rejection.
 #[test]
 fn wave_r3_host_continuation_to_bytes_and_hot_swap() {
-    use psychoscript::Data;
+    use effscript::Data;
     use std::sync::Arc;
     let key = b"durable-host-cont-key-32-bytes!!";
     let saved_bytes: Arc<std::sync::Mutex<Option<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(None));
@@ -3170,7 +3169,7 @@ fn wave_r3_host_continuation_to_bytes_and_hot_swap() {
 
     let make_globals = move || {
         let ev = events_rec.clone();
-        move |_: &psychoscript::Run| {
+        move |_: &effscript::Run| {
             let ev = ev.clone();
             [(
                 "log",
@@ -3275,7 +3274,7 @@ fn wave_r3_host_continuation_to_bytes_and_hot_swap() {
     // 2. Throw on Runtime V2 -> caught by guest catch + runs finally.
     events.lock().unwrap().clear();
     let thrown = rt2
-        .throw_continuation(&bytes, psychoscript::HostError::new("rejected"))
+        .throw_continuation(&bytes, effscript::HostError::new("rejected"))
         .unwrap()
         .json()
         .unwrap();
@@ -3333,7 +3332,7 @@ fn wave_r3_host_continuation_to_bytes_and_hot_swap() {
                 return e.name
               }
             "#,
-            &psychoscript::ProgramOptions::default()
+            &effscript::ProgramOptions::default()
                 .bindings([("hostBytes", Data::from_json(&json!(bytes)))]),
         )
         .json()
@@ -3506,7 +3505,7 @@ fn case_wave_r3_council_regressions_guest() {
 /// failed `install_host_action` non-reentry, and `HostContinuation::abort` single-cancel without hanging).
 #[test]
 fn wave_r3_council_regressions_host_and_security() {
-    use psychoscript::{Data, DurableFunction, Limits};
+    use effscript::{Data, DurableFunction, Limits};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3525,13 +3524,13 @@ fn wave_r3_council_regressions_host_and_security() {
     let saved = rt
         .execute_with(
             prog_a,
-            &psychoscript::ProgramOptions::default().bindings([("mode", Data::from("save"))]),
+            &effscript::ProgramOptions::default().bindings([("mode", Data::from("save"))]),
         )
         .json()
         .unwrap();
     let res_b = rt.execute_with(
         &prog_b,
-        &psychoscript::ProgramOptions::default().bindings([
+        &effscript::ProgramOptions::default().bindings([
             ("mode", Data::from("load")),
             ("saved", Data::from_json(&saved)),
         ]),
@@ -3571,7 +3570,7 @@ fn wave_r3_council_regressions_host_and_security() {
         .unwrap();
     assert_eq!(
         tight_out.result.unwrap_err().kind,
-        psychoscript::DiagnosticKind::MemoryLimitExceeded
+        effscript::DiagnosticKind::MemoryLimitExceeded
     );
 
     // 3. Failed `install_host_action` (HostValue::FunctionMarker) does NOT increment `used` or re-invoke handler!
@@ -3617,7 +3616,7 @@ fn wave_r3_council_regressions_host_and_security() {
                 "slowJob",
                 HostValue::from(DurableFunction::new(
                     |_args, _call| async { Ok(Data::from("started-token")) },
-                    |_data, _call| std::future::pending::<psychoscript::HostResult>(),
+                    |_data, _call| std::future::pending::<effscript::HostResult>(),
                     move |_data, _call| {
                         cancels.fetch_add(1, Ordering::SeqCst);
                         async {}
@@ -3657,7 +3656,7 @@ fn wave_r3_council_regressions_host_and_security() {
                 "Net.get",
                 HostEffect::from(
                     HostFunction::new_async(|_args, _call| {
-                        std::future::pending::<psychoscript::HostResult>()
+                        std::future::pending::<effscript::HostResult>()
                     })
                     .idempotent(),
                 ),

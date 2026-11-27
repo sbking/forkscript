@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use psychoscript::{
+use effscript::{
     DurableFunction, Failure, HostError, HostFunction, HostString, HostValue, Json, Limits,
     Namespace, ProgramOptions, Runtime, Snapshot, TypedArray, TypedKind,
 };
@@ -957,7 +957,7 @@ fn hostile_namespaces_and_durable_functions_end_in_diagnostics() {
                             .collect()),
                         _ => Err(HostValue::Number(f64::NAN)),
                     },
-                    |path| -> psychoscript::Resolved {
+                    |path| -> effscript::Resolved {
                         match path.len() {
                             1 => Failure::missing("none").into(),
                             2 => {
@@ -978,7 +978,7 @@ fn hostile_namespaces_and_durable_functions_end_in_diagnostics() {
             (
                 "durable_fails_wait",
                 HostValue::Durable(DurableFunction::new(
-                    |_, _| async { Ok(psychoscript::Data::Null) },
+                    |_, _| async { Ok(effscript::Data::Null) },
                     |_, _| async { Err(HostValue::Error(Box::new(HostError::new("wait failed")))) },
                     |_, _| async {},
                 )),
@@ -986,8 +986,8 @@ fn hostile_namespaces_and_durable_functions_end_in_diagnostics() {
             (
                 "durable_never",
                 HostValue::Durable(DurableFunction::new(
-                    |_, _| async { Ok(psychoscript::Data::Null) },
-                    |_, _| std::future::pending::<psychoscript::HostResult>(),
+                    |_, _| async { Ok(effscript::Data::Null) },
+                    |_, _| std::future::pending::<effscript::HostResult>(),
                     move |_, _| {
                         *counted.lock().unwrap() += 1;
                         async {}
@@ -997,13 +997,13 @@ fn hostile_namespaces_and_durable_functions_end_in_diagnostics() {
             (
                 "never",
                 HostValue::Function(HostFunction::new_async(|_, _| {
-                    std::future::pending::<psychoscript::HostResult>()
+                    std::future::pending::<effscript::HostResult>()
                 })),
             ),
             (
                 "blocks_never",
                 HostValue::Function(HostFunction::new(|_, _| {
-                    psychoscript::Returned::Block(Box::pin(std::future::pending()))
+                    effscript::Returned::Block(Box::pin(std::future::pending()))
                 })),
             ),
         ]
@@ -1045,8 +1045,8 @@ fn snapshot_of(rt: &Runtime, code: &str) -> Snapshot {
         (program.run_resumable().unwrap(), h.join().unwrap())
     });
     match outcome {
-        psychoscript::RunOutcome::Suspended(s) => s.state,
-        psychoscript::RunOutcome::Done(o) => {
+        effscript::RunOutcome::Suspended(s) => s.state,
+        effscript::RunOutcome::Done(o) => {
             panic!("the run ended before its suspend: {:?}", o.result)
         }
     }
@@ -1124,7 +1124,7 @@ fn malformed_states_are_refused_or_resume_without_panicking() {
     for code in programs {
         let state = snapshot_of(&rt, code);
         assert!(rt.resume(&state).is_ok());
-        let bytes = psychoscript::to_bytes(&state);
+        let bytes = effscript::to_bytes(&state);
         // Raw bytes: truncated and flipped.
         for round in 0..rounds / 4 {
             let mut b = bytes.clone();
@@ -1183,7 +1183,7 @@ fn malformed_states_are_refused_or_resume_without_panicking() {
 fn resumes<'r>(
     rt: &'r Runtime,
     label: &str,
-    resume: impl FnOnce(&'r Runtime) -> Result<psychoscript::Program<'r>, psychoscript::SnapshotError>,
+    resume: impl FnOnce(&'r Runtime) -> Result<effscript::Program<'r>, effscript::SnapshotError>,
 ) -> Vec<(String, String)> {
     guarded(label, || {
         if let Ok(program) = resume(rt) {

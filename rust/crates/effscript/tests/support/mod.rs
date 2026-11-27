@@ -5,7 +5,7 @@
 
 use std::process::Command;
 
-use psychoscript::{DiagnosticKind, Json, Outcome, ProgramOptions, Runtime};
+use effscript::{DiagnosticKind, Json, Outcome, ProgramOptions, Runtime};
 
 /// Runs `code` in `rt` blocking and as a future; each run must give `expected` (the value, or the kind of the
 /// failure), log `logs` and leave no metadata.

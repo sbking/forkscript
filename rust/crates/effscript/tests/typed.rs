@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use psychoscript::{
+use effscript::{
     Data, DiagnosticKind, DurableFunction, HostFunction, HostValue, Limits, Runtime, TypedArray,
     TypedKind,
 };
@@ -13,7 +13,7 @@ use serde_json::json;
 mod reference;
 mod support;
 
-fn value(rt: &Runtime, code: &str) -> psychoscript::Json {
+fn value(rt: &Runtime, code: &str) -> effscript::Json {
     match rt.execute(code).result {
         Ok(v) => v.to_json(),
         Err(d) => panic!("{code}: {}", d.message_lossy()),
@@ -578,11 +578,7 @@ fn every_runtime_has_them_and_host_functions_return_them_as_views() {
         value(&rt, &format!("return [{types}, typeof Uint8Array]")),
         json!(vec!["function"; 7])
     );
-    assert!(
-        names
-            .iter()
-            .all(|n| psychoscript::global_names().contains(n))
-    );
+    assert!(names.iter().all(|n| effscript::global_names().contains(n)));
     // A built-in global, which a program cannot assign to.
     let e = rt.execute("Float32Array = 1").result.unwrap_err();
     assert_eq!(
@@ -671,7 +667,7 @@ fn async_and_durable_host_functions_get_copies() {
 #[test]
 fn a_run_that_does_not_use_them_does_not_make_them() {
     let objects = |code: &str| -> u64 {
-        let slot: Arc<Mutex<Option<psychoscript::Run>>> = Arc::default();
+        let slot: Arc<Mutex<Option<effscript::Run>>> = Arc::default();
         let s = slot.clone();
         let rt = Runtime::make().globals(move |run| {
             *s.lock().unwrap() = Some(run.clone());
@@ -750,7 +746,7 @@ fn a_suspended_run_keeps_the_typed_arrays_it_made_on_the_way() {
     });
     let code = "const u = new Uint8Array([1, 2]); const b = u.buffer; await wait(); new Uint8Array(b)[0] = 5; \
                 return [String(b), b.byteLength, u.buffer === b, u[0], b.constructor.name, new b.constructor(4).byteLength]";
-    let program = rt.program(code, &psychoscript::ProgramOptions::new());
+    let program = rt.program(code, &effscript::ProgramOptions::new());
     let suspender = program.suspender();
     let asking = std::thread::spawn(move || {
         while !called.load(std::sync::atomic::Ordering::SeqCst) {
@@ -758,17 +754,17 @@ fn a_suspended_run_keeps_the_typed_arrays_it_made_on_the_way() {
         }
         suspender.suspend(None)
     });
-    let psychoscript::RunOutcome::Suspended(saved) = program.run_resumable().unwrap() else {
+    let effscript::RunOutcome::Suspended(saved) = program.run_resumable().unwrap() else {
         panic!("not suspended")
     };
     asking.join().unwrap().unwrap();
     resumed.store(true, std::sync::atomic::Ordering::SeqCst);
     let resumed = rt
-        .resume_bytes(&psychoscript::to_bytes(&saved.state))
+        .resume_bytes(&effscript::to_bytes(&saved.state))
         .unwrap()
         .run_resumable()
         .unwrap();
-    let psychoscript::RunOutcome::Done(o) = resumed else {
+    let effscript::RunOutcome::Done(o) = resumed else {
         panic!("suspended again")
     };
     assert_eq!(

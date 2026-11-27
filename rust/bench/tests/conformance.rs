@@ -1,4 +1,4 @@
-//! Runs every `conformance/cases/<name>.js` through `psychoscript::Runtime` and compares it with the reference outcome
+//! Runs every `conformance/cases/<name>.js` through `effscript::Runtime` and compares it with the reference outcome
 //! in `<name>.json`. Reports every failing case at once. `CONFORMANCE_FILTER=<substring>` narrows the run. A case
 //! with a `// @platform "<os>"` header is checked only on that OS, where `conformance/generate.ts` records it. Every
 //! case runs twice: blocking, and as a future, where a long stretch of compute continues on a worker thread.
@@ -6,7 +6,7 @@
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
-use psychoscript::{
+use effscript::{
     HostValue, Json, Limits, ProgramOptions, Runtime, Translate, TranslateFunctions,
     TranslatePromises,
 };
@@ -49,9 +49,9 @@ fn check(name: &str, code: &str, expected: &Json, future: bool) -> Result<(), St
     let rt = runtime(limits, translate);
     let options = ProgramOptions::new().bindings(bindings);
     let run = || match future {
-        true => drive(rt.execute_async(code, &options)).unwrap_or_else(|i| psychoscript::Outcome {
-            result: Err(psychoscript::Diagnostic {
-                kind: psychoscript::DiagnosticKind::ExecutionFailure,
+        true => drive(rt.execute_async(code, &options)).unwrap_or_else(|i| effscript::Outcome {
+            result: Err(effscript::Diagnostic {
+                kind: effscript::DiagnosticKind::ExecutionFailure,
                 message: i.to_string().into(),
                 location: None,
                 suggestions: Vec::new(),
@@ -59,7 +59,7 @@ fn check(name: &str, code: &str, expected: &Json, future: bool) -> Result<(), St
             warnings: Vec::new(),
             logs: Vec::new(),
             truncated: false,
-            metadata: psychoscript::Data::Null,
+            metadata: effscript::Data::Null,
         }),
         false => rt.execute_with(code, &options),
     };

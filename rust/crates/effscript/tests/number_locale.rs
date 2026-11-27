@@ -3,7 +3,7 @@
 //! valid (an invalid value fails as the reference fails, which `conformance/number-locale.json` pins). The options
 //! that only shape those styles are accepted with the decimal style, as the reference ignores them there.
 
-use psychoscript::{Json, Runtime};
+use effscript::{Json, Runtime};
 use serde_json::json;
 
 fn run(code: &str) -> Json {

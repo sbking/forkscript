@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use psychoscript::{
+use effscript::{
     Data, HostError, HostFunction, HostString, HostValue, Json, Limits, Returned, Runtime,
     Translate, TranslateFunctions, TranslatePromises,
 };
@@ -25,7 +25,7 @@ fn fixture() -> Json {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-fn outcome(o: &psychoscript::Outcome) -> Json {
+fn outcome(o: &effscript::Outcome) -> Json {
     match &o.result {
         Ok(value) => json!({ "ok": true, "value": value.to_json() }),
         Err(d) => json!({ "ok": false, "kind": d.kind.name(), "message": d.message_lossy() }),
@@ -463,7 +463,7 @@ fn data_of(v: &HostValue) -> Data {
 }
 
 /// A diagnostic as the generator records it: its kind, and its message and suggestions as `describe` writes a string.
-fn described_diagnostic(d: &psychoscript::Diagnostic) -> Json {
+fn described_diagnostic(d: &effscript::Diagnostic) -> Json {
     let mut out = json!({ "kind": d.kind.name(), "message": reference::text(&d.message) });
     if !d.suggestions.is_empty() {
         out["suggestions"] = Json::Array(d.suggestions.iter().map(reference::text).collect());
@@ -508,7 +508,7 @@ fn results_and_logs_keep_unpaired_surrogates_as_the_reference_does() {
             ..Limits::default()
         });
         let code = case["code"].as_str().unwrap();
-        let mut options = psychoscript::ProgramOptions::new();
+        let mut options = effscript::ProgramOptions::new();
         if let Some(HostValue::Object(fields)) = case.get("bindings").map(undescribe) {
             options = options.bindings(fields.into_iter().map(|(k, v)| (k, data_of(&v))));
         }

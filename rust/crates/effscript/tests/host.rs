@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use psychoscript::{
+use effscript::{
     DurableFunction, Failure, HostError, HostFunction, HostString, HostValue, Json, Limits,
     Namespace, Outcome, ProgramOptions, Returned, RunOutcome, Runtime, Translate,
     TranslateFunctions, TranslatePromises, to_bytes,
@@ -21,7 +21,7 @@ fn value(rt: &Runtime, code: &str) -> Json {
     }
 }
 
-fn error(rt: &Runtime, code: &str) -> psychoscript::Diagnostic {
+fn error(rt: &Runtime, code: &str) -> effscript::Diagnostic {
     match rt.execute(code).result {
         Ok(v) => panic!("expected a failure, got {v}"),
         Err(e) => e,
@@ -89,7 +89,7 @@ impl Future for LatchFuture {
 }
 
 /// A future that never completes.
-fn never() -> std::future::Pending<psychoscript::HostResult> {
+fn never() -> std::future::Pending<effscript::HostResult> {
     std::future::pending()
 }
 
@@ -97,11 +97,11 @@ fn never() -> std::future::Pending<psychoscript::HostResult> {
 /// the run returned. When the suspend fails, `after` lets the run go on to its end.
 fn suspend_at<'c>(
     rt: &Runtime,
-    code: impl Into<psychoscript::Code<'c>>,
+    code: impl Into<effscript::Code<'c>>,
     options: &ProgramOptions,
     reached: &Latch,
     after: impl FnOnce(),
-) -> (Result<RunOutcome, psychoscript::SuspendError>, RunOutcome) {
+) -> (Result<RunOutcome, effscript::SuspendError>, RunOutcome) {
     let code = code.into();
     std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -120,7 +120,7 @@ fn suspend_at<'c>(
     })
 }
 
-fn suspended(o: RunOutcome) -> psychoscript::Suspended {
+fn suspended(o: RunOutcome) -> effscript::Suspended {
     match o {
         RunOutcome::Suspended(s) => s,
         RunOutcome::Done(o) => panic!("expected a suspended run, got {:?}", o.result),
@@ -354,7 +354,7 @@ fn api_runtime() -> Runtime {
                             _ => vec!["list".into()],
                         })
                     },
-                    |path| -> psychoscript::Resolved {
+                    |path| -> effscript::Resolved {
                         if path
                             .iter()
                             .map(|k| k.to_string())
@@ -382,7 +382,7 @@ fn api_runtime() -> Runtime {
             ),
             (
                 "refuse",
-                HostFunction::new(|_, _| -> psychoscript::HostResult {
+                HostFunction::new(|_, _| -> effscript::HostResult {
                     Err(Failure::new("Refused", "Not today")
                         .suggestions(["Ask again."])
                         .into())
@@ -858,7 +858,7 @@ fn metadata_and_durable_data_keep_unpaired_surrogates_across_a_suspend() {
     let lone = HostString::from_utf16(&[u16::from(b'a'), 0xd800]);
     let waiting = Latch::default();
     let (w, kept) = (waiting.clone(), lone.clone());
-    let seen: Arc<Mutex<Vec<psychoscript::Data>>> = Arc::default();
+    let seen: Arc<Mutex<Vec<effscript::Data>>> = Arc::default();
     let saw = seen.clone();
     let rt = Runtime::make().globals(move |run| {
         let (run, w, kept, saw) = (run.clone(), w.clone(), kept.clone(), saw.clone());
@@ -866,9 +866,7 @@ fn metadata_and_durable_data_keep_unpaired_surrogates_across_a_suspend() {
             (
                 "remember",
                 HostValue::from(HostFunction::new(move |args, _| {
-                    run.set_metadata(psychoscript::Data::String(
-                        args[0].as_host_string().unwrap(),
-                    ));
+                    run.set_metadata(effscript::Data::String(args[0].as_host_string().unwrap()));
                     HostValue::Undefined
                 })),
             ),
@@ -876,7 +874,7 @@ fn metadata_and_durable_data_keep_unpaired_surrogates_across_a_suspend() {
                 "job",
                 DurableFunction::new(
                     move |_, _| {
-                        let data = psychoscript::Data::String(kept.clone());
+                        let data = effscript::Data::String(kept.clone());
                         async move { Ok(data) }
                     },
                     move |data, _| {
@@ -906,14 +904,14 @@ fn metadata_and_durable_data_keep_unpaired_surrogates_across_a_suspend() {
             .run_resumable()
             .unwrap(),
     );
-    assert_eq!(outcome.metadata, psychoscript::Data::String(lone.clone()));
+    assert_eq!(outcome.metadata, effscript::Data::String(lone.clone()));
     assert_eq!(
         *seen.lock().unwrap(),
-        vec![psychoscript::Data::String(lone.clone()); 2]
+        vec![effscript::Data::String(lone.clone()); 2]
     );
 }
 
-fn compiled(rt: &Runtime, code: &str) -> psychoscript::Compiled {
+fn compiled(rt: &Runtime, code: &str) -> effscript::Compiled {
     rt.compile(code)
         .unwrap_or_else(|d| panic!("expected a compiled program, got {}", d.message))
 }
@@ -1017,11 +1015,11 @@ fn a_state_saved_from_a_compiled_program_is_its_sources_and_resumes_like_it() {
 fn a_located_host_error_is_caught_as_its_class_and_located_at_the_call() {
     let bad = || HostError::located("TypeError", "bad arg");
     let forms = [
-        HostFunction::new(move |_, _| -> psychoscript::HostResult { Err(bad()) }),
+        HostFunction::new(move |_, _| -> effscript::HostResult { Err(bad()) }),
         HostFunction::new(move |_, _| Returned::Pending(Box::pin(async move { Err(bad()) }))),
         HostFunction::new(move |_, _| Returned::Block(Box::pin(async move { Err(bad()) }))),
         HostFunction::new_async(move |_, _| async move { Err(bad()) }),
-        HostFunction::new(move |_, _| -> psychoscript::HostResult { Err(bad()) }).thenable(),
+        HostFunction::new(move |_, _| -> effscript::HostResult { Err(bad()) }).thenable(),
     ];
     for f in forms {
         let rt = Runtime::make().globals(move |_| [("f", HostValue::from(f.clone()))]);

@@ -1,7 +1,7 @@
 //! Runs a program file and prints its outcome: `cargo run --example run -- program.js`. The program reaches one host
 //! global, a `tools` namespace with an async `echo` that gives its input's `id`.
 
-use psychoscript::{Failure, HostFunction, HostValue, Limits, Namespace, Resolved, Runtime};
+use effscript::{Failure, HostFunction, HostValue, Limits, Namespace, Resolved, Runtime};
 
 fn main() {
     let path = std::env::args().nth(1).expect("usage: run <program.js>");

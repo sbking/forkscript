@@ -8,7 +8,7 @@ use std::task::{Context, Poll, Waker};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
-use psychoscript::{
+use effscript::{
     Data, DurableFunction, HostFunction, HostString, HostValue, HttpBody, Namespace,
     ProgramOptions, Returned, RunOutcome, Runtime, StreamingResponse,
 };

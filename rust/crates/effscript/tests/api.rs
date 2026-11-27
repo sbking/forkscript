@@ -2,13 +2,13 @@
 
 use std::sync::{Arc, Mutex};
 
-use psychoscript::{
+use effscript::{
     Data, DiagnosticKind, HostFunction, HostString, HostValue, Json, Limits, ProgramOptions,
     Runtime, Translate, TranslateFunctions,
 };
 use serde_json::json;
 
-fn run(rt: &Runtime, code: &str) -> psychoscript::Outcome {
+fn run(rt: &Runtime, code: &str) -> effscript::Outcome {
     rt.execute(code)
 }
 

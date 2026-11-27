@@ -16,7 +16,7 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use psychoscript::{
+use effscript::{
     Data, HostFunction, HostValue, Limits, ProgramOptions, RunOutcome, Runtime, from_bytes,
     to_bytes,
 };

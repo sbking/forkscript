@@ -23,7 +23,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use psychoscript::DiagnosticKind;
+use effscript::DiagnosticKind;
 
 /// The reference's per-file limit.
 const TIMEOUT_MS: u64 = 5000;
@@ -532,7 +532,7 @@ fn run_file(path: &Path) -> Result<(), String> {
     };
     // The trailing `void 0` keeps the script's completion value (a Uint8Array, say) from becoming the result.
     let code = format!("\"use strict\"; {PRELUDE}\n{source}{drain}\nvoid 0");
-    let run = psychoscript::test262::run(&code, TIMEOUT_MS);
+    let run = effscript::test262::run(&code, TIMEOUT_MS);
     if let Some((phase, kind)) = &meta.negative {
         return match &run.result {
             Ok(()) => Err(format!("expected {kind} but completed")),

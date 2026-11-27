@@ -1,13 +1,13 @@
 [package]
-name = "psychoscript"
-version = "0.1.0"
+name = "effscript"
+version = "0.1.0-alpha.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Embeddable Rust implementation of the PsychoScript language layer"
+description = "Embeddable Rust VM for EffScript: confined JavaScript with algebraic effects, multi-shot transactional worlds, and authenticated portable continuations"
 readme = "../../README.md"
-keywords = ["javascript", "interpreter", "sandbox", "scripting", "vm"]
+keywords = ["algebraic-effects", "javascript", "interpreter", "sandbox", "vm"]
 categories = ["compilers"]
 # The tests read the repository's conformance recordings, outside the package: they run from the repository.
 exclude = ["tests/"]
@@ -63,7 +63,7 @@ web-time = "1.1"
 
 # The crate's own tests read `Run::heap_stats` (tests/gc.rs), so they build it with `gc-stats`; normal builds don't.
 [dev-dependencies]
-psychoscript = { path = ".", features = ["gc-stats"] }
+effscript = { path = ".", features = ["gc-stats"] }
 
 # Pinning threads to one core, for the CPU-time budget's starvation test (tests/clock.rs).
 [target.'cfg(target_os = "linux")'.dev-dependencies]

@@ -1,347 +1,215 @@
-# psychoscript
+# EffScript
 
-A confined, resumable JavaScript interpreter. Programs are compiled to bytecode and run on a VM with no ambient
-access: no file system, network, process or timers. The only way a program reaches the outside world is through the
-host functions you give it. A run can be suspended while it waits, saved to bytes, and resumed later, in the same
-process or another one, with the same result.
+A confined, resumable JavaScript/TypeScript bytecode VM with **algebraic effects**, **multi-shot transactional worlds**, **delimited Promise sub-schedulers**, **linear/affine resource guards**, and **authenticated portable continuations** (`EFFSEAL2`) — implemented in both **TypeScript** and **pure Rust**, verified against a shared 32-case differential conformance suite, with **zero runtime tax** on non-effect JavaScript.
 
-Use it to run code you don't fully trust (from a model, a user, a plugin) against an API you control, and to keep
-long-running programs alive across restarts.
+Built as a fork of [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly), EffScript keeps PsychoScript's confined security model (no ambient I/O, no `eval`, no prototype mutation, deterministic snapshots) and adds first-class delimited continuations without introducing any non-standard syntax. Guest programs are **100% valid TypeScript**.
 
 ## Install
 
 ```sh
-npm install psychoscript
-bun add psychoscript
+# TypeScript / JavaScript (Node >= 24 or Bun >= 1.4, zero Effect dependency)
+npm install effscript
+bun add effscript
+
+# Optional Effect TS host bridge (effscript/effect)
+npm install effscript effect
 ```
 
-Requires Node ≥ 24 or Bun ≥ 1.4. The API is Promise-based and has no dependency on Effect;
-`psychoscript/effect` offers the same API over [Effect](https://effect.website) (see [Using Effect](#using-effect)).
+```toml
+# Pure Rust embeddable VM (zero JS engine at build or run time)
+[dependencies]
+effscript = "0.1.0-alpha.1"
+```
 
-## Quick start
+## Progressive 3-Level SDK (100% Valid TypeScript)
+
+EffScript programs use ordinary TypeScript functions, `try`/`finally`, `async`/`await`, and `Promise.all` — no custom keywords or language extensions.
+
+### Level 1 — Typed Effects & Tail-Resumptive Interception
+
+Define an effect interface with `defineEffect` and supply an implementation with `Effect.intercept`. Call sites look like regular synchronous function calls:
 
 ```ts
-import { Host, Runtime } from "psychoscript"
+import { Runtime } from "effscript"
 
-const runtime = Runtime.make({
-  globals: () => ({
-    double: Host.fn(([n]) => Number(n) * 2),
-  }),
-})
+const runtime = Runtime.make()
 
-const result = await runtime.execute("return [await double(21), [1, 2, 3].map((x) => x + 1)]")
-console.log(JSON.stringify(result))
-// {"ok":true,"value":[42,[2,3,4]],"metadata":null}
+const result = await runtime.execute(`
+  const Weather = defineEffect("Weather", {
+    tempC: (city) => returns(),
+  })
+
+  const mock = Effect.intercept(Weather, {
+    tempC: (city) => (city === "Denver" ? 18 : 22),
+  })
+
+  return mock.apply(() => Weather.tempC("Denver") * 9 / 5 + 32)
+`)
+// { ok: true, value: 64.4, metadata: null }
 ```
 
-A result is `{ ok: true, value }` or `{ ok: false, error: { kind, message, suggestions? } }`, plus `logs` from
-`console`, `warnings`, and the run's `metadata`. The value crosses as `JSON.stringify` would serialize it (details in
-[`interpreter-support.md`](interpreter-support.md)).
+### Level 2 — Multi-Shot Branching, Transactional Worlds & Resource Cleanup
 
-`execute(code, { signal })` and `program.run({ signal })` stop when the signal aborts: every host call's `call.signal`
-aborts, and the run rejects with a `DOMException` named `"AbortError"` (its `cause` is the signal's reason). A host
-call that ignores its signal is not waited for.
+Use `Effect.handler` / `Effect.collector` (or low-level `Effect.handle` + `Effect.op`) to capture delimited continuations `k` and resume them zero, one, or many times. Each resumed shot executes in an **isolated transactional world** (mutations to objects, arrays, maps, sets, typed arrays, and closure cells inside the handler are automatically isolated per branch), while `Effect.shared(initial)` explicitly shares cross-branch state such as a budget counter.
+
+Calling `k.abort(reason)` unwinds every active `finally` block and closes active `for...of` iterators while skipping user `catch` blocks, then runs any unreleased `Effect.guard` `onAbort` hooks:
 
 ```ts
-import { Host, Runtime } from "psychoscript"
+const result = await runtime.execute(`
+  const Branch = Effect.op("Branch")
+  const Cost = Effect.op("Cost")
 
-const runtime = Runtime.make({
-  globals: () => ({
-    slow: Host.fn(
-      (_, call) =>
-        new Promise((resolve) => {
-          const timer = setTimeout(resolve, 60_000)
-          call.signal.addEventListener("abort", () => {
-            clearTimeout(timer)
-            console.log("host call aborted")
-          })
-        }),
-      { type: "async" },
-    ),
-  }),
-})
+  const budget = Effect.shared(10)
+  const pruned = Effect.shared(0)
 
-const controller = new AbortController()
-setTimeout(() => controller.abort("user cancelled"), 10)
-try {
-  await runtime.execute("return await slow()", { signal: controller.signal })
-} catch (error) {
-  console.log(error.name, error.cause)
-}
+  const paths = Effect.handle(() => {
+    const trace = []
+    const step1 = Effect.perform(Branch, ["fast", "expensive", "safe"])
+    trace.push(step1)
+    Effect.perform(Cost, step1 === "expensive" ? 9 : 3)
+    const step2 = Effect.perform(Branch, ["finish", "extra"])
+    trace.push(step2)
+    Effect.perform(Cost, 2)
+    return trace.join(" -> ")
+  }, {
+    return(v) { return [v] },
+    [Branch](opts, k) {
+      return opts.flatMap((o) => k.resume(o))
+    },
+    [Cost](amount, k) {
+      if (budget.value < amount) {
+        pruned.value += 1
+        k.abort("over-budget")
+        return []
+      }
+      budget.value -= amount
+      return k.resume(undefined)
+    },
+  })
+
+  return { paths, remaining: budget.value, pruned: pruned.value }
+`)
+// { paths: ["fast -> finish", "fast -> extra"], remaining: 0, pruned: 3 }
 ```
 
-```
-host call aborted
-AbortError user cancelled
-```
+### Level 3 — Composable Pipelines, Host Comodels & Effect TS Integration
 
-## Suspend and resume
-
-`runtime.program(code)` gives a run you control: `run()` runs it, and `suspend()` stops it and returns its state.
-`toBytes` and `fromBytes` turn that state into bytes and back; `runtime.resume` continues it.
+Compose handlers into reusable capability stacks with `Handlers.use` / `.provide` / `.concat`, or bridge effects directly to host code with `Host.effect`:
 
 ```ts
-import { Host, Runtime, fromBytes, toBytes } from "psychoscript"
+import { Host, Runtime } from "effscript"
 
-const code = `
-  let total = 0
-  for (const n of [1, 2, 3]) total += await fetchNumber(n)
-  return total
-`
+const key = crypto.getRandomValues(new Uint8Array(32))
+let saved: Uint8Array | undefined
 
-// First process: the host call never finishes, so the run waits; suspend it there.
-const waiting = Runtime.make({
-  globals: () => ({
-    fetchNumber: Host.fn(([n]) => (n === 2 ? new Promise(() => {}) : n * 10), { type: "async", idempotent: true }),
-  }),
-})
-const program = waiting.program(code)
-const running = program.run()
-await new Promise((resolve) => setTimeout(resolve, 10))
-const outcome = await program.suspend()
-await running
-const bytes = toBytes(outcome.state)
-console.log("saved", bytes.length, "bytes")
-
-// Later, anywhere with the same build and globals: resume from the bytes.
-const runtime = Runtime.make({
-  globals: () => ({
-    fetchNumber: Host.fn(([n]) => n * 10, { type: "async", idempotent: true }),
-  }),
-})
-const result = await runtime.resume(fromBytes(bytes)).run()
-console.log(JSON.stringify(result))
-// saved 5402 bytes
-// {"ok":true,"value":60,"metadata":null}
-```
-
-The aborted call to `fetchNumber(2)` runs again on resume with the same `call.key`, which is why it is marked
-`idempotent`. Without that, `suspend()` rejects with a `SuspendError` while the call is in progress, and the run goes
-on. A snapshot records the build that wrote it (package version plus a hash of the opcodes, prelude, codecs and
-built-ins); resuming it in another build, or from malformed bytes, rejects with a `SnapshotError`.
-`suspend({ maxBytes })` caps the snapshot size.
-
-## Host functions
-
-`globals` is called for each run (and again on resume) with the `Run`: its `id`, and `metadata`, JSON the host keeps
-with the run. It returns the program's globals; they shadow built-ins of the same name, and plain objects of host
-functions act as namespaces (`fs.read(...)`). Arguments reach the host as copies, and results are copied back.
-
-- **`Host.fn(f, options)`**: `f(args, call)` returns a value or a Promise, or throws. `call` has the call's `key`, a
-  `signal`, and `suspending()`. `options.type`:
-  - `"sync"` (default): the program waits for the result.
-  - `"async"`: the program gets a promise at once. Add `idempotent: true` if it is safe to run twice, so the run can
-    be suspended while the call is in progress.
-  - `"sync-thenable"`: like `sync`, but an object result can also be awaited.
-
-  `constructible: true` allows `new`; `takesFunctions: true` lets it receive functions it returned earlier;
-  `snapshot: { encode, decode }` keeps functions inside its results across a resume.
-- **`Host.durableFn({ start, wait, cancel })`**: work that keeps running across a suspend. `start` returns JSON kept in
-  the snapshot; `wait(data)` gets the result (again after a resume); `cancel(data)` runs if the run ends without it.
-- **`Host.namespace({ keys, resolve })`**: a lazy object for large catalogs. `resolve(path)` returns the function for
-  `ns.a.b(...)`, or `Host.missing(message, suggestions)`.
-- **`Host.fail(kind, message, suggestions)`**: throw it to give the program an error with your own `kind`.
-- **`StreamingResponse`**: return `new StreamingResponse(response)` to give the program a `Response`-like object whose
-  body streams (`text()`, `json()`, `bytes()`, `clone()`, `body` readers, `for await`).
-- **`translate`** (runtime option): what happens to a program function or promise inside an argument. By default both
-  fail the call; `{ functions: "drop", promises: "await" }` drops functions (as `JSON.stringify` does) and awaits
-  promises.
-
-```ts
-import { Host, Runtime } from "psychoscript"
-
-const files = { "a.txt": "hello", "b.txt": "world" }
-
-const runtime = Runtime.make({
-  limits: { timeoutMs: 1_000, maxOutputBytes: 64_000 },
-  translate: { functions: "drop", promises: "await" },
-  globals: () => ({
-    now: Host.fn(() => 1_700_000_000_000),
-    log: Host.fn(([value]) => JSON.stringify(value), { type: "async" }),
-    fs: Host.namespace({
-      keys: (path) => (path.length === 0 ? ["read"] : []),
-      resolve: (path) =>
-        path.join(".") === "read"
-          ? Host.fn(([name]) => {
-              if (!(name in files)) throw Host.fail("NotFound", `No file ${name}`, Object.keys(files))
-              return files[name]
-            })
-          : Host.missing(`fs.${path.join(".")} is not a function`, ["fs.read"]),
+// Worker A: pause mid-execution to authenticated EFFSEAL2 bytes
+const workerA = Runtime.make({
+  continuationKey: key,
+  effects: () => ({
+    WaitForApproval: Host.effect((_payload, k) => {
+      saved = k.toBytes()
+      return { status: "parked", bytes: saved.length }
     }),
   }),
 })
 
-const run = (code) => runtime.execute(code).then((r) => console.log(JSON.stringify(r)))
-await run("return [fs.read('a.txt'), Object.keys(fs), now()]")
-await run("return await log({ f() {}, p: Promise.resolve(1) })")
-await run("fs.read('c.txt')")
-await run("fs.write('c.txt', 'x')")
-await run("while (true) {}")
-```
+await workerA.execute(`
+  const draft = { amount: 250, currency: "USD" }
+  const approved = Effect.perform("WaitForApproval", draft)
+  return approved ? "charged " + draft.amount : "cancelled"
+`)
 
-```
-{"ok":true,"value":["hello",["read"],1700000000000],"metadata":null}
-{"ok":true,"value":"{\"p\":1}","metadata":null}
-{"ok":false,"error":{"kind":"NotFound","message":"No file c.txt","suggestions":["a.txt","b.txt"]},"metadata":null}
-{"ok":false,"error":{"kind":"ExecutionFailure","message":"fs.write is not a function","suggestions":["fs.read"]},"metadata":null}
-{"ok":false,"error":{"kind":"TimeoutExceeded","message":"Execution timed out after 1000ms."},"metadata":null}
-```
-
-## Using Effect
-
-```sh
-npm install psychoscript effect
-```
-
-`psychoscript/effect` exports the same names with an Effect API: `execute`, `program(...).run()`, `suspend()` and
-`resume(...).run()` are Effects, host functions may also return Effects (whose requirements become the runtime's
-services), and `Host.durableFn` takes Effect `start`, `wait` and `cancel`. Interrupting a run interrupts its host
-calls.
-
-```ts
-import { Context, Effect, Fiber } from "effect"
-import { Host, Runtime } from "psychoscript/effect"
-
-class Users extends Context.Service<Users, { readonly name: (id: number) => string | undefined }>()("Users") {}
-
-const runtime = Runtime.make({
-  globals: () => ({
-    // Needs Users, so runtime.execute(...) needs it too.
-    user: Host.fn(([id]) =>
-      Effect.flatMap(Users, (users) => {
-        const name = users.name(Number(id))
-        return name === undefined ? Effect.fail(Host.fail("NotFound", `No user ${id}`)) : Effect.succeed(name)
-      }),
-    ),
-    hang: Host.fn(() => Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => console.log("host call interrupted"))))),
+// Worker B (different process, hot-swapped handlers): authenticate & resume
+const workerB = Runtime.make({
+  continuationKey: key,
+  effects: () => ({
+    WaitForApproval: Host.fn(() => true),
   }),
 })
 
-const users = { name: (id: number) => ["ada", "grace"][id] }
-const run = (code: string) => Effect.provideService(runtime.execute(code), Users, users)
-
-console.log(JSON.stringify(await Effect.runPromise(run("return [user(0), user(1)]"))))
-console.log(JSON.stringify(await Effect.runPromise(run("return user(7)"))))
-await Effect.runPromise(
-  Effect.gen(function* () {
-    const fiber = yield* Effect.forkChild(run("hang()"))
-    yield* Effect.sleep(10)
-    yield* Fiber.interrupt(fiber)
-  }),
-)
+const resumed = await workerB.resumeContinuation(saved!, true)
+// { ok: true, value: "charged 250", metadata: null }
 ```
 
-```
-{"ok":true,"value":["ada","grace"],"metadata":null}
-{"ok":false,"error":{"kind":"NotFound","message":"No user 7"},"metadata":null}
-host call interrupted
-```
+When using [Effect](https://effect.website) as your host control plane, import from `effscript/effect`: `Host.effect` handlers return `Effect<A, E, R>`, service requirements flow into `Runtime<R>`, `HostContinuation` methods (`resume`, `throw`, `abort`) return native `Effect`s wired to the resuming fiber's context and abort signal, and fiber interruption cancels in-flight VM host work.
 
-A host function's `Host.fail` reaches the program as a catchable error with your `kind`; other typed failures and
-defects become an `ExecutionFailure`.
+## Authenticated Portable Continuations (`EFFSEAL2`)
 
-## Limits
+Both guest continuations (`k.toBytes()` / `Continuation.fromBytes(bytes)`) and host continuations (`k.toBytes()` / `runtime.resumeContinuation(bytes, value)`) are wrapped in a zero-dependency synchronous Encrypt-then-MAC envelope (`EFFSEAL2`):
 
-`Runtime.make({ limits })` takes:
+- Domain-separated encryption and authentication keys derived from `continuationKey` (ephemeral per-runtime CSPRNG key by default; pass a shared 32-byte key for cross-process / cross-worker migration).
+- 16-byte CSPRNG nonce, SHA-256-CTR encryption, constant-time HMAC-SHA256 verification over header + domain + nonce + ciphertext, and private byte-copying before MAC verification.
+- Atomic staged decode before committing to live VM worlds, schedulers, or promise tables.
+- `ResourceGuard` hooks (`allowSerialize: false` / `onSuspend`) run before sealing so non-serializable handles fail cleanly or dehydrate first.
 
-| Option           | Default | Meaning                                                                                      |
-| ---------------- | ------- | -------------------------------------------------------------------------------------------- |
-| `timeoutMs`      | none    | Active time a run may take, summed across resumes; checked between VM steps.                 |
-| `maxOutputBytes` | none    | UTF-8 bytes kept from the result and logs (warnings get an equal budget); the rest is cut.    |
+## Deterministic Concurrency (`Effect.runDelimited` & `Effect.explorePromises`)
 
-Fixed caps: a string at most 2^24 characters, an array at most 10,000,000 elements, at most 10,000 pending promises,
-and values nested at most 32 deep when they cross to or from the host. Exceeding one throws a `RangeError` in the
-program. There is no separate memory or step-count limit: bound runs with `timeoutMs`.
+`Effect.runDelimited` traps every Promise microtask spawned inside an `async` workflow into a delimited sub-scheduler controlled by `Effect.Schedule`. `Effect.explorePromises` uses multi-shot transactional worlds on top of it to exhaustively explore interleavings of straight-line `async`/`await` + `Promise.all` code and find race conditions deterministically:
 
-## Security model
-
-- **No ambient I/O.** No `fetch`, `fs`, `process`, timers or host-engine globals; everything outside the program is a
-  host function you passed.
-- **No dynamic code.** No `eval`, `Function` constructor or `with`; programs are strict mode only.
-- **No prototype mutation.** No `Object.setPrototypeOf`, `__proto__` assignment, legacy accessors, `Proxy` or
-  `Reflect`, so a program can't change how built-ins behave.
-- **Bounded.** Time via `timeoutMs`, output via `maxOutputBytes`, and the caps above. A single regular-expression
-  match runs on the host engine and can't be interrupted, so a pathological pattern can run long.
-- **Checked snapshots.** A snapshot is validated on resume against the build that wrote it. Store snapshots as you
-  would code: whoever can edit one controls the resumed run.
-
-## Language
-
-Modern strict-mode JavaScript: `let`/`const`, destructuring, spread, arrow, async and generator functions (including
-async generators and `for await`), classes (fields, static members, getters and setters, `extends`, `super`), object
-literal getters and setters, labels, `try`/`finally`, top-level `await` and `return`, and `import`/`require` of host
-globals by module name. Built-ins: `Object`, `Array`, `String`, `Number`, `BigInt`, `Math`, `JSON`, `Date`, `RegExp`, `Map`,
-`Set`, `Promise`, `Iterator` helpers, errors, `URL`, `URLSearchParams`, `Headers`, `TextEncoder`/`TextDecoder`,
-`atob`/`btoa`, `structuredClone`, `crypto.randomUUID`/`getRandomValues`, `ArrayBuffer`, `Uint8Array`, Node's `Buffer`, and
-`console`.
-
-[`interpreter-support.md`](interpreter-support.md) is the detailed support matrix.
-
-## Not supported
-
-Psychoscript is a language interpreter, not a full JavaScript runtime like Node, Bun, or a browser. Beyond a small set
-of pure-data web/Node helpers (`URL`, `Headers`, `TextEncoder`/`TextDecoder`, `Uint8Array`, `Buffer`, `console`) and a
-Promise microtask scheduler, there is no built-in runtime environment.
-
-### Runtime and execution semantics
-
-- **No timers or persistent event loop.** There is no `setTimeout`, `setInterval`, `setImmediate`, or
-  `queueMicrotask`, and no background event loop that keeps a program alive. A program runs its top-level body to
-  completion and exits; any un-awaited promises or in-flight host calls still pending when it returns are interrupted.
-- **No ambient runtime or I/O APIs.** There is no `fetch`, `fs`, `process`, `AbortController`, `EventTarget`,
-  `Request`/`Response`/`Blob`, `WebSocket`, `Worker`, `crypto.subtle`, `Intl`, or DOM. Anything outside the program
-  must be passed in as a host global.
-- **No module loader or `export`.** `import` and `require` only bind host globals (and configured module aliases) before
-  execution starts. Programs can't load files or packages from disk, and `export` is a syntax error.
-- **No passing program functions to the host (yet).** Host call arguments are copied across the boundary, so guest
-  callbacks can't be passed to host functions today (and host objects aren't classes). Passing program functions to the
-  host will be supported in the future.
-
-### Language and standard library
-
-Unsupported syntax fails before the program runs, with a hint.
-
-- **Dynamic code and sloppy mode:** `eval`, `new Function(...)`, `with`, and non-strict mode.
-- **Prototype mutation and metaprogramming:** `Object.setPrototypeOf`, `__proto__` assignment, legacy
-  `__defineGetter__`/`__defineSetter__`, `Proxy`, and `Reflect`.
-- **Class and constructor features:** private members (`#x`), static blocks, and `new` on plain functions (only classes
-  and host functions marked `constructible` can be constructed).
-- **Symbols:** `Symbol()` (only `Symbol.iterator`, `Symbol.asyncIterator`, `Symbol.toPrimitive`, and
-  `Symbol.toStringTag` exist).
-- **Binary and weak-reference built-ins:** typed arrays other than `Uint8Array`, `DataView`, resizable or shared
-  buffers, `WeakRef`, and `FinalizationRegistry`.
-- **TypeScript syntax:** programs must be plain JavaScript.
-
-## Determinism
-
-Runs are deterministic except for built-ins that read the host engine: `Math.random()`, `Date.now()` and `new Date()`
-with no arguments, and `crypto.randomUUID()`/`crypto.getRandomValues()`. There is no option to seed them. A host
-that needs reproducible runs can shadow them, since globals replace built-ins of the same name (for example a `Math`
-global whose `random` is a seeded `Host.fn`); the replacement is the whole object, so it must provide every member
-the program uses.
-
-## test262
-
-The interpreter is tested against [test262](https://github.com/tc39/test262) at a pinned revision (`250f204f`, in
-`test/test262/manifest.json`). The files aren't committed and CI doesn't run them yet: sync a local checkout (see
-[`test/test262/README.md`](test/test262/README.md)) and run `bun test test/test262.test.ts`. The sync leaves out
-features that are out of scope by design (prototype mutation, `Proxy`, `eval`, sloppy mode and others). Of the
-22,469 files it keeps, 19,802 pass and 2,667 are skipped as known gaps (`test/test262/skipped.txt`), with no failures.
-
-## Development
-
-```sh
-bun install
-bun run check            # typecheck, tests, and a packed-tarball check; run before pushing
-bun run test:roundtrip   # tests that also save and restore state mid-run
-bun run bench
-bun run build            # dist/
-bun run script/sync-test262.ts ~/development/test262 && bun test test/test262.test.ts
+```ts
+const outcomes = await runtime.execute(`
+  return Effect.explorePromises(async () => {
+    const account = { balance: 100 }
+    async function deposit(amount) {
+      await Promise.resolve()
+      const current = account.balance
+      await Promise.resolve()
+      account.balance = current + amount
+    }
+    await Promise.all([deposit(10), deposit(25)])
+    return account.balance
+  })
+`)
+// Finds all 20 interleavings and surfaces the lost-update bugs: 110, 125, and 135
 ```
 
-A Rust implementation of the language lives in [`rust/`](rust/README.md).
+## Benchmarks
 
-## License
+Measured on Apple Silicon macOS (`--release` with thin LTO for Rust; Bun for TypeScript), comparing EffScript against the upstream PsychoScript baseline (`abd7ad3`):
 
-MIT. Files under `test/test262` come from test262 under its own license (`test/test262/LICENSE.test262`), and
-`test/LICENSE.wpt` covers adapted web-platform-tests.
+### 1. Zero-Tax Proof (Non-Effect JavaScript)
+
+| Implementation | Benchmark Suite | Geomean Wall-Clock Delta | Geomean Retired-Instructions Delta |
+|---|---|---:|---:|
+| **Rust VM (`--release`)** | 16 PsychoScript workloads (numeric loops, fib, array callbacks, promise/tool fan-out, JSON, generators, Map/Set, typed arrays) | **`-1.31%`** | **`-0.21%`** |
+| **TypeScript VM (Bun)** | 14 PsychoScript workloads | **`-1.69%`** | — |
+
+Non-effect JavaScript pays zero overhead: `Effect` globals initialize lazily on first touch, `vm.handlerDepth === 0` short-circuits async handler capture in O(1), and the Rust VM packs the active world tag beside a single-byte merged GC + CoW trail write barrier while keeping `Kind` at 32 bytes.
+
+### 2. Algebraic Effect Throughput & Transactional Worlds
+
+| Benchmark | Rust VM (`--release`) | TypeScript VM (Bun) |
+|---|---:|---:|
+| One-shot `Effect.perform` / `k.resume` (`{ oneShot: true }`) | **2.23M ops/s** (`448 ns/op`) | **740K ops/s** (`1.4 µs/op`) |
+| Multi-shot default `Effect.perform` / `k.resume` | **1.48M ops/s** (`677 ns/op`) | **627K ops/s** (`1.6 µs/op`) |
+| Level 1 `Effect.intercept` | **1.11M ops/s** (`901 ns/op`) | — |
+| Transactional worlds (`isolate: true`, 200-obj graph, 64 leaves) | **2.84 ms** (**1.32× faster** than manual `structuredClone` at `3.76 ms`) | **13.07 ms** |
+| Outer-world shared catalog + local transactional world (64 leaves) | **0.21 ms** (**17.9× faster** than `structuredClone`) | — |
+| Guest `EFFSEAL2` `toBytes` + `fromBytes` + `resume` (small frame) | **54 µs/rt** (`921 B`) | **189 µs/rt** (`2,860 B`, bundles bytecode) |
+| Guest `EFFSEAL2` `toBytes` + `fromBytes` + `resume` (100-obj state) | **318 µs/rt** (`6,202 B`) | — |
+| Host cross-runtime `pause -> to_bytes -> resume_continuation` | **391 µs/rt** (`1,896 B`) | — |
+
+## Flagship Demos & Interactive Website
+
+Run all four 100%-valid-TypeScript demos against the real EffScript VM with `bun run examples/verify.ts`:
+
+- [`examples/01-durable-branching-agent.ts`](examples/01-durable-branching-agent.ts) — Tree-of-thought AI agent with isolated transactional worlds, shared token budget, `k.abort()` lock cleanup, `EFFSEAL2` pause/tamper-rejection/resume across runtimes, and an `effscript/effect` `Layer` variant.
+- [`examples/02-deterministic-fault-simulation.ts`](examples/02-deterministic-fault-simulation.ts) — Exhaustive interleaving exploration and deterministic multi-shot fault injection over `async/await` + `Promise.all`.
+- [`examples/03-seaside-multitab-flow.ts`](examples/03-seaside-multitab-flow.ts) — Seaside-style multi-tab / back-button checkout flow driven by straight-line code and portable `EFFSEAL2` continuation tokens.
+- [`examples/04-smc-probabilistic-and-sandbox.ts`](examples/04-smc-probabilistic-and-sandbox.ts) — Sequential Monte Carlo particle filtering (`k.clone()` / `k.abort()`) and attenuated lexical capability sandboxes (`{ lexical: true }`, `oneShotOnly` `ResourceGuard`).
+
+The [`website/`](website/) directory contains the **Chrono-Prism** interactive showcase and live in-browser EffScript VM workbench (WebGPU + Canvas2D fallback, Web Audio synthesis, and four editable playgrounds running the real EffScript VM in-browser).
+
+## Security Model & Limits
+
+EffScript inherits PsychoScript's strict confinement guarantees:
+
+- **No ambient I/O:** No `fetch`, `fs`, `process`, timers, or host globals; programs only reach capabilities passed explicitly in `globals` or `effects`.
+- **No dynamic code or prototype mutation:** Strict mode only; no `eval`, `Function`, `with`, `Object.setPrototypeOf`, `__proto__`, `Proxy`, or `Reflect`.
+- **Unforgeable lexical capabilities:** `Effect.op("Name")` creates lexically scoped capabilities that cannot be intercepted by string name or wildcard handlers.
+- **Authenticated continuation envelopes:** `EFFSEAL2` rejects tampered or wrong-key bytes before decoding any record; Rust additionally binds continuations with a SHA-256 program digest over source + compiled templates.
+- **Resource bounds:** `limits.timeoutMs`, `limits.maxOutputBytes`, and (in Rust) `Limits::max_heap_bytes`, `Limits::clock` (`Clock::ThreadCpu`), `Limits::slice_ms`, and `Limits::max_value_depth`. See [`rust/README.md`](rust/README.md) for Rust-specific options and [`interpreter-support.md`](interpreter-support.md) for the JavaScript language support matrix.
+
+## Attribution & License
+
+EffScript is a fork of [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly), licensed under the [MIT License](LICENSE).

@@ -1,6 +1,6 @@
 //! What the collector must keep that the conformance cases do not reach.
 
-use psychoscript::Runtime;
+use effscript::Runtime;
 
 /// A closure only the heap holds swaps the value out of its cell while a cycle marks, so the cell no longer refers to
 /// it when the collector gets there: the value it returned must survive anyway. Cycles overlap the swap reliably only
@@ -39,7 +39,7 @@ fn a_value_swapped_out_of_a_cell_survives_the_cycle() {
 fn atoms_of_dropped_keys_are_freed() {
     use std::sync::{Arc, Mutex};
 
-    use psychoscript::{HostFunction, HostValue};
+    use effscript::{HostFunction, HostValue};
 
     let code = r#"
         const m = new Map()

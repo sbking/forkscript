@@ -97,6 +97,57 @@ dependencies = [
 ]
 
 [[package]]
+name = "effscript"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "effscript",
+ "fixed_decimal",
+ "icu_calendar",
+ "icu_collator",
+ "icu_datetime",
+ "icu_decimal",
+ "icu_locale_core",
+ "icu_time",
+ "idna_adapter",
+ "libc",
+ "num-bigint",
+ "num-traits",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_diagnostics",
+ "oxc_parser",
+ "oxc_semantic",
+ "oxc_span",
+ "oxc_str",
+ "oxc_syntax",
+ "regress",
+ "rustc-hash",
+ "serde_json",
+ "tz-rs",
+ "unicode-normalization",
+ "url",
+ "web-time",
+ "writeable",
+]
+
+[[package]]
+name = "effscript-bench"
+version = "0.0.0"
+dependencies = [
+ "effscript",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "effscript-test262"
+version = "0.0.0"
+dependencies = [
+ "effscript",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -879,57 +930,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "psychoscript"
-version = "0.1.0"
-dependencies = [
- "fixed_decimal",
- "icu_calendar",
- "icu_collator",
- "icu_datetime",
- "icu_decimal",
- "icu_locale_core",
- "icu_time",
- "idna_adapter",
- "libc",
- "num-bigint",
- "num-traits",
- "oxc_allocator",
- "oxc_ast",
- "oxc_ast_visit",
- "oxc_diagnostics",
- "oxc_parser",
- "oxc_semantic",
- "oxc_span",
- "oxc_str",
- "oxc_syntax",
- "psychoscript",
- "regress",
- "rustc-hash",
- "serde_json",
- "tz-rs",
- "unicode-normalization",
- "url",
- "web-time",
- "writeable",
-]
-
-[[package]]
-name = "psychoscript-bench"
-version = "0.0.0"
-dependencies = [
- "psychoscript",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "psychoscript-test262"
-version = "0.0.0"
-dependencies = [
- "psychoscript",
 ]
 
 [[package]]

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use psychoscript::{
+use effscript::{
     Data, Diagnostic, DurableFunction, Failure, HostError, HostFunction, HostValue, Json, Limits,
     Namespace, Outcome, ProgramOptions, Resolved, Returned, RunOutcome, Runtime, Translate,
     TranslateFunctions, TranslatePromises, to_bytes,
@@ -60,7 +60,7 @@ struct Pending {
 }
 
 impl Future for Pending {
-    type Output = psychoscript::HostResult;
+    type Output = effscript::HostResult;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if self.state.resumed.load(Ordering::SeqCst) {
             return Poll::Ready(Ok(HostValue::Number(self.value)));
@@ -79,7 +79,7 @@ fn num(v: Option<&HostValue>) -> f64 {
 }
 
 /// The generator's globals for a run.
-fn globals(state: &State, run: &psychoscript::Run) -> Vec<(String, HostValue)> {
+fn globals(state: &State, run: &effscript::Run) -> Vec<(String, HostValue)> {
     state.made.fetch_add(1, Ordering::SeqCst);
     let s = state.clone();
     let one = |f: HostFunction| HostValue::from(f.length(1));
@@ -153,7 +153,7 @@ fn globals(state: &State, run: &psychoscript::Run) -> Vec<(String, HostValue)> {
         (
             "mesh".into(),
             HostFunction::new(|_, _| {
-                HostValue::TypedArray(psychoscript::TypedArray::from_f32(&[0.5, 1.5, 2.5]))
+                HostValue::TypedArray(effscript::TypedArray::from_f32(&[0.5, 1.5, 2.5]))
             })
             .into(),
         ),
@@ -236,7 +236,7 @@ fn globals(state: &State, run: &psychoscript::Run) -> Vec<(String, HostValue)> {
         ),
         (
             "refuse".into(),
-            one(HostFunction::new(|_, _| -> psychoscript::HostResult {
+            one(HostFunction::new(|_, _| -> effscript::HostResult {
                 Err(Failure::new("Refused", "Not today")
                     .suggestions(["Ask again."])
                     .into())
@@ -244,7 +244,7 @@ fn globals(state: &State, run: &psychoscript::Run) -> Vec<(String, HostValue)> {
         ),
         (
             "refuseAs".into(),
-            one(HostFunction::new(|args, _| -> psychoscript::HostResult {
+            one(HostFunction::new(|args, _| -> effscript::HostResult {
                 let kind = match args.first() {
                     Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
                     _ => String::new(),
@@ -254,7 +254,7 @@ fn globals(state: &State, run: &psychoscript::Run) -> Vec<(String, HostValue)> {
         ),
         (
             "mistyped".into(),
-            one(HostFunction::new(|args, _| -> psychoscript::HostResult {
+            one(HostFunction::new(|args, _| -> effscript::HostResult {
                 let n = match args.first() {
                     Some(HostValue::Number(n)) => n.to_string(),
                     Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),

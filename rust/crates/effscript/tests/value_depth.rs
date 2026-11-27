@@ -6,7 +6,7 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use psychoscript::{
+use effscript::{
     Data, DurableFunction, HostFunction, HostValue, Limits, MAX_VALUE_DEPTH_LIMIT, ProgramOptions,
     RunOutcome, Runtime, Snapshot, from_bytes, to_bytes,
 };
@@ -151,7 +151,7 @@ fn resumed_argument(depth: usize) -> HostValue {
 }
 
 /// Suspends `program` once `ready` says its call has started.
-fn suspend(program: psychoscript::Program<'_>, ready: mpsc::Receiver<()>) -> Snapshot {
+fn suspend(program: effscript::Program<'_>, ready: mpsc::Receiver<()>) -> Snapshot {
     let suspender = program.suspender();
     let outcome = std::thread::scope(|s| {
         s.spawn(move || {

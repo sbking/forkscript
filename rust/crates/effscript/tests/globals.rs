@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use psychoscript::{
+use effscript::{
     HostError, HostFunction, HostValue, Json, Limits, ProgramOptions, Runtime, Translate,
     TranslateFunctions, TranslatePromises,
 };
@@ -285,13 +285,13 @@ fn host_errors_become_program_errors() {
         [
             (
                 "fail",
-                HostFunction::new(|_, _| -> psychoscript::HostResult {
+                HostFunction::new(|_, _| -> effscript::HostResult {
                     Err(HostError::named("RangeError", "boom").into())
                 }),
             ),
             (
                 "open",
-                HostFunction::new(|_, _| -> psychoscript::HostResult {
+                HostFunction::new(|_, _| -> effscript::HostResult {
                     let cause = HostError::new("ENOENT: no such file or directory, open 'x'")
                         .with_field("code", "ENOENT")
                         .with_field("errno", -2.0)
@@ -312,7 +312,7 @@ fn host_errors_become_program_errors() {
             ),
             (
                 "boom",
-                HostFunction::new(|_, _| -> psychoscript::HostResult {
+                HostFunction::new(|_, _| -> effscript::HostResult {
                     Err(HostValue::from_json(
                         &json!({ "status": 404, "nested": { "a": 1 } }),
                     ))

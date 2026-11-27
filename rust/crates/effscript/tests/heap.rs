@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use psychoscript::{DiagnosticKind, HostFunction, HostValue, Limits, Runtime};
+use effscript::{DiagnosticKind, HostFunction, HostValue, Limits, Runtime};
 use serde_json::json;
 
 mod support;

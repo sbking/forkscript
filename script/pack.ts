@@ -15,21 +15,31 @@ const effect = ((await Bun.file(path.resolve(import.meta.dir, "../package.json")
 // The README examples must run under Node and Bun once installed from the tarball: the Promise one without effect
 // installed, and the Effect one with it.
 const promise = `
-import { Host, Runtime } from "psychoscript"
+import { Host, Runtime } from "effscript"
+import { defineEffect } from "effscript/sdk"
+if (typeof defineEffect !== "function") throw new Error("missing sdk export")
 const runtime = Runtime.make({ globals: () => ({ double: Host.fn(([n]) => Number(n) * 2) }) })
 const result = await runtime.execute("return [await double(21), [1, 2, 3].map((x) => x + 1)]")
 if (JSON.stringify(result) !== '{"ok":true,"value":[42,[2,3,4]],"metadata":null}') throw new Error(JSON.stringify(result))
+const eff = await runtime.execute(\`
+  const Choice = Effect.op("Choice")
+  return Effect.handle(() => Effect.perform(Choice, [10, 20]) + 1, {
+    return(v) { return [v] },
+    [Choice](xs, k) { return xs.flatMap((x) => k.resume(x)) },
+  })
+\`)
+if (JSON.stringify(eff) !== '{"ok":true,"value":[11,21],"metadata":null}') throw new Error(JSON.stringify(eff))
 `
 const withEffect = `
 import { Effect } from "effect"
-import { Host, Runtime } from "psychoscript/effect"
+import { Host, Runtime } from "effscript/effect"
 const runtime = Runtime.make({ globals: () => ({ double: Host.fn(([n]) => Effect.succeed(Number(n) * 2)) }) })
 const result = await Effect.runPromise(runtime.execute("return await double(21)"))
 if (JSON.stringify(result) !== '{"ok":true,"value":42,"metadata":null}') throw new Error(JSON.stringify(result))
 `
 
 const consume = async (dependencies: Record<string, string>, program: string) => {
-  const consumer = await mkdtemp(path.join(tmpdir(), "psychoscript-"))
+  const consumer = await mkdtemp(path.join(tmpdir(), "effscript-"))
   try {
     await Bun.write(path.join(consumer, "package.json"), JSON.stringify({ private: true, type: "module", dependencies }))
     await Bun.write(path.join(consumer, "example.mjs"), program)
@@ -44,5 +54,5 @@ const consume = async (dependencies: Record<string, string>, program: string) =>
   }
 }
 
-await consume({ psychoscript: `file:${tarball}` }, promise)
-await consume({ psychoscript: `file:${tarball}`, effect }, withEffect)
+await consume({ effscript: `file:${tarball}` }, promise)
+await consume({ effscript: `file:${tarball}`, effect }, withEffect)

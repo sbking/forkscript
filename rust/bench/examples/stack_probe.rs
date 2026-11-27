@@ -4,7 +4,7 @@
 //! `stack_probe` prints, for each construct, the stack bytes per nesting level of compiling it.
 //! `stack_probe <construct> <depth> <stack bytes> [run]` compiles (and with `run`, runs) one program and exits 0.
 
-use psychoscript::{ProgramOptions, Runtime};
+use effscript::{ProgramOptions, Runtime};
 
 const CONSTRUCTS: &[&str] = &[
     "parens",

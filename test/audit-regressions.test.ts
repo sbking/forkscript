@@ -729,9 +729,9 @@ describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
       const tarball = [...new Bun.Glob("*.tgz").scanSync(work)][0]
       expect(tarball).toBeDefined()
 
-      // A clean consumer: the tarball extracted as node_modules/psychoscript, its one dependency, and nothing else.
+      // A clean consumer: the tarball extracted as node_modules/effscript, its one dependency, and nothing else.
       const consumer = path.join(work, "consumer")
-      const installed = path.join(consumer, "node_modules", "psychoscript")
+      const installed = path.join(consumer, "node_modules", "effscript")
       run(["mkdir", "-p", installed], work)
       run(["tar", "-xzf", path.join(work, tarball!), "-C", installed, "--strip-components=1"], work)
       run(["cp", "-R", path.join(root, "node_modules", "acorn"), path.join(consumer, "node_modules", "acorn")], work)
@@ -740,8 +740,8 @@ describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
       await Bun.write(
         path.join(consumer, "example.mjs"),
         `
-        import { EffScript } from "psychoscript"
-        import { defineEffect } from "psychoscript/sdk"
+        import { EffScript } from "effscript"
+        import { defineEffect } from "effscript/sdk"
         const rt = EffScript.make()
         const res = await rt.execute("const Ask = Effect.op('Ask'); return Effect.handle(() => 1 + Effect.perform(Ask, 2), { [Ask](n, k) { return k.resume(n) } })")
         let effectResolvable = true

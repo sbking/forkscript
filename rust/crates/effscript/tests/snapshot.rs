@@ -8,7 +8,7 @@ use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::Duration;
 
-use psychoscript::{
+use effscript::{
     DiagnosticKind, DurableFunction, HostError, HostFunction, HostValue, Json, Limits, Namespace,
     Program, ProgramOptions, RunOutcome, Runtime, Snapshot, Suspended, Suspender,
 };
@@ -183,7 +183,7 @@ fn suspend_soon(
     s: &Suspender,
     gate: &Gate,
     max_bytes: Option<usize>,
-) -> Result<RunOutcome, psychoscript::SuspendError> {
+) -> Result<RunOutcome, effscript::SuspendError> {
     let mut outcome = s.suspend(max_bytes);
     for _ in 0..1000 {
         match outcome {
@@ -203,7 +203,7 @@ fn suspended(o: RunOutcome) -> Suspended {
     }
 }
 
-fn done(o: RunOutcome) -> psychoscript::Outcome {
+fn done(o: RunOutcome) -> effscript::Outcome {
     match o {
         RunOutcome::Done(o) => o,
         RunOutcome::Suspended(_) => panic!("expected an ended run"),
@@ -243,7 +243,7 @@ fn a_run_suspended_between_calls_resumes_from_state_and_from_bytes() {
     let fresh = fresh();
     for program in [
         fresh.resume(&state).unwrap(),
-        fresh.resume_bytes(&psychoscript::to_bytes(&state)).unwrap(),
+        fresh.resume_bytes(&effscript::to_bytes(&state)).unwrap(),
     ] {
         let o = done(program.run_resumable().unwrap());
         assert_eq!(
@@ -343,7 +343,7 @@ fn a_loop_of_synchronous_calls_can_be_suspended_and_resumed() {
     assert!(gate.inner.0.lock().unwrap().entered < 200000);
     let o = done(
         draw(Gate::default())
-            .resume_bytes(&psychoscript::to_bytes(&state))
+            .resume_bytes(&effscript::to_bytes(&state))
             .unwrap()
             .run_resumable()
             .unwrap(),
@@ -378,7 +378,7 @@ fn a_suspend_issued_before_the_run_starts_stops_a_busy_loop() {
     assert_eq!(suspended(answer.unwrap()).state, state);
     let o = done(
         Runtime::make()
-            .resume_bytes(&psychoscript::to_bytes(&state))
+            .resume_bytes(&effscript::to_bytes(&state))
             .unwrap()
             .run_resumable()
             .unwrap(),
@@ -469,7 +469,7 @@ fn a_resumed_run_keeps_its_limits_and_counts_time_across_resumes() {
     let o = done(timed.resume(&state).unwrap().run_resumable().unwrap());
     assert_eq!(
         o.result.unwrap_err().kind,
-        psychoscript::DiagnosticKind::TimeoutExceeded
+        effscript::DiagnosticKind::TimeoutExceeded
     );
 }
 
@@ -488,7 +488,7 @@ fn a_suspended_run_keeps_its_typed_arrays_and_the_buffers_their_views_share() {
     let state = suspend_mid_loop(&stepping(&gate), &gate, &code);
     let o = done(
         fresh()
-            .resume_bytes(&psychoscript::to_bytes(&state))
+            .resume_bytes(&effscript::to_bytes(&state))
             .unwrap()
             .run_resumable()
             .unwrap(),
@@ -518,7 +518,7 @@ fn a_resumed_run_keeps_its_heap_limit() {
     // A runtime without limits resumes it with the ones it was saved with, from bytes too.
     let o = done(
         fresh()
-            .resume_bytes(&psychoscript::to_bytes(&state))
+            .resume_bytes(&effscript::to_bytes(&state))
             .unwrap()
             .run_resumable()
             .unwrap(),
@@ -630,7 +630,7 @@ fn a_run_resumes_with_the_globals_made_for_it_in_the_same_order() {
 #[test]
 fn a_function_a_host_function_returned_is_lost_on_resume() {
     let globals = |gate: Option<Gate>| {
-        move |_: &psychoscript::Run| {
+        move |_: &effscript::Run| {
             [
                 ("step", step(gate.as_ref())),
                 ("held", held(gate.as_ref())),
@@ -711,7 +711,7 @@ fn program_state_of_every_kind_survives_a_suspend() {
     let state = suspend_mid_loop(&stepping(&gate), &gate, &code);
     let o = done(
         fresh()
-            .resume_bytes(&psychoscript::to_bytes(&state))
+            .resume_bytes(&effscript::to_bytes(&state))
             .unwrap()
             .run_resumable()
             .unwrap(),
@@ -761,7 +761,7 @@ fn numbers_survive_a_suspend_through_bytes_bit_for_bit() {
     let state = suspend_mid_loop(&stepping(&gate), &gate, &code);
     let o = done(
         fresh()
-            .resume_bytes(&psychoscript::to_bytes(&state))
+            .resume_bytes(&effscript::to_bytes(&state))
             .unwrap()
             .run_resumable()
             .unwrap(),
@@ -786,7 +786,7 @@ fn bigints_survive_a_suspend_and_stay_one_value_each() {
     let state = suspend_mid_loop(&stepping(&gate), &gate, &code);
     let o = done(
         fresh()
-            .resume_bytes(&psychoscript::to_bytes(&state))
+            .resume_bytes(&effscript::to_bytes(&state))
             .unwrap()
             .run_resumable()
             .unwrap(),
@@ -958,7 +958,7 @@ fn a_durable_function_refuses_suspend_during_start_and_waits_on_its_data_on_resu
     let state = suspended(outcome).state;
     assert!(jobs.cancelled.lock().unwrap().is_empty());
     jobs.result.reset();
-    let resumed = rt.resume_bytes(&psychoscript::to_bytes(&state)).unwrap();
+    let resumed = rt.resume_bytes(&effscript::to_bytes(&state)).unwrap();
     let (outcome, _) = background(resumed, |_| {
         jobs.result.entered(1);
         jobs.result.open(json!(41));

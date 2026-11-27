@@ -13,7 +13,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use psychoscript::{HostValue, Json, ProgramOptions, Runtime};
+use effscript::{HostValue, Json, ProgramOptions, Runtime};
 use serde_json::json;
 
 mod counters;
@@ -73,7 +73,7 @@ fn main() {
     }
 
     let runtime = runtime();
-    let options = psychoscript::ProgramOptions::new();
+    let options = effscript::ProgramOptions::new();
     // `--async` drives each run as a future, where a long one computes on a worker thread.
     let execute = |code: &str| {
         if future {
@@ -185,7 +185,7 @@ fn timed(
     runs: usize,
     source: &str,
     expected: &Json,
-    mut execute: impl FnMut() -> psychoscript::Outcome,
+    mut execute: impl FnMut() -> effscript::Outcome,
 ) -> (f64, f64, f64, u64) {
     match execute().result {
         Ok(value) if value == *expected => {}

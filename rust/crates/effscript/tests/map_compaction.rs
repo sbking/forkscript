@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use psychoscript::{HostFunction, HostValue, Json, ProgramOptions, RunOutcome, Runtime};
+use effscript::{HostFunction, HostValue, Json, ProgramOptions, RunOutcome, Runtime};
 use serde_json::json;
 
 fn value(code: &str) -> Json {
@@ -294,7 +294,7 @@ fn suspended_mid_walk(code: &str) -> Json {
     fresh.release();
     let fresh = reaching(fresh);
     let resumed = fresh
-        .resume_bytes(&psychoscript::to_bytes(&state.state))
+        .resume_bytes(&effscript::to_bytes(&state.state))
         .unwrap()
         .run_resumable()
         .unwrap();

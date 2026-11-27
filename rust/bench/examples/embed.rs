@@ -1,6 +1,6 @@
 //! Minimal embedding: the `tools` namespace of the conformance harness, one program, print the result.
 
-use psychoscript::{HostValue, Runtime};
+use effscript::{HostValue, Runtime};
 
 #[path = "../../conformance/reference.rs"]
 mod reference;
