@@ -8,6 +8,7 @@ import type { Interpreter } from "./interpreter.js"
 import { type Completion, Interruption, Push } from "./signals.js"
 import type { Combination, Reaction, Resolving } from "../scheduler.js"
 import { finishAwaitReturn } from "../generators.js"
+import { ContinuationAbort } from "../effects.js"
 
 // A `resolve`/`reject` handed to an executor or thenable: calling it settles the capability.
 const resolvingFunctions = <R>(ctx: Interpreter<R>, resolving: Resolving) => ({
@@ -112,7 +113,13 @@ const handle = <R>(
   if (handler === undefined || (!settled.ok && settled.error instanceof Interruption)) {
     return settleWith(derived, settled)
   }
-  const argument = settled.ok ? (settled.value as Value) : materialize(ctx, settled.error)
+  // `k.abort()`'s unwind reaches a VM-internal helper (not a program object, see `handleAbortBarrierReturn`) as
+  // raised, so the helper can tell it from a failure; every other reason is a program value.
+  const argument = settled.ok
+    ? (settled.value as Value)
+    : !(handler instanceof Obj) && settled.error instanceof ContinuationAbort
+      ? (settled.error as unknown as Value)
+      : materialize(ctx, settled.error)
   return { kind: "handler", derived, handler, argument }
 }
 

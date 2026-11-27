@@ -203,5 +203,49 @@
       "remaining": 0,
       "pruned": 3
     }
+  },
+  {
+    "name": "27_k_abort_closes_for_of_iterators",
+    "code": "const Ask = Effect.op('Ask');\nconst log = [];\nconst iterable = {\n  [Symbol.iterator]() {\n    let i = 0;\n    return {\n      next() { i++; return { value: i, done: i > 3 }; },\n      return() { log.push('return'); return { done: true }; },\n    };\n  },\n};\nfunction* gen() {\n  try { yield 'a'; yield 'b'; } finally { log.push('gen-finally'); }\n}\nlet saved;\nEffect.handle(() => {\n  try {\n    for (const x of iterable) {\n      for (const y of gen()) {\n        log.push(x + y);\n        Effect.perform(Ask, y);\n      }\n    }\n  } catch (e) {\n    log.push('catch:bad');\n  } finally {\n    log.push('finally');\n  }\n}, { [Ask](v, k) { saved = k; return 'parked'; } });\nsaved.abort('stop');\nreturn log;",
+    "expected": [
+      "1a",
+      "gen-finally",
+      "return",
+      "finally"
+    ]
+  },
+  {
+    "name": "28_consumed_one_shot_refuses_serialization",
+    "code": "const Ask = Effect.op('Ask');\nlet k1;\nconst r = Effect.handle(() => Effect.perform(Ask, 1) + 1, {\n  [Ask](v, k) { k1 = k; return k.resume(v); },\n}, { oneShot: true });\nconst errs = [];\ntry { k1.toBytes(); errs.push('no-error'); } catch (e) { errs.push(e.name + ':' + e.message); }\ntry { Effect.serialize(k1); errs.push('no-error'); } catch (e) { errs.push(e.name + ':' + e.message); }\nreturn { r, errs };",
+    "expected": {
+      "r": 2,
+      "errs": [
+        "TypeError:Cannot serialize consumed one-shot continuation for 'Ask'.",
+        "TypeError:Cannot serialize consumed one-shot continuation for 'Ask'."
+      ]
+    }
+  },
+  {
+    "name": "29_k_abort_async_finally_await_defers_guards",
+    "code": "const Ask = Effect.op('Ask');\nconst log = [];\nlet saved;\nEffect.handle(async () => {\n  Effect.guard({ name: 'conn', onAbort(reason) { log.push('onAbort:' + reason); } });\n  try {\n    Effect.perform(Ask, 1);\n    log.push('unreachable');\n  } catch (e) {\n    log.push('catch:bad');\n  } finally {\n    log.push('finally-start');\n    await null;\n    log.push('finally-end');\n  }\n}, { [Ask](v, k) { saved = k; return 'parked'; } });\nconst pending = saved.abort('stop');\nlog.push('abort-returned:' + (pending instanceof Promise));\nconst settled = await pending;\nlog.push('settled:' + settled);\nreturn log;",
+    "expected": [
+      "finally-start",
+      "abort-returned:true",
+      "finally-end",
+      "onAbort:stop",
+      "settled:undefined"
+    ]
+  },
+  {
+    "name": "30_delimited_promise_then_chains",
+    "code": "const direct = Effect.runDelimited(() => Promise.resolve(1).then(x => x + 1));\nconst chained = Effect.runDelimited(() => Promise.resolve(1).then(x => x + 1).then(x => x * 10));\nconst scheduled = Effect.handle(() => Effect.runDelimited(() => Promise.all([\n  Promise.resolve(1).then(x => x + 1),\n  Promise.resolve(2).then(x => x + 1),\n])), {\n  [Effect.Schedule](n, k) { return k.resume(n - 1); },\n});\nreturn { direct, chained, scheduled };",
+    "expected": {
+      "direct": 2,
+      "chained": 20,
+      "scheduled": [
+        2,
+        3
+      ]
+    }
   }
 ]

@@ -60,6 +60,8 @@ export class Driver {
       ) => Promise<Completion | typeof CANCELLED>)
     | undefined
   private activeHostEffectController: AbortController | undefined
+  /** The `Host.effect` handler running now, by op name: its continuation is live host work, so it blocks a suspend. */
+  private activeHostEffect: string | undefined
   /**
    * Durable calls a `Host.effect` continuation took over: it was captured while they were `started`, and its handler
    * then exported it (`k.toBytes()`) or ran it (`k.resume`, `k.throw`, `k.abort`), so their work belongs to it
@@ -107,15 +109,21 @@ export class Driver {
         if (this.onHostEffect === undefined) {
           return abrupt(new HostFailure("ExecutionFailure", `No host effect runner registered for '${stop.opName}'.`))
         }
+        // A suspend asked for after the VM stopped here: the run was saved before the perform, so it is not started.
+        if (this.suspending) return SUSPENDED
         const controller = new AbortController()
         this.activeHostEffectController = controller
+        this.activeHostEffect = stop.opName
         try {
           const outcome = await this.onHostEffect(stop, controller.signal)
           if (this.cancelled) return CANCELLED
           if (this.interrupted) throw new Interrupted()
           return outcome
         } finally {
-          if (this.activeHostEffectController === controller) this.activeHostEffectController = undefined
+          if (this.activeHostEffectController === controller) {
+            this.activeHostEffectController = undefined
+            this.activeHostEffect = undefined
+          }
         }
       }
       if (stop.kind === "stuck") {
@@ -134,12 +142,13 @@ export class Driver {
   }
 
   /**
-   * The host calls that block a suspend now: every call in progress except an idempotent call, or a durable call in
-   * `started`. A call queued but not started starts on resume, unless its arguments hold host functions, which
-   * can't be saved.
+   * The host work that blocks a suspend now: every call in progress except an idempotent call, or a durable call in
+   * `started`, and a `Host.effect` handler that is running (it holds the run's continuation). A call queued but not
+   * started starts on resume, unless its arguments hold host functions, which can't be saved. The handler's own
+   * continuation capture leaves that handler out (`withHostEffect` false).
    */
-  blocking(): Array<{ readonly key: string; readonly path: string }> {
-    return this.vm
+  blocking(withHostEffect = true): Array<{ readonly key: string; readonly path: string }> {
+    const calls = this.vm
       .calls()
       .filter(
         (call) =>
@@ -147,6 +156,10 @@ export class Driver {
           (call.status !== "queued" && call.status !== "started" && call.policy !== "idempotent"),
       )
       .map((call) => ({ key: call.key, path: call.label }))
+    if (withHostEffect && this.activeHostEffect !== undefined) {
+      calls.push({ key: `${this.vm.hosts.runId}:effect:${this.activeHostEffect}`, path: `Host.effect ${this.activeHostEffect}` })
+    }
+    return calls
   }
 
   /**

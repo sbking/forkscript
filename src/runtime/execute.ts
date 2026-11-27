@@ -128,8 +128,6 @@ export type Setup<R> = {
   readonly translate?: Required<Translate> | undefined
   /** Turns what a plain host function (one inside a result, or among the globals) returned into a value, a Promise or `HostWork`. */
   readonly adapt?: ((value: unknown, call: Call) => unknown) | undefined
-  /** Optional wrapper turning a Promise-based HostContinuation into an Effect-based one (keeps core free of `effect`). */
-  readonly wrapContinuation?: ((k: HostContinuation<Promise<Result>>) => HostContinuation<any>) | undefined
   /** Each run's host globals (see `Host`): made when it starts, and again for a restored run. */
   readonly globals?: ((run: Run) => Readonly<Record<string, unknown>>) | undefined
   /** Each run's host effect comodels, invoked for unhandled guest `Effect.perform(...)` calls. */
@@ -268,7 +266,7 @@ export const resumeProgram = <R>(
 // Sources restored recently, by text: the AST is never changed, so runs restored from the same program share it.
 const restoredSources = new Map<string, Source>()
 
-const restoreInto = (saved: unknown, vm: Vm, allowHostSwap = false): Snapshot =>
+const restoreInto = (saved: unknown, vm: Vm): Snapshot =>
   vm.restore(saved, {
     parse: (code) => {
       const known = restoredSources.get(code)
@@ -280,7 +278,6 @@ const restoreInto = (saved: unknown, vm: Vm, allowHostSwap = false): Snapshot =>
       return parsed.source
     },
     interruption: () => new Interruption(),
-    allowHostSwap,
   })
 
 const HOST_CONTINUATION_FORMAT = "effscript-host-continuation-v1"
@@ -316,8 +313,30 @@ const decodeHostContinuation = (key: Uint8Array, bytes: Uint8Array): HostContinu
   return parsed as HostContinuationEnvelope
 }
 
+// How each `Host.effect` continuation handed to a handler runs a shot (see `Running`'s host effect stop).
+const continuationShots = new WeakMap<
+  object,
+  (action: RestoreAction, options: RunOptions | undefined) => Promise<Result | undefined>
+>()
+
+/**
+ * Runs a shot of a `Host.effect` continuation `k` under `options` rather than the run that made it: the Effect adapter
+ * (`psychoscript/effect`) runs each shot with the resuming fiber's abort signal and services. Counts shots, refuses an
+ * aborted continuation, and hands durable work over, as `k.resume`/`k.throw`/`k.abort` do. An abort (or a repeated
+ * one) gives no result.
+ */
+export const runHostContinuation = (
+  k: HostContinuation,
+  action: RestoreAction,
+  options: RunOptions,
+): Promise<Result | undefined> => {
+  const shoot = continuationShots.get(k)
+  if (shoot === undefined) return Promise.reject(new TypeError("Not a host continuation handed to a Host.effect handler."))
+  return shoot(action, options)
+}
+
 /** What a restored host continuation does at its paused `Effect.perform`. */
-type RestoreAction =
+export type RestoreAction =
   | { readonly kind: "resume"; readonly value: unknown }
   | { readonly kind: "throw"; readonly error: unknown }
   | { readonly kind: "abort"; readonly reason: unknown }
@@ -385,7 +404,7 @@ const prepareRestored = <R>(
   action: RestoreAction,
 ): Interpreter<R> => {
   const fresh = instantiate(resumed, run)
-  restoreInto(snapshot, fresh.vm, false)
+  restoreInto(snapshot, fresh.vm)
   if (action.kind === "resume") {
     const val =
       fresh.hosts !== undefined
@@ -483,8 +502,6 @@ const wrapHostEffect = (
   return new HostFn(invoke, "sync", false, undefined, false, false)
 }
 
-const EFFECT_BRIDGE_KEY = "\0__effscript_effects__"
-
 // A new runtime for a run: intrinsics, the host globals, host effects, the program's bindings, and its VM.
 const instantiate = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<string, Json>>): Interpreter<R> => {
   const effectValues: Array<readonly [string, Value]> = []
@@ -494,45 +511,20 @@ const instantiate = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<st
     logs: [],
     modules: setup.modules,
     globals: (ctx) => {
+      const programGlobals = setup.programGlobals?.(ctx) ?? []
       const userGlobals = setup.globals?.(run)
       const userEffects = setup.effects?.(run)
-      if (userGlobals === undefined && userEffects === undefined) {
-        return [...(setup.programGlobals?.(ctx) ?? [])]
+      if (userGlobals === undefined && userEffects === undefined) return [...programGlobals]
+      // Full `Host.effect` handlers stop the VM with their continuation; every other effect is a tail-resumptive
+      // comodel, a blocking host call converted along with the globals (and kept apart from them).
+      const tailEffects: Record<string, unknown> = {}
+      for (const [name, handler] of Object.entries(userEffects ?? {})) {
+        if (handler instanceof EffectHandler) effectHandlers.push([name, handler])
+        else tailEffects[name] = wrapHostEffect(handler, setup.adapt)
       }
-      // The effect bridge rides in the converted record under a reserved key, never in the host's own record: a host
-      // global can't take that name, and the bridge is filtered back out before the globals are registered (so the
-      // snapshot fingerprint, built from the registered globals, covers exactly the host's own).
-      if (userGlobals !== undefined && Object.hasOwn(userGlobals, EFFECT_BRIDGE_KEY)) {
-        throw new TypeError("A host global cannot use the name reserved for the effect bridge.")
-      }
-      const merged: Record<string, unknown> = userGlobals === undefined ? {} : { ...userGlobals }
-      if (userEffects !== undefined) {
-        const wrappedEffects: Record<string, unknown> = {}
-        let hasTailEffects = false
-        for (const [name, handler] of Object.entries(userEffects)) {
-          if (handler instanceof EffectHandler) {
-            effectHandlers.push([name, handler])
-          } else {
-            wrappedEffects[name] = wrapHostEffect(handler, setup.adapt)
-            hasTailEffects = true
-          }
-        }
-        if (hasTailEffects) merged[EFFECT_BRIDGE_KEY] = wrappedEffects
-      }
-      const converted = hostGlobals(ctx, merged, setup.translate, setup.adapt)
-      const publicGlobals: Array<readonly [string, Value]> = [...(setup.programGlobals?.(ctx) ?? [])]
-      for (const [name, value] of converted) {
-        if (name === EFFECT_BRIDGE_KEY && value !== null && typeof value === "object" && "props" in value) {
-          for (const [effName, slot] of (value as { props: Map<string | symbol, { value?: Value }> }).props) {
-            if (typeof effName === "string" && "value" in slot && slot.value !== undefined) {
-              effectValues.push([effName, slot.value])
-            }
-          }
-        } else {
-          publicGlobals.push([name, value])
-        }
-      }
-      return publicGlobals
+      const converted = hostGlobals(ctx, userGlobals ?? {}, setup.translate, setup.adapt, tailEffects)
+      effectValues.push(...converted.effects)
+      return [...programGlobals, ...converted]
     },
     effects: () => effectValues,
     effectHandlers,
@@ -619,7 +611,7 @@ export class Running<R> {
   ): Promise<Completion | typeof CANCELLED> {
     // Reuse the same suspend-eligibility and idempotent-replay rules as `Running.save()` so restored
     // continuations never strand live `running` host calls!
-    const blocking = this.driver.blocking()
+    const blocking = this.driver.blocking(false)
     if (blocking.length > 0) {
       return abrupt(
         new SuspendError({
@@ -660,7 +652,21 @@ export class Running<R> {
 
     let used = 0
     let aborted = false
-    const rawCont: HostContinuation<Promise<Result>> = {
+    // Each shot is a restored run of the snapshot, under `runOptions`: this run's own by default, or the resuming
+    // caller's (an Effect fiber's signal and services; see `runHostContinuation`).
+    const shoot = (action: RestoreAction, runOptions: RunOptions | undefined): Promise<Result | undefined> => {
+      if (action.kind === "abort") {
+        if (aborted) return Promise.resolve(undefined)
+        aborted = true
+        return runRestoredHostContinuation(this.setup, snapshot, action, runOptions, handOver)
+      }
+      if (aborted) return Promise.reject(new TypeError(`Host continuation '${stop.opName}' has been aborted.`))
+      return runRestoredHostContinuation(this.setup, snapshot, action, runOptions, () => {
+        used++
+        handOver()
+      })
+    }
+    const k: HostContinuation<Promise<Result>> = {
       op: stop.opName,
       get used() {
         return used
@@ -673,30 +679,13 @@ export class Running<R> {
         handOver()
         return bytes
       },
-      resume: (value?: unknown) => {
-        if (aborted) return Promise.reject(new TypeError(`Host continuation '${stop.opName}' has been aborted.`))
-        return runRestoredHostContinuation(this.setup, snapshot, { kind: "resume", value }, options, () => {
-          used++
-          handOver()
-        })
-      },
-      throw: (error: unknown) => {
-        if (aborted) return Promise.reject(new TypeError(`Host continuation '${stop.opName}' has been aborted.`))
-        return runRestoredHostContinuation(this.setup, snapshot, { kind: "throw", error }, options, () => {
-          used++
-          handOver()
-        })
-      },
+      resume: (value?: unknown) => shoot({ kind: "resume", value }, options) as Promise<Result>,
+      throw: (error: unknown) => shoot({ kind: "throw", error }, options) as Promise<Result>,
       abort: async (reason?: unknown) => {
-        if (aborted) return
-        aborted = true
-        await runRestoredHostContinuation(this.setup, snapshot, { kind: "abort", reason }, options, handOver)
+        await shoot({ kind: "abort", reason }, options)
       },
     }
-    const k =
-      stop.handler.effectApi && this.setup.wrapContinuation !== undefined
-        ? this.setup.wrapContinuation(rawCont)
-        : rawCont
+    continuationShots.set(k, shoot)
 
     // Link both the caller's signal and the driver's timeout/cancel signal into one AbortController.
     const linked = new AbortController()

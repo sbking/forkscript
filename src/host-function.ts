@@ -102,7 +102,7 @@ export const namespace = (options: {
 /** A full host algebraic effect handler receiving `(arg, k, call)` with durable/multi-shot continuation `k`. */
 export const effect = <A = any>(
   handler: (arg: A, k: HostContinuation, call: Call) => unknown,
-): EffectHandler<never> => new EffectHandler(handler as (arg: unknown, k: BaseHostContinuation<any>, call: RunCall) => unknown, false)
+): EffectHandler<never> => new EffectHandler(handler as (arg: unknown, k: BaseHostContinuation<any>, call: RunCall) => unknown)
 
 /** A failure with its own diagnostic `kind` and `suggestions`, to throw from a host function. */
 export const fail = (kind: string, message: string, suggestions?: ReadonlyArray<string>): HostFailure =>

@@ -18,3 +18,36 @@ export type { Json } from "../data.js"
 export { parseProgram, type Run } from "../runtime/execute.js"
 export { formatLocation, HostFailure } from "../runtime/model.js"
 export { moduleName } from "../runtime/modules.js"
+// The typed SDK for guest programs written in TypeScript: the same names and types as the Promise API's.
+export {
+  defineEffect,
+  returns,
+  type AnyEffectDef,
+  type Cap,
+  type CollectArray,
+  type Collected,
+  type CollectorAnswer,
+  type CollectorImpl,
+  type CollectorOut,
+  type Continuation,
+  type ContinuationGlobal,
+  type EffectDef,
+  type EffectGlobal,
+  type EffectOp,
+  type EffectReturn,
+  type EffectSpec,
+  type HandleOptions,
+  type HandlerImpl,
+  type HandlerLayer,
+  type HandlerPipeline,
+  type HandlersGlobal,
+  type IdentityReturn,
+  type InterceptImpl,
+  type PromiseInterleaving,
+  type ResourceGuard,
+  type ResourceGuardOptions,
+  type SharedCell,
+  type StackCaps,
+  type StackTransforms,
+  type UnknownResult,
+} from "../sdk.js"

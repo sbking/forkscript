@@ -32,6 +32,11 @@ export class Code {
   readonly captures: Int32Array
   /** Exception handlers `[start, end, target, depth]*`, innermost first (`end` exclusive). */
   readonly handlers: Int32Array
+  /**
+   * The cleanup handlers among `handlers`, by entry number (ascending): a `finally` block's, and an iterator's close on
+   * a throw out of `for...of` or destructuring. `k.abort()` unwinds through these and skips every other (a `catch`).
+   */
+  readonly cleanups: Int32Array
   /** Per finally level: `[tagSlot, valSlot, entryDepth, n, target_0 … target_{n-1}]`. */
   readonly finallies: Int32Array
   /** Offsets into `finallies` indexed by finally level. */
@@ -55,6 +60,7 @@ export class Code {
     readonly consts: ReadonlyArray<ConstValue>
     readonly captures: Int32Array
     readonly handlers: Int32Array
+    readonly cleanups: Int32Array
     readonly finallies: Int32Array
     readonly finallyOffsets: Int32Array
     readonly sites: Int32Array
@@ -77,12 +83,20 @@ export class Code {
     this.consts = consts
     this.captures = init.captures
     this.handlers = init.handlers
+    this.cleanups = init.cleanups
     this.finallies = init.finallies
     this.finallyOffsets = init.finallyOffsets
     this.sites = init.sites
     this.localNames = init.localNames
     this.upvalNames = init.upvalNames ?? []
     this.sourceObj = init.sourceObj
+  }
+
+  /** Whether exception-handler entry `entry` (its offset in `handlers` divided by 4) is a cleanup handler. */
+  isCleanupHandler(entry: number): boolean {
+    const cleanups = this.cleanups
+    for (let i = 0; i < cleanups.length; i++) if (cleanups[i] === entry) return true
+    return false
   }
 
   /** Resolves the AST node index recorded for `pc`, or `-1` when none was recorded. */
@@ -126,7 +140,7 @@ export class Code {
 }
 
 // The fields of a `Code` that are packed words.
-const words = ["code", "captures", "handlers", "finallies", "finallyOffsets", "sites"] as const
+const words = ["code", "captures", "handlers", "cleanups", "finallies", "finallyOffsets", "sites"] as const
 
 export type CodeJson = { readonly [field: string]: unknown }
 
@@ -180,7 +194,13 @@ export const codeFromJson = (data: CodeJson, sourceObj: Source): Code =>
   new Code({
     ...(data as unknown as ConstructorParameters<typeof Code>[0]),
     consts: Array.isArray(data.consts) ? data.consts.map(decodeConst) : [],
-    ...Object.fromEntries(words.map((field) => [field, Int32Array.from(data[field] as Array<number>)])),
+    ...Object.fromEntries(
+      words.map((field) => {
+        const list = data[field]
+        if (!Array.isArray(list)) throw new RangeError(`Bytecode field ${field} is not a list.`)
+        return [field, Int32Array.from(list as Array<number>)]
+      }),
+    ),
     sourceObj,
   })
 
@@ -243,6 +263,12 @@ export const validateCodeUnit = (codes: ReadonlyArray<Code>, fail: (msg: string)
       }
       if (depth < 0 || depth > c.maxStack) fail("handler stack depth out of range.")
     }
+    for (let i = 0; i < c.cleanups.length; i++) {
+      const entry = c.cleanups[i]!
+      if (entry < 0 || entry >= c.handlers.length / 4 || (i > 0 && entry <= c.cleanups[i - 1]!)) {
+        fail("cleanup handler list out of range.")
+      }
+    }
     if (c.captures.length % 2 !== 0) fail("malformed captures table.")
     for (let cap = 0; cap < c.captures.length; cap += 2) {
       const from = c.captures[cap]!
@@ -289,6 +315,7 @@ export class CodeBuilder {
   // Strings, BigInts and numbers (but -0) are pooled; other constants are each their own.
   private readonly pooled = new Map<string | number | bigint, number>()
   private readonly handlerWords: Array<number> = []
+  private readonly cleanupEntries: Array<number> = []
   private readonly finallyWords: Array<number> = []
   private readonly finallyLevelOffsets: Array<number> = []
 
@@ -443,12 +470,14 @@ export class CodeBuilder {
     else this.adjustDepth(fallDelta)
   }
 
-  addHandler(start: number, end: number, target: number, depth: number): void {
+  /** Adds an exception handler; `cleanup` marks a `finally` or iterator-close one (see `Code.cleanups`). */
+  addHandler(start: number, end: number, target: number, depth: number, cleanup = false): void {
     if (start >= end || target < 0) return
     checkUint31(start, "Handler start")
     checkUint31(end, "Handler end")
     checkUint31(target, "Handler target")
     checkUint31(depth, "Handler depth")
+    if (cleanup) this.cleanupEntries.push(this.handlerWords.length / 4)
     this.handlerWords.push(start, end, target, depth)
   }
 
@@ -495,6 +524,7 @@ export class CodeBuilder {
       consts: this.constList,
       captures: this.captures,
       handlers: new Int32Array(this.handlerWords),
+      cleanups: new Int32Array(this.cleanupEntries),
       finallies: new Int32Array(this.finallyWords),
       finallyOffsets: new Int32Array(this.finallyLevelOffsets),
       sites: new Int32Array(this.sitePairs),
@@ -505,16 +535,9 @@ export class CodeBuilder {
   }
 }
 
-/** Deterministic FNV-1a 64-bit hash over a compiled `Code[]` array. */
-export const hashOf = (codes: ReadonlyArray<Code>): string => {
-  let h1 = 0x811c9dc5
-  let h2 = 0xcbf29ce4
-  const mix = (v: number) => {
-    h1 = Math.imul(h1 ^ (v & 0xff), 0x01000193)
-    h1 = Math.imul(h1 ^ ((v >>> 8) & 0xff), 0x01000193)
-    h2 = Math.imul(h2 ^ ((v >>> 16) & 0xff), 0x01000193)
-    h2 = Math.imul(h2 ^ ((v >>> 24) & 0xff), 0xff000193)
-  }
+// FNV-1a over a compiled function's tables and constants, in two 32-bit lanes. `located` also mixes in what ties code
+// to its place: the function's index, its sites, and a template's node.
+const mixCode = (mix: (v: number) => void, c: Code, located: boolean): void => {
   const mixStr = (s: string) => {
     mix(s.length)
     for (let i = 0; i < s.length; i++) mix(s.charCodeAt(i))
@@ -523,75 +546,7 @@ export const hashOf = (codes: ReadonlyArray<Code>): string => {
     mix(arr.length)
     for (let i = 0; i < arr.length; i++) mix(arr[i]!)
   }
-  mix(codes.length)
-  for (const c of codes) {
-    mix(c.index)
-    mixStr(c.name)
-    mix(c.flags)
-    mix(c.length)
-    mix(c.params)
-    mix(c.locals)
-    mix(c.maxStack)
-    mixArr(c.code)
-    mixArr(c.captures)
-    mixArr(c.handlers)
-    mixArr(c.finallies)
-    mixArr(c.finallyOffsets)
-    mixArr(c.sites)
-    mix(c.consts.length)
-    for (const k of c.consts) {
-      if (typeof k === "string") {
-        mix(1)
-        mixStr(k)
-      } else if (typeof k === "number") {
-        mix(2)
-        mixStr(Object.is(k, -0) ? "-0" : String(k))
-      } else if (typeof k === "bigint") {
-        mix(7)
-        mixStr(k.toString(16))
-      } else if ("pattern" in k) {
-        mix(3)
-        mixStr(k.pattern)
-        mixStr(k.flags)
-      } else if ("cooked" in k) {
-        mix(4)
-        mix(k.nodeIndex)
-        for (const s of k.raw) mixStr(s)
-      } else if ("specifier" in k) {
-        mix(5)
-        mixStr(k.specifier)
-        if (k.imported !== undefined) mixStr(k.imported)
-      } else {
-        mix(6)
-        mixStr(k.type)
-        mixStr(k.message)
-      }
-    }
-  }
-  return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0")
-}
-
-/**
- * Content-addressed hash for a single compiled function (independent of source id, function index, or AST sites). It
- * covers every table the VM executes from, `finallyOffsets` included.
- */
-export const hashCodeContent = (c: Code): string => {
-  let h1 = 0x811c9dc5
-  let h2 = 0x9e3779b9
-  const mix = (v: number) => {
-    h1 = Math.imul(h1 ^ (v & 0xff), 0x01000193)
-    h1 = Math.imul(h1 ^ ((v >>> 8) & 0xff), 0x01000193)
-    h2 = Math.imul(h2 ^ ((v >>> 16) & 0xff), 0x01000193)
-    h2 = Math.imul(h2 ^ ((v >>> 24) & 0xff), 0xff000193)
-  }
-  const mixStr = (s: string) => {
-    mix(s.length)
-    for (let i = 0; i < s.length; i++) mix(s.charCodeAt(i))
-  }
-  const mixArr = (arr: Int32Array) => {
-    mix(arr.length)
-    for (let i = 0; i < arr.length; i++) mix(arr[i]!)
-  }
+  if (located) mix(c.index)
   mixStr(c.name)
   mix(c.flags)
   mix(c.length)
@@ -601,9 +556,11 @@ export const hashCodeContent = (c: Code): string => {
   mixArr(c.code)
   mixArr(c.captures)
   mixArr(c.handlers)
+  mixArr(c.cleanups)
   mixArr(c.finallies)
   // The jump table into `finallies`: restoring code whose offsets were changed must fail the hash check too.
   mixArr(c.finallyOffsets)
+  if (located) mixArr(c.sites)
   mix(c.consts.length)
   for (const k of c.consts) {
     if (typeof k === "string") {
@@ -621,6 +578,7 @@ export const hashCodeContent = (c: Code): string => {
       mixStr(k.flags)
     } else if ("cooked" in k) {
       mix(4)
+      if (located) mix(k.nodeIndex)
       for (const s of k.raw) mixStr(s)
     } else if ("specifier" in k) {
       mix(5)
@@ -632,5 +590,57 @@ export const hashCodeContent = (c: Code): string => {
       mixStr(k.message)
     }
   }
+}
+
+// Runs `body` with a fresh two-lane FNV-1a mixer seeded with `seed2`, and returns the 64-bit hash as hex.
+const fnv = (seed2: number, body: (mix: (v: number) => void) => void): string => {
+  let h1 = 0x811c9dc5
+  let h2 = seed2
+  body((v) => {
+    h1 = Math.imul(h1 ^ (v & 0xff), 0x01000193)
+    h1 = Math.imul(h1 ^ ((v >>> 8) & 0xff), 0x01000193)
+    h2 = Math.imul(h2 ^ ((v >>> 16) & 0xff), 0x01000193)
+    h2 = Math.imul(h2 ^ ((v >>> 24) & 0xff), 0xff000193)
+  })
   return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0")
+}
+
+/** Deterministic FNV-1a 64-bit hash over a compiled `Code[]` array, sites and function indices included. */
+export const hashOf = (codes: ReadonlyArray<Code>): string =>
+  fnv(0xcbf29ce4, (mix) => {
+    mix(codes.length)
+    for (const c of codes) mixCode(mix, c, true)
+  })
+
+/**
+ * Content-addressed hash for a single compiled function (independent of source id, function index, or AST sites). It
+ * covers every table the VM executes from, `cleanups` and `finallyOffsets` included.
+ */
+export const hashCodeContent = (c: Code): string => fnv(0x9e3779b9, (mix) => mixCode(mix, c, false))
+
+/** The JSON a compilation unit imported from another runtime is saved as, in continuation bytes and snapshots. */
+export const unitToJson = (uHash: string, codes: ReadonlyArray<Code>): Array<CodeJson> =>
+  codes.map((c) => ({ ...codeToJson(c), source: { id: `unit:${uHash}`, hash: uHash }, sites: [] }))
+
+/**
+ * An imported compilation unit as a reader sees it, from continuation bytes or a snapshot: decoded from its JSON,
+ * structurally validated, and checked against the content hash it is filed under.
+ */
+export const unitFromJson = (uHash: string, rawList: unknown, fail: (msg: string) => never): ReadonlyArray<Code> => {
+  if (!Array.isArray(rawList)) fail(`unit ${uHash} is not a list.`)
+  const source = { id: `unit:${uHash}`, hash: uHash }
+  const codes = rawList.map((json) => {
+    if (typeof json !== "object" || json === null || Array.isArray(json)) fail(`unit ${uHash} has a malformed code entry.`)
+    let code: Code
+    try {
+      code = codeFromJson(json as CodeJson, undefined as never)
+    } catch (err) {
+      fail(`unit ${uHash} has a malformed code entry (${err instanceof Error ? err.message : String(err)}).`)
+    }
+    ;(code as { source: SourceRef }).source = source
+    return code
+  })
+  validateCodeUnit(codes, fail)
+  if (hashCodeUnit(codes) !== uHash) fail(`content hash mismatch for compilation unit ${uHash}.`)
+  return codes
 }

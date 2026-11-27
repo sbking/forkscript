@@ -120,8 +120,5 @@ export type HostContinuation<Res = unknown> = {
 /** A full algebraic host effect handler receiving `(arg, k, call)`; see `Host.effect`. */
 export class EffectHandler<R = never> {
   declare readonly requirements?: (_: never) => R
-  constructor(
-    readonly handle: (arg: unknown, k: HostContinuation<any>, call: Call) => unknown,
-    readonly effectApi = false,
-  ) {}
+  constructor(readonly handle: (arg: unknown, k: HostContinuation<Promise<unknown>>, call: Call) => unknown) {}
 }

@@ -55,10 +55,13 @@ export type Options<G extends Globals = Globals, E extends Globals = Globals> = 
   readonly typescript?: boolean | undefined
   /**
    * The secret that seals continuation bytes (`k.toBytes()` in a program, and a `Host.effect` continuation's
-   * `toBytes()`) with HMAC-SHA256. Continuation bytes are only restored when this runtime's key authenticates them, so
-   * tampered or foreign bytes are refused before anything in them is decoded. By default each runtime makes its own
-   * random key, so its continuations restore only in it; give runtimes (in other processes or workers) the same key to
-   * move continuations between them. Keep it secret: anyone holding it can mint continuations those runtimes run.
+   * `toBytes()`) in an `EFFSEAL2` envelope: Encrypt-then-MAC, with the payload encrypted (SHA-256 in counter mode under
+   * a fresh nonce) and the envelope authenticated with HMAC-SHA256, under keys derived from this one (see `seal.ts`).
+   * Continuation bytes are only restored when this runtime's key authenticates them, so tampered or foreign bytes are
+   * refused before anything in them is decrypted or decoded, and their contents are not readable without the key. By
+   * default each runtime makes its own random key, so its continuations restore only in it; give runtimes (in other
+   * processes or workers) the same key to move continuations between them. Keep it secret: anyone holding it can read
+   * continuations and mint ones those runtimes run.
    */
   readonly continuationKey?: Uint8Array | string | undefined
 }

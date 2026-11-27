@@ -22,7 +22,7 @@ describe("TS ↔ Rust differential conformance corpus (TS oracle)", () => {
       if (!outcome.ok) {
         throw new Error(`Case ${entry.name} failed: ${outcome.error.kind}: ${outcome.error.message}`)
       }
-      expect(outcome.value).toEqual(entry.expected)
+      expect(outcome.value).toEqual(entry.expected as never)
     })
   }
 })

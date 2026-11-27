@@ -1,8 +1,8 @@
 export * as Runtime from "./runtime.js"
 
 import { type Context, Effect } from "effect"
-import { adapt } from "./work.js"
-import { type DurableFn, type EffectHandler, type Fn, Interrupted, type Namespace } from "../runtime/contract.js"
+import { adapt, fromPromise } from "./work.js"
+import type { DurableFn, EffectHandler, Fn, Namespace } from "../runtime/contract.js"
 import type { Json } from "../data.js"
 import type { Diagnostic } from "../runtime/model.js"
 import {
@@ -23,7 +23,7 @@ import {
   throwHostContinuation,
 } from "../runtime/execute.js"
 import { type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "../runtime/options.js"
-import { SnapshotError } from "../snapshot/snapshot.js"
+import type { SnapshotError } from "../snapshot/snapshot.js"
 
 export { Compiled, SuspendError }
 export type { Outcome, Result, Run, Suspended }
@@ -91,23 +91,7 @@ export const make = <const G extends Globals = {}, const E extends Globals = {}>
   options: Options<G, E> = {},
 ): Runtime<Services<G> | Services<E>> => {
   type R = Services<G> | Services<E>
-  const setup = {
-    ...makeSetup<R>(options),
-    adapt,
-    wrapContinuation: (raw: import("../runtime/contract.js").HostContinuation<Promise<Result>>) => ({
-      op: raw.op,
-      get used() {
-        return raw.used
-      },
-      get aborted() {
-        return raw.aborted
-      },
-      toBytes: () => raw.toBytes(),
-      resume: (value?: unknown) => fromPromise(() => raw.resume(value)),
-      throw: (error: unknown) => fromPromise(() => raw.throw(error)),
-      abort: (reason?: unknown) => fromPromise(() => raw.abort(reason) as Promise<void>),
-    }),
-  }
+  const setup = { ...makeSetup<R>(options), adapt }
   const program = (code: string | Compiled, programOptions?: ProgramOptions): Program<R> =>
     wrap(makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId)))
   return {
@@ -153,25 +137,3 @@ const wrap = <R>(program: ReturnType<typeof makeProgram<R>>): Program<R, never> 
     return fromPromise(() => program.suspend(maxBytes)) as Effect.Effect<Outcome, SuspendError>
   },
 })
-
-// A Promise as an Effect: `Interrupted` interrupts, a `SuspendError` or `SnapshotError` fails, and anything else is a
-// defect. Interrupting the Effect aborts the signal and waits for the Promise to settle.
-const fromPromise = <A>(start: (signal: AbortSignal) => Promise<A>): Effect.Effect<A> =>
-  Effect.callback<A>((resume) => {
-    const controller = new AbortController()
-    const settled = start(controller.signal).then(
-      (value) => resume(Effect.succeed(value)),
-      (error: unknown) =>
-        resume(
-          error instanceof Interrupted
-            ? Effect.interrupt
-            : error instanceof SuspendError || error instanceof SnapshotError
-              ? (Effect.fail(error) as unknown as Effect.Effect<A>)
-              : Effect.die(error),
-        ),
-    )
-    return Effect.promise(() => {
-      controller.abort()
-      return settled
-    })
-  })

@@ -1,7 +1,7 @@
 import type { Code } from "./code.js"
 import { DurableFn, Fn } from "./runtime/contract.js"
 import type { Interpreter } from "./runtime/interpreter.js"
-import type { AstNode, Diagnostic } from "./runtime/model.js"
+import { type AstNode, type Diagnostic, typeError } from "./runtime/model.js"
 import { internalCode } from "./prelude/internal.js"
 import { Arr, type PromiseObj, reads, type Value } from "./runtime/objects.js"
 import { promiseLike } from "./runtime/promises.js"
@@ -135,6 +135,30 @@ export class HostCalls {
     this.queued.push(call)
     this.blocked = call
     return BLOCK
+  }
+
+  /**
+   * Crosses a `Host.effect` handler's argument to the host the way a host call's arguments cross: program getters in it
+   * are read first (a `Prefetch`, after which `callee(...values)` runs again), and when the runtime awaits promises in
+   * arguments, the pending ones are waited for first (`ENTERED`: `$vmHostWait` then calls `callee(...values)` again).
+   * The copy otherwise; a value that can't cross throws. Without a `callee` to run again, a value that needs either
+   * fails to cross.
+   */
+  crossEffectArg(
+    value: Value,
+    label: string,
+    callee: Value | undefined,
+    values: Array<Value>,
+    site: AstNode | undefined,
+  ): { readonly arg: unknown } | Prefetch | typeof ENTERED {
+    const waiting: Array<PromiseObj> = []
+    const crossed = this.cross([value], label, waiting, undefined)
+    if (crossed instanceof Prefetch || waiting.length > 0) {
+      if (callee === undefined) throw typeError(`Argument 1 to ${label} cannot cross to the host yet.`)
+      return crossed instanceof Prefetch ? crossed : (this.wait(waiting, callee, values, site) as typeof ENTERED)
+    }
+    if (!crossed.ok) throw crossed.error
+    return { arg: crossed.args[0] }
   }
 
   // Copies the arguments to the host, reading program getters ahead (see `withReads`): a Prefetch while some are

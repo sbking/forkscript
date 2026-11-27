@@ -572,11 +572,16 @@ export type GeneratorState =
   | "completed"
 
 /**
- * One request in an async generator's queue, with what settles the promise its caller got. The `request` object is the
- * request's identity: a copy of the entry made for one shot of a continuation (with that shot's own `resolving`) still
- * names the same request, so whichever shot answers it first takes it off a generator the shots share.
+ * One request in an async generator's queue, with what settles the promise its caller got. `id` is the request's
+ * identity, kept apart from its payload: a copy of the entry made for one shot of a continuation carries that shot's
+ * own `request` (its value remapped into the shot, so a `return(promise)` awaits the shot's copy of the promise) and
+ * `resolving`, but the same `id`, so whichever shot answers it first takes it off a generator the shots share.
  */
-export type GeneratorEntry = { readonly request: GeneratorRequest; readonly resolving: Resolving }
+export type GeneratorEntry = {
+  readonly id: object
+  readonly request: GeneratorRequest
+  readonly resolving: Resolving
+}
 
 export class GeneratorObj extends Opaque {
   override readonly tag = "Generator"

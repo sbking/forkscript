@@ -188,6 +188,17 @@ function $vmRunAbortGuardsAndRethrow(guards, reason, error) {
   throw error
 }
 
+// k.abort() of an async frame whose finally suspended on await: the onAbort hooks run once that frame settles. Its
+// own rejection with the abort is no failure; a finally that threw wins once every hook has run.
+function $vmAbortGuardsSettled(guards, reason) {
+  $vmRunAbortGuards(guards, reason)
+}
+
+function $vmAbortGuardsRejected(guards, reason, error) {
+  if ($IsContinuationAbort(error)) return $vmRunAbortGuards(guards, reason)
+  $vmRunAbortGuardsAndRethrow(guards, reason, error)
+}
+
 function $vmForkResume(hooks, info, k, val, shallow, asThrow) {
   $vmRunGuards(hooks, info)
   return $ResumeDirect(k, val, shallow, asThrow)
@@ -206,7 +217,7 @@ function $vmRunDelimited(asyncFn) {
     const promise = $Call(asyncFn)
     while ($DelimitedCount(sched) > 0) {
       const count = $DelimitedCount(sched)
-      const pick = count > 1 ? Effect.perform(Effect.Schedule, count) : 0
+      const pick = count > 1 ? $DelimitedSchedule(count) : 0
       $DelimitedStep(sched, pick)
     }
     return $DelimitedFinish(sched, promise)
@@ -495,6 +506,7 @@ export const registerVmIntrinsics = (map: Map<string, unknown>, vm: Vm): void =>
     try {
       const argList = (args as Arr).items
       if (callable instanceof HostNamespace) return ctx.callNamespace(callable, argList, currentSite()) as NativeResult
+      if (callable instanceof VmIntrinsic) return callable.call(argList)
       const fnObj = callable as Builtin
       return constructing
         ? fnObj.construct!(argList, target as Builtin, currentSite())

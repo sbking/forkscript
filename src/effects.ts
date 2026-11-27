@@ -1,7 +1,7 @@
-import { Code, codeFromJson, codeToJson, hashCodeUnit, validateCodeUnit, type CodeJson } from "./code.js"
+import { Code, type CodeJson, hashCodeUnit, unitFromJson, unitToJson, validateCodeUnit } from "./code.js"
 import { openSealed, seal, SEAL_OVERHEAD } from "./runtime/seal.js"
 import { setActiveWorld } from "./world.js"
-import { Cell, CodeFlags, EMPTY_CELLS, HOLE, Op, PutKind } from "./opcodes.js"
+import { Cell, CodeFlags, EMPTY_CELLS, HOLE, Op } from "./opcodes.js"
 import { getInternalPrelude, internalCode, VmIntrinsic } from "./prelude/internal.js"
 import { compiledPrelude } from "./prelude/prelude.js"
 import { type AstNode, PendingThrow, rangeError, Throw, typeError } from "./runtime/model.js"
@@ -15,7 +15,6 @@ import {
   BoundFn,
   Bytes,
   Callable,
-  ClassInfo,
   type Cursor,
   type CustomIterator,
   DateObj,
@@ -33,6 +32,7 @@ import {
   keys,
   MapObj,
   Native,
+  type NativeResult,
   Obj,
   Opaque,
   Position,
@@ -50,7 +50,7 @@ import {
   WeakSetObj,
 } from "./runtime/objects.js"
 import { capability } from "./runtime/promises.js"
-import { type GeneratorRequest, Interruption, MAX_CALL_DEPTH, Push } from "./runtime/signals.js"
+import { type GeneratorRequest, Interruption, MAX_CALL_DEPTH, Prefetch, Push } from "./runtime/signals.js"
 import { deleted, OrderedTable } from "./runtime/table.js"
 import { type Combination, type Job, Resolving, type Reaction } from "./scheduler.js"
 import {
@@ -64,10 +64,12 @@ import {
   SnapshotError,
 } from "./snapshot/codec.js"
 import { CustomIter, Frame, Mode, VmInternalFn, type Vm } from "./vm.js"
+import { frameClassSpecs } from "./snapshot.js"
 import { AsyncFromSyncIterator } from "./generators.js"
 import { BufferObj } from "./stdlib/buffer.js"
 import { TextDecoderObj } from "./stdlib/bytes.js"
 import type { Parked, SettlingTarget } from "./async.js"
+import { ENTERED } from "./host.js"
 
 /** Wildcard key in a handler object: catches any named effect not matched by a specific clause. */
 export const WILDCARD_KEY = "*"
@@ -88,6 +90,11 @@ export class ContinuationAbort {
 
 /** Target stored on a `Mode.ABORT_BARRIER` marker frame while `k.abort()` unwinds `finally` blocks. */
 export class AbortBarrierTarget {
+  /**
+   * The promise of an async frame whose `finally` suspended on `await` during the unwind. When the barrier receives it
+   * (the frame handed it down), the guards' `onAbort` hooks wait until it settles, and `k.abort()` returns a promise.
+   */
+  pendingAsync: PromiseObj | undefined = undefined
   constructor(
     readonly parentWorldId: number,
     readonly savedDelimited: DelimitedSchedulerObj | undefined,
@@ -282,6 +289,12 @@ export class ContinuationObj extends Opaque {
   override readonly tag = "Continuation"
   used = 0
   aborted = false
+  /**
+   * Captured by a perform of a `defineEffect` operation (`$PerformTuple`): its argument is the `{ $effTuple, args }`
+   * box of the call's arguments. Only the VM sets it, so an SDK handler unpacks a box only from such a perform, never
+   * one a program passed to `Effect.perform` itself (Rust's `PERFORMED_TUPLE`).
+   */
+  performedTuple = false
   constructor(
     proto: Obj,
     readonly frames: Array<Frame>,
@@ -321,33 +334,12 @@ export class ContinuationObj extends Opaque {
   }
 }
 
-/**
- * Returns true if the exception-handler entry targeting `targetPc` in `fcode` is a `finally` throw-capture
- * trampoline (vs a user `catch` block), so `ContinuationAbort` runs `finally` while skipping `catch`.
- */
-export const isFinallyHandler = (fcode: Code, targetPc: number): boolean => {
-  if (fcode.finallyOffsets.length === 0) return false
-  const w = fcode.code[targetPc]
-  if (w === undefined) return false
-  const op = w & 0xff
-  const a = (w >>> 8) & 0xff
-  const bx = w >>> 16
-  if (op !== Op.PUT_LOCAL || a !== PutKind.INIT) return false
-  const fin = fcode.finallies
-  for (let level = 0; level < fcode.finallyOffsets.length; level++) {
-    const offset = fcode.finallyOffsets[level]!
-    if (fin[offset + 1] === bx) return true
-  }
-  return false
-}
-
 // --- World Ancestry Helpers ---
 
-export const isWorldInSubtree = (
-  world: number,
-  rootWorld: number,
-  parents: ReadonlyMap<number, number>,
-): boolean => {
+/** Where a world's parent is looked up: the VM's record, or that and a continuation's own (see `parentLookup`). */
+export type WorldParents = Pick<ReadonlyMap<number, number>, "get">
+
+export const isWorldInSubtree = (world: number, rootWorld: number, parents: WorldParents): boolean => {
   if (world === 0 || rootWorld === 0) return false
   let cur: number | undefined = world
   let steps = 0
@@ -358,17 +350,27 @@ export const isWorldInSubtree = (
   return false
 }
 
-const collectWorldSubtreeParents = (
-  rootWorld: number,
-  parents: ReadonlyMap<number, number>,
-): Array<readonly [number, number]> => {
+/**
+ * The `child -> parent` entries of `rootWorld` and every world under it (a continuation's own ancestry record), walked
+ * down the VM's child lists: the cost is the subtree's size, not every world the run ever allocated.
+ */
+const collectWorldSubtreeParents = (vm: Vm, rootWorld: number): Array<readonly [number, number]> => {
   const out: Array<readonly [number, number]> = []
-  for (const [child, parent] of parents) {
-    if (child === rootWorld || isWorldInSubtree(child, rootWorld, parents)) {
-      out.push([child, parent])
-    }
+  const parent = vm.worldParents.get(rootWorld)
+  if (parent === undefined) return out
+  out.push([rootWorld, parent])
+  for (let i = 0; i < out.length; i++) {
+    const kids = vm.worldChildren.get(out[i]![0])
+    if (kids !== undefined) for (const kid of kids) out.push([kid, out[i]![0]])
   }
   return out
+}
+
+/** Looks a world's parent up in the VM's record first, then in `extra` (a continuation's own record of its worlds). */
+const parentLookup = (vm: Vm, extra: ReadonlyArray<readonly [number, number]> | undefined): WorldParents => {
+  if (extra === undefined || extra.length === 0) return vm.worldParents
+  const own = new Map(extra)
+  return { get: (w) => vm.worldParents.get(w) ?? own.get(w) }
 }
 
 // --- Transactional World Graph Cloner (Bijective Subtree Remapping + Exhaustive Subclass Support) ---
@@ -433,7 +435,7 @@ class StagedCloneSink implements CloneSink {
   }
   commit(): void {
     const vm = this.vm
-    for (const [id, parent] of this.worlds) vm.worldParents.set(id, parent)
+    for (const [id, parent] of this.worlds) vm.recordWorld(id, parent)
     vm.worldCounter += this.worlds.length
     vm.scheduler.nextID += this.promises
     vm.scheduler.pending += this.pending
@@ -519,18 +521,7 @@ export const cloneWorldGraph = (
   const liveAnswer = options.liveAnswer
   // Inside the reactions of `liveAnswer` (at any depth), parked entries stay live.
   let insideLiveAnswer = 0
-  let parents: ReadonlyMap<number, number>
-  if (importing) {
-    parents = donorParents
-  } else {
-    const merged = new Map<number, number>(vm.worldParents)
-    if (options.extraParents !== undefined) {
-      for (const [c, p] of options.extraParents) {
-        if (!merged.has(c)) merged.set(c, p)
-      }
-    }
-    parents = merged
-  }
+  const parents: WorldParents = importing ? donorParents : parentLookup(vm, options.extraParents)
   const inSubtree = (w: number): boolean => w === rootWorld || isWorldInSubtree(w, rootWorld, parents)
   // `inControl`: async control flow (promises, resolving functions, delimited schedulers) made in the subtree, copied
   // per shot even under `isolate: false`. `inWorld`: the program's own objects, copied only when isolating.
@@ -613,32 +604,43 @@ export const cloneWorldGraph = (
         ;(copy as { next: Value }).next = cloneValue(val.next)
         return copy as unknown as T
       }
+      // Every copy below is in the memo before anything it holds is cloned (a cycle reaches the one copy), and what it
+      // holds is cloned in a `fill`, so a long chain (nested handler environments, delimited schedulers) clones in
+      // bounded stack.
       if (val instanceof HandlerTarget) {
         if (!inControl(val.worldId)) return val
-        const mappedWorld = remapWorld(val.worldId)
-        const mappedParent = remapWorld(val.parentWorldId)
         const copy = new HandlerTarget(
-          cloneValue(val.spec),
-          mappedWorld,
-          mappedParent,
-          cloneValue(val.savedDelimited),
-          cloneValue(val.asyncSettling),
-          cloneValue(val.asyncInner),
+          val.spec,
+          remapWorld(val.worldId),
+          remapWorld(val.parentWorldId),
+          val.savedDelimited,
+          val.asyncSettling,
+          val.asyncInner,
           val.fromAsyncWake,
           val.chained,
         )
         memo.set(val, copy)
+        fill(() =>
+          Object.assign(copy, {
+            spec: cloneValue(val.spec),
+            savedDelimited: cloneValue(val.savedDelimited),
+            asyncSettling: cloneValue(val.asyncSettling),
+            asyncInner: cloneValue(val.asyncInner),
+          }),
+        )
         return copy as unknown as T
       }
       if (val instanceof HandlerEnv) {
-        const copy = new HandlerEnv(
-          cloneValue(val.spec),
-          remapWorld(val.worldId),
-          cloneValue(val.parent),
-          cloneValue(val.asyncSettling),
-          cloneValue(val.asyncInner),
-        )
+        const copy = new HandlerEnv(val.spec, remapWorld(val.worldId), val.parent, val.asyncSettling, val.asyncInner)
         memo.set(val, copy)
+        fill(() =>
+          Object.assign(copy, {
+            spec: cloneValue(val.spec),
+            parent: cloneValue(val.parent),
+            asyncSettling: cloneValue(val.asyncSettling),
+            asyncInner: cloneValue(val.asyncInner),
+          }),
+        )
         return copy as unknown as T
       }
       if (val instanceof HandlerSpec) {
@@ -868,7 +870,7 @@ export const cloneWorldGraph = (
         copy.state = obj.state
         fill(() => {
           copy.frame = obj.frame === undefined ? undefined : cloneValue(obj.frame)
-          for (const item of obj.queue) copy.queue.push(cloneEntry(obj, item))
+          for (const item of obj.queue) copy.queue.push(cloneEntry(item))
         })
         copyObjProps(obj, copy)
         return copy
@@ -932,8 +934,9 @@ export const cloneWorldGraph = (
         return copy
       }
       if (obj instanceof IteratorObj) {
-        const copy = new IteratorObj(baseProto, cloneCursor(obj.cursor))
+        const copy = new IteratorObj(baseProto, obj.cursor)
         memo.set(obj, copy)
+        fill(() => Object.assign(copy, { cursor: cloneCursor(obj.cursor) }))
         copyObjProps(obj, copy)
         return copy
       }
@@ -941,8 +944,9 @@ export const cloneWorldGraph = (
         // A program iterator's record is a plain object, which `cloneValue` hands back as is: `cloneCursor` copies it
         // with its iterator (and so the iterator's own state), the same copy the adapter's close-on-rejection reaction
         // gets through the memo.
-        const copy = new AsyncFromSyncIterator(baseProto, cloneCursor(obj.sync), obj.site)
+        const copy = new AsyncFromSyncIterator(baseProto, obj.sync, obj.site)
         memo.set(obj, copy)
+        fill(() => Object.assign(copy, { sync: cloneCursor(obj.sync) }))
         copyObjProps(obj, copy)
         return copy
       }
@@ -954,8 +958,9 @@ export const cloneWorldGraph = (
         return copy
       }
       if (obj instanceof Resolver) {
-        const copy = new Resolver(baseProto, "", cloneValue(obj.resolving), obj.kind)
+        const copy = new Resolver(baseProto, "", obj.resolving, obj.kind)
         memo.set(obj, copy)
+        fill(() => Object.assign(copy, { resolving: cloneValue(obj.resolving) }))
         copyObjProps(obj, copy)
         return copy
       }
@@ -1003,10 +1008,11 @@ export const cloneWorldGraph = (
         return copy
       }
       if (obj instanceof DelimitedSchedulerObj) {
-        const copy = new DelimitedSchedulerObj(baseProto, cloneValue(obj.prevDelimited))
+        const copy = new DelimitedSchedulerObj(baseProto, obj.prevDelimited)
         copy.active = obj.active
         memo.set(obj, copy)
         fill(() => {
+          Object.assign(copy, { prevDelimited: cloneValue(obj.prevDelimited) })
           for (const job of obj.queue) copy.queue.push(cloneJob(job))
         })
         copyObjProps(obj, copy)
@@ -1018,37 +1024,55 @@ export const cloneWorldGraph = (
           obj.name,
           obj.oneShotOnly,
           obj.allowSerialize,
-          cloneValue(obj.onFork),
-          cloneValue(obj.onSuspend),
-          cloneValue(obj.onAbort),
+          obj.onFork,
+          obj.onSuspend,
+          obj.onAbort,
         )
         copy.released = obj.released
         memo.set(obj, copy)
+        fill(() =>
+          Object.assign(copy, {
+            onFork: cloneValue(obj.onFork),
+            onSuspend: cloneValue(obj.onSuspend),
+            onAbort: cloneValue(obj.onAbort),
+          }),
+        )
         copyObjProps(obj, copy)
         return copy
       }
       if (obj instanceof ContinuationObj) {
         const copy = new ContinuationObj(
           baseProto,
-          obj.frames.map((f) => cloneValue(f)),
+          [],
           obj.markerCode,
           obj.markerPc,
           obj.markerSp,
-          cloneValue(obj.spec),
+          obj.spec,
           remapWorld(obj.worldId),
           obj.worldParents.map(([c, p]) => [remapWorld(c), remapWorld(p)] as const),
           obj.opName,
-          cloneValue(obj.savedDelimited),
-          cloneValue(obj.asyncSettling),
-          cloneValue(obj.asyncInner),
-          obj.guards.map((g) => cloneValue(g)),
+          obj.savedDelimited,
+          obj.asyncSettling,
+          obj.asyncInner,
+          [],
           obj.shotState,
           obj.asyncChained,
           obj.guards.map((_, i) => remapWorld(guardOwnerOf(obj, i))),
         )
         copy.used = obj.used
         copy.aborted = obj.aborted
+        copy.performedTuple = obj.performedTuple
         memo.set(obj, copy)
+        fill(() => {
+          for (const f of obj.frames) copy.frames.push(cloneValue(f))
+          for (const g of obj.guards) copy.guards.push(cloneValue(g))
+          Object.assign(copy, {
+            spec: cloneValue(obj.spec),
+            savedDelimited: cloneValue(obj.savedDelimited),
+            asyncSettling: cloneValue(obj.asyncSettling),
+            asyncInner: cloneValue(obj.asyncInner),
+          })
+        })
         copyObjProps(obj, copy)
         return copy
       }
@@ -1061,124 +1085,113 @@ export const cloneWorldGraph = (
       if (existing !== undefined) return existing as Combination
       const copy: Combination = {
         name: c.name,
-        made: cloneValue(c.made),
-        values: c.values.map((v) => cloneValue(v)),
-        reasons: c.reasons.map((r) => cloneValue(r)),
+        made: c.made,
+        values: [],
+        reasons: [],
         remaining: c.remaining,
         attached: [],
       }
       memo.set(c, copy)
-      for (const [p, r] of c.attached) {
-        copy.attached.push([cloneValue(p), cloneReaction(r)])
-      }
+      fill(() => {
+        Object.assign(copy, { made: cloneValue(c.made) })
+        for (const v of c.values) copy.values.push(cloneValue(v))
+        for (const r of c.reasons) copy.reasons.push(cloneValue(r))
+        for (const [p, r] of c.attached) copy.attached.push([cloneValue(p), cloneReaction(r)])
+      })
       return copy
     }
 
+    // A reaction's copy starts out holding the original's parts, goes in the memo, and is filled in afterwards (see
+    // `fill`), so a promise chain that reaches the reaction again (through its derived promise, say) finds this copy.
     const cloneReaction = (r: Reaction): Reaction => {
       const existing = memo.get(r)
       if (existing !== undefined) return existing as Reaction
-      let copy: Reaction
-      switch (r.kind) {
-        case "await": {
-          copy = {
-            kind: "await",
-            frames: r.frames.map((f) => cloneValue(f)),
-            ...(r.handlerEnv !== undefined ? { handlerEnv: cloneValue(r.handlerEnv) } : {}),
-          }
-          // The cloned frames are parked on the cloned promise: park them, so waking them clears their own entry. A
-          // template takes over the live entry of frames that only it can wake now.
-          const first = r.frames[0]
-          if (first !== undefined && copy.frames[0] !== undefined) {
-            const live = vm.scheduler.parked.get(first)
-            const info = live ?? vm.scheduler.parkedTemplates.get(first)
-            if (info !== undefined) {
-              if (template && live !== undefined && !importing && insideLiveAnswer === 0) {
-                vm.scheduler.parked.delete(first)
-              }
-              sink.park(
-                copy.frames[0],
-                { promise: cloneValue(info.promise), node: info.node, result: cloneValue(info.result) },
-                template,
-              )
-            }
-          }
-          break
-        }
-        case "settle":
-          copy = { kind: "settle", target: cloneValue(r.target) }
-          break
-        case "handler":
-          copy = {
-            kind: "handler",
-            onFulfilled: cloneValue(r.onFulfilled),
-            onRejected: cloneValue(r.onRejected),
-            derived: cloneValue(r.derived),
-            ...(r.handlerEnv !== undefined ? { handlerEnv: cloneValue(r.handlerEnv) } : {}),
-          }
-          break
-        case "combinator":
-          copy = {
-            kind: "combinator",
-            combination: cloneCombination(r.combination),
-            index: r.index,
-            called: r.called,
-          }
-          break
-        case "finally":
-          copy = {
-            kind: "finally",
-            cleanup: cloneValue(r.cleanup),
-            target: cloneValue(r.target),
-            site: r.site,
-            ...(r.handlerEnv !== undefined ? { handlerEnv: cloneValue(r.handlerEnv) } : {}),
-          }
-          break
-        case "finallyCleaned":
-          copy = { kind: "finallyCleaned", target: cloneValue(r.target) }
-          break
-        case "finallyOutcome":
-          copy = {
-            kind: "finallyOutcome",
-            target: cloneValue(r.target),
-            outcome: r.outcome.ok
-              ? { ok: true, value: cloneValue(r.outcome.value) }
-              : { ok: false, error: cloneValue(r.outcome.error) },
-          }
-          break
-        case "awaitReturn":
-          copy = {
-            kind: "awaitReturn",
-            generator: cloneValue(r.generator),
-            pending: clonePending(r.generator, r.pending, true) ?? [],
-          }
-          break
-        case "asyncFromSync":
-          copy = {
-            kind: "asyncFromSync",
-            made: cloneValue(r.made),
-            done: r.done,
-            close: r.close === undefined ? undefined : cloneCursor(r.close),
-            site: r.site,
-          }
-          break
-      }
+      const copy = { ...r } as Reaction & Record<string, unknown>
       memo.set(r, copy)
-      if (copy !== r && r.owner !== undefined) copy.owner = cloneValue(r.owner)
+      fill(() => {
+        switch (r.kind) {
+          case "await": {
+            const frames = r.frames.map((f) => cloneValue(f))
+            Object.assign(copy, { frames })
+            if (r.handlerEnv !== undefined) Object.assign(copy, { handlerEnv: cloneValue(r.handlerEnv) })
+            // The cloned frames are parked on the cloned promise: park them, so waking them clears their own entry. A
+            // template takes over the live entry of frames that only it can wake now.
+            const first = r.frames[0]
+            if (first !== undefined && frames[0] !== undefined) {
+              const live = vm.scheduler.parked.get(first)
+              const info = live ?? vm.scheduler.parkedTemplates.get(first)
+              if (info !== undefined) {
+                if (template && live !== undefined && !importing && insideLiveAnswer === 0) {
+                  vm.scheduler.parked.delete(first)
+                }
+                sink.park(
+                  frames[0],
+                  { promise: cloneValue(info.promise), node: info.node, result: cloneValue(info.result) },
+                  template,
+                )
+              }
+            }
+            break
+          }
+          case "settle":
+          case "finallyCleaned":
+            Object.assign(copy, { target: cloneValue(r.target) })
+            break
+          case "handler":
+            Object.assign(copy, {
+              onFulfilled: cloneValue(r.onFulfilled),
+              onRejected: cloneValue(r.onRejected),
+              derived: cloneValue(r.derived),
+            })
+            if (r.handlerEnv !== undefined) Object.assign(copy, { handlerEnv: cloneValue(r.handlerEnv) })
+            break
+          case "combinator":
+            Object.assign(copy, { combination: cloneCombination(r.combination) })
+            break
+          case "finally":
+            Object.assign(copy, { cleanup: cloneValue(r.cleanup), target: cloneValue(r.target) })
+            if (r.handlerEnv !== undefined) Object.assign(copy, { handlerEnv: cloneValue(r.handlerEnv) })
+            break
+          case "finallyOutcome":
+            Object.assign(copy, {
+              target: cloneValue(r.target),
+              outcome: r.outcome.ok
+                ? { ok: true, value: cloneValue(r.outcome.value) }
+                : { ok: false, error: cloneValue(r.outcome.error) },
+            })
+            break
+          case "awaitReturn":
+            Object.assign(copy, {
+              generator: cloneValue(r.generator),
+              pending: clonePending(r.generator, r.pending, true) ?? [],
+            })
+            break
+          case "asyncFromSync":
+            Object.assign(copy, {
+              made: cloneValue(r.made),
+              close: r.close === undefined ? undefined : cloneCursor(r.close),
+            })
+            break
+        }
+        if (r.owner !== undefined) copy.owner = cloneValue(r.owner)
+      })
       return copy
     }
 
     // An async generator's queue entry, reached from the generator's queue or a run's own requests (`Frame.pending`,
-    // an `awaitReturn` reaction). A copied generator's entries are copies (one per entry, through the memo, so its
-    // queue and its runs reach the same one). A generator the shots share keeps its own; a run's copy names the same
-    // request, with this shot's resolving functions.
-    const cloneEntry = (generator: GeneratorObj, entry: GeneratorEntry): GeneratorEntry => {
+    // an `awaitReturn` reaction). Every copy is one per entry (through the memo, so a copied generator's queue and its
+    // runs reach the same one), with the shot's own payload: its request value and resolving functions are remapped
+    // into the shot. The `id` is kept, so on a generator the shots share a run's copy still names the request queued
+    // there (see `completeStep`).
+    const cloneEntry = (entry: GeneratorEntry): GeneratorEntry => {
       const existing = memo.get(entry)
       if (existing !== undefined) return existing as GeneratorEntry
-      const shared = cloneValue(generator) === generator
-      const copy = { request: entry.request, resolving: entry.resolving }
+      const copy = { id: entry.id, request: entry.request, resolving: entry.resolving }
       memo.set(entry, copy)
-      if (!shared) copy.request = cloneRequest(entry.request)
-      copy.resolving = cloneValue(entry.resolving)
+      fill(() => {
+        copy.request = cloneRequest(entry.request)
+        copy.resolving = cloneValue(entry.resolving)
+      })
       return copy
     }
 
@@ -1192,11 +1205,11 @@ export const cloneWorldGraph = (
     ): Array<GeneratorEntry> | undefined => {
       const own = pending === undefined ? [] : [...pending]
       if (inFlight && cloneValue(generator) === generator) {
-        const mine = new Set(own.map((entry) => entry.request))
-        for (const entry of generator.queue) if (!mine.has(entry.request)) own.push(entry)
+        const mine = new Set(own.map((entry) => entry.id))
+        for (const entry of generator.queue) if (!mine.has(entry.id)) own.push(entry)
       }
       if (pending === undefined && own.length === 0) return undefined
-      return own.map((entry) => cloneEntry(generator, entry))
+      return own.map((entry) => cloneEntry(entry))
     }
 
     const cloneRequest = (request: GeneratorRequest): GeneratorRequest => {
@@ -1213,12 +1226,9 @@ export const cloneWorldGraph = (
       if (cursor instanceof Position) return cloneValue(cursor)
       const existing = memo.get(cursor)
       if (existing !== undefined) return existing as Cursor
-      const copy: CustomIterator = {
-        iterator: cloneValue(cursor.iterator),
-        next: cloneValue(cursor.next),
-        asynchronous: cursor.asynchronous,
-      }
+      const copy: CustomIterator = { iterator: cursor.iterator, next: cursor.next, asynchronous: cursor.asynchronous }
       memo.set(cursor, copy)
+      fill(() => Object.assign(copy, { iterator: cloneValue(cursor.iterator), next: cloneValue(cursor.next) }))
       return copy
     }
 
@@ -1302,6 +1312,7 @@ export const captureHandlerEnv = (
   endExclusive: number,
   innerPromise: PromiseObj | undefined,
 ): HandlerEnv | undefined => {
+  if (vm.handlerDepth === 0) return undefined
   let env: HandlerEnv | undefined = undefined
   for (let i = 0; i < endExclusive; i++) {
     const f = vm.frames[i]!
@@ -1314,6 +1325,7 @@ export const captureHandlerEnv = (
 }
 
 const isHandlerSpecActiveOnStack = (vm: Vm, spec: HandlerSpec): boolean => {
+  if (vm.handlerDepth === 0) return false
   for (let i = 0; i < vm.frames.length; i++) {
     const f = vm.frames[i]!
     if (f.mode === Mode.HANDLE && (f.target as HandlerTarget).spec === spec) return true
@@ -1321,27 +1333,26 @@ const isHandlerSpecActiveOnStack = (vm: Vm, spec: HandlerSpec): boolean => {
   return false
 }
 
-/** Re-installs `HandlerEnv` marker frames onto `vm.frames` when an `await` reaction wakes up. */
-export const restoreHandlerEnvOnWake = (vm: Vm, env: HandlerEnv): void => {
+/**
+ * Re-installs a `HandlerEnv`'s marker frames (outermost first, skipping handlers already on the stack) for a job that
+ * runs under it: an `await` waking (each marker settles what its handler's body settled), or a `.then`/`.catch`/
+ * `.finally` callback or thenable job (`settling`: each marker settles what the callback settles).
+ */
+export const restoreHandlerEnv = (vm: Vm, env: HandlerEnv, settling?: SettlingTarget): void => {
   const chain: Array<HandlerEnv> = []
-  let cur: HandlerEnv | undefined = env
-  while (cur !== undefined) {
-    chain.push(cur)
-    cur = cur.parent
-  }
-  chain.reverse()
+  for (let cur: HandlerEnv | undefined = env; cur !== undefined; cur = cur.parent) chain.push(cur)
   const markerCode = internalCode("$vmHandleMarker")
   const markerReturnPc = findMarkerReturnPc(markerCode)
-  for (const item of chain) {
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const item = chain[i]!
     if (isHandlerSpecActiveOnStack(vm, item.spec)) continue
-    const prevWorld = vm.activeWorld
     const target = new HandlerTarget(
       item.spec,
       item.worldId,
-      prevWorld,
+      vm.activeWorld,
       vm.scheduler.activeDelimited,
-      item.asyncSettling,
-      item.asyncInner,
+      settling ?? item.asyncSettling,
+      settling === undefined ? item.asyncInner : undefined,
       true,
     )
     const f = vm.pushInternal(markerCode, [undefined], undefined, Mode.HANDLE, target)
@@ -1352,43 +1363,21 @@ export const restoreHandlerEnvOnWake = (vm: Vm, env: HandlerEnv): void => {
   }
 }
 
-/** Re-installs `HandlerEnv` marker frames for a `.then()`/`.catch()`/`.finally()` callback settling `settlingTarget`. */
-export const restoreHandlerEnvOnCallback = (vm: Vm, env: HandlerEnv, settlingTarget: SettlingTarget): void => {
-  const chain: Array<HandlerEnv> = []
-  let cur: HandlerEnv | undefined = env
-  while (cur !== undefined) {
-    chain.push(cur)
-    cur = cur.parent
-  }
-  chain.reverse()
-  const markerCode = internalCode("$vmHandleMarker")
-  const markerReturnPc = findMarkerReturnPc(markerCode)
-  for (const item of chain) {
-    if (isHandlerSpecActiveOnStack(vm, item.spec)) continue
-    const prevWorld = vm.activeWorld
-    const target = new HandlerTarget(
-      item.spec,
-      item.worldId,
-      prevWorld,
-      vm.scheduler.activeDelimited,
-      settlingTarget,
-      undefined,
-      true,
-    )
-    const f = vm.pushInternal(markerCode, [undefined], undefined, Mode.HANDLE, target)
-    f.pc = markerReturnPc
-    f.sp = markerCode.locals
-    f.regs[f.sp++] = undefined
-    vm.setWorld(item.worldId)
-  }
-}
-
+// The pc of `$vmHandleMarker`'s `RETURN`, found once: a marker reinstalled on a wake, or a continuation's barrier, is
+// parked there with its result on the stack.
+let markerReturn: { readonly code: Code; readonly pc: number } | undefined
 const findMarkerReturnPc = (code: Code): number => {
+  if (markerReturn?.code === code) return markerReturn.pc
   const words = code.code
+  let pc = words.length - 1
   for (let i = 0; i < words.length; i++) {
-    if ((words[i]! & 0xff) === Op.RETURN) return i
+    if ((words[i]! & 0xff) === Op.RETURN) {
+      pc = i
+      break
+    }
   }
-  return words.length - 1
+  markerReturn = { code, pc }
+  return pc
 }
 
 // --- Parsing Handler Specifications ---
@@ -1512,7 +1501,7 @@ export const handleEffectPush = (
       const opVal = slots[0] as Value
       const arg = slots[1] as Value
       const isTuple = Boolean(slots[2])
-      return execPerform(vm, callerFrame, opVal, arg, isTuple, site)
+      return execPerform(vm, callerFrame, opVal, arg, isTuple, site, slots[3] as { readonly arg: unknown } | undefined)
     }
     case "Effect.resume": {
       const k = slots[0] as ContinuationObj
@@ -1588,7 +1577,7 @@ export const handleEffectPush = (
         k.markerSp,
         k.spec,
         newWorld,
-        collectWorldSubtreeParents(newWorld, vm.worldParents),
+        collectWorldSubtreeParents(vm, newWorld),
         k.opName,
         cloned.extra[0] as DelimitedSchedulerObj | undefined,
         cloned.extra[2] as SettlingTarget | undefined,
@@ -1598,6 +1587,7 @@ export const handleEffectPush = (
         k.asyncChained,
         owners,
       )
+      cont.performedTuple = k.performedTuple
       callerFrame.regs[callerFrame.sp++] = cont
       return 0
     }
@@ -1609,6 +1599,9 @@ export const handleEffectPush = (
       }
       if (k.aborted) {
         throw typeError(`Cannot serialize aborted continuation for '${k.opName}'.`, site)
+      }
+      if (k.spec.oneShot && k.shotState.count > 0) {
+        throw typeError(`Cannot serialize consumed one-shot continuation for '${k.opName}'.`, site)
       }
       if (!skipHooks) {
         const suspendHooks: Array<Callable> = []
@@ -1723,6 +1716,49 @@ const wrapGuestArg = (vm: Vm, arg: Value, isTuple: boolean): Value => {
   return box
 }
 
+/** The nearest enclosing handler on the job stack with a clause for `op`: its marker frame's index, or -1. */
+const findClause = (
+  vm: Vm,
+  op: { readonly key: string; readonly lexical: boolean },
+): { readonly index: number; readonly matched: { readonly clause: Callable; readonly wildcard: boolean } | undefined } => {
+  for (let i = vm.handlerDepth === 0 ? -1 : vm.frames.length - 1; i >= 0; i--) {
+    const f = vm.frames[i]!
+    if (f.mode === Mode.HANDLE) {
+      const matched = (f.target as HandlerTarget).spec.match(op.key, op.lexical)
+      if (matched !== undefined) return { index: i, matched }
+    }
+  }
+  return { index: -1, matched: undefined }
+}
+
+/**
+ * What a perform built-in (`Effect.perform`, `$PerformTuple`) called as `callee(...values)` answers. A perform that
+ * reaches a full `Host.effect` handler (a named op no handler on the stack takes) crosses its argument to the host
+ * here, inside the built-in's call, as a host call's arguments cross: program getters are read first and pending
+ * promises waited for when the runtime awaits them, each running the built-in again (see `HostCalls.crossEffectArg`).
+ */
+const performPush = (
+  vm: Vm,
+  callee: Value | VmIntrinsic,
+  values: Array<Value>,
+  opVal: Value,
+  arg: Value,
+  isTuple: boolean,
+  site: AstNode | undefined,
+): NativeResult => {
+  const hostHandlers = vm.ctx.hostEffectHandlers
+  if (hostHandlers.size > 0 && vm.ctx.hosts !== undefined) {
+    const op = resolveOpArg(opVal)
+    if (op.named && hostHandlers.has(op.name) && findClause(vm, op).index < 0) {
+      const crossed = vm.hosts.crossEffectArg(unwrapHostArg(arg, isTuple), `effect:${op.name}`, callee as Value, values, site)
+      if (crossed instanceof Prefetch) return crossed
+      if (crossed === ENTERED) return crossed as unknown as NativeResult
+      return new Push("Effect.perform", [opVal, arg, isTuple, crossed])
+    }
+  }
+  return new Push("Effect.perform", [opVal, arg, isTuple])
+}
+
 const execPerform = (
   vm: Vm,
   callerFrame: Frame,
@@ -1730,24 +1766,12 @@ const execPerform = (
   arg: Value,
   isTuple: boolean,
   site: AstNode | undefined,
+  crossed: { readonly arg: unknown } | undefined,
 ): number => {
   const op = resolveOpArg(opVal)
 
   // Search down the active stack for the nearest enclosing Mode.HANDLE that matches `op`.
-  let hIdx = -1
-  let matched: { readonly clause: Callable; readonly wildcard: boolean } | undefined
-  for (let i = vm.frames.length - 1; i >= 0; i--) {
-    const f = vm.frames[i]!
-    if (f.mode === Mode.HANDLE) {
-      const target = f.target as HandlerTarget
-      const m = target.spec.match(op.key, op.lexical)
-      if (m !== undefined) {
-        hIdx = i
-        matched = m
-        break
-      }
-    }
-  }
+  const { index: hIdx, matched } = findClause(vm, op)
 
   // No guest handler found: check full Host.effect continuation handlers first, then tail-resumptive host comodels!
   if (hIdx < 0) {
@@ -1755,11 +1779,17 @@ const execPerform = (
       const hostArg = unwrapHostArg(arg, isTuple)
       const fullHostHandler = vm.ctx.hostEffectHandlers.get(op.name)
       if (fullHostHandler !== undefined) {
-        const crossed =
-          vm.ctx.hosts !== undefined ? vm.ctx.hosts.toHost([hostArg], `effect:${op.name}`, [], undefined)[0] : hostArg
+        // Crossed already by the perform built-in (`performPush`); a perform the VM made itself crosses here, and its
+        // argument must be one that crosses at once.
+        const hostValue =
+          crossed !== undefined
+            ? crossed.arg
+            : vm.ctx.hosts !== undefined
+              ? (vm.hosts.crossEffectArg(hostArg, `effect:${op.name}`, undefined, [], site) as { readonly arg: unknown }).arg
+              : hostArg
         vm.pendingHostEffect = {
           opName: op.name,
-          arg: crossed,
+          arg: hostValue,
           handler: fullHostHandler,
           site,
         }
@@ -1796,11 +1826,16 @@ const execPerform = (
   const activeGuards: Array<ResourceGuardObj> = []
   const activeOwners: Array<number> = []
   const ownerOnPath: Array<boolean> = []
-  for (const [w, guards] of vm.worldGuards) {
+  // Most runs hold no guards at all, and a released guard is never held again: it leaves the index here.
+  for (const [w, guards] of vm.worldGuards.size === 0 ? [] : vm.worldGuards) {
+    for (let i = guards.length - 1; i >= 0; i--) if (guards[i]!.released) guards.splice(i, 1)
+    if (guards.length === 0) {
+      vm.worldGuards.delete(w)
+      continue
+    }
     if (!isWorldInSubtree(w, target.worldId, vm.worldParents)) continue
     const onPath = isWorldInSubtree(performerWorld, w, vm.worldParents)
     for (const g of guards) {
-      if (g.released) continue
       const i = activeGuards.indexOf(g)
       if (i < 0) {
         activeGuards.push(g)
@@ -1822,9 +1857,11 @@ const execPerform = (
   for (const f of rawSlice) {
     if (f.counted) vm.depth--
   }
+  vm.countFrames(rawSlice, -1)
 
   // Pop the marker frame itself so the handler clause executes in the enclosing handler's dynamic scope.
   vm.frames.pop()
+  vm.handlerDepth--
   if (markerFrame.counted) vm.depth--
   vm.setWorld(target.parentWorldId)
 
@@ -1839,7 +1876,7 @@ const execPerform = (
     liveAnswer: target.asyncSettling instanceof Resolving ? target.asyncSettling.promise : undefined,
   })
   const guardOwners = activeOwners.map((w) => snap.remap(w))
-  const worldParents = collectWorldSubtreeParents(templateWorld, vm.worldParents)
+  const worldParents = collectWorldSubtreeParents(vm, templateWorld)
 
   const continuation = new ContinuationObj(
     vm.ctx.builtins.Continuation,
@@ -1860,6 +1897,7 @@ const execPerform = (
     (target.fromAsyncWake || target.chained) && target.asyncSettling !== undefined,
     guardOwners,
   )
+  continuation.performedTuple = isTuple && arg instanceof Arr
 
   const guestArg = wrapGuestArg(vm, arg, isTuple)
   const clauseArgs: Array<Value> = matched!.wildcard ? [guestArg, continuation, op.obj ?? op.name] : [guestArg, continuation]
@@ -2053,6 +2091,7 @@ const execResumeContinuation = (
     if (f.counted) vm.depth++
     vm.frames.push(f)
   }
+  vm.countFrames(clonedSlice, 1)
 
   const top = clonedSlice[clonedSlice.length - 1]!
   if (asThrow) {
@@ -2082,6 +2121,12 @@ const execAbortContinuation = (
     return 0
   }
   k.aborted = true
+  // A one-shot continuation that already resumed has run (or is running) its `finally` blocks in that shot: aborting
+  // it only marks it aborted.
+  if (k.spec.oneShot && k.shotState.count > 0) {
+    callerFrame.regs[callerFrame.sp++] = undefined
+    return 0
+  }
 
   const parentWorld = vm.activeWorld
   const abortWorld = vm.allocateWorld(parentWorld)
@@ -2094,6 +2139,13 @@ const execAbortContinuation = (
     template: true,
   })
   const clonedSlice = cloned.frames
+  // As in a resumed shot: a generator the branch shares, captured mid-body, runs the branch's copy of the body while
+  // its `finally` blocks unwind, so a `finally` that calls `it.next()` finds it running rather than advancing a frame
+  // an earlier shot left suspended.
+  for (const generator of cloned.running) {
+    generator.state = "executing"
+    generator.frame = undefined
+  }
 
   // The barrier holds the branch's own guards (the ones the unwound `finally` blocks see), so a guard a `finally`
   // releases is seen as released here and its `onAbort` hook does not run.
@@ -2108,6 +2160,7 @@ const execAbortContinuation = (
     if (f.counted) vm.depth++
     vm.frames.push(f)
   }
+  vm.countFrames(clonedSlice, 1)
 
   vm.unwind(new ContinuationAbort(reason))
   return 1
@@ -2127,13 +2180,35 @@ const settleAbortGuards = (guards: ReadonlyArray<ResourceGuardObj>): boolean => 
   return hooks
 }
 
-/** Called from `Vm.execReturnSlow` when a `finally` inside `k.abort()` executes an explicit `return`. */
-export const handleAbortBarrierReturn = (vm: Vm, frame: Frame): boolean => {
+/**
+ * Called from `Vm.execReturnSlow` when the frame above a `k.abort()` barrier returned `v` into it: a `finally` executed
+ * an explicit `return`, or an async frame's `finally` suspended on `await` and handed down its promise. In the second
+ * case the guards' `onAbort` hooks run once that promise settles, and `k.abort()` returns a promise for them.
+ */
+export const handleAbortBarrierReturn = (vm: Vm, frame: Frame, v: Value): boolean => {
   const barrier = frame.target as AbortBarrierTarget
   vm.frames.pop()
+  vm.abortDepth--
   vm.setWorld(barrier.parentWorldId)
   vm.scheduler.activeDelimited = barrier.savedDelimited
   vm.release(frame)
+
+  const pending = barrier.pendingAsync
+  if (pending !== undefined && v === pending) {
+    const done = capability(vm.ctx, frame.origin)
+    const guards = new Arr(vm.ctx.builtins.Array, [...barrier.guards])
+    vm.scheduler.then(pending, {
+      kind: "handler",
+      onFulfilled: new VmInternalFn(internalCode("$vmAbortGuardsSettled"), [guards, barrier.reason]) as never,
+      onRejected: new VmInternalFn(internalCode("$vmAbortGuardsRejected"), [guards, barrier.reason]) as never,
+      derived: done,
+    })
+    const caller = vm.frames[vm.frames.length - 1]
+    if (caller === undefined) return false
+    caller.regs[caller.sp++] = done.promise
+    caller.pc++
+    return true
+  }
 
   if (settleAbortGuards(barrier.guards)) {
     vm.pushInternal(
@@ -2200,6 +2275,7 @@ export const handleAbortBarrierUnwind = (vm: Vm, frame: Frame, error: unknown): 
 export const handleEffectReturn = (vm: Vm, frame: Frame, v: Value): boolean => {
   const target = frame.target as HandlerTarget
   vm.frames.pop()
+  vm.handlerDepth--
   vm.release(frame)
   vm.setWorld(target.parentWorldId)
   vm.scheduler.activeDelimited = target.savedDelimited
@@ -2327,6 +2403,7 @@ export const serializeContinuation = (vm: Vm, k: ContinuationObj): Uint8Array =>
   const ctx = vm.ctx
   const names = ctx.intrinsics
   const bundledUnits: Record<string, ReadonlyArray<CodeJson>> = {}
+  const bundledCodes = new Map<string, ReadonlyArray<Code>>()
   const unitHashBySource = new Map<string, string>()
   const internals = new Map<unknown, string>()
   for (const [name, value] of vm.intrinsics) if (!(value instanceof Obj)) internals.set(value, name)
@@ -2343,11 +2420,8 @@ export const serializeContinuation = (vm: Vm, k: ContinuationObj): Uint8Array =>
       uHash = hashCodeUnit(unitCodes)
       unitHashBySource.set(srcId, uHash)
       if (!(uHash in bundledUnits)) {
-        bundledUnits[uHash] = unitCodes.map((c) => ({
-          ...codeToJson(c),
-          source: { id: `unit:${uHash}`, hash: uHash },
-          sites: [],
-        }))
+        bundledUnits[uHash] = unitToJson(uHash, unitCodes)
+        bundledCodes.set(uHash, unitCodes)
       }
     }
     return [uHash, code.index] as const
@@ -2393,15 +2467,14 @@ export const serializeContinuation = (vm: Vm, k: ContinuationObj): Uint8Array =>
     roots: encoded.roots,
     records: encoded.records,
   }
-  const json = JSON.stringify(payload)
-  // The reader's checks, run over exactly what it will read, so `toBytes()` never returns bytes `fromBytes()` refuses:
-  // no record kind a continuation can't hold, and every bundled unit within the reader's bounds and hash.
+  // The reader's checks, so `toBytes()` never returns bytes `fromBytes()` refuses: no record kind a continuation can't
+  // hold, and every bundled unit within the reader's bounds (its hash is computed from these very codes).
   const refuse = (msg: string): never => {
     throw typeError(`Continuation for '${k.opName}' cannot be serialized: ${msg}`)
   }
   screenContinuationRecords(encoded.records, refuse)
-  const writtenUnits = JSON.parse(JSON.stringify(bundledUnits)) as SerializedContinuation["units"]
-  for (const [uHash, rawList] of Object.entries(writtenUnits)) readContinuationUnit(uHash, rawList, refuse)
+  for (const codes of bundledCodes.values()) validateCodeUnit(codes, refuse)
+  const json = JSON.stringify(payload)
   const bytes = new TextEncoder().encode(json)
   if (bytes.byteLength > MAX_CONTINUATION_BYTES) {
     throw rangeError(
@@ -2442,31 +2515,6 @@ const screenContinuationRecords = (records: ReadonlyArray<unknown>, fail: (msg: 
       fail(`record ${i} attempts to target an anchored Map in continuation payload.`)
     }
   }
-}
-
-/**
- * A bundled compilation unit as the reader sees it: decoded from its JSON, structurally validated, and checked against
- * the content hash it is filed under. The writer runs the same function over what it is about to seal.
- */
-const readContinuationUnit = (uHash: string, rawList: unknown, fail: (msg: string) => never): ReadonlyArray<Code> => {
-  if (!Array.isArray(rawList)) fail(`unit ${uHash} is not a list.`)
-  const srcId = `unit:${uHash}`
-  const unitCodes = rawList.map((json) => {
-    if (typeof json !== "object" || json === null || Array.isArray(json)) fail("malformed code entry.")
-    let code: Code
-    try {
-      code = codeFromJson(json as CodeJson, undefined as never)
-    } catch (err) {
-      fail(`malformed code entry (${err instanceof Error ? err.message : String(err)}).`)
-    }
-    ;(code as { source: { id: string; hash: string } }).source = { id: srcId, hash: uHash }
-    return code
-  })
-  validateCodeUnit(unitCodes, fail)
-  if (hashCodeUnit(unitCodes) !== uHash) {
-    fail(`content hash mismatch for compilation unit ${uHash}.`)
-  }
-  return unitCodes
 }
 
 const isWorldId = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0
@@ -2523,7 +2571,7 @@ export const deserializeContinuation = (vm: Vm, sealed: Uint8Array): Continuatio
       stagedUnits.set(uHash, existing)
       continue
     }
-    stagedUnits.set(uHash, readContinuationUnit(uHash, rawList, fail))
+    stagedUnits.set(uHash, unitFromJson(uHash, rawList, fail))
   }
 
   // Stage 1.5: Pre-screen records so payloads can NEVER mutate live intrinsics, anchors, or host bridges!
@@ -2602,6 +2650,7 @@ export const deserializeContinuation = (vm: Vm, sealed: Uint8Array): Continuatio
   if (!(k.spec instanceof HandlerSpec)) fail("continuation handler spec is invalid.")
   if (typeof k.opName !== "string") fail("continuation op name is invalid.")
   if (k.aborted !== false) fail("an aborted continuation cannot be restored.")
+  if (typeof k.performedTuple !== "boolean") fail("continuation tuple flag is invalid.")
   if (!isCount(k.used) || typeof k.shotState !== "object" || k.shotState === null || !isCount(k.shotState.count)) {
     fail("continuation shot counts are invalid.")
   }
@@ -2668,14 +2717,12 @@ export const deserializeContinuation = (vm: Vm, sealed: Uint8Array): Continuatio
   )
   // Shots taken before serialization still count (one-shot and fork enforcement read them).
   cont.used = k.used
+  cont.performedTuple = k.performedTuple
 
   // Stage 5: Everything passed: commit staged code units, worlds, and scheduler counters at once.
   for (const [uHash, unitCodes] of stagedUnits) {
     const srcId = `unit:${uHash}`
-    if (!vm.sourceCodes.has(srcId)) {
-      vm.sourceCodes.set(srcId, unitCodes)
-      for (const c of unitCodes) vm.codeByHash.set(c.contentHash, c)
-    }
+    if (!vm.sourceCodes.has(srcId)) vm.sourceCodes.set(srcId, unitCodes)
   }
   sink.commit()
   return cont
@@ -2696,66 +2743,13 @@ const effectOpProblem = (op: EffectOpObj): string | undefined => {
 
 const LEXICAL_KEY_PATTERN = /^\0eff-cap:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
-/** Restricted class specs safe for untrusted guest continuation deserialization (no Vm/VmScheduler/Interpreter/HostCalls). */
-let frameResetProvider: ((frame: Frame) => void) | undefined
-let fnResetProvider: ((fn: Fn) => void) | undefined
-export const registerContinuationResetProviders = (
-  restoreFrameFn: (frame: Frame) => void,
-  restoreFnFn: (fn: Fn) => void,
-): void => {
-  frameResetProvider = restoreFrameFn
-  fnResetProvider = restoreFnFn
-}
-
+/**
+ * Restricted class specs safe for untrusted guest continuation deserialization: a job stack's own classes (checked as a
+ * full snapshot checks them) and the effect classes, and nothing that reaches the VM, its scheduler, the interpreter or
+ * the host bridge. `checkOp` sees every decoded effect op.
+ */
 const continuationOnlySpecs = (checkOp?: (op: EffectOpObj) => void): ReadonlyArray<ClassSpec> => [
-  {
-    name: "Frame",
-    ctor: Frame,
-    fields: [
-      "fn",
-      "code",
-      "pc",
-      "sp",
-      "regs",
-      "thisValue",
-      "args",
-      "mode",
-      "target",
-      "answer",
-      "origin",
-      "counted",
-      "pending",
-    ],
-    view: (frame: Frame) => [
-      frame.fn,
-      frame.code,
-      frame.pc,
-      frame.sp,
-      frame.regs.slice(0, frame.sp),
-      frame.thisValue,
-      frame.args,
-      frame.mode,
-      frame.target,
-      frame.answer,
-      frame.origin,
-      frame.counted,
-      frame.pending,
-    ],
-    reset: frameResetProvider as ((v: never) => void) | undefined,
-  },
-  {
-    name: "Fn",
-    ctor: Fn,
-    fields: ["code", "cells", "home", "klass"],
-    skip: ["length"],
-    obj: true,
-    constants: { tag: "Function" },
-    reset: fnResetProvider as ((v: never) => void) | undefined,
-  },
-  { name: "ClassInfo", ctor: ClassInfo, fields: ["derived", "fields", "errorBase"] },
-  { name: "VmInternalFn", ctor: VmInternalFn, fields: ["code", "boundArgs"] },
-  { name: "Cell", ctor: Cell, fields: ["v", "world"] },
-  { name: "CustomIter", ctor: CustomIter, fields: ["done", "rawGen", "iterator", "next"] },
+  ...frameClassSpecs(),
   ...effectClassSpecs().map((spec) =>
     checkOp !== undefined && spec.name === "EffectOpObj"
       ? { ...spec, reset: (op: never) => checkOp(op as EffectOpObj) }
@@ -2816,7 +2810,7 @@ export const effectClassSpecs = (): ReadonlyArray<ClassSpec> => [
   {
     name: "AbortBarrierTarget",
     ctor: AbortBarrierTarget,
-    fields: ["parentWorldId", "savedDelimited", "guards", "reason"],
+    fields: ["pendingAsync", "parentWorldId", "savedDelimited", "guards", "reason"],
   },
   {
     name: "ResourceGuardObj",
@@ -2853,6 +2847,7 @@ export const effectClassSpecs = (): ReadonlyArray<ClassSpec> => [
       "shotState",
       "asyncChained",
       "guardOwners",
+      "performedTuple",
     ],
     obj: true,
     constants: { tag: "Continuation" },
@@ -2870,6 +2865,23 @@ export const registerEffectIntrinsics = (map: Map<string, unknown>, vm: Vm): voi
     guard.released = true
     return guard.onAbort
   })
+  add("$IsContinuationAbort", ([error]) => (error as unknown) instanceof ContinuationAbort)
+  // A `defineEffect` operation's perform: its arguments travel as one tuple (see `ContinuationObj.performedTuple`).
+  const performTuple: VmIntrinsic = new VmIntrinsic("$PerformTuple", ([op, args]) =>
+    performPush(vm, performTuple, [op, args], op, args, true, vm.currentSite()),
+  )
+  map.set("$PerformTuple", performTuple)
+  // Whether `k` was captured by a `defineEffect` operation's perform, so its argument is the VM's tuple box.
+  add("$IsPerformedTuple", ([k]) => k instanceof ContinuationObj && k.performedTuple)
+  // `Effect.runDelimited`'s scheduling question, performed by the VM itself so a program can't redirect it.
+  add("$DelimitedSchedule", ([count]) => new Push("Effect.perform", [scheduleOp(vm), count, false]))
+  // The SDK's (`defineEffect`, `Effect.handler`, `Handlers`) own way to the effect operations, which a program that
+  // rewrites its `Effect` global can't redirect.
+  add("$EffectOp", ([name, named]) => new Push("Effect.op", [name, Boolean(named)]))
+  add("$Handle", ([body, handlers, options]) => new Push("Effect.handle", [body, handlers, options]))
+  add("$Shared", ([initial]) => new SharedCellObj(vm.ctx.builtins.SharedCell, initial))
+  add("$RunDelimited", ([fn]) => new Push("Effect.delimitedRun", [fn]))
+  add("$ScheduleOp", () => scheduleOp(vm))
   add("$ResumeDirect", ([k, val, shallow, asThrow]) =>
     new Push("Effect.resume", [k, val, Boolean(shallow), true, Boolean(asThrow)]),
   )
@@ -2884,6 +2896,10 @@ export const registerEffectIntrinsics = (map: Map<string, unknown>, vm: Vm): voi
   add("$DelimitedFinish", ([sched, promise]) => new Push("Effect.delimitedFinish", [sched, promise]))
   add("$DelimitedClose", ([sched]) => new Push("Effect.delimitedClose", [sched]))
 }
+
+// The `Effect.Schedule` op of each runtime's `Effect` global, which `$DelimitedSchedule` performs.
+const scheduleOps = new WeakMap<object, EffectOpObj>()
+const scheduleOp = (vm: Vm): Value => scheduleOps.get(vm.ctx) ?? SCHEDULE_OP_NAME
 
 // --- Guest Globals: `Effect` & `Continuation` ---
 
@@ -2972,7 +2988,9 @@ export const effectGlobal = <R>(ctx: Interpreter<R>): Obj => {
   // Effect namespace object
   const effectObj = new Obj(builtins.Object)
   define(effectObj, "wildcard", WILDCARD_KEY, readonly)
-  define(effectObj, "Schedule", new EffectOpObj(builtins.EffectOp, SCHEDULE_OP_NAME, SCHEDULE_OP_NAME, true), readonly)
+  const schedule = new EffectOpObj(builtins.EffectOp, SCHEDULE_OP_NAME, SCHEDULE_OP_NAME, true)
+  scheduleOps.set(ctx, schedule)
+  define(effectObj, "Schedule", schedule, readonly)
   define(
     effectObj,
     "op",
@@ -3007,26 +3025,12 @@ export const effectGlobal = <R>(ctx: Interpreter<R>): Obj => {
     }),
     hidden,
   )
-  define(
-    effectObj,
-    "perform",
-    native(builtins, {
-      name: "perform",
-      length: 2,
-      call: (_, args) => new Push("Effect.perform", [args[0], args[1], false]),
-    }),
-    hidden,
-  )
-  define(
-    effectObj,
-    "_performTuple",
-    native(builtins, {
-      name: "_performTuple",
-      length: 2,
-      call: (_, args) => new Push("Effect.perform", [args[0], args[1], true]),
-    }),
-    hidden,
-  )
+  const perform: Native = native(builtins, {
+    name: "perform",
+    length: 2,
+    call: (_, args, site) => performPush(ctx.vm, perform, args, args[0], args[1], false, site),
+  })
+  define(effectObj, "perform", perform, hidden)
   define(
     effectObj,
     "handle",

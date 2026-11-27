@@ -102,7 +102,6 @@ import {
   handleEffectPush,
   handleEffectReturn,
   handleEffectUnwind,
-  isFinallyHandler,
   registerEffectIntrinsics,
   type ResourceGuardObj,
 } from "./effects.js"
@@ -283,7 +282,6 @@ export class Vm {
   readonly frames: Array<Frame> = contiguous<Frame>()
   private readonly pool: Array<Frame> = contiguous<Frame>()
   readonly sourceCodes = new Map<string, ReadonlyArray<Code>>()
-  readonly codeByHash = new Map<string, Code>()
   readonly templates = new Map<string, Arr>()
   readonly intrinsics = new Map<string, unknown>()
   readonly scheduler: VmScheduler
@@ -296,10 +294,17 @@ export class Vm {
   activeWorld = 0
   /** Child world -> parent world map for transactional world subtree queries. */
   readonly worldParents = new Map<number, number>()
-  /** Monotonic id for lexical `Effect.op(...)` descriptors. */
-  effectOpCounter = 0
+  /** Parent world -> its child worlds: `worldParents` turned around, so a subtree is walked in its own size. */
+  readonly worldChildren = new Map<number, Array<number>>()
   /** Active linear/affine resource guards indexed by allocation world id. */
   readonly worldGuards = new Map<number, Array<ResourceGuardObj>>()
+  /**
+   * How many `Mode.HANDLE` marker frames are on the job stack. Zero (no handler is installed) lets an `await`, a
+   * `.then` or a thenable skip looking for handler environments to carry, and a perform skip looking for a clause.
+   */
+  handlerDepth = 0
+  /** How many `Mode.ABORT_BARRIER` frames are on the job stack: whether `k.abort()` is unwinding a continuation. */
+  abortDepth = 0
   /** Pending full host-side algebraic effect stop (`Host.effect((arg, k, call) => ...)`). */
   pendingHostEffect:
     | {
@@ -334,8 +339,6 @@ export class Vm {
     const prelude = compiledPrelude()
     this.sourceCodes.set("@vm-internal", internal.codes)
     this.sourceCodes.set("@prelude", prelude.codes)
-    for (const c of internal.codes) this.codeByHash.set(c.contentHash, c)
-    for (const c of prelude.codes) this.codeByHash.set(c.contentHash, c)
     for (const val of ctx.prelude.scope.values()) {
       if (val instanceof Fn && val.cells.length === 0 && val.cells !== EMPTY_CELLS) {
         ;(val as { cells: ReadonlyArray<Cell> }).cells = EMPTY_CELLS
@@ -368,7 +371,6 @@ export class Vm {
       return
     }
     this.sourceCodes.set(source.id, codes)
-    for (const c of codes) this.codeByHash.set(c.contentHash, c)
     const progCode = codes[0]!
     const frame = this.acquire(progCode)
     frame.fn = null
@@ -392,8 +394,39 @@ export class Vm {
   /** Allocates a fresh child allocation world under `parent` for a new handler or resumed branch. */
   allocateWorld(parent: number): number {
     const id = ++this.worldCounter
-    this.worldParents.set(id, parent)
+    this.recordWorld(id, parent)
     return id
+  }
+
+  /** Records world `id` as a child of `parent`, in both directions. */
+  recordWorld(id: number, parent: number): void {
+    this.worldParents.set(id, parent)
+    const kids = this.worldChildren.get(parent)
+    if (kids === undefined) this.worldChildren.set(parent, [id])
+    else kids.push(id)
+  }
+
+  /** Rebuilds what is derived from saved state: the child lists, and the handler and abort-barrier frame counts. */
+  rederive(): void {
+    this.worldChildren.clear()
+    for (const [id, parent] of this.worldParents) {
+      const kids = this.worldChildren.get(parent)
+      if (kids === undefined) this.worldChildren.set(parent, [id])
+      else kids.push(id)
+    }
+    this.handlerDepth = 0
+    this.abortDepth = 0
+    this.countFrames(this.frames, 1)
+  }
+
+  /** Keeps `handlerDepth` and `abortDepth` in step with `frames` entering (`1`) or leaving (`-1`) the job stack. */
+  countFrames(frames: ReadonlyArray<Frame>, sign: 1 | -1): void {
+    for (const f of frames) this.countFrame(f, sign)
+  }
+
+  countFrame(frame: Frame, sign: 1 | -1): void {
+    if (frame.mode === Mode.HANDLE) this.handlerDepth += sign
+    else if (frame.mode === Mode.ABORT_BARRIER) this.abortDepth += sign
   }
 
   /** Sets the VM's active allocation world and updates the fast module-level world tracker. */
@@ -1619,6 +1652,8 @@ export class Vm {
   private execThrow(frame: Frame, val: Value, pc: number, sp: number): never {
     frame.pc = pc
     frame.sp = sp
+    // A cleanup handler (an iterator closing on a throw) rethrows what it caught: `k.abort()`'s unwind goes on as one.
+    if ((val as unknown) instanceof ContinuationAbort) throw val
     throw new Throw(val)
   }
 
@@ -2181,7 +2216,7 @@ export class Vm {
       return handleEffectReturn(this, frame, v)
     }
     if (frame.mode === Mode.ABORT_BARRIER) {
-      return handleAbortBarrierReturn(this, frame)
+      return handleAbortBarrierReturn(this, frame, v)
     }
     frames.pop()
     this.release(frame)
@@ -2456,7 +2491,7 @@ export class Vm {
         const end = handlers[i + 1]!
         if (faultPc >= start && faultPc < end) {
           const target = handlers[i + 2]!
-          if (aborting && !isFinallyHandler(fcode, target)) continue
+          if (aborting && !fcode.isCleanupHandler(i >>> 2)) continue
           const depth = handlers[i + 3]!
           const sp = fcode.locals + depth
           frame.regs[sp] = aborting
@@ -2479,6 +2514,7 @@ export class Vm {
         continue
       }
       if (mode === Mode.ABORT_BARRIER) {
+        this.abortDepth--
         if (handleAbortBarrierUnwind(this, frame, error)) {
           return this.frames.length > 0
         }
@@ -2491,6 +2527,14 @@ export class Vm {
         continue
       }
       if (mode === Mode.ASYNC || mode === Mode.SETTLE || mode === Mode.REJECT_ONLY) {
+        // `k.abort()` unwinds an async frame of the aborted continuation the way it unwinds a synchronous one: its
+        // promise belongs to the abandoned branch, so it is neither handed to the caller nor rejected (a rejection with
+        // the abort would surface as an uncaught failure); the frames below it unwind on to the barrier.
+        if (aborting && this.abortDepth > 0) {
+          frame.answer = undefined
+          this.release(frame)
+          continue
+        }
         const target = frame.target as SettlingTarget
         this.deliverAnswer(frame)
         this.release(frame)
@@ -2498,6 +2542,7 @@ export class Vm {
         return this.frames.length > 0
       }
       if (mode === Mode.HANDLE) {
+        this.handlerDepth--
         if (handleEffectUnwind(this, frame, error, interrupted || aborting)) {
           return this.frames.length > 0
         }
@@ -2881,7 +2926,9 @@ export class Vm {
         callerFrame.regs[callerFrame.sp++] = res as unknown as Value
         return 0
       }
-      return this.settleNativeResult(callerFrame, res, undefined, thisVal, args, false, site, pc)
+      // An intrinsic that asks for program getters first (`$PerformTuple` crossing to a `Host.effect` handler) runs
+      // again through `$vmReplay`, as a built-in does.
+      return this.settleNativeResult(callerFrame, res, callee, thisVal, args, false, site, pc)
     }
 
     if (callee instanceof VmInternalFn) {
@@ -2964,7 +3011,7 @@ export class Vm {
   private settleNativeResult(
     callerFrame: Frame,
     res: NativeResult,
-    callable: Builtin | HostNamespace | undefined,
+    callable: Builtin | HostNamespace | VmIntrinsic | undefined,
     thisOrNewTarget: Value,
     args: Array<Value>,
     constructing: boolean,
@@ -2987,7 +3034,7 @@ export class Vm {
       this.pushInternalCall(
         "$vmReplay",
         [
-          callable!,
+          callable as Value,
           thisOrNewTarget,
           new Arr(builtins.Array, args),
           constructing,
@@ -3108,6 +3155,8 @@ export class Vm {
     f.target = target
     f.answer = answer
     f.counted = false
+    if (mode === Mode.HANDLE) this.handlerDepth++
+    else if (mode === Mode.ABORT_BARRIER) this.abortDepth++
     this.frames.push(f)
     return f
   }
@@ -3854,6 +3903,17 @@ const warmupVm = (vm: Vm): void => {
   } catch {
   } finally {
     vm.frames.length = 0
+    vm.handlerDepth = 0
+    vm.abortDepth = 0
+    vm.worldCounter = 0
+    vm.activeWorld = 0
+    setActiveWorld(0)
+    vm.worldParents.clear()
+    vm.worldChildren.clear()
+    vm.worldGuards.clear()
+    vm.pendingHostEffect = undefined
+    vm.redo = undefined
+    vm.scheduler.activeDelimited = undefined
     vm.templates.clear()
     vm.scheduler.parked.clear()
     vm.scheduler.queue.length = 0

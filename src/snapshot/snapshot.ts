@@ -16,7 +16,7 @@ export const fromBytes = (bytes: Uint8Array): unknown => {
 }
 
 /** The snapshot format this build writes and reads (see `src/snapshot.ts`). */
-export const FORMAT = 4
+export const FORMAT = 5
 
 /**
  * A suspended run's whole state as JSON: a header that says which build and sources it belongs to and what budget it
@@ -26,6 +26,11 @@ export const FORMAT = 4
 export type Snapshot = {
   readonly format: typeof FORMAT
   readonly header: Header
+  /**
+   * The compilation units the run imported from continuation bytes (`Continuation.fromBytes`), each once, by content
+   * hash; the records name their functions as `["imported-unit", hash, index]`.
+   */
+  readonly units: { readonly [hash: string]: Json }
   readonly roots: ReadonlyArray<Encoded>
   readonly records: ReadonlyArray<Record>
 }
@@ -138,6 +143,7 @@ export const validate = (saved: unknown): Snapshot => {
   return {
     format: FORMAT,
     header: checked,
+    units: object(root.units, "the imported units") as Snapshot["units"],
     roots: roots as ReadonlyArray<Encoded>,
     records: array(root.records, "the records") as ReadonlyArray<Record>,
   }

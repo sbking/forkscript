@@ -58,7 +58,9 @@ export type Runtime = {
   readonly resume: (state: Suspended["state"] | Uint8Array) => Program
   /**
    * Resumes a serialized host continuation (`k.toBytes()` from `Host.effect`), delivering `value` as the result of
-   * the paused `Effect.perform(...)`. Allows hot-swapped host `effects` and `globals` in this runtime.
+   * the paused `Effect.perform(...)`. This runtime's host `effects` may differ from the one that made the bytes (they
+   * are looked up again by op name); its host `globals` must be the same, since the saved run holds values bound to
+   * them, and bytes from a runtime with other globals are refused.
    */
   readonly resumeContinuation: (bytes: Uint8Array, value?: Json, options?: RunOptions) => Promise<Result>
   /** Resumes a serialized host continuation by throwing `error` at the paused `Effect.perform(...)` call site. */

@@ -30,8 +30,7 @@ import {
   captureHandlerEnv,
   type DelimitedSchedulerObj,
   type HandlerEnv,
-  restoreHandlerEnvOnCallback,
-  restoreHandlerEnvOnWake,
+  restoreHandlerEnv,
 } from "./effects.js"
 import { type Frame, type FrameMode, Mode, type Vm } from "./vm.js"
 
@@ -290,7 +289,7 @@ export class VmScheduler {
     if (job.kind === "thenable-get") {
       const resolving = this.resolving(job.promise)
       const proto = vm.ctx.builtins.Function
-      if (job.handlerEnv !== undefined) restoreHandlerEnvOnCallback(vm, job.handlerEnv, resolving)
+      if (job.handlerEnv !== undefined) restoreHandlerEnv(vm, job.handlerEnv, resolving)
       vm.pushInternal(
         internalCode("$vmThenableGet"),
         [job.thenable, new Resolver(proto, "", resolving, "resolve"), new Resolver(proto, "", resolving, "reject")],
@@ -303,7 +302,7 @@ export class VmScheduler {
     if (job.kind === "thenable") {
       const call = adoptThenable(vm.ctx, job.promise, job.thenable, job.then)
       if (call === undefined || call.kind !== "thenable") return
-      if (job.handlerEnv !== undefined) restoreHandlerEnvOnCallback(vm, job.handlerEnv, call.resolving)
+      if (job.handlerEnv !== undefined) restoreHandlerEnv(vm, job.handlerEnv, call.resolving)
       this.enterSettlingCall(
         undefined,
         call.then,
@@ -321,11 +320,12 @@ export class VmScheduler {
     if (reaction.kind === "await") {
       const frames = reaction.frames
       this.parked.delete(frames[0]!)
-      if (reaction.handlerEnv !== undefined) restoreHandlerEnvOnWake(vm, reaction.handlerEnv)
+      if (reaction.handlerEnv !== undefined) restoreHandlerEnv(vm, reaction.handlerEnv)
       for (const f of frames) {
         if (f.counted) vm.depth++
         vm.frames.push(f)
       }
+      vm.countFrames(frames, 1)
       const top = frames[frames.length - 1]!
       if (job.settled.ok) {
         top.regs[top.sp++] = job.settled.value
@@ -364,7 +364,7 @@ export class VmScheduler {
     if (call === undefined) return
     if (call.kind === "handler") {
       if (reaction.kind === "handler" && reaction.handlerEnv !== undefined) {
-        restoreHandlerEnvOnCallback(vm, reaction.handlerEnv, call.derived)
+        restoreHandlerEnv(vm, reaction.handlerEnv, call.derived)
       }
       this.enterSettlingCall(
         undefined,
@@ -381,7 +381,7 @@ export class VmScheduler {
     if (call.kind === "finally") {
       const target = new FinallyTarget(vm, call.made, call.site, call.outcome)
       if (reaction.kind === "finally" && reaction.handlerEnv !== undefined) {
-        restoreHandlerEnvOnCallback(vm, reaction.handlerEnv, target)
+        restoreHandlerEnv(vm, reaction.handlerEnv, target)
       }
       this.enterSettlingCall(
         undefined,

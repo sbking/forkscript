@@ -7,8 +7,8 @@ import { type ClassSpec, codecShape, decode, encode, type Json, SnapshotError } 
 import { FORMAT, type Header, hash, hostsId, type Snapshot, validate } from "./snapshot/snapshot.js"
 import { AsyncFromSyncCloseTarget, FinallyTarget, VmScheduler } from "./async.js"
 import { Resolving } from "./scheduler.js"
-import { Code, codeFromJson, codeToJson, type CodeJson, hashCodeUnit, hashOf, validateCodeUnit } from "./code.js"
-import { effectClassSpecs, registerContinuationResetProviders } from "./effects.js"
+import { Code, hashCodeUnit, hashOf, unitFromJson, unitToJson } from "./code.js"
+import { effectClassSpecs } from "./effects.js"
 import { COMPILER_VERSION, compileSource } from "./compiler/compile.js"
 import { HostCalls } from "./host.js"
 import { getInternalPrelude } from "./prelude/internal.js"
@@ -40,8 +40,6 @@ export type RestoreOptions = {
   /** Parses a saved program source (cached by text). */
   readonly parse: (code: string) => Source
   readonly interruption: () => Interruption
-  /** When true (portable host continuations), allow hot-swapped host globals/effects on resume. */
-  readonly allowHostSwap?: boolean | undefined
 }
 
 let specs: ReadonlyArray<ClassSpec> | undefined
@@ -64,14 +62,16 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
         "worldCounter",
         "activeWorld",
         "worldParents",
-        "effectOpCounter",
         "worldGuards",
       ],
       skip: [
         "ctx",
         "pool",
         "sourceCodes",
-        "codeByHash",
+        // Derived from saved state on restore (`Vm.rederive`).
+        "worldChildren",
+        "handlerDepth",
+        "abortDepth",
         "intrinsics",
         "fuel",
         "sliceStart",
@@ -96,6 +96,21 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       fields: ["runId", "queued", "running", "inbox", "nextID", "blocked", "input"],
       skip: ["ctx", "promises"],
     },
+    ...frameClassSpecs(),
+    { name: "FinallyTarget", ctor: FinallyTarget, fields: ["vm", "made", "site", "outcome"] },
+    { name: "AsyncFromSyncCloseTarget", ctor: AsyncFromSyncCloseTarget, fields: ["made", "reason"] },
+    ...effectClassSpecs(),
+  ])
+
+let frames: ReadonlyArray<ClassSpec> | undefined
+
+/**
+ * The records of a job stack's own classes: frames, closures, and the cells and iterator records they hold. Both a
+ * full snapshot (`vmSpecs`) and continuation bytes (`continuationOnlySpecs` in effects.ts) use them, with the same
+ * checks on restore.
+ */
+export const frameClassSpecs = (): ReadonlyArray<ClassSpec> =>
+  (frames ??= [
     {
       name: "Frame",
       ctor: Frame,
@@ -142,14 +157,9 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
     },
     { name: "ClassInfo", ctor: ClassInfo, fields: ["derived", "fields", "errorBase"] },
     { name: "VmInternalFn", ctor: VmInternalFn, fields: ["code", "boundArgs"] },
-    { name: "FinallyTarget", ctor: FinallyTarget, fields: ["vm", "made", "site", "outcome"] },
-    { name: "AsyncFromSyncCloseTarget", ctor: AsyncFromSyncCloseTarget, fields: ["made", "reason"] },
     { name: "Cell", ctor: Cell, fields: ["v", "world"] },
     { name: "CustomIter", ctor: CustomIter, fields: ["done", "rawGen", "iterator", "next"] },
-    ...effectClassSpecs(),
   ])
-
-registerContinuationResetProviders(restoreFrame, restoreFn)
 
 /**
  * For tests: the frames a saved state holds (the job stack, parked awaits, suspended generators), each as its
@@ -210,6 +220,7 @@ export const captureVm = (
   const anchors = new Map(anchorsOf(vm))
   const internals = new Map<unknown, string>()
   for (const [name, value] of vm.intrinsics) if (!(value instanceof Obj)) internals.set(value, name)
+  const units: { [hash: string]: Json } = {}
   const encoded = encode([vm, ctx, ctx.globalScope, ...names.changed()], {
     nameOf: (value) => names.nameOf(value),
     unchanged,
@@ -227,7 +238,7 @@ export const captureVm = (
       if (typeof value === "symbol" || value instanceof Obj) return undefined
       const internal = internals.get(value)
       if (internal !== undefined) return ["intrinsic", internal]
-      return codeRef(vm, value)
+      return codeRef(vm, value, units)
     },
   })
   const snapshot: Snapshot = {
@@ -246,6 +257,7 @@ export const captureVm = (
       budget: { activeMs: options.activeMs ?? 0 },
       metadata: options.metadata ?? null,
     },
+    units,
     roots: encoded.roots,
     records: encoded.records,
   }
@@ -266,7 +278,7 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
       `This state was saved by another psychoscript build (${header.build}); this runtime is ${expected}, so it can't resume it.`,
     )
   }
-  if (!options.allowHostSwap && header.hosts !== hostsId(ctx)) {
+  if (header.hosts !== hostsId(ctx)) {
     throw new SnapshotError("This state was saved by a runtime with other host globals; resume it with the same ones.")
   }
   for (const source of header.sources) {
@@ -281,7 +293,13 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
     }
     ctx.sources.set(source.id, parsed)
     vm.sourceCodes.set(source.id, codes)
-    for (const c of codes) vm.codeByHash.set(c.contentHash, c)
+  }
+  // Imported bytecode is held to the same checks as a continuation import (`unitFromJson`): structurally valid, and its
+  // content hash recomputed and matched against the hash it is saved under.
+  for (const [uHash, rawList] of Object.entries(snapshot.units)) {
+    const srcId = `unit:${uHash}`
+    const codes = unitFromJson(uHash, rawList, (message) => invalid(`an imported unit is invalid: ${message}`))
+    if (!vm.sourceCodes.has(srcId)) vm.sourceCodes.set(srcId, codes)
   }
   const sources = sourcesOf(vm)
   const anchors = new Map(anchorsOf(vm).map(([object, name]) => [name, object]))
@@ -302,30 +320,11 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
       if (data[0] === "code" && typeof data[1] === "string" && typeof data[2] === "number") {
         return vm.sourceCodes.get(data[1])?.[data[2]]
       }
-      if (data[0] === "imported-unit" && typeof data[1] === "string" && typeof data[2] === "number" && Array.isArray(data[3])) {
+      if (data[0] === "imported-unit" && typeof data[1] === "string" && typeof data[2] === "number") {
         const uHash = data[1]
         const index = data[2]
-        const srcId = `unit:${uHash}`
-        let unitCodes = vm.sourceCodes.get(srcId)
-        if (unitCodes === undefined) {
-          // Imported bytecode is held to the same checks as a continuation import: structurally valid, and its content
-          // hash recomputed and matched against the id it is saved under.
-          unitCodes = (data[3] as Array<unknown>).map((j) => {
-            if (typeof j !== "object" || j === null || Array.isArray(j)) return invalid(`imported unit ${uHash} is malformed.`)
-            let c: Code
-            try {
-              c = codeFromJson(j as CodeJson, undefined as never)
-            } catch (error) {
-              return invalid(`imported unit ${uHash} is malformed (${error instanceof Error ? error.message : String(error)}).`)
-            }
-            ;(c as { source: { id: string; hash: string } }).source = { id: srcId, hash: uHash }
-            return c
-          })
-          validateCodeUnit(unitCodes, (message) => invalid(`imported unit ${uHash}: ${message}`))
-          if (hashCodeUnit(unitCodes) !== uHash) invalid(`imported unit ${uHash} does not match its content hash.`)
-          vm.sourceCodes.set(srcId, unitCodes)
-          for (const c of unitCodes) vm.codeByHash.set(c.contentHash, c)
-        }
+        const unitCodes =
+          vm.sourceCodes.get(`unit:${uHash}`) ?? invalid(`imported unit ${uHash} is not among the saved units.`)
         if (!Number.isSafeInteger(index) || index < 0 || index >= unitCodes.length) {
           return invalid(`imported unit ${uHash} has no function ${index}.`)
         }
@@ -359,15 +358,17 @@ const sourcesOf = (vm: Vm): Map<string, Source> => {
   return sources
 }
 
-const codeRef = (vm: Vm, code: object): Json | undefined => {
+// A function's code as saved: by source and index, or for a unit imported from continuation bytes, by the unit's
+// content hash and index, with the unit itself saved once in `units`.
+const codeRef = (vm: Vm, code: object, units: { [hash: string]: Json }): Json | undefined => {
   if (!(code instanceof Code)) return undefined
   const srcId = code.source.id
   if (srcId.startsWith("unit:")) {
     const unitCodes = vm.sourceCodes.get(srcId)
     if (unitCodes !== undefined && unitCodes[code.index] === code) {
       const uHash = hashCodeUnit(unitCodes)
-      const serialized = unitCodes.map((c) => ({ ...codeToJson(c), sites: [] }))
-      return ["imported-unit", uHash, code.index, serialized as unknown as Json]
+      units[uHash] ??= unitToJson(uHash, unitCodes) as unknown as Json
+      return ["imported-unit", uHash, code.index]
     }
   }
   if (vm.sourceCodes.get(srcId)?.[code.index] === code) {
@@ -438,11 +439,14 @@ function restoreFrame(frame: Frame): void {
       invalid("a frame's generator requests are not a list.")
     }
     for (const entry of pending as Array<unknown>) {
-      const { request, resolving } = (typeof entry === "object" && entry !== null ? entry : {}) as {
+      const { id, request, resolving } = (typeof entry === "object" && entry !== null ? entry : {}) as {
+        id?: unknown
         request?: { kind?: unknown } | null
         resolving?: unknown
       }
       if (
+        typeof id !== "object" ||
+        id === null ||
         !(resolving instanceof Resolving) ||
         typeof request !== "object" ||
         request === null ||
@@ -474,6 +478,7 @@ function restoreStack(vm: Vm): void {
       invalid("a getter frame's op is outside its caller's code.")
   })
   if (!Number.isSafeInteger(vm.depth) || vm.depth < 0) invalid("the call depth is not a count.")
+  vm.rederive()
 }
 
 // A closure's code and cells, checked; its length comes from its code.

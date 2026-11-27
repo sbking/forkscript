@@ -73,12 +73,23 @@ const unsupported = (name: string) => (): never => {
 
 const setterOnly = (slot: Slot): boolean => !("value" in slot) && slot.get === undefined
 
+/** One run's host globals as program bindings, and its host effect comodels converted the same way. */
+export type HostGlobals = ReadonlyArray<readonly [string, Value]> & {
+  /** The tail-resumptive host effects (`Runtime.make({ effects })`), by op name, for `Interpreter.hostEffects`. */
+  readonly effects: ReadonlyArray<readonly [string, Value]>
+}
+
+// Where a host effect comodel sits among host call paths (`HostCall.path`), so a resumed run finds it again. It is not
+// a key the program or the host's globals reach.
+const EFFECTS_PATH = "\0effects"
+
 export const hostGlobals = <R>(
   ctx: Interpreter<R>,
   globals: Readonly<Record<string, unknown>>,
   translate: Required<Translate> = { functions: "error", promises: "error" },
   adapt?: (value: unknown, call: Call) => unknown,
-): ReadonlyArray<readonly [string, Value]> => {
+  effects: Readonly<Record<string, unknown>> = {},
+): HostGlobals => {
   // A plain host function is called like a `sync` host function that takes functions.
   const plain = (value: Function) =>
     new Fn(
@@ -506,7 +517,12 @@ export const hostGlobals = <R>(
     },
     resolve: (path) => {
       let at: unknown = globals
-      for (let index = 0; index < path.length; index++) {
+      let start = 0
+      if (path[0] === EFFECTS_PATH) {
+        at = effects
+        start = 1
+      }
+      for (let index = start; index < path.length; index++) {
         if (at instanceof Namespace) {
           const found = at.resolve(path.slice(index))
           return found instanceof HostFailure ? undefined : found
@@ -554,9 +570,18 @@ export const hostGlobals = <R>(
     },
   }
 
-  return Object.entries(globals).map(
+  const converted = Object.entries(globals).map(
     ([name, value]) => [name, fromHost(value, name, 0, new Set(), { global: [name], installed: true })] as const,
   )
+  return Object.assign(converted, {
+    effects: Object.entries(effects).map(
+      ([name, value]) =>
+        [
+          name,
+          fromHost(value, `effect ${name}`, 0, new Set(), { global: [EFFECTS_PATH, name], installed: true }),
+        ] as const,
+    ),
+  })
 }
 
 // Runs a host function's `snapshot` hook; what goes wrong is the state's problem, said as such.

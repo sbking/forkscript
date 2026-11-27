@@ -733,39 +733,76 @@ function replaceWith(matches, rest, callback) {
 }
 
 // --- EffScript 3-Level Progressive Algebraic Effects SDK (compiled to pure VM bytecode!) ---
+//
+// The SDK reaches the effect operations through privileged helpers ($EffectOp, $Handle, $PerformTuple, ...), never
+// through the program's Effect global, and builds its records with $Define/$ArraySet, so a program that rewrites
+// Effect, Object.prototype or Array.prototype can't redirect what it does.
 
-function effReturns() {
-  return undefined
+// A copy of list with items appended, made without the program's array iterator.
+function effAppend(list, items) {
+  const out = []
+  let i = 0
+  while (i < list.length) {
+    $ArraySet(out, i, list[i])
+    i++
+  }
+  let j = 0
+  while (j < items.length) {
+    $ArraySet(out, i + j, items[j])
+    j++
+  }
+  return out
 }
 
 function effDefineEffect(namespace, spec, options) {
   if (typeof namespace !== "string" || namespace.length === 0) {
-    throw new TypeError("defineEffect expects a non-empty string namespace.")
+    $Throw("TypeError", "defineEffect expects a non-empty string namespace.")
   }
   if (spec === null || typeof spec !== "object") {
-    throw new TypeError("defineEffect expects an operations object.")
+    $Throw("TypeError", "defineEffect expects an operations object.")
   }
   const lexical = Boolean(options && options.lexical)
   const ops = {}
   const arity = {}
   const def = { $name: namespace, $ops: ops, $arity: arity }
-  const names = Object.keys(spec)
+  const names = $Keys(spec)
   for (let i = 0; i < names.length; i++) {
     const methodName = names[i]
-    const fullName = namespace + "." + methodName
-    const op = lexical ? Effect.op(fullName) : Effect.named(fullName)
-    ops[methodName] = op
+    const op = $EffectOp(namespace + "." + methodName, !lexical)
+    $Define(ops, methodName, op, true)
     // Every declared parameter, defaulted ones too (a function's length stops at the first default), so a handler's
     // k or next always lands after them however many arguments a perform passes.
-    arity[methodName] = typeof spec[methodName] === "function" ? $FormalCount(spec[methodName]) : 0
-    def[methodName] = (...args) => Effect._performTuple(op, args)
+    const declared = spec[methodName]
+    $Define(arity, methodName, typeof declared === "function" ? $FormalCount(declared) : 0, true)
+    $Define(def, methodName, (...args) => $PerformTuple(op, args), true)
   }
   return def
 }
 
+// A clause's arguments: the performed call's own when the perform was a defineEffect operation's (the VM marks its
+// continuation, so a box a program passed to Effect.perform itself is never unpacked), padded to the declared arity.
+function effClauseArgs(rawArg, k, declaredArity) {
+  const args = []
+  if ($IsPerformedTuple(k)) {
+    const performed = rawArg.args
+    let i = 0
+    while (i < performed.length) {
+      $ArraySet(args, i, performed[i])
+      i++
+    }
+  } else {
+    $ArraySet(args, 0, rawArg)
+  }
+  while (args.length < declaredArity) $ArraySet(args, args.length, undefined)
+  return args
+}
+
 function effBuildClauses(effectDef, impl, isIntercept, isCollector) {
+  if (impl === null || typeof impl !== "object") {
+    $Throw("TypeError", "An effect handler's implementation must be an object of clauses.")
+  }
   const clauses = {}
-  const names = Object.keys(impl)
+  const names = $Keys(impl)
   let hasReturn = false
   for (let i = 0; i < names.length; i++) {
     const methodName = names[i]
@@ -773,95 +810,103 @@ function effBuildClauses(effectDef, impl, isIntercept, isCollector) {
     if (userFn === undefined) continue
     if (methodName === "return") {
       hasReturn = true
-      clauses[methodName] = userFn
+      $Define(clauses, "return", userFn, true)
       continue
     }
     if (methodName === "throw") {
-      clauses[methodName] = userFn
+      $Define(clauses, "throw", userFn, true)
       continue
     }
-    const op = effectDef && effectDef.$ops && methodName in effectDef.$ops ? effectDef.$ops[methodName] : methodName
-    const declaredArity = effectDef && effectDef.$arity && methodName in effectDef.$arity ? effectDef.$arity[methodName] : 0
-    const padArgs = (rawArg) => {
-      const args = rawArg && rawArg.$effTuple === true ? [...rawArg.args] : [rawArg]
-      while (args.length < declaredArity) args.push(undefined)
-      return args
-    }
+    const ops = effectDef ? effectDef.$ops : undefined
+    const arities = effectDef ? effectDef.$arity : undefined
+    const op = ops && methodName in ops ? ops[methodName] : methodName
+    const declaredArity = arities && methodName in arities ? arities[methodName] : 0
     if (isIntercept) {
-      clauses[op] = (rawArg, k) => {
-        const next = (...nextArgs) => Effect._performTuple(op, nextArgs)
-        const out = userFn(...padArgs(rawArg), next)
-        return k.resume(out)
-      }
+      const next = (...nextArgs) => $PerformTuple(op, nextArgs)
+      $Define(
+        clauses,
+        $PropKey(op),
+        (rawArg, k) => {
+          const args = effClauseArgs(rawArg, k, declaredArity)
+          $ArraySet(args, args.length, next)
+          return k.resume($Apply(userFn, undefined, args))
+        },
+        true,
+      )
     } else {
-      clauses[op] = (rawArg, k) => {
-        return userFn(...padArgs(rawArg), k)
-      }
+      $Define(
+        clauses,
+        $PropKey(op),
+        (rawArg, k) => {
+          const args = effClauseArgs(rawArg, k, declaredArity)
+          $ArraySet(args, args.length, k)
+          return $Apply(userFn, undefined, args)
+        },
+        true,
+      )
     }
   }
   if (isCollector && !hasReturn) {
-    clauses.return = (v) => [v]
+    $Define(clauses, "return", (v) => [v], true)
   }
   return clauses
 }
 
-function Effect$intercept(effectDef, implOrFactory, options) {
+function effMakeHandler(effectDef, implOrFactory, options, isIntercept, isCollector) {
   return {
     $effHandler: true,
     effect: effectDef,
     apply(bodyFn) {
       const impl = typeof implOrFactory === "function" ? implOrFactory() : implOrFactory
-      return Effect.handle(bodyFn, effBuildClauses(effectDef, impl, true, false), options)
+      return $Handle(bodyFn, effBuildClauses(effectDef, impl, isIntercept, isCollector), options)
     },
   }
+}
+
+function Effect$intercept(effectDef, implOrFactory, options) {
+  return effMakeHandler(effectDef, implOrFactory, options, true, false)
 }
 
 function Effect$handler(effectDef, implOrFactory, options) {
-  return {
-    $effHandler: true,
-    effect: effectDef,
-    apply(bodyFn) {
-      const impl = typeof implOrFactory === "function" ? implOrFactory() : implOrFactory
-      return Effect.handle(bodyFn, effBuildClauses(effectDef, impl, false, false), options)
-    },
-  }
+  return effMakeHandler(effectDef, implOrFactory, options, false, false)
 }
 
 function Effect$collector(effectDef, implOrFactory, options) {
-  return {
-    $effHandler: true,
-    effect: effectDef,
-    apply(bodyFn) {
-      const impl = typeof implOrFactory === "function" ? implOrFactory() : implOrFactory
-      return Effect.handle(bodyFn, effBuildClauses(effectDef, impl, false, true), options)
-    },
-  }
+  return effMakeHandler(effectDef, implOrFactory, options, false, true)
 }
 
+// Every interleaving of asyncFn's promise jobs, up to maxBranches results in all: each schedule point runs its first
+// ready job, and forks for another only while the forks taken so far leave room for one more result.
 function Effect$explorePromises(asyncFn, options) {
   const maxBranches = options && typeof options.maxBranches === "number" ? options.maxBranches : 1024
-  const seen = Effect.shared(0)
-  return Effect.handle(
-    () => Effect.runDelimited(asyncFn),
-    {
-      return(value) {
-        return [{ value, schedule: [] }]
-      },
-      [Effect.Schedule](readyCount, k) {
-        const out = []
-        for (let i = 0; i < readyCount; i++) {
-          if (seen.value >= maxBranches) break
-          if (i > 0) seen.value++
-          const branchResults = k.resume(i)
-          for (let j = 0; j < branchResults.length; j++) {
-            const item = branchResults[j]
-            out.push({ value: item.value, schedule: [i, ...item.schedule] })
-          }
-        }
-        return out
-      },
+  const forks = $Shared(0)
+  const clauses = {
+    return(value) {
+      return [{ value, schedule: [] }]
     },
+  }
+  $Define(
+    clauses,
+    $PropKey($ScheduleOp()),
+    (readyCount, k) => {
+      const out = []
+      for (let i = 0; i < readyCount; i++) {
+        if (i > 0) {
+          if (forks.value + 1 >= maxBranches) break
+          forks.value++
+        }
+        const branchResults = k.resume(i)
+        for (let j = 0; j < branchResults.length; j++) {
+          const item = branchResults[j]
+          const schedule = effAppend([i], item.schedule)
+          $ArraySet(out, out.length, { value: item.value, schedule })
+        }
+      }
+      return out
+    },
+    true,
   )
+  return $Handle(() => $RunDelimited(asyncFn), clauses, undefined)
 }
 
 function effMakePipeline(entries) {
@@ -875,15 +920,17 @@ function effMakePipeline(entries) {
     return wrapped()
   }
 
+  // The capabilities runWith hands its function: an effect provided under a key goes under that key only; any other
+  // handler's effect goes under its namespace.
   function buildCaps() {
     const caps = {}
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i]
-      if (entry.capKey !== undefined && entry.handler.effect !== undefined) {
-        caps[entry.capKey] = entry.handler.effect
-      }
-      if (entry.handler.effect && entry.handler.effect.$name) {
-        caps[entry.handler.effect.$name] = entry.handler.effect
+      const effect = entry.handler.effect
+      if (entry.capKey !== undefined) {
+        if (effect !== undefined) $Define(caps, entry.capKey, effect, true)
+      } else if (effect && effect.$name) {
+        $Define(caps, effect.$name, effect, true)
       }
     }
     return caps
@@ -894,25 +941,25 @@ function effMakePipeline(entries) {
     $entries: entries,
     use(handlerOrPipeline) {
       if (handlerOrPipeline && handlerOrPipeline.$effPipeline) {
-        return effMakePipeline([...entries, ...handlerOrPipeline.$entries])
+        return effMakePipeline(effAppend(entries, handlerOrPipeline.$entries))
       }
-      return effMakePipeline([...entries, { handler: handlerOrPipeline, capKey: undefined }])
+      return effMakePipeline(effAppend(entries, [{ handler: handlerOrPipeline, capKey: undefined }]))
     },
     provide(capKey, handler) {
-      return effMakePipeline([...entries, { handler, capKey }])
+      return effMakePipeline(effAppend(entries, [{ handler, capKey }]))
     },
     concat(other) {
       if (other && other.$effPipeline) {
-        return effMakePipeline([...entries, ...other.$entries])
+        return effMakePipeline(effAppend(entries, other.$entries))
       }
-      return effMakePipeline([...entries, { handler: other, capKey: undefined }])
+      return effMakePipeline(effAppend(entries, [{ handler: other, capKey: undefined }]))
     },
     run(fn, ...args) {
-      return runThunk(() => fn(...args))
+      return runThunk(() => $Apply(fn, undefined, args))
     },
     runWith(fn, ...args) {
       const caps = buildCaps()
-      return runThunk(() => fn(caps, ...args))
+      return runThunk(() => $Apply(fn, undefined, effAppend([caps], args)))
     },
   }
 }
@@ -932,10 +979,10 @@ function Handlers$stack(...items) {
 }
 
 function Handlers$run(fn, ...args) {
-  return fn(...args)
+  return $Apply(fn, undefined, args)
 }
 
 function Handlers$runWith(fn, ...args) {
-  return fn({}, ...args)
+  return $Apply(fn, undefined, effAppend([{}], args))
 }
 `

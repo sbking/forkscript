@@ -13,9 +13,9 @@ import {
   type Snapshot,
   type Type,
 } from "../runtime/contract.js"
-import type { Result } from "../runtime/execute.js"
+import { type RestoreAction, type Result, runHostContinuation } from "../runtime/execute.js"
 import { HostFailure } from "../runtime/model.js"
-import { adapt, work } from "./work.js"
+import { adapt, fromPromise, work } from "./work.js"
 
 // Host functions a program calls as globals. Arguments cross into the host as copies (`Date`, `Map`, `Set`,
 // `Uint8Array`, `URL`, `Headers`, errors, plain data), and results cross back the same way; a function inside a
@@ -105,14 +105,36 @@ export const namespace = <R = never>(options: {
   readonly resolve: (path: ReadonlyArray<string>) => Fn<R> | DurableFn<R> | HostFailure
 }): Namespace<R> => new Namespace(options.keys, options.resolve)
 
-/** A full host algebraic effect handler receiving `(arg, k, call)` that may return an Effect requiring services `R`. */
+/**
+ * A full host algebraic effect handler receiving `(arg, k, call)` that may return an Effect requiring services `R`.
+ * Its continuation's shots are Effects: each restored run gets the resuming fiber's services, and interrupting the
+ * fiber aborts that run.
+ */
 export const effect = <A = any, F extends (arg: A, k: EffectHostContinuation<any>, call: Call) => unknown = (arg: A, k: EffectHostContinuation<any>, call: Call) => unknown>(
   handler: F,
 ): EffectHandler<Requirements<ReturnType<F>>> =>
-  new EffectHandler<Requirements<ReturnType<F>>>(
-    (arg, k, call) => adapt(handler(arg as A, k as EffectHostContinuation<any>, call)),
-    true,
-  )
+  new EffectHandler<Requirements<ReturnType<F>>>((arg, k, call) => adapt(handler(arg as A, effectContinuation(k), call)))
+
+// The Effect API over a `Host.effect` continuation's Promise one.
+const effectContinuation = (raw: BaseHostContinuation<Promise<unknown>>): EffectHostContinuation<any> => {
+  const shot = (action: RestoreAction) =>
+    Effect.flatMap(Effect.context<any>(), (services) =>
+      fromPromise((signal) => runHostContinuation(raw, action, { signal, context: services })),
+    )
+  return {
+    op: raw.op,
+    get used() {
+      return raw.used
+    },
+    get aborted() {
+      return raw.aborted
+    },
+    toBytes: () => raw.toBytes(),
+    resume: (value?: unknown) => shot({ kind: "resume", value }) as Effect.Effect<Result>,
+    throw: (error: unknown) => shot({ kind: "throw", error }) as Effect.Effect<Result>,
+    abort: (reason?: unknown) => Effect.asVoid(shot({ kind: "abort", reason })),
+  }
+}
 
 /** A failure with its own diagnostic `kind` and `suggestions`, to throw or fail with from a host function. */
 export const fail = (kind: string, message: string, suggestions?: ReadonlyArray<string>): HostFailure =>

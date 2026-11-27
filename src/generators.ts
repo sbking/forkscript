@@ -18,7 +18,7 @@ import { abrupt, type Completion, type GeneratorRequest, Interruption, normal, R
 import type { Reaction, Resolving } from "./scheduler.js"
 import { internalCode, VmIntrinsic } from "./prelude/internal.js"
 import { CodeFlags, Op } from "./opcodes.js"
-import { captureHandlerEnv } from "./effects.js"
+import { type AbortBarrierTarget, captureHandlerEnv } from "./effects.js"
 import { CustomIter, type Frame, Mode, REDO, REDO_ENTERED, type Vm } from "./vm.js"
 
 /**
@@ -162,7 +162,7 @@ export const generatorRequest = (
     }
   }
   const queued = { kind, value }
-  generator.queue.push({ request: queued, resolving })
+  generator.queue.push({ id: {}, request: queued, resolving })
   if (kind === "return" && (state === "suspendedStart" || state === "completed")) {
     generator.state = "awaiting-return"
     awaitReturn(vm, generator, undefined)
@@ -188,7 +188,7 @@ const completeStep = (
   done: boolean,
 ) => {
   const entry = pending !== undefined && pending.length > 0 ? pending.shift()! : generator.queue[0]!
-  if (generator.queue[0]?.request === entry.request) generator.queue.shift()
+  if (generator.queue[0]?.id === entry.id) generator.queue.shift()
   if (completion.ok) entry.resolving.resolve(result(vm, completion.value as Value, done))
   else entry.resolving.reject(completion.error)
 }
@@ -321,6 +321,7 @@ export const execAwait = (vm: Vm, frame: Frame, a: number, pc: number, sp: numbe
   for (const f of cut) {
     if (f.counted) vm.depth--
   }
+  vm.countFrames(cut, -1)
   const root = cut[0]!
   const result: Value =
     root.mode === Mode.ASYNC || root.mode === Mode.REJECT_ONLY
@@ -329,6 +330,17 @@ export const execAwait = (vm: Vm, frame: Frame, a: number, pc: number, sp: numbe
         ? nextRequest(root.target as GeneratorObj, root.pending)?.resolving.promise
         : undefined
   const handlerEnv = captureHandlerEnv(vm, vm.frames.length, result instanceof PromiseObj ? result : undefined)
+  // An async frame of a continuation `k.abort()` is unwinding suspended in a `finally`: the barrier defers the guards'
+  // `onAbort` hooks until its promise settles (see `handleAbortBarrierReturn`).
+  if (vm.abortDepth > 0 && root.mode === Mode.ASYNC && result instanceof PromiseObj) {
+    for (let i = vm.frames.length - 1; i >= 0; i--) {
+      const f = vm.frames[i]!
+      if (f.mode === Mode.ABORT_BARRIER) {
+        ;(f.target as AbortBarrierTarget).pendingAsync = result
+        break
+      }
+    }
+  }
   vm.deliverAnswer(root)
   vm.scheduler.park(cut, promise, site, result, handlerEnv)
 }

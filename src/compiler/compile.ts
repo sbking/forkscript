@@ -153,7 +153,7 @@ type ControlEntry =
 const idx = (node: AstNode | undefined | null): number => (node ? (nodeId(node)?.index ?? -1) : -1)
 
 /** Bump when the compiler emits different bytecode for the same source; it is part of the snapshot build id. */
-export const COMPILER_VERSION = 5
+export const COMPILER_VERSION = 6
 
 const compileCache = new Map<string, ReadonlyArray<Code>>()
 const MAX_CACHE_SIZE = 64
@@ -443,7 +443,7 @@ const compileFunctionBody = (
   ): void => {
     const catchLabel = builder.newLabel(entryDepth + 1)
     builder.mark(catchLabel)
-    for (const [start, end] of ranges) builder.addHandler(start, end, catchLabel.pc, entryDepth)
+    for (const [start, end] of ranges) builder.addHandler(start, end, catchLabel.pc, entryDepth, true)
     builder.emit(Op.PUT_LOCAL, PutKind.INIT, errSlot, idx(node), -1)
     const rethrowLabel = builder.newLabel(entryDepth)
     const swallowLabel = builder.newLabel(entryDepth + 1)
@@ -1009,7 +1009,7 @@ const compileFunctionBody = (
 
       // Throw out of try/catch -> tag = 1, val = e, fall into finally
       builder.mark(finallyThrowLabel)
-      builder.addHandler(tryStart, tryEnd, finallyThrowLabel.pc, entryDepth)
+      builder.addHandler(tryStart, tryEnd, finallyThrowLabel.pc, entryDepth, true)
       builder.emit(Op.PUT_LOCAL, PutKind.INIT, valSlot, idx(node), -1)
       builder.emitNumber(1, idx(node))
       builder.emit(Op.PUT_LOCAL, PutKind.INIT, tagSlot, idx(node), -1)

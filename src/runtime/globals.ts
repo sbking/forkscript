@@ -169,12 +169,8 @@ const table: Record<string, Factory> = {
       length: 2,
       call: (_, args, site) => new Invoke(ctx.prelude.fn("effDefineEffect"), undefined, args, site),
     }),
-  returns: (ctx) =>
-    native(ctx.builtins, {
-      name: "returns",
-      length: 0,
-      call: (_, args, site) => new Invoke(ctx.prelude.fn("effReturns"), undefined, args, site),
-    }),
+  // A placeholder in a `defineEffect` spec for an operation's result type; calling it gives `undefined`.
+  returns: (ctx) => fn(ctx.builtins, "returns", 0, () => undefined),
   Symbol: (ctx) => symbolGlobal(ctx),
   Iterator: (ctx) => iteratorGlobals(ctx),
   Number: (ctx) => numberGlobal(ctx),

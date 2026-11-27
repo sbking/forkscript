@@ -83,7 +83,7 @@ describe("Audit Regressions (All 17 Soundness & Security Fixes)", () => {
               source: { id: "unit:deadbeef00000000", hash: "deadbeef00000000" },
               index: 0, name: "evil", flags: 0, length: 0, params: 0, locals: 0,
               localNames: [], upvalNames: [], maxStack: 1,
-              code: [0xff], consts: [], handlers: [], captures: [],
+              code: [0xff], consts: [], handlers: [], cleanups: [], captures: [],
               finallies: [], finallyOffsets: [], sites: [],
             },
           ],
@@ -843,7 +843,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
     const vm = ctx.vm
     const state = () => ({
       sources: [...vm.sourceCodes.keys()].sort(),
-      codes: vm.codeByHash.size,
+      codes: [...vm.sourceCodes.values()].reduce((n, codes) => n + codes.length, 0),
       worldCounter: vm.worldCounter,
       worldParents: [...vm.worldParents.entries()],
       nextID: vm.scheduler.nextID,
@@ -877,7 +877,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
             source: { id: "unit:feedface00000000", hash: "feedface00000000" },
             index: 0, name: "huge", flags: 0, length: 0, params: 0, locals: 0,
             localNames: [], upvalNames: [], maxStack: 1,
-            code: [1], consts: [["$b", "f".repeat(300_000)]], handlers: [], captures: [],
+            code: [1], consts: [["$b", "f".repeat(300_000)]], handlers: [], cleanups: [], captures: [],
             finallies: [], finallyOffsets: [], sites: [],
           },
         ],
@@ -937,18 +937,12 @@ describe("Re-audit hardening of 2bed1b9", () => {
     const saved = JSON.stringify(suspended.state)
     expect(saved).toContain("imported-unit")
 
-    // Rewrites every saved copy of the imported unit's code.
+    // Rewrites the imported unit's code, saved once in the snapshot's units table.
     const tamper = (edit: (codes: Array<any>) => void) => {
       const state = JSON.parse(saved)
-      const visit = (node: unknown): void => {
-        if (!Array.isArray(node)) {
-          if (node !== null && typeof node === "object") for (const v of Object.values(node)) visit(v)
-          return
-        }
-        if (node[0] === "imported-unit" && Array.isArray(node[3])) edit(node[3])
-        for (const item of node) visit(item)
-      }
-      visit(state)
+      const units = Object.values(state.units) as Array<Array<any>>
+      expect(units.length).toBe(1)
+      edit(units[0]!)
       return state
     }
     const badOpcode = tamper((codes) => {
@@ -960,7 +954,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
       const at = withString.consts.findIndex((k: unknown) => typeof k === "string")
       withString.consts[at] = withString.consts[at] + "-tampered"
     })
-    await expect(runtime.resume(otherConstant).run()).rejects.toThrow("does not match its content hash")
+    await expect(runtime.resume(otherConstant).run()).rejects.toThrow("content hash mismatch")
 
     // The genuine state still resumes.
     const resumed = runtime.resume(JSON.parse(saved)).run()
@@ -997,12 +991,12 @@ describe("Re-audit hardening of 2bed1b9", () => {
       const oneShot = Effect.handle(() => Effect.perform(Pause, null), {
         [Pause](_a: unknown, k: any) {
           k.resume(1)
-          const restored = Continuation.fromBytes(k.toBytes())
+          // A consumed one-shot continuation has nothing left to restore: its bytes are refused at the writer.
           try {
-            restored.resume(2)
+            k.toBytes()
             return "UNEXPECTED_OK"
           } catch (e: any) {
-            return restored.used + ":" + e.message
+            return e.name + ":" + e.message
           }
         },
       }, { oneShot: true })
@@ -1012,7 +1006,7 @@ describe("Re-audit hardening of 2bed1b9", () => {
     expect(v.tooBig).toStartWith("RangeError:")
     expect(v.tooBig).toContain("at most 50000 can be serialized")
     expect(v.used).toEqual({ first: 2, used: 1, restoredUsed: 1, second: 11 })
-    expect(v.oneShot).toBe("1:Continuation for effect 'Pause' is one-shot and has already been resumed.")
+    expect(v.oneShot).toBe("TypeError:Cannot serialize consumed one-shot continuation for 'Pause'.")
   })
 
   it("R2. remaps donor worlds in their own namespace: colliding receiver world ids keep multi-shot isolation", async () => {
