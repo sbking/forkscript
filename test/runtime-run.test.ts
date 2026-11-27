@@ -6,7 +6,7 @@ import { Cause, Context, Effect as Fx, Exit } from "effect"
 import { ForkScript as EffectForkScript, Host as EffectHost } from "../src/effect/index.js"
 import { ForkScript, Host, Runtime, type GuestContext, type Json } from "../src/index.js"
 import { guestSourceProgram, privatePrefix } from "../src/runtime/guest-function.js"
-import { blankTopLevelTypeDeclarations, topLevelTypeDeclarations } from "../src/typescript.js"
+import { blankTopLevelTypeDeclarations, topLevelTypeDeclarations, topLevelValueImports } from "../src/typescript.js"
 
 // `runtime.run(fn, input, options)`: guest code written as an ordinary function in a host file, typechecked and
 // highlighted as TypeScript, whose source runs confined in the VM.
@@ -487,6 +487,17 @@ totals
       "declare global\n{\n  const g: number\n}",
       "declare const m: Map<\n  string,\n  number\n>;",
     ])
+    // Braces holding only `type` specifiers import only types; any value specifier (or a default) imports a value.
+    expect(blanked('import { type A, type B as C } from "a"\nimport { type } from "b"\nimport { type as t } from "c"')).toEqual([
+      'import { type A, type B as C } from "a"',
+    ])
+    expect(blanked('import { type A, b } from "a"\nimport D, { type E } from "d"\nimport {} from "e"')).toEqual([])
+    const values = (code: string) => topLevelValueImports(code).map(([start, end]) => code.slice(start, end))
+    expect(values('import { type A, b } from "a";\nimport "side"\nimport * as ns from "n" with { type: "json" }\nimport("dyn")')).toEqual([
+      'import { type A, b } from "a";',
+      'import "side"',
+      'import * as ns from "n" with { type: "json" }',
+    ])
     // `declare` as a name, or alone on its line, isn't a declaration.
     expect(blanked("const declare = 1\ndeclare\nconst z = 2")).toEqual([])
     // Blanking keeps every line break, so the rest of the program keeps its lines and columns.
@@ -527,6 +538,8 @@ return [text, n + 1, shape.label]
     const sources = [
       'import type {\n  Cap,\n} from "forkscript/globals"\ndeclare const shape: {\n  readonly n: number\n}\nconst text = `\nimport type {} from "x"\n`\nreturn [text, shape.n]\n',
       'import type {} from "forkscript/globals"\nconst t: number[] = [1]\nt\n',
+      // Value imports, and a braced type-only one, above a top-level return: a function can't hold an import.
+      'import { type Cap } from "forkscript"\nimport { URL as U, type URLSearchParams } from "url"\nconst host: string = new U("http://a.b/").host\nreturn host\n',
     ]
     const script = `const { stripTypeScript } = await import(process.argv[2])
 const sources = JSON.parse(process.argv[3])
@@ -544,6 +557,8 @@ console.log(JSON.stringify(sources.map((source) => stripTypeScript(source))))
     const plain = Runtime.make()
     expect(valueOf(await plain.execute(stripped[0]!, { bindings: { shape: { n: 3 } } }))).toEqual(['\nimport type {} from "x"\n', 3])
     expect(valueOf(await plain.execute(stripped[1]!))).toEqual([1])
+    expect(valueOf(await plain.execute(stripped[2]!))).toBe("a.b")
+    expect(stripped[2]!.startsWith(" ".repeat('import { type Cap } from "forkscript"'.length) + "\nimport {")).toBe(true)
   })
 
   it("strips a type-only import above a top-level return", async () => {

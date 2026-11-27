@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "@forkscript/content-mapper",
+  "version": "0.1.0-alpha.1",
+  "description": "TypeScript 7.1 content mapper and runtime loaders for ForkScript .fork guest programs",
+  "keywords": [
+    "forkscript",
+    "typescript",
+    "content-mapper",
+    "language-service",
+    "bun-plugin",
+    "vite-plugin"
+  ],
+  "homepage": "https://github.com/sbking/forkscript/tree/master/packages/content-mapper",
+  "bugs": {
+    "url": "https://github.com/sbking/forkscript/issues"
+  },
+  "type": "module",
+  "license": "MIT",
+  "repository": "https://github.com/sbking/forkscript",
+  "sideEffects": [
+    "./dist/loaders/bun.js",
+    "./dist/loaders/node.js"
+  ],
+  "engines": {
+    "node": ">=24",
+    "bun": ">=1.4"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./bun": {
+      "types": "./dist/loaders/bun.d.ts",
+      "default": "./dist/loaders/bun.js"
+    },
+    "./vite": {
+      "types": "./dist/loaders/vite.d.ts",
+      "default": "./dist/loaders/vite.js"
+    },
+    "./node": {
+      "types": "./dist/loaders/node.d.ts",
+      "default": "./dist/loaders/node.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "typescript": {
+    "contentMapper": {
+      "exec": ["node", "./dist/server.js"],
+      "compilerOptions": ["isolatedDeclarations", "strict", "noImplicitReturns"],
+      "dynamicConfig": true
+    }
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "e2e": "bun run script/e2e.ts"
+  },
+  "peerDependencies": {
+    "forkscript": ">=0.1.0-alpha.1",
+    "typescript": ">=7.1.0-beta"
+  },
+  "peerDependenciesMeta": {
+    "typescript": {
+      "optional": true
+    }
+  }
+}

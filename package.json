@@ -60,10 +60,11 @@
   "scripts": {
     "build": "bun run script/build.ts",
     "pack": "bun run script/pack.ts",
-    "check": "bun run typecheck && bun test && bun run test:roundtrip && bun run pack",
+    "check": "bun run typecheck && bun test && bun run test:roundtrip && bun run pack && bun run test:content-mapper",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "test:roundtrip": "FORKSCRIPT_ROUNDTRIP=1 bun test",
+    "test:content-mapper": "bun run packages/content-mapper/script/e2e.ts",
     "bench": "bun run script/bench.ts",
     "prepublishOnly": "bun run build"
   },

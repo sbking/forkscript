@@ -10,6 +10,9 @@
 - **Typed results:** `Result<T = Json>` and `Outcome<T = Json>` take the value's type, defaulting to `Json` as before. `runtime.run` (Promise and Effect) types its result from the function's return value, as the JSON it becomes (`Jsonify<T>`: `undefined` becomes `null` or drops out of an object, a `Date` becomes a string, and so on, matching what a run hands back).
 - **`ForkProgram<T>`**: a program's source string branded with its result type. `runtime.execute(program)` (Promise and Effect) resolves with a `Result<T>`; a plain string or `Compiled` still gives `Result`.
 
+- **`@forkscript/content-mapper`** (`packages/content-mapper`): a TypeScript 7.1 content mapper for `.fork` guest files. Inside one, the guest built-ins are in scope without leaking into host files, a top-level `return` and `await` typecheck, host globals the VM lacks are compile errors at their exact position (a local of the same name still works), and the file's default export is a `ForkProgram<T>` typed by its top-level `return`. Options add typed host globals from a `globalsFile`, allow or forbid globals, and pick a target. Runtime loaders for Bun (`/bun`), Node 24+ (`/node`), and Vite (`/vite`) load a `.fork` import as its source string.
+- `*.fork` files are marked `linguist-language=TypeScript` in `.gitattributes`.
+
 ### Changed
 
 - `Runtime.RunFunction` (Promise and Effect) is now the concrete `runtime.run` signature, generic over the function's return type, rather than `RunFunction<Out, Opts>`.
@@ -18,6 +21,7 @@
 
 - TypeScript stripping (`typescript: true`, the `ForkScript.make()` default) under Node no longer rejects a program's top-level `return`.
 - TypeScript stripping under Bun keeps a program's final expression, so its REPL-style result matches plain JavaScript instead of becoming `null`.
+- TypeScript stripping under Node no longer fails a program with a top-level `return` that also has value imports (`import { URL } from "url"`) or a braced type-only import (`import { type A } from "./a.js"`): both are now found by the same tokenizer and kept out of the function the stripper wraps the program in.
 - Top-level `import type` statements (on one line or several) and `declare` statements above a top-level `return` now strip cleanly under both Bun and Node, found by a tokenizer rather than a line pattern, so text that only looks like one inside a string or template literal is left alone.
 - `forkscript/effect`'s `Services<G>` finds a host function's services at any depth up to its cap, and globals nested past the cap make the runtime need `GlobalsNestedTooDeep` instead of silently needing nothing.
 

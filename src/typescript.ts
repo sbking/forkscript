@@ -20,18 +20,20 @@ const isTopLevelReturn = (error: unknown): boolean =>
   /top-level return|return statement is not allowed/i.test(error instanceof Error ? error.message : String(error))
 
 /**
- * `code` with its top-level `import type` and `declare` statements blanked (see `topLevelTypeDeclarations`).
+ * `code` with its top-level type-only imports and `declare` statements blanked (see `topLevelTypeDeclarations`).
  *
  * A program wrapped in a function can't hold an import or a `declare`, which both transpilers reject there. Both are
  * erased whole anyway, so blanking them first (keeping their line breaks, so lines and columns stay put) lets the
  * program be wrapped: `import type {} from "forkscript/globals"` or `declare const city: string` in a guest file.
  */
-export const blankTopLevelTypeDeclarations = (code: string): string => {
-  const spans = topLevelTypeDeclarations(code)
+export const blankTopLevelTypeDeclarations = (code: string): string => blank(code, topLevelTypeDeclarations(code))
+
+// `code` with each span's characters but its line breaks replaced by spaces.
+const blank = (code: string, spans: ReadonlyArray<readonly [number, number]>): string => {
   if (spans.length === 0) return code
   let out = ""
   let at = 0
-  for (const [start, end] of spans) {
+  for (const [start, end] of [...spans].sort((a, b) => a[0] - b[0])) {
     out += code.slice(at, start) + code.slice(start, end).replace(/[^\n\r\u2028\u2029]/g, " ")
     at = end
   }
@@ -59,9 +61,18 @@ const stripWithNode = (strip: (code: string) => string, code: string): string =>
     // Node replaces types with whitespace, so the wrapper comes back exactly as it went in, and slicing it off leaves
     // the program's lines and columns where they were.
     if (!isTopLevelReturn(err)) throw err
-    const wrapped = strip(`${WRAP_PREFIX}${blankTopLevelTypeDeclarations(code)}${WRAP_SUFFIX}`)
+    // A function can't hold an import either, so value imports are blanked too, stripped on their own (which keeps
+    // their length), and put back where they were: the VM runs an import anywhere in a program.
+    const imports = topLevelValueImports(code)
+    const wrapped = strip(`${WRAP_PREFIX}${blank(code, [...topLevelTypeDeclarations(code), ...imports])}${WRAP_SUFFIX}`)
     if (!wrapped.startsWith(WRAP_PREFIX) || !wrapped.endsWith(WRAP_SUFFIX)) throw err
-    return wrapped.slice(WRAP_PREFIX.length, wrapped.length - WRAP_SUFFIX.length)
+    let body = wrapped.slice(WRAP_PREFIX.length, wrapped.length - WRAP_SUFFIX.length)
+    for (const [start, end] of imports) {
+      const stripped = strip(code.slice(start, end))
+      if (stripped.length !== end - start) throw err
+      body = body.slice(0, start) + stripped + body.slice(end)
+    }
+    return body
   }
 }
 
@@ -226,21 +237,42 @@ const CONTINUES_AFTER = new Set([
 const CONTINUES_BEFORE = new Set(["|", "&", ".", "=>", ",", "?", ":", "=", "extends", "implements"])
 
 /**
- * The spans (start and end offsets) of the program's top-level `import type ... from "..."` and `declare ...`
- * statements, which TypeScript erases whole; each may span lines.
+ * The spans (start and end offsets) of the program's top-level type-only imports (`import type ... from "..."`, or
+ * `import { type A, type B } from "..."`) and `declare ...` statements, which TypeScript erases whole; each may span
+ * lines. `@forkscript/content-mapper` hoists the same statements out of a `.fork` program (a test keeps the two in step).
  */
-export const topLevelTypeDeclarations = (code: string): Array<readonly [number, number]> => {
+export const topLevelTypeDeclarations = (code: string): Array<readonly [number, number]> =>
+  topLevelStatements(code)
+    .filter((statement) => statement.kind !== "valueImport")
+    .map((statement) => [statement.start, statement.end] as const)
+
+/** The spans of the program's top-level imports of values (`import { x } from "m"`, `import "m"`, ...). */
+export const topLevelValueImports = (code: string): Array<readonly [number, number]> =>
+  topLevelStatements(code)
+    .filter((statement) => statement.kind === "valueImport")
+    .map((statement) => [statement.start, statement.end] as const)
+
+type Statement = { readonly kind: "typeImport" | "valueImport" | "declare"; readonly start: number; readonly end: number }
+
+const topLevelStatements = (code: string): Array<Statement> => {
   const tokens = tokenize(code)
-  const spans: Array<readonly [number, number]> = []
+  const statements: Array<Statement> = []
   for (let at = 0; at < tokens.length; at++) {
     const token = tokens[at]!
     if (token.depth !== 0 || token.kind !== "name" || !startsStatement(tokens, at)) continue
-    const end = token.value === "import" ? importTypeEnd(tokens, at) : token.value === "declare" ? declareEnd(tokens, at) : undefined
-    if (end === undefined) continue
-    spans.push([token.start, tokens[end]!.end])
-    at = end
+    if (token.value === "import") {
+      const found = importEnd(tokens, at)
+      if (found === undefined) continue
+      statements.push({ kind: found.kind, start: token.start, end: tokens[found.end]!.end })
+      at = found.end
+    } else if (token.value === "declare") {
+      const end = declareEnd(tokens, at)
+      if (end === undefined) continue
+      statements.push({ kind: "declare", start: token.start, end: tokens[end]!.end })
+      at = end
+    }
   }
-  return spans
+  return statements
 }
 
 const startsStatement = (tokens: ReadonlyArray<Token>, at: number): boolean => {
@@ -250,33 +282,60 @@ const startsStatement = (tokens: ReadonlyArray<Token>, at: number): boolean => {
   return tokens[at]!.lineBefore && !(previous.kind === "punct" && previous.value === ".")
 }
 
-// The index of the last token of the `import type` statement at `at`, or undefined when it isn't one: `import type
-// from "m"` imports a value named `type`, and `import type X = require("m")` isn't erased.
-const importTypeEnd = (tokens: ReadonlyArray<Token>, at: number): number | undefined => {
-  const type = tokens[at + 1]
-  const what = tokens[at + 2]
-  if (type?.kind !== "name" || type.value !== "type" || what === undefined) return undefined
-  if (what.kind === "name") {
-    const after = tokens[at + 3]
-    if (what.value === "from" && after?.kind === "string") return undefined
-    if (after?.value === "=") return undefined
-  } else if (what.value !== "{" && what.value !== "*") return undefined
-  let from = at + 2
+// The index of the last token of the import statement at `at` and whether it imports only types, or undefined when
+// `import` doesn't start one there (`import("m")`, `import.meta`, `import x = require("m")`).
+const importEnd = (
+  tokens: ReadonlyArray<Token>,
+  at: number,
+): { readonly end: number; readonly kind: "typeImport" | "valueImport" } | undefined => {
+  const next = tokens[at + 1]
+  if (next === undefined || next.value === "(" || next.value === ".") return undefined
+  // A side-effect import: `import "m"`.
+  if (next.kind === "string") return { end: withAttributes(tokens, at + 1), kind: "valueImport" }
+  let from = at + 1
   for (; from < tokens.length; from++) {
     const token = tokens[from]!
-    if (token.depth !== 0) continue
-    if (token.kind === "name" && token.value === "from" && tokens[from + 1]?.kind === "string") break
-    if (token.value === ";") return undefined
+    if (token.depth === 0 && token.kind === "name" && token.value === "from" && tokens[from + 1]?.kind === "string") break
+    // `import x = require("m")`, or no `from` before the statement ends.
+    if (token.depth === 0 && (token.value === "=" || token.value === ";")) return undefined
   }
   if (from >= tokens.length) return undefined
-  let end = from + 1
-  // Import attributes: `with { type: "json" }`.
+  const kind = importsOnlyTypes(tokens.slice(at + 1, from)) ? "typeImport" : "valueImport"
+  return { end: withAttributes(tokens, from + 1), kind }
+}
+
+// Whether an import clause (between `import` and `from`) imports only types: `type ...`, or braces holding only
+// `type X` specifiers. `import type from "m"` imports a value called `type`, and so do `{ type }` and `{ type as t }`.
+const importsOnlyTypes = (clause: ReadonlyArray<Token>): boolean => {
+  const [first, second] = clause
+  if (first?.value === "type" && second !== undefined && !(second.kind === "name" && second.value === "from")) return true
+  // A default or namespace import (`A`, `* as ns`) beside the braces imports a value.
+  if (clause.some((token) => token.depth === 0 && token.value !== "{" && token.value !== "}" && token.value !== ",")) return false
+  const groups: Array<Array<Token>> = [[]]
+  for (const token of clause) {
+    if (token.depth !== 1 || token.value === "}") continue
+    if (token.value === ",") groups.push([])
+    else groups.at(-1)!.push(token)
+  }
+  const specifiers = groups.filter((group) => group.length > 0)
+  const isType = (group: ReadonlyArray<Token>) =>
+    group[0]!.value === "type" && group.length >= 2 && !(group.length === 3 && group[1]!.value === "as")
+  return specifiers.length > 0 && specifiers.every(isType)
+}
+
+// Past a module specifier at `at`: its import attributes (`with { type: "json" }`) and its `;`, if any.
+const withAttributes = (tokens: ReadonlyArray<Token>, at: number): number => {
+  let end = at
   const attributes = tokens[end + 1]
-  if (attributes?.kind === "name" && (attributes.value === "with" || attributes.value === "assert") && tokens[end + 2]?.value === "{") {
+  if (
+    attributes?.kind === "name" &&
+    !attributes.lineBefore &&
+    (attributes.value === "with" || attributes.value === "assert") &&
+    tokens[end + 2]?.value === "{"
+  ) {
     let close = end + 3
     while (close < tokens.length && !(tokens[close]!.depth === 1 && tokens[close]!.value === "}")) close++
-    if (close >= tokens.length) return undefined
-    end = close
+    if (close < tokens.length) end = close
   }
   return tokens[end + 1]?.value === ";" && tokens[end + 1]!.kind === "punct" ? end + 1 : end
 }

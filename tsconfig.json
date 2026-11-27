@@ -10,5 +10,5 @@
     "noUncheckedIndexedAccess": false,
     "noUnusedLocals": true
   },
-  "exclude": ["node_modules", "dist", ".pack"]
+  "exclude": ["node_modules", "dist", ".pack", "packages/*/dist", "packages/*/.pack"]
 }

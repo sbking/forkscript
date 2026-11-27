@@ -29,6 +29,9 @@ bun add forkscript@alpha
 
 # Optional Effect TS host bridge (forkscript/effect)
 npm install forkscript@alpha effect
+
+# Optional: typechecked .fork guest files (TypeScript 7.1)
+npm install --save-dev @forkscript/content-mapper@alpha
 ```
 
 ```toml
@@ -65,7 +68,7 @@ Guest code declares the operations it may ask for with `defineEffect`, and handl
 
 `Handlers.use(a).use(b).run(fn, ...args)` runs `fn` under a stack of them.
 
-The examples write guest code inline with **`runtime.run(fn, input)`**. It works like Playwright's `page.evaluate`: ForkScript takes the function's source and runs it inside the sandbox, so your editor highlights, autocompletes, and typechecks it like the rest of your code. The function gets the guest built-ins as its first argument and your `input` (any JSON value) as its second. For guest code kept in files or a database, see [section 5](#5-keep-guest-code-in-its-own-file).
+The examples write guest code inline with **`runtime.run(fn, input)`**. It works like Playwright's `page.evaluate`: ForkScript takes the function's source and runs it inside the sandbox, so your editor highlights, autocompletes, and typechecks it like the rest of your code. The function gets the guest built-ins as its first argument and your `input` (any JSON value) as its second. For guest code kept in files or a database, see [section 5](#5-keep-guest-code-in-its-own-file), or [section 6](#6-write-guest-programs-as-fork-files-typescript-71) for `.fork` files.
 
 ### 1. Fork an agent mid-loop, without redoing its expensive first step
 
@@ -341,6 +344,20 @@ const result = await runtime.execute(source, { bindings: { coupons: ["SAVE20", "
 ```
 
 A program's result is its top-level `return` or, failing that, its last expression. TypeScript doesn't allow a `return` outside a function, so a guest file ends with the expression instead (or puts `// @ts-expect-error` above its `return`). `ForkScript.make()` strips the types before running. (It wraps `Runtime.make()`, the lower-level constructor, which runs plain JavaScript unless you pass `typescript: true`.) TypeScript treats a file with only a reference line as a script, sharing its top-level names with the other guest files; `"moduleDetection": "force"` above gives each file its own scope.
+
+### 6. Write guest programs as `.fork` files (TypeScript 7.1)
+
+With [`@forkscript/content-mapper`](packages/content-mapper/README.md), a guest program can be a `.fork` file that TypeScript 7.1 checks like any other. The guest built-ins are in scope with no reference line and never reach your host files. A top-level `return` and `await` typecheck. A host global the VM doesn't have (`fetch`, `process`, `setTimeout`, `eval`, ...) is an error at its exact line and column. And importing the file gives a `ForkProgram<T>` typed by its top-level `return`:
+
+```jsonc
+// tsconfig.json: then typecheck with `tsc --runExternalCode`
+{
+  "compilerOptions": { "strict": true, "module": "nodenext", "noEmit": true },
+  "contentMappers": [{ "package": "@forkscript/content-mapper", "extensions": [".fork"] }]
+}
+```
+
+`import triage from "./triage.fork"` is then the program's source as a string, and `await runtime.execute(triage)` resolves with a `Result` whose `value` has the type of what `triage.fork` returns. At run time, a loader makes `.fork` imports work: `preload = ["@forkscript/content-mapper/bun"]` in `bunfig.toml` for Bun, `node --import @forkscript/content-mapper/node` for Node 24+, or the `@forkscript/content-mapper/vite` plugin. See [its README](packages/content-mapper/README.md) for the options, including a `globalsFile` that types your host globals in every `.fork` file.
 
 ---
 
