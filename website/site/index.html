@@ -1,475 +1,346 @@
 <!doctype html>
-<!--
-  perform(Reality.split)
-  Type into the Chrono-Prism console: fork(4), seal, abort, tamper, multiverse, ouroboros, workbench.
--->
-<html lang="en" data-act="linear">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>EffScript · Algebraic Effects, Multi-Shot Worlds &amp; Portable Continuations</title>
+    <title>EffScript — JavaScript with a forkable, saveable call stack</title>
     <meta
       name="description"
-      content="A fork of PsychoScript adding real algebraic effects, multi-shot transactional worlds, delimited Promise sub-schedulers, linear resource guards, and EFFSEAL2 portable continuations."
+      content="A confined JavaScript/TypeScript VM in TypeScript and Rust where ordinary code can pause mid-function, fork into isolated worlds, and resume anywhere."
     />
-    <meta name="theme-color" content="#070810" />
-    <link rel="icon" href="art/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="styles.css" />
-    <script>
-      ;(function () {
-        var q = new URLSearchParams(location.search)
-        var act = q.has("workbench") || q.has("k") ? "workbench" : q.has("prism") || q.has("freeze") ? "prism" : "linear"
-        document.documentElement.dataset.act = act
-      })()
-    </script>
-    <script type="module" src="app.js"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,700;9..144,800&family=JetBrains+Mono:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <!-- =================================================================== -->
-    <!-- ACT 0: LinearTime™ — Swiss Archival Monolithic Compliance Facade    -->
-    <!-- =================================================================== -->
-    <section class="act-linear" id="act-linear" aria-label="LinearTime Sequential Execution Bureau">
-      <header class="lt-bar">
-        <div class="lt-brand">
-          <span class="lt-mark" aria-hidden="true"></span>
-          <span>LinearTime™</span>
-          <span class="lt-badge">SEQ-ONLY COMPLIANCE</span>
-        </div>
-        <div class="lt-bar-right">
-          <span class="lt-tick" id="linear-tick">SEQ #148,290</span>
-          <button type="button" class="lt-skip" id="skip-to-workbench-btn">Skip to Workbench →</button>
-        </div>
-      </header>
+    <header class="topbar">
+      <div class="wrap topbar-inner">
+        <a href="#top" class="brand" aria-label="EffScript Home">
+          <svg class="brand-mark" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+            <!-- Hand-inked Risograph split-arrow mark -->
+            <path
+              d="M18 32 V19 C18 14 14 11 8 8"
+              stroke="#171512"
+              stroke-width="4.4"
+              stroke-linecap="round"
+            />
+            <path
+              d="M18 32 V19 C18 14 14 11 8 8"
+              stroke="#1D56C9"
+              stroke-width="2.4"
+              stroke-linecap="round"
+            />
+            <path
+              d="M6 14 L6.5 6.8 L13.8 7.6"
+              stroke="#171512"
+              stroke-width="3.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+            <path
+              d="M18 19 C18 14 22 11 28 8"
+              stroke="#171512"
+              stroke-width="4.4"
+              stroke-linecap="round"
+            />
+            <path
+              d="M18 19 C18 14 22 11 28 8"
+              stroke="#D63B24"
+              stroke-width="2.4"
+              stroke-linecap="round"
+            />
+            <path
+              d="M22.2 7.6 L29.5 6.8 L30 14"
+              stroke="#171512"
+              stroke-width="3.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+            <circle cx="18" cy="19" r="3.4" fill="#E8A317" stroke="#171512" stroke-width="1.8" />
+          </svg>
+          <span>EffScript</span>
+        </a>
 
-      <main class="lt-main">
-        <span class="lt-reg lt-reg--tl" aria-hidden="true"></span>
-        <span class="lt-reg lt-reg--tr" aria-hidden="true"></span>
-        <span class="lt-reg lt-reg--bl" aria-hidden="true"></span>
-        <span class="lt-reg lt-reg--br" aria-hidden="true"></span>
-        <p class="lt-eyebrow">FORM LT-01 · MONOLITHIC EXECUTION BUREAU · REV 2026.4</p>
-        <h1 class="lt-title">One timeline. Zero deviations. No unexpected futures.</h1>
-        <p class="lt-lead">
-          LinearTime™ enforces strict forward-only JavaScript execution. Side effects execute in the order they arrive.
-          Suspended call stacks cannot be frozen into bytes, cloned across browser tabs, or rewound cleanly.
-          Please keep all execution paths deterministic and singular.
-        </p>
+        <nav class="nav" aria-label="Sections">
+          <a href="#fork">Fork Worlds</a>
+          <a href="#teleport">Save to URL</a>
+          <a href="#races">Find Races</a>
+          <a href="#spec">Rust &amp; TS</a>
+        </nav>
 
-        <!-- The single living iridescent anomaly tearing across the archival paper page -->
-        <div class="lt-fracture-wrap">
-          <div class="lt-rift-line" aria-hidden="true"></div>
-          <button type="button" class="fracture-shard" id="split-reality-btn" aria-label="perform(Reality.split) — Enter Chrono-Prism">
-            <span class="fracture-shard__glow" aria-hidden="true"></span>
-            <span class="fracture-shard__prism" aria-hidden="true">
-              <img src="art/prism-mark.svg" alt="" width="34" height="34" />
-            </span>
-            <span class="fracture-shard__label">
-              <code>perform(Reality.split)</code>
-              <small>Fork timeline · Unseal Chrono-Prism</small>
-            </span>
+        <div class="nav-actions">
+          <button type="button" id="soundToggle" class="btn btn-ghost sound-btn" aria-pressed="false">
+            <span id="soundLabel">Sound: Off</span>
           </button>
-        </div>
-
-        <div class="lt-grid">
-          <article class="lt-card">
-            <p class="lt-card-k">EXECUTION MODEL</p>
-            <h2>Strict Forward Flow</h2>
-            <p>Each instruction commits irrevocably to shared heap state. Counterfactual branches are discouraged.</p>
-          </article>
-          <article class="lt-card">
-            <p class="lt-card-k">SNAPSHOT POLICY</p>
-            <h2>Ephemeral Call Stacks</h2>
-            <p>Awaiting human approval holds server memory hostage. Portable sealed stack frames are non-standard.</p>
-          </article>
-          <article class="lt-card">
-            <p class="lt-card-k">CONCURRENCY AUDIT</p>
-            <h2>Unexplored Races</h2>
-            <p>Promise interleavings depend on wall-clock jitter. Deterministic exhaustion is outside bureau scope.</p>
-          </article>
-        </div>
-
-        <footer class="lt-footer">
-          <span>LinearTime™ Compliance Bureau · Form LT-1</span>
-          <a href="https://github.com/effscript" target="_blank" rel="noopener">github.com/effscript</a>
-        </footer>
-      </main>
-    </section>
-
-    <!-- =================================================================== -->
-    <!-- ACT 1: Live WebGPU / Canvas2D Chrono-Prism Multiverse Stage         -->
-    <!-- =================================================================== -->
-    <section class="act-prism" id="act-prism" aria-label="EffScript Chrono-Prism Stage" aria-hidden="true">
-      <canvas class="prism-canvas prism-canvas--gpu" id="prism-gpu-canvas" aria-hidden="true"></canvas>
-      <canvas class="prism-canvas prism-canvas--overlay" id="prism-overlay-canvas" aria-hidden="true"></canvas>
-
-      <header class="prism-hud-top">
-        <div class="prism-brand">
-          <img src="art/prism-mark.svg" alt="" width="28" height="28" />
-          <div>
-            <span class="prism-wordmark">EFFSCRIPT</span>
-            <span class="prism-sub">Chrono-Prism Continuation VM · <em id="prism-backend-badge">Initializing</em></span>
-          </div>
-        </div>
-
-        <div class="prism-top-actions">
-          <span class="chip chip--cyan" id="prism-branch-count">3 active / 3 total</span>
-          <button type="button" class="hud-btn" id="sound-toggle" aria-pressed="false" title="Toggle Sound (M)">Sound</button>
-          <button type="button" class="hud-btn" id="motion-toggle" aria-pressed="false" title="Pause Motion (P)">Pause</button>
-          <button type="button" class="hud-btn" id="back-to-linear-btn" title="Return to LinearTime (Esc)">Esc</button>
-          <button type="button" class="btn btn--prism" id="enter-workbench-btn">Live Workbench ↓</button>
-        </div>
-      </header>
-
-      <aside class="prism-hud-left" aria-label="Continuation State Log">
-        <p class="hud-eyebrow">LIVE VM TELEMETRY</p>
-        <div class="hud-log" id="prism-log" role="log" aria-live="polite">
-          <div class="hud-log-line hud-log-line--cyan">EffScript browser VM ready — press F to fork, S to seal</div>
-        </div>
-
-        <div class="ring-selector" role="group" aria-label="Active Handler Rings">
-          <p class="hud-eyebrow">HANDLER RINGS (1–4)</p>
-          <div class="ring-pills">
-            <button type="button" class="ring-pill is-active" aria-pressed="true">1 · OverlayFS</button>
-            <button type="button" class="ring-pill" aria-pressed="false">2 · Budget</button>
-            <button type="button" class="ring-pill" aria-pressed="false">3 · BeamSearch</button>
-            <button type="button" class="ring-pill" aria-pressed="false">4 · Delimited</button>
-          </div>
-        </div>
-      </aside>
-
-      <footer class="prism-hud-bottom">
-        <div class="prism-actions" role="group" aria-label="Continuation Controls">
-          <button type="button" class="btn btn--cyan" id="btn-fork">Fork Reality <kbd>F</kbd></button>
-          <button type="button" class="btn btn--amber" id="btn-seal">Seal EFFSEAL2 <kbd>S</kbd></button>
-          <button type="button" class="btn btn--magenta" id="btn-abort">Abort Branch <kbd>A</kbd></button>
-        </div>
-
-        <form class="prism-repl" id="prism-repl-form" autocomplete="off">
-          <label for="prism-repl-input" class="sr-only">Chrono-Prism spell console</label>
-          <span class="repl-prompt" aria-hidden="true">eff&gt;</span>
-          <input
-            id="prism-repl-input"
-            type="text"
-            placeholder="type spell: fork(4), seal, abort, tamper, workbench…"
-            spellcheck="false"
-          />
-          <button type="submit" class="hud-btn">Cast</button>
-        </form>
-      </footer>
-    </section>
-
-    <!-- =================================================================== -->
-    <!-- ACT 2: Live Browser-VM Workbench, Flagship Labs & Architecture Spec -->
-    <!-- =================================================================== -->
-    <div class="act-workbench" id="act-workbench" aria-hidden="true">
-      <header class="wb-nav">
-        <div class="wb-nav-inner">
-          <a href="#wb-top" class="wb-brand">
-            <img src="art/prism-mark.svg" alt="" width="24" height="24" />
-            <span>EffScript</span>
+          <a href="https://github.com/effscript/effscript" target="_blank" rel="noopener" class="btn btn-sm">
+            GitHub ↗
           </a>
-          <nav class="wb-links" aria-label="Workbench Sections">
-            <a href="#labs">4 Flagship Labs</a>
-            <a href="#sdk-tour">3-Level SDK</a>
-            <a href="#architecture">Spec &amp; Crypto</a>
-          </nav>
-          <div class="wb-nav-actions">
-            <button type="button" class="hud-btn" id="wb-sound-toggle" aria-pressed="false">Sound</button>
-            <button type="button" class="hud-btn" id="wb-return-prism-btn">↑ Chrono-Prism</button>
-            <a class="btn btn--prism btn--sm" href="https://github.com/effscript" target="_blank" rel="noopener">GitHub</a>
+        </div>
+      </div>
+    </header>
+
+    <main id="top">
+      <!-- ==================== HERO: INSTANT LIVE PROOF ==================== -->
+      <section class="hero" id="fork">
+        <div class="wrap">
+          <div class="hero-head">
+            <h1 class="hero-title">JavaScript with a forkable, saveable call stack.</h1>
+            <p class="hero-sub">
+              Write plain TypeScript. Pause mid-function, branch into parallel worlds where each timeline gets its own
+              copy of local state, or pack a live run into a URL. Zero new syntax. Zero tax on normal JS.
+            </p>
+          </div>
+
+          <div class="hero-stage">
+            <!-- Left: Live Editable Code -->
+            <div class="code-panel">
+              <div class="code-card">
+                <div class="code-card-bar">
+                  <span><strong>explore.ts</strong> · live editable</span>
+                  <span class="vm-timing" id="heroTiming">
+                    <span class="vm-dot"></span>
+                    <span>booting VM…</span>
+                  </span>
+                </div>
+                <div class="editor-shell">
+                  <div class="editor-gutter" id="heroGutter" aria-hidden="true"></div>
+                  <div class="editor-layer-wrap">
+                    <div class="editor-highlights" id="heroHighlights" aria-hidden="true"></div>
+                    <pre class="code-pre" id="heroPre" aria-hidden="true"></pre>
+                    <textarea
+                      id="heroCode"
+                      class="code-input"
+                      spellcheck="false"
+                      autocomplete="off"
+                      autocorrect="off"
+                      autocapitalize="off"
+                      aria-label="Editable EffScript code"
+                    ></textarea>
+                  </div>
+                </div>
+                <div class="code-error" id="heroError" role="alert"></div>
+              </div>
+
+              <div class="hero-controls" role="group" aria-label="Handler mode">
+                <button type="button" class="btn btn-pill-active" data-hero-mode="fork">
+                  Fork all worlds
+                </button>
+                <button type="button" class="btn" data-hero-mode="once">
+                  Run once
+                </button>
+                <button type="button" class="btn" data-hero-mode="shared">
+                  Shared heap
+                </button>
+              </div>
+
+              <div class="hero-hint">
+                <span>Edit <code>gold: 32</code> or add a door:</span>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button type="button" class="chip-action" id="addDoorBtn">+ Add "jackpot"</button>
+                  <button type="button" class="chip-action" id="resetHeroBtn">Reset</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right: Animated Risograph Multiverse Comic Stage -->
+            <div class="multiverse-stage" id="multiverseStage">
+              <svg class="branch-svg" id="branchSvg" aria-hidden="true"></svg>
+
+              <div class="explorer-hub" id="explorerHub">
+                <div id="explorerSpeechSlot"></div>
+                <div class="explorer-actors" id="explorerActors"></div>
+                <div class="explorer-tag" id="explorerTag">paused at line 3</div>
+                <div id="explorerCloneControls"></div>
+              </div>
+
+              <div class="comic-stack" id="comicStack" aria-live="polite"></div>
+            </div>
           </div>
         </div>
-      </header>
+      </section>
 
-      <main class="wb-container" id="wb-top">
-        <!-- Hero summary -->
-        <section class="wb-hero">
-          <p class="eyebrow">REAL BYTECODE VM RUNNING LIVE IN YOUR BROWSER</p>
-          <h1>Algebraic effects, multi-shot worlds, and portable sealed continuations.</h1>
-          <p class="wb-lead">
-            EffScript extends <strong>PsychoScript</strong> with first-class delimited continuations, isolated transactional
-            worlds per shot, delimited Promise sub-schedulers, linear resource guards, authenticated
-            <code>EFFSEAL2</code> continuation serialization, and 100% valid-TypeScript 3-level progressive handlers.
+      <!-- ==================== CHAPTER 01: CROSS-TAB TELEPORT ==================== -->
+      <section class="chapter" id="teleport">
+        <div class="wrap">
+          <div class="chapter-kicker">01 · Portable Call Stacks</div>
+          <h2 class="chapter-title">Pause mid-loop. Wake up in another browser tab.</h2>
+          <p class="chapter-lead">
+            Below is a real <code>for</code> loop executing inside the EffScript VM. Pick a stop, then teleport the
+            suspended loop—local variables, iteration counter, and all—into a brand-new tab or a side-by-side sibling.
           </p>
-          <div class="wb-metrics">
-            <div class="metric-box">
-              <strong>EFFSEAL2</strong>
-              <span>SHA-256-CTR + HMAC-SHA256 authenticated portable continuation envelopes</span>
+
+          <div class="restored-banner" id="restoredBanner" role="status">
+            <div id="restoredText"></div>
+            <button type="button" class="btn btn-sm" id="dismissRestored">Got it</button>
+          </div>
+
+          <div class="teleport-grid single-pane" id="teleportGrid">
+            <div class="loop-pane" id="paneA"></div>
+            <div id="paneBSlot"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== CHAPTER 02: ASYNC RACE FINDER ==================== -->
+      <section class="chapter" id="races">
+        <div class="wrap">
+          <div class="chapter-kicker">02 · Deterministic Concurrency</div>
+          <h2 class="chapter-title">Find the <code>async/await</code> bug your tests never catch.</h2>
+          <p class="chapter-lead">
+            Straight-line <code>async/await</code> + <code>Promise.all</code> looks fine in normal runs. EffScript's
+            delimited scheduler intercepts every microtask and explores every possible interleaving in milliseconds.
+          </p>
+
+          <div class="race-grid">
+            <div class="race-code-card">
+              <div class="code-card-bar">
+                <span><strong>deposit.ts</strong> · standard Promise.all</span>
+                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-weight:700;color:var(--ink)">
+                  <input type="checkbox" id="raceFixToggle" />
+                  Apply 1-line fix
+                </label>
+              </div>
+              <pre class="race-code-body" id="raceCodeView"></pre>
             </div>
-            <div class="metric-box">
-              <strong>Multi-Shot Worlds</strong>
-              <span>Copy-on-write heap isolation per branch with opt-out <code>Effect.shared</code></span>
-            </div>
-            <div class="metric-box">
-              <strong>100% Valid TS</strong>
-              <span><code>defineEffect</code>, <code>Effect.intercept</code>, <code>Effect.collector</code> &amp; <code>Handlers.stack</code></span>
-            </div>
-            <div class="metric-box">
-              <strong>Zero Peer Deps</strong>
-              <span>Promise-first core + optional <code>effscript/effect</code> Effect TS <code>Layer</code> adapter</span>
+
+            <div class="race-stage">
+              <div class="race-toolbar">
+                <button type="button" class="btn" id="runNormalBtn">Run normally</button>
+                <button type="button" class="btn btn-cobalt" id="exploreSchedulesBtn">
+                  Explore every schedule
+                </button>
+                <span class="ci-stamp" id="raceSummary">Ready · click a button</span>
+              </div>
+
+              <div class="schedule-matrix" id="scheduleMatrix" aria-label="Explored Promise schedules"></div>
+
+              <div class="interleave-box" id="interleaveBox" style="display:none">
+                <div class="interleave-head">
+                  <strong id="interleaveTitle">Schedule trace</strong>
+                  <button type="button" class="btn btn-sm" id="stepRaceBtn">Step trace ▶</button>
+                </div>
+                <div class="lanes" id="interleaveLanes"></div>
+              </div>
             </div>
           </div>
-        </section>
+        </div>
+      </section>
 
-        <!-- Interactive Flagship Labs -->
-        <section class="wb-section" id="labs">
-          <div class="section-head">
+      <!-- ==================== CHAPTER 03: HONEST SPEC & INSTALL ==================== -->
+      <section class="chapter" id="spec">
+        <div class="wrap">
+          <div class="chapter-kicker">03 · TypeScript &amp; Pure Rust</div>
+          <h2 class="chapter-title">Zero new syntax. Zero tax on normal JavaScript.</h2>
+          <p class="chapter-lead">
+            Two implementations—TypeScript for Node, Bun, and browsers; pure Rust for native embedding—verified
+            against a shared 32-case differential test suite.
+          </p>
+
+          <div class="stats-strip">
+            <div class="stat-item">
+              <span class="stat-num">-1.3%</span>
+              <span class="stat-label">Overhead on non-effect JS</span>
+              <span class="stat-sub">Rust release geomean vs. upstream PsychoScript (-1.7% in TS)</span>
+            </div>
+            <div class="stat-item">
+              <span class="stat-num">2.23M / s</span>
+              <span class="stat-label">One-shot effect resumes</span>
+              <span class="stat-sub">448 ns/op in Rust · 17.9× faster than structuredClone on shared state</span>
+            </div>
+            <div class="stat-item">
+              <span class="stat-num">54 µs</span>
+              <span class="stat-label">Pause, serialize &amp; resume</span>
+              <span class="stat-sub">921-byte sealed continuation round-trip in pure Rust</span>
+            </div>
+          </div>
+
+          <div class="install-sdk-grid">
             <div>
-              <p class="eyebrow">FLAGSHIP PLAYGROUNDS · LIVE IN-BROWSER VM</p>
-              <h2>Four problems that break normal runtimes — solved directly in EffScript</h2>
-            </div>
-          </div>
-
-          <div class="lab-tablist" role="tablist" aria-label="Flagship Demos">
-            <button type="button" class="lab-tab is-active" id="lab-tab-1" role="tab" aria-selected="true" aria-controls="lab-1">
-              1 · Durable Branching Agent &amp; EFFSEAL2
-            </button>
-            <button type="button" class="lab-tab" id="lab-tab-2" role="tab" aria-selected="false" aria-controls="lab-2">
-              2 · Deterministic Fault Simulation
-            </button>
-            <button type="button" class="lab-tab" id="lab-tab-3" role="tab" aria-selected="false" aria-controls="lab-3">
-              3 · Seaside Multi-Tab Checkout
-            </button>
-            <button type="button" class="lab-tab" id="lab-tab-4" role="tab" aria-selected="false" aria-controls="lab-4">
-              4 · SMC Particles &amp; Capability Sandbox
-            </button>
-          </div>
-
-          <!-- LAB 1 -->
-          <article class="lab-panel" id="lab-1" role="tabpanel" aria-labelledby="lab-tab-1">
-            <div class="lab-grid">
-              <div class="lab-col">
-                <div class="panel-header">
-                  <div>
-                    <h3>Durable Branching AI Agent</h3>
-                    <p>Forks 3 strategies in isolated workspaces, enforces a shared budget via <code>k.abort()</code>, pauses to <code>EFFSEAL2</code> bytes, and hot-swaps to Runtime V2 on resume.</p>
-                  </div>
-                  <div class="btn-row">
-                    <button type="button" class="btn btn--cyan" id="lab1-run">Run Agent ▶</button>
-                    <button type="button" class="hud-btn" id="lab1-reset">Reset</button>
-                  </div>
-                </div>
-                <label for="lab1-code" class="sr-only">Lab 1 TypeScript source code</label>
-                <textarea class="code-area" id="lab1-code" spellcheck="false" rows="19"></textarea>
+              <div class="sdk-tabs" role="tablist">
+                <button type="button" class="btn btn-sm btn-pill-active" data-sdk-tab="l1">Level 1 · Intercept</button>
+                <button type="button" class="btn btn-sm" data-sdk-tab="l2">Level 2 · Multi-shot</button>
+                <button type="button" class="btn btn-sm" data-sdk-tab="l3">Level 3 · Host &amp; Effect TS</button>
               </div>
+              <pre class="sdk-code-box" id="sdkCodeView"></pre>
+            </div>
 
-              <div class="lab-col">
-                <div class="subcard">
-                  <h4>Transactional World Tree &amp; <code>k.abort()</code> Unwind</h4>
-                  <div id="lab1-tree"></div>
-                </div>
-
-                <div class="subcard">
-                  <h4><code>EFFSEAL2</code> Cryptographic Envelope Inspector</h4>
-                  <div id="lab1-seal-inspector"></div>
-                  <div class="btn-row teleport-actions">
-                    <button type="button" class="btn btn--magenta" id="lab1-tamper-btn" disabled>Flip 1 Bit (Tamper)</button>
-                    <button type="button" class="btn btn--green" id="lab1-approve-btn" disabled>Teleport → V2 (Approve)</button>
-                    <button type="button" class="btn btn--amber" id="lab1-deny-btn" disabled>Teleport → V2 (Deny)</button>
-                    <button type="button" class="hud-btn" id="lab1-copy-link-btn" disabled>Update Teleport URL (?k=)</button>
-                  </div>
-                </div>
-
-                <div class="subcard">
-                  <h4>Live Execution &amp; Teleport Output</h4>
-                  <pre class="output-box" id="lab1-output"></pre>
-                </div>
+            <div class="install-box">
+              <h3>Start in 30 seconds</h3>
+              <div class="cmd-row">
+                <code>bun add effscript</code>
+                <button type="button" class="cmd-copy" data-copy="bun add effscript">Copy</button>
               </div>
-            </div>
-          </article>
-
-          <!-- LAB 2 -->
-          <article class="lab-panel" id="lab-2" role="tabpanel" aria-labelledby="lab-tab-2" hidden>
-            <div class="lab-grid">
-              <div class="lab-col">
-                <div class="panel-header">
-                  <div>
-                    <h3>Deterministic Fault &amp; Race Explorer</h3>
-                    <p>Runs untouched <code>async/await</code> + <code>Promise.all</code> code through <code>Effect.explorePromises</code> + multi-shot fault injection across all microtask interleavings.</p>
-                  </div>
-                  <div class="btn-row">
-                    <button type="button" class="hud-btn is-active" id="lab2-mode-buggy">Buggy Code</button>
-                    <button type="button" class="hud-btn" id="lab2-mode-fixed">Fixed Code</button>
-                    <button type="button" class="btn btn--cyan" id="lab2-run">Explore Schedules ▶</button>
-                  </div>
-                </div>
-                <label for="lab2-code" class="sr-only">Lab 2 TypeScript source code</label>
-                <textarea class="code-area" id="lab2-code" spellcheck="false" rows="18"></textarea>
+              <div class="cmd-row">
+                <code>npm install effscript</code>
+                <button type="button" class="cmd-copy" data-copy="npm install effscript">Copy</button>
               </div>
-
-              <div class="lab-col">
-                <div class="subcard">
-                  <h4>Exhaustive Schedule × Fault Coverage</h4>
-                  <div id="lab2-summary" class="trace-strip"></div>
-                  <div id="lab2-matrix" class="schedule-matrix"></div>
-                </div>
-
-                <div class="subcard">
-                  <h4>Selected Trajectory Counterexample Trace</h4>
-                  <pre class="output-box" id="lab2-trace"></pre>
-                </div>
+              <div class="cmd-row">
+                <code>cargo add effscript@0.1.0-alpha.1</code>
+                <button type="button" class="cmd-copy" data-copy="cargo add effscript@0.1.0-alpha.1">Copy</button>
               </div>
-            </div>
-          </article>
-
-          <!-- LAB 3 -->
-          <article class="lab-panel" id="lab-3" role="tabpanel" aria-labelledby="lab-tab-3" hidden>
-            <div class="lab-grid">
-              <div class="lab-col">
-                <div class="panel-header">
-                  <div>
-                    <h3>Seaside Multi-Tab &amp; Back-Button Web Flow</h3>
-                    <p>One straight-line imperative function with local <code>cart</code> &amp; <code>Map</code> state. Every Back click or Fork Tab clones/restores real <code>?k=</code> <code>EFFSEAL2</code> bytes.</p>
-                  </div>
-                  <button type="button" class="hud-btn" id="lab3-reset-btn">Restart Flow</button>
-                </div>
-
-                <div class="mini-browser">
-                  <div class="mini-browser-tabs" id="lab3-tabs"></div>
-                  <div class="mini-browser-bar">
-                    <button type="button" class="hud-btn" id="lab3-back-btn">← Back</button>
-                    <button type="button" class="btn btn--amber btn--sm" id="lab3-fork-btn">Fork Tab ⧉</button>
-                    <code class="mini-url" id="lab3-url-bar">https://checkout.local/</code>
-                  </div>
-                  <div class="mini-browser-body" id="lab3-viewport"></div>
-                </div>
-              </div>
-
-              <div class="lab-col">
-                <div class="subcard">
-                  <h4>Active Tab Isolated Guest State</h4>
-                  <pre class="output-box" id="lab3-state-inspector"></pre>
-                </div>
-              </div>
-            </div>
-          </article>
-
-          <!-- LAB 4 -->
-          <article class="lab-panel" id="lab-4" role="tabpanel" aria-labelledby="lab-tab-4" hidden>
-            <div class="lab-grid">
-              <div class="lab-col">
-                <div class="panel-header">
-                  <div>
-                    <h3>Sequential Monte Carlo Particle Filter</h3>
-                    <p>24 generative particles cloned via <code>k.clone()</code> and pruned via <code>k.abort()</code> at each sensor observation.</p>
-                  </div>
-                  <button type="button" class="btn btn--cyan" id="lab4-smc-run">Run SMC Filter ▶</button>
-                </div>
-                <div id="lab4-smc-stats" class="trace-strip"></div>
-                <canvas id="lab4-smc-canvas" class="smc-canvas" width="560" height="240"></canvas>
-                <p class="caption-note">Cyan: 24 resampled trajectories · Dashed ivory: true robot trajectory · Amber dots: noisy sensor observations · Emerald: posterior estimate</p>
-              </div>
-
-              <div class="lab-col">
-                <div class="panel-header">
-                  <div>
-                    <h3>Lexical Capabilities &amp; Linear ResourceGuards</h3>
-                    <p>Verifies unforgeable <code>{ lexical: true }</code> capabilities, <code>oneShotOnly</code> guards, and deterministic <code>finally</code> cleanup.</p>
-                  </div>
-                  <button type="button" class="btn btn--amber" id="lab4-sec-run">Run Security Proof ▶</button>
-                </div>
-                <div id="lab4-sec-results" class="sec-grid"></div>
-              </div>
-            </div>
-          </article>
-        </section>
-
-        <!-- 3-Level Progressive SDK Tour -->
-        <section class="wb-section" id="sdk-tour">
-          <div class="section-head">
-            <div>
-              <p class="eyebrow">100% VALID TYPESCRIPT · PROGRESSIVE DISCLOSURE</p>
-              <h2>Three levels of effect abstraction — zero wrapper ceremony</h2>
-            </div>
-          </div>
-
-          <div class="sdk-box">
-            <div class="sdk-tabs" role="tablist" aria-label="SDK Abstraction Levels">
-              <button type="button" class="lab-tab is-active" id="sdk-tab-0" role="tab" aria-selected="true">
-                Level 0 · defineEffect &amp; Perform
-              </button>
-              <button type="button" class="lab-tab" id="sdk-tab-1" role="tab" aria-selected="false">
-                Level 1 · Effect.intercept (no k!)
-              </button>
-              <button type="button" class="lab-tab" id="sdk-tab-2" role="tab" aria-selected="false">
-                Level 2 · Effect.collector &amp; Handlers.stack
-              </button>
-              <button type="button" class="btn btn--green btn--sm sdk-run-btn" id="sdk-run">Run Live in VM ▶</button>
-            </div>
-            <div class="sdk-grid">
-              <label for="sdk-code" class="sr-only">SDK Tour TypeScript code</label>
-              <textarea class="code-area" id="sdk-code" spellcheck="false" rows="16"></textarea>
-              <pre class="output-box" id="sdk-output"></pre>
-            </div>
-          </div>
-        </section>
-
-        <!-- Architecture & Honest Spec -->
-        <section class="wb-section" id="architecture">
-          <div class="section-head">
-            <div>
-              <p class="eyebrow">ARCHITECTURE &amp; CRYPTOGRAPHIC BOUNDARIES</p>
-              <h2>Engineered for real containment and deterministic replay</h2>
-            </div>
-          </div>
-
-          <div class="spec-grid">
-            <article class="spec-card">
-              <h3>Authenticated Portable Continuations (<code>EFFSEAL2</code>)</h3>
-              <p>
-                <code>k.toBytes()</code> serializes the captured call frames, closures, and transactional world state,
-                encrypts under SHA-256-CTR with a fresh 16-byte random nonce, and tags with HMAC-SHA256 before emission.
-                <code>resumeContinuation</code> and <code>Continuation.fromBytes</code> authenticate a private copy before
-                decoding anything.
+              <p style="margin:0;font-size:0.84rem;color:var(--ink-soft)">
+                Promise-first core with zero dependency on Effect. Import <code>effscript/effect</code> when you want
+                host handlers to return <code>Effect&lt;A, E, R&gt;</code>.
               </p>
-            </article>
-            <article class="spec-card">
-              <h3>Transactional Multi-Shot Worlds</h3>
-              <p>
-                Every <code>k.resume()</code> and <code>k.clone()</code> allocates an isolated transactional world over
-                program objects, Maps, Sets, arrays, TypedArrays, and pending async Promise reactions. Mutations inside
-                aborted or sibling shots never bleed across worlds unless opted into <code>Effect.shared</code>.
-              </p>
-            </article>
-            <article class="spec-card">
-              <h3>Async &amp; Promise Delimited Sub-Schedulers</h3>
-              <p>
-                Handlers propagate automatically across <code>await</code>, <code>.then</code>, and user-defined thenables.
-                <code>Effect.runDelimited</code> &amp; <code>Effect.explorePromises</code> capture microtask queues inside
-                the handler world so concurrency bugs become deterministic unit-test assertions.
-              </p>
-            </article>
-            <article class="spec-card">
-              <h3>Confined Subset · Honest Boundaries</h3>
-              <p>
-                Programs run inside a strict-mode bytecode VM with zero ambient filesystem, network, process, or wall-clock
-                event loops. External capabilities enter exclusively via <code>Host.fn</code>, <code>Host.durableFn</code>,
-                or <code>Host.effect</code> (Promise API or optional <code>effscript/effect</code> Effect TS <code>Layer</code>).
-              </p>
-            </article>
-          </div>
-        </section>
-
-        <footer class="wb-footer">
-          <div class="wb-footer-main">
-            <div>
-              <strong>EffScript</strong> · Forked with gratitude from
-              <a href="https://github.com/anomalyco/psychoscript" target="_blank" rel="noopener">PsychoScript</a>
-              by <a href="https://anoma.ly" target="_blank" rel="noopener">Anomaly</a>.
-            </div>
-            <div class="btn-row">
-              <button type="button" class="hud-btn" id="wb-return-linear-btn">Return to LinearTime™</button>
-              <a href="https://github.com/effscript" target="_blank" rel="noopener" class="hud-btn">github.com/effscript</a>
             </div>
           </div>
-        </footer>
-      </main>
-    </div>
 
-    <!-- Print Easter Egg -->
-    <section class="print-form" aria-hidden="true">
-      <p><strong>FORM LT-1 · DECLARATION OF MONOLITHIC EXECUTION</strong></p>
-      <p>I confirm that my session executed strictly along one sequential timeline. I did not call <code>k.clone()</code>, did not inspect an <code>EFFSEAL2</code> crystal, and observed zero forked universes.</p>
-      <p>Signature: ___________________________ &nbsp;&nbsp; Date: ______________</p>
-    </section>
+          <div class="honest-grid">
+            <div class="honest-col">
+              <h3>What it is</h3>
+              <ul>
+                <li><strong>A confined bytecode VM</strong> for running scripts, workflows, simulations, and agent code against explicit host capabilities.</li>
+                <li><strong>100% valid TypeScript</strong> inside guest programs — ordinary functions, loops, <code>try/finally</code>, <code>async/await</code>, and generators.</li>
+                <li><strong>Transactional multi-shot worlds</strong> that isolate objects, arrays, maps, sets, typed arrays, and closure cells per branch (with opt-in <code>Effect.shared</code>).</li>
+                <li><strong>Portable continuations</strong> (<code>k.toBytes()</code> / <code>Continuation.fromBytes()</code>) and host comodels (<code>Host.effect</code>) in both TS and Rust.</li>
+              </ul>
+            </div>
+
+            <div class="honest-col">
+              <h3>What it is not</h3>
+              <ul>
+                <li><strong>Not a general JS runtime:</strong> no ambient <code>fetch</code>, <code>fs</code>, <code>process</code>, timers, or persistent event loop.</li>
+                <li><strong>Not unrestricted JS:</strong> strict mode only; no <code>eval</code>, <code>Function</code> constructor, <code>with</code>, <code>Proxy</code>, <code>Reflect</code>, or prototype mutation.</li>
+                <li><strong>Not a module loader:</strong> <code>import</code> / <code>require</code> bind host-provided capabilities only; guest code cannot read disk.</li>
+                <li><strong>Not magic over external side effects:</strong> use <code>Effect.guard</code> hooks (<code>onAbort</code>, <code>onFork</code>, <code>onSuspend</code>) for external locks or sockets.</li>
+              </ul>
+            </div>
+          </div>
+
+          <details class="under-hood">
+            <summary>Under the hood: how worlds isolate state &amp; how saved continuations stay tamper-proof</summary>
+            <p>
+              <strong>Copy-on-write worlds:</strong> Every handler introduces a world tag. In Rust, the active world sits
+              beside a single-byte merged GC + CoW write barrier so non-effect code pays zero branches while mutations
+              record capture-time before-images on a trail reclaimed by the incremental collector.
+            </p>
+            <p>
+              <strong>Sealed continuations:</strong> Calling <code>k.toBytes()</code> encrypts and authenticates the
+              continuation (SHA-256-CTR + HMAC-SHA256, <code>EFFSEAL1</code> wire header) using a per-runtime CSPRNG key
+              by default—or a shared 32-byte <code>continuationKey</code> for cross-process migration—so guest code
+              cannot forge lexical capabilities or tamper with serialized frames.
+            </p>
+          </details>
+        </div>
+      </section>
+    </main>
+
+    <footer class="wrap footer">
+      <span>
+        <strong>EffScript</strong> · Built as a fork of
+        <a href="https://github.com/anomalyco/psychoscript" target="_blank" rel="noopener">PsychoScript</a> by
+        <a href="https://anoma.ly" target="_blank" rel="noopener">Anomaly</a> · MIT License
+      </span>
+      <span>
+        <a href="https://github.com/effscript/effscript" target="_blank" rel="noopener">github.com/effscript</a>
+      </span>
+    </footer>
+
+    <script type="module" src="./polyfills.js"></script>
+    <script type="module" src="./app.js"></script>
   </body>
 </html>
