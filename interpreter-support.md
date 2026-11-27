@@ -17,7 +17,8 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
 ## Source and execution model
 
 - [x] JavaScript parsed with the latest syntax accepted by Acorn, then restricted by the interpreter allowlist.
-      TypeScript-only syntax is rejected rather than stripped before execution.
+      TypeScript-only syntax is rejected rather than stripped before execution, unless the runtime is made with
+      `typescript: true` (the default for `ForkScript.make()`), which strips types first.
 - [x] Top-level `await` and `return` through the program's implicit async-function scope.
 - [x] Explicit `return`, final top-level expression as a REPL-style result, and `null` when no value is produced.
 - [x] The result boundary is `JSON.stringify` plus a short table. The program result crosses as

@@ -4,6 +4,8 @@ import { type Context, Effect } from "effect"
 import { adapt, fromPromise } from "./work.js"
 import type { DurableFn, EffectHandler, Fn, Namespace } from "../runtime/contract.js"
 import type { Json } from "../data.js"
+import { guestFunctionProgram } from "../runtime/guest-function.js"
+import type { GuestContext } from "../sdk.js"
 import type { Diagnostic } from "../runtime/model.js"
 import {
   abortHostContinuation,
@@ -33,6 +35,22 @@ export type { Globals, Limits, Options, ProgramOptions, SuspendOptions, Translat
 export type Runtime<R = never> = {
   /** Runs a program, from its source or compiled, to its end. */
   readonly execute: (code: string | Compiled, options?: ProgramOptions) => Effect.Effect<Result, never, R>
+  /**
+   * Runs a function written in the host's own source file inside the VM: its source (`fn.toString()`) becomes the
+   * program, so the editor highlights and typechecks guest code as ordinary TypeScript. It gets the guest built-ins
+   * (`defineEffect`, `returns`, `Effect`, `Handlers`, `Continuation`) as its first argument and `input`, a JSON value
+   * copied into the VM, as its second; what it returns (or its promise settles with) is the result.
+   *
+   * Only the source crosses: the function runs confined, so a host variable it closes over is a `ReferenceError` in
+   * the VM (though Bun's transpiler may already have inlined a `const` string or number from an enclosing scope into
+   * the source as a literal). Pass host data as `input`. A native or bound function, a class, or an object method has
+   * no source the VM can run on its own, and running one is a defect (a `TypeError`).
+   */
+  readonly run: <Input extends Json | undefined = undefined>(
+    fn: (fx: GuestContext, input: Input) => unknown,
+    input?: Input,
+    options?: ProgramOptions,
+  ) => Effect.Effect<Result, never, R>
   /** A program, from its source or compiled, ready to run once; nothing runs until `program.run()`. */
   readonly program: (code: string | Compiled, options?: ProgramOptions) => Program<R>
   /**
@@ -94,18 +112,27 @@ export const make = <const G extends Globals = {}, const E extends Globals = {}>
   const setup = { ...makeSetup<R>(options), adapt }
   const program = (code: string | Compiled, programOptions?: ProgramOptions): Program<R> =>
     wrap(makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId)))
-  return {
-    execute: (code, programOptions) =>
-      Effect.flatMap(Effect.context<R>(), (services) =>
-        fromPromise((signal) =>
-          finishExecution(
-            makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId)).run({
-              signal,
-              context: services,
-            }),
-          ),
+  const execute: Runtime<R>["execute"] = (code, programOptions) =>
+    Effect.flatMap(Effect.context<R>(), (services) =>
+      fromPromise((signal) =>
+        finishExecution(
+          makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId)).run({
+            signal,
+            context: services,
+          }),
         ),
-      ) as Effect.Effect<Result, never, R>,
+      ),
+    ) as Effect.Effect<Result, never, R>
+  return {
+    execute,
+    run: (fn, input, programOptions) =>
+      Effect.suspend(() => {
+        const guest = guestFunctionProgram(fn, input, {
+          bindings: programOptions?.bindings,
+          typescript: setup.typescript === true,
+        })
+        return execute(guest.code, { ...programOptions, bindings: guest.bindings })
+      }),
     program,
     compile: (code) => compileProgram(code, { typescript: setup.typescript }),
     resume: (state) => wrap(makeProgram(() => resumeProgram(setup, state))) as Program<R, SnapshotError>,

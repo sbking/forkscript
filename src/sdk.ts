@@ -335,6 +335,19 @@ export type ContinuationGlobal = {
 }
 
 /**
+ * The guest built-ins `runtime.run(fn, input)` hands `fn` as its first argument, typed as in a guest program. Destructure
+ * what the function needs: `runtime.run(({ defineEffect, returns, Effect, Handlers }, input) => ...)`. Each is read
+ * lazily inside the VM, so a function that touches none of them never reaches `Effect`.
+ */
+export type GuestContext = {
+  readonly defineEffect: typeof defineEffect
+  readonly returns: typeof returns
+  readonly Effect: EffectGlobal
+  readonly Handlers: HandlersGlobal
+  readonly Continuation: ContinuationGlobal
+}
+
+/**
  * Declares a typed, callable algebraic effect namespace (100% valid TypeScript).
  * Inside the ForkScript VM, `defineEffect` is a built-in global backed by pure VM bytecode.
  */

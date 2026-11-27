@@ -28,6 +28,7 @@ export {
   type EffectOp,
   type EffectReturn,
   type EffectSpec,
+  type GuestContext,
   type HandleOptions,
   type HandlerImpl,
   type HandlerLayer,

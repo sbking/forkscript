@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`runtime.run(fn, input?, options?)`** on both `Runtime` (`forkscript`) and the Effect `Runtime<R>` (`forkscript/effect`): write guest code as an ordinary function in a host file, highlighted and typechecked by your editor, and run its source confined in the VM. The function receives a `GuestContext` (`defineEffect`, `returns`, `Effect`, `Handlers`, `Continuation`, read lazily) and a JSON `input`; host closures don't cross into the VM. Native and bound functions, object methods, and classes are rejected with a `TypeError`.
+- **`forkscript/globals`**: opt-in ambient types for standalone guest `.ts` files (`/// <reference types="forkscript/globals" />`), so a guest file typechecks with `tsc` while host files that import `Effect` from `effect` are unaffected.
+- `GuestContext` type exported from `forkscript`, `forkscript/sdk`, and `forkscript/effect`.
+
+### Fixed
+
+- TypeScript stripping (`typescript: true`, the `ForkScript.make()` default) under Node no longer rejects a program's top-level `return`.
+- TypeScript stripping under Bun keeps a program's final expression, so its REPL-style result matches plain JavaScript instead of becoming `null`.
+- A type-only import (`import type {} from "..."`) above a top-level `return` now strips cleanly under both Bun and Node.
+
 ## 0.1.0-alpha.1
 
 Initial alpha release of **ForkScript**, forked from [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly).

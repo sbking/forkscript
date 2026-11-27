@@ -20,6 +20,8 @@ import {
   throwHostContinuation,
 } from "./runtime/execute.js"
 import type { Json } from "./data.js"
+import { guestFunctionProgram } from "./runtime/guest-function.js"
+import type { GuestContext } from "./sdk.js"
 import { type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "./runtime/options.js"
 
 export { Compiled, SuspendError }
@@ -41,6 +43,24 @@ export type Runtime = {
    * aborts.
    */
   readonly execute: (code: string | Compiled, options?: ExecuteOptions) => Promise<Result>
+  /**
+   * Runs a function written in the host's own source file inside the VM, like a browser automation `evaluate`: its
+   * source (`fn.toString()`) becomes the program, so the editor highlights and typechecks guest code as ordinary
+   * TypeScript. It gets the guest built-ins (`defineEffect`, `returns`, `Effect`, `Handlers`, `Continuation`) as its
+   * first argument and `input`, a JSON value copied into the VM, as its second; what it returns (or its promise
+   * settles with) is the result.
+   *
+   * Only the source crosses: the function runs confined, so a host variable it closes over is a `ReferenceError` in
+   * the VM (though Bun's transpiler may already have inlined a `const` string or number from an enclosing scope into
+   * the source as a literal). Pass host data as `input` and host capabilities as `globals` or `effects`. Rejects with
+   * a `TypeError` for a native or bound function, a class, or an object method, which have no source the VM can run
+   * on its own.
+   */
+  readonly run: <Input extends Json | undefined = undefined>(
+    fn: (fx: GuestContext, input: Input) => unknown,
+    input?: Input,
+    options?: ExecuteOptions,
+  ) => Promise<Result>
   /** A program, from its source or compiled, ready to run once; nothing runs until `program.run()`. */
   readonly program: (code: string | Compiled, options?: ProgramOptions) => Program
   /**
@@ -95,9 +115,17 @@ export const make = <const G extends Globals = {}, const E extends Globals = {}>
   const setup = makeSetup<never>(options)
   const start = (code: string | Compiled, programOptions?: ProgramOptions) =>
     makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId))
+  const execute: Runtime["execute"] = (code, executeOptions) =>
+    aborting(finishExecution(start(code, executeOptions).run({ signal: executeOptions?.signal })), executeOptions?.signal)
   return {
-    execute: (code, executeOptions) =>
-      aborting(finishExecution(start(code, executeOptions).run({ signal: executeOptions?.signal })), executeOptions?.signal),
+    execute,
+    run: async (fn, input, executeOptions) => {
+      const program = guestFunctionProgram(fn, input, {
+        bindings: executeOptions?.bindings,
+        typescript: setup.typescript === true,
+      })
+      return execute(program.code, { ...executeOptions, bindings: program.bindings })
+    },
     program: (code, programOptions) => wrap(start(code, programOptions)),
     compile: (code) => compileProgram(code, { typescript: setup.typescript }),
     resume: (state) => wrap(makeProgram(() => resumeProgram(setup, state))),

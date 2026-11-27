@@ -52,6 +52,8 @@ Think of **`try / catch`**, except the `catch` handler gets a button called **`k
 
 ForkScript ships a flat, composable TypeScript SDK (`defineEffect`, `Effect.intercept`, `Effect.collector`, `Effect.handler`, `Handlers.use`) so you never have to write nested callback pyramids.
 
+The examples write guest code inline with **`runtime.run(fn, input)`**. It works like Playwright's `page.evaluate`: ForkScript takes the function's source and runs it inside the sandbox, so your editor highlights, autocompletes, and typechecks it like the rest of your code. The function gets the guest built-ins as its first argument and your `input` (any JSON value) as its second. For guest code kept in files or a database, see [section 5](#5-keep-guest-code-in-its-own-file).
+
 ### 1. Fork a running function into isolated worlds
 
 Define what operations your code can ask for with `defineEffect`, attach a handler with `Effect.collector`, and run your function through `Handlers.use(...).run(...)`:
@@ -61,7 +63,7 @@ import { ForkScript } from "forkscript"
 
 const runtime = ForkScript.make()
 
-const result = await runtime.execute(`
+const result = await runtime.run(({ defineEffect, returns, Effect, Handlers }, coupons) => {
   const Branch = defineEffect("Branch", {
     choose: <T>(options: T[]) => returns<T>(),
     prune: (reason: string) => returns<never>(),
@@ -83,7 +85,7 @@ const result = await runtime.execute(`
 
   const outcomes = Handlers.use(exploreAll).run(() => {
     const cart = { total: 100 }
-    const coupon = Branch.choose(["SAVE20", "HALF_OFF", "EXPIRED"])
+    const coupon = Branch.choose(coupons)
 
     try {
       if (coupon === "SAVE20") cart.total -= 20
@@ -96,7 +98,7 @@ const result = await runtime.execute(`
   })
 
   return { outcomes, pruned: pruned.value }
-`)
+}, ["SAVE20", "HALF_OFF", "EXPIRED"])
 // {
 //   ok: true,
 //   value: {
@@ -114,12 +116,18 @@ Notice what happened automatically:
 - `cart` was mutated to `80` in branch 1, yet branch 2 still started from a clean `cart.total === 100`.
 - Branch 3 called `Branch.prune(...)`, which called `k.abort(...)` and still ran the `finally` block (`pruned.value += 1`).
 
+Only the function's source goes into the sandbox, not its surroundings. If it names a variable from your host code, that's a `ReferenceError` inside the VM, so pass data in as `input` and give it host capabilities through `globals` or `effects` (as in section 3). `runtime.run` rejects functions it can't send as source: bound and native functions, object methods, and classes. One Bun quirk: Bun's transpiler can inline a `const` string or number from the surrounding function into the source it hands over, so don't count on that either way.
+
 ### 2. Stack middleware without ever touching `k` (`Effect.intercept` + `Handlers.use`)
 
 For ordinary capabilities (mocks, caching, rate limits, virtual filesystems, logging), use `Effect.intercept` — it receives `(args..., next)` like middleware and never exposes `k`:
 
 ```ts
-const result = await runtime.execute(`
+import { ForkScript } from "forkscript"
+
+const runtime = ForkScript.make()
+
+const result = await runtime.run(({ defineEffect, returns, Effect, Handlers }, city) => {
   const Weather = defineEffect("Weather", {
     tempC: (city: string) => returns<number>(),
   })
@@ -128,10 +136,10 @@ const result = await runtime.execute(`
     tempC: (city) => (city === "Denver" ? 18 : 22),
   })
 
-  const withFahrenheit = (city: string) => Weather.tempC(city) * 9 / 5 + 32
+  const withFahrenheit = (city: string) => (Weather.tempC(city) * 9) / 5 + 32
 
-  return Handlers.use(stubWeather).run(withFahrenheit, "Denver")
-`)
+  return Handlers.use(stubWeather).run(withFahrenheit, city)
+}, "Denver")
 // { ok: true, value: 64.4, metadata: null }
 ```
 
@@ -153,16 +161,16 @@ const workerA = ForkScript.make({
   effects: () => ({
     WaitForApproval: Host.effect((draft, k) => {
       savedBytes = k.toBytes()
-      return { status: "waiting", bytes: savedBytes.length }
+      return { status: "waiting" }
     }),
   }),
 })
 
-await workerA.execute(`
-  const draft = { amount: 250, currency: "USD" }
-  const approved = Effect.perform("WaitForApproval", draft)
-  return approved ? "charged " + draft.amount : "cancelled"
-`)
+const paused = await workerA.run(({ Effect }, draft) => {
+  const approved = Effect.perform<boolean>("WaitForApproval", draft)
+  return approved ? `charged ${draft.amount}` : "cancelled"
+}, { amount: 250, currency: "USD" })
+// { ok: true, value: { status: "waiting" }, metadata: null }
 
 // Worker B (days later, different process): authenticate bytes and resume right after the pause
 const workerB = ForkScript.make({
@@ -181,8 +189,12 @@ const resumed = await workerB.resumeContinuation(savedBytes!, true)
 Wrap normal `async`/`await` + `Promise.all` code in `Effect.explorePromises` to trap every microtask in a delimited sub-scheduler and explore every possible scheduling interleaving:
 
 ```ts
-const result = await runtime.execute(`
-  return Effect.explorePromises(async () => {
+import { ForkScript } from "forkscript"
+
+const runtime = ForkScript.make()
+
+const result = await runtime.run(({ Effect }) => {
+  const runs = Effect.explorePromises(async () => {
     const account = { balance: 100 }
     async function deposit(amount: number) {
       await Promise.resolve()
@@ -193,9 +205,61 @@ const result = await runtime.execute(`
     await Promise.all([deposit(10), deposit(25)])
     return account.balance
   })
-`)
-// Explores all 20 interleavings and catches the lost-update races: 110, 125, and 135
+  return {
+    interleavings: runs.length,
+    balances: [...new Set(runs.map((run) => run.value))].sort((a, b) => a - b),
+  }
+})
+// { ok: true, value: { interleavings: 20, balances: [110, 125, 135] }, metadata: null }
 ```
+
+All 20 interleavings run, and two of the three final balances (110 and 125) are lost updates: one deposit read the balance before the other wrote it.
+
+### 5. Keep guest code in its own file
+
+When guest code lives on disk or in a database, write it as a plain `.ts` program and opt into the guest built-ins' types with one reference line. Only files that carry the line see `Effect`, `Handlers`, and the rest as globals, so host files that `import { Effect } from "effect"` stay untouched:
+
+```ts
+// guests/coupons.ts
+/// <reference types="forkscript/globals" />
+
+declare const coupons: string[] // bound by the host when it runs this file
+
+const Branch = defineEffect("Branch", {
+  choose: <T>(options: T[]) => returns<T>(),
+})
+
+const tryEach = Effect.collector(Branch, {
+  choose: (options, k) => options.flatMap((option) => k.resume(option)),
+})
+
+const totals = Handlers.use(tryEach).run(() => {
+  const coupon = Branch.choose(coupons)
+  return { coupon, total: coupon === "SAVE20" ? 80 : 50 }
+})
+
+totals // the program's result: its last expression, as in a REPL
+```
+
+```ts
+import { readFile } from "node:fs/promises"
+import { ForkScript } from "forkscript"
+
+const runtime = ForkScript.make()
+const source = await readFile(new URL("./guests/coupons.ts", import.meta.url), "utf8")
+
+const result = await runtime.execute(source, { bindings: { coupons: ["SAVE20", "HALF_OFF"] } })
+// {
+//   ok: true,
+//   value: [
+//     { coupon: "SAVE20", total: 80 },
+//     { coupon: "HALF_OFF", total: 50 },
+//   ],
+//   metadata: null,
+// }
+```
+
+A program's result is its top-level `return` or, failing that, its last expression. TypeScript doesn't allow a `return` outside a function, so a guest file ends with the expression instead (or puts `// @ts-expect-error` above its `return`). `ForkScript.make()` strips the types before running; with `Runtime.make`, pass `typescript: true`. TypeScript treats a file with only a reference line as a script, so its top-level names are shared with other script files in the same project; give each guest file its own scope with `"moduleDetection": "force"` in the guests' `tsconfig.json`.
 
 ---
 
@@ -205,6 +269,34 @@ Base `forkscript` has **zero** dependency on `effect`. If you use [Effect](https
 - `Host.effect` handlers return `Effect<A, E, R>`, and service requirements flow into `Runtime<R>`.
 - `HostContinuation` methods (`resume`, `throw`, `abort`) return native `Effect`s wired to the resuming fiber's context and abort signal.
 - Fiber interruption cancels in-flight VM host work cleanly.
+- `runtime.run(fn, input)` returns an `Effect` that needs the services the runtime's host functions use.
+
+```ts
+import { Context, Effect } from "effect"
+import { ForkScript, Host } from "forkscript/effect"
+
+class Prices extends Context.Service<Prices, { readonly of: (sku: string) => number }>()("Prices") {}
+
+const runtime = ForkScript.make({
+  globals: () => ({
+    price: Host.fn(([sku]: ReadonlyArray<string>) => Effect.map(Prices, (prices) => prices.of(sku))),
+  }),
+})
+
+// What the host global looks like from inside the VM.
+declare const price: (sku: string) => Promise<number>
+
+const total = runtime.run(async (_fx, skus) => {
+  let sum = 0
+  for (const sku of skus) sum += await price(sku)
+  return sum
+}, ["apple", "pear"]) // Effect<Result, never, Prices>
+
+const result = await Effect.runPromise(
+  Effect.provideService(total, Prices, { of: (sku) => (sku === "apple" ? 10 : 20) }),
+)
+// { ok: true, value: 30, metadata: null }
+```
 
 ---
 
