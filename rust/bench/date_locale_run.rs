@@ -10,7 +10,7 @@
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use effscript::Runtime;
+use forkscript::Runtime;
 
 /// Absent (undefined) is distinct from JSON `null`, so the two serialize to a sentinel object.
 fn missing() -> Json {

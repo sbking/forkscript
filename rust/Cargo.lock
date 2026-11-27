@@ -97,57 +97,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "effscript"
-version = "0.1.0-alpha.1"
-dependencies = [
- "effscript",
- "fixed_decimal",
- "icu_calendar",
- "icu_collator",
- "icu_datetime",
- "icu_decimal",
- "icu_locale_core",
- "icu_time",
- "idna_adapter",
- "libc",
- "num-bigint",
- "num-traits",
- "oxc_allocator",
- "oxc_ast",
- "oxc_ast_visit",
- "oxc_diagnostics",
- "oxc_parser",
- "oxc_semantic",
- "oxc_span",
- "oxc_str",
- "oxc_syntax",
- "regress",
- "rustc-hash",
- "serde_json",
- "tz-rs",
- "unicode-normalization",
- "url",
- "web-time",
- "writeable",
-]
-
-[[package]]
-name = "effscript-bench"
-version = "0.0.0"
-dependencies = [
- "effscript",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "effscript-test262"
-version = "0.0.0"
-dependencies = [
- "effscript",
-]
-
-[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -181,6 +130,57 @@ name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
+name = "forkscript"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "fixed_decimal",
+ "forkscript",
+ "icu_calendar",
+ "icu_collator",
+ "icu_datetime",
+ "icu_decimal",
+ "icu_locale_core",
+ "icu_time",
+ "idna_adapter",
+ "libc",
+ "num-bigint",
+ "num-traits",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_diagnostics",
+ "oxc_parser",
+ "oxc_semantic",
+ "oxc_span",
+ "oxc_str",
+ "oxc_syntax",
+ "regress",
+ "rustc-hash",
+ "serde_json",
+ "tz-rs",
+ "unicode-normalization",
+ "url",
+ "web-time",
+ "writeable",
+]
+
+[[package]]
+name = "forkscript-bench"
+version = "0.0.0"
+dependencies = [
+ "forkscript",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "forkscript-test262"
+version = "0.0.0"
+dependencies = [
+ "forkscript",
+]
 
 [[package]]
 name = "form_urlencoded"

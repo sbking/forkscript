@@ -10,7 +10,7 @@
  *    affine/linear discipline and unwinding `finally` blocks cleanly on `k.abort()`
  */
 
-import { EffScript } from "../src/index.js"
+import { ForkScript } from "../src/index.js"
 
 export const SMC_PARTICLE_FILTER_TS = `
 const Prob = defineEffect("Prob", {
@@ -312,7 +312,7 @@ export type SmcAndSandboxOutput = {
 }
 
 export async function runSmcAndSandbox(): Promise<SmcAndSandboxOutput> {
-  const runtime = EffScript.make()
+  const runtime = ForkScript.make()
   const smcRes = await runtime.execute(SMC_PARTICLE_FILTER_TS)
   if (!smcRes.ok) {
     throw new Error(`Demo 4 SMC failed (${smcRes.error.kind}): ${smcRes.error.message}`)

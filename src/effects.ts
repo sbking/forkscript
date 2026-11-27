@@ -2383,7 +2383,7 @@ export const handleEffectUnwind = (vm: Vm, frame: Frame, error: unknown, interru
 
 // --- Authenticated, Validated, Transitive-Unit Delimited Continuation Serialization ---
 
-const CONTINUATION_FORMAT = "effscript-continuation-v1"
+const CONTINUATION_FORMAT = "forkscript-continuation-v1"
 const MAX_CONTINUATION_BYTES = 2 * 1024 * 1024
 const MAX_CONTINUATION_RECORDS = 50_000
 

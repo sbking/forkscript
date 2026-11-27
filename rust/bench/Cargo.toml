@@ -1,17 +1,17 @@
 [package]
-name = "effscript-bench"
+name = "forkscript-bench"
 version = "0.0.0"
 edition.workspace = true
 publish = false
 
 [dependencies]
-effscript = { path = "../crates/effscript" }
+forkscript = { path = "../crates/forkscript" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [features]
 # Per-run heap counts for the memory benchmarks (`examples/gc_bench.rs`).
-gc-stats = ["effscript/gc-stats"]
+gc-stats = ["forkscript/gc-stats"]
 
 [[example]]
 name = "gc_bench"

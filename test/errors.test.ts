@@ -282,7 +282,7 @@ describe("call depth", () => {
         try { f(0) } catch (e) { return [e.name, e instanceof RangeError, e.message] }
       `),
     ).toEqual(["RangeError", true, "Maximum call stack size exceeded"])
-    if (process.env.EFFSCRIPT_ROUNDTRIP !== "1" && process.env.PSYCHOSCRIPT_ROUNDTRIP !== "1") {
+    if (process.env.FORKSCRIPT_ROUNDTRIP !== "1" && process.env.PSYCHOSCRIPT_ROUNDTRIP !== "1") {
       expect(Date.now() - started).toBeLessThan(2000)
     }
   }, 15000)

@@ -5,7 +5,7 @@
 
 #![allow(dead_code)]
 
-use effscript::{Failure, HostFunction, HostString, HostValue, Json, Namespace, Resolved};
+use forkscript::{Failure, HostFunction, HostString, HostValue, Json, Namespace, Resolved};
 use serde_json::json;
 
 /// The `tools` namespace of `conformance/reference.ts`: `tools.echo`, `tools.fail` and `tools.git.status`, all async,
@@ -111,7 +111,7 @@ pub fn describe(v: &HostValue) -> Json {
         HostValue::Headers(entries) => json!({ "headers": entries }),
         HostValue::Buffer(b) => json!({ "buffer": b }),
         HostValue::Bytes(b) => json!({ "bytes": b }),
-        HostValue::TypedArray(t) if t.kind() == effscript::TypedKind::ArrayBuffer => {
+        HostValue::TypedArray(t) if t.kind() == forkscript::TypedKind::ArrayBuffer => {
             json!({ "arrayBuffer": t.to_vec() })
         }
         HostValue::TypedArray(t) => json!({

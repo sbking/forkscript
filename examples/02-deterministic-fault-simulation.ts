@@ -10,7 +10,7 @@
  *  - Verifies the fixed atomic + idempotent workflow satisfies invariants across 100% of schedules and faults.
  */
 
-import { EffScript, Host } from "../src/index.js"
+import { ForkScript, Host } from "../src/index.js"
 
 export const BUGGY_WORKFLOW_TS = `
 const Gateway = defineEffect("Gateway", {
@@ -168,7 +168,7 @@ export type FaultSimulationOutput = {
 
 export async function runDeterministicFaultSimulation(): Promise<FaultSimulationOutput> {
   // 1. Production mode: same straight-line async workflow running against real async host I/O (colorless!)
-  const prodRuntime = EffScript.make({
+  const prodRuntime = ForkScript.make({
     effects: () => ({
       "Gateway.charge": Host.fn(
         async ([payload]) => {
@@ -186,7 +186,7 @@ export async function runDeterministicFaultSimulation(): Promise<FaultSimulation
   }
 
   // 2. Simulation mode on buggy code -> automatically discovers race & double-charge counterexamples
-  const simRuntime = EffScript.make()
+  const simRuntime = ForkScript.make()
   const buggyRes = await simRuntime.execute(`${BUGGY_WORKFLOW_TS}\n${SIMULATION_HARNESS_TS}`)
   if (!buggyRes.ok) {
     throw new Error(`Demo 2 buggy simulation failed (${buggyRes.error.kind}): ${buggyRes.error.message}`)

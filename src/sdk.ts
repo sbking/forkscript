@@ -1,7 +1,7 @@
 /**
- * EffScript 100% Valid-TypeScript 3-Level Progressive Algebraic Effects SDK.
+ * ForkScript 100% Valid-TypeScript 3-Level Progressive Algebraic Effects SDK.
  *
- * Has ZERO dependency on the optional `effect` peer package (Effect TS presets live in `effscript/effect`).
+ * Has ZERO dependency on the optional `effect` peer package (Effect TS presets live in `forkscript/effect`).
  */
 
 import { Runtime, type Options, type Globals } from "./runtime.js"
@@ -336,20 +336,20 @@ export type ContinuationGlobal = {
 
 /**
  * Declares a typed, callable algebraic effect namespace (100% valid TypeScript).
- * Inside the EffScript VM, `defineEffect` is a built-in global backed by pure VM bytecode.
+ * Inside the ForkScript VM, `defineEffect` is a built-in global backed by pure VM bytecode.
  */
 export const defineEffect = <Name extends string, Spec extends EffectSpec>(
   _namespace: Name,
   _spec: Spec,
   _options?: { readonly lexical?: boolean },
 ): EffectDef<Name, Spec> => {
-  throw new Error("defineEffect() is a guest EffScript built-in; execute this code inside EffScript.make().")
+  throw new Error("defineEffect() is a guest ForkScript built-in; execute this code inside ForkScript.make().")
 }
 
 // --- Convenience Host Preset (Promise API, zero `effect` peer dependency!) ---
 
-export const EffScript = {
-  /** Creates a Promise-based EffScript runtime with TypeScript guest stripping enabled by default. */
+export const ForkScript = {
+  /** Creates a Promise-based ForkScript runtime with TypeScript guest stripping enabled by default. */
   make: <const G extends Globals = {}, const E extends Globals = {}>(options: Options<G, E> = {}) =>
     Runtime.make({ typescript: true, ...options }),
 }

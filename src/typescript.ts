@@ -8,7 +8,7 @@ type BunGlobal = {
 
 let bunTranspiler: { transformSync(code: string): string } | undefined
 
-const WRAP_PREFIX = "async function __effscript_top__(){"
+const WRAP_PREFIX = "async function __forkscript_top__(){"
 const WRAP_SUFFIX = "\n}"
 
 const stripWithBun = (transpiler: { transformSync(code: string): string }, code: string): string => {
@@ -29,7 +29,7 @@ const stripWithBun = (transpiler: { transformSync(code: string): string }, code:
 
 /**
  * Strips TypeScript type annotations, interfaces, type aliases, and type-only imports so standard strict-mode
- * JavaScript reaches Acorn and the EffScript bytecode compiler.
+ * JavaScript reaches Acorn and the ForkScript bytecode compiler.
  */
 export const stripTypeScript = (code: string): string => {
   const bun = (globalThis as unknown as { readonly Bun?: BunGlobal }).Bun

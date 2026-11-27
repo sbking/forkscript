@@ -1,13 +1,13 @@
-# effscript (Rust)
+# forkscript (Rust)
 
-The pure-Rust embeddable VM for **EffScript**: a confined, resumable JavaScript bytecode interpreter with **algebraic effects**, **multi-shot transactional worlds**, **async handler propagation**, **delimited Promise sub-schedulers**, **linear/affine resource guards**, **host effect comodels**, and **authenticated portable continuations** — with no Bun, Node, or other JS engine at build or run time.
+The pure-Rust embeddable VM for **ForkScript**: a confined, resumable JavaScript bytecode interpreter with **algebraic effects**, **multi-shot transactional worlds**, **async handler propagation**, **delimited Promise sub-schedulers**, **linear/affine resource guards**, **host effect comodels**, and **authenticated portable continuations** — with no Bun, Node, or other JS engine at build or run time.
 
-Built on [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly), verified against EffScript's TypeScript reference oracle via a shared 32-case differential conformance suite (normal + round-trip modes), with **zero runtime tax** (`-1.31%` wall-clock / `-0.21%` retired instructions across 16 non-effect benchmarks vs upstream PsychoScript).
+Built on [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly), verified against ForkScript's TypeScript reference oracle via a shared 32-case differential conformance suite (normal + round-trip modes), with **zero runtime tax** (`-1.31%` wall-clock / `-0.21%` retired instructions across 16 non-effect benchmarks vs upstream PsychoScript).
 
 ## Use
 
 ```rust
-use effscript::{HostEffect, HostFunction, HostValue, Limits, Runtime};
+use forkscript::{HostEffect, HostFunction, HostValue, Limits, Runtime};
 
 let runtime = Runtime::make()
     .continuation_key([0x42u8; 32])
@@ -34,7 +34,7 @@ Host effect handlers receive a `HostContinuation` handle supporting `.resume(val
 
 ### API Mapping
 
-| TypeScript (`src/index.ts`) | Rust (`crates/effscript/src/lib.rs`) |
+| TypeScript (`src/index.ts`) | Rust (`crates/forkscript/src/lib.rs`) |
 |---|---|
 | `Runtime.make({ globals, effects, continuationKey, modules, limits, translate })` | `Runtime::make().globals(..).effects(..).continuation_key(..).modules(..).limits(..).translate(..)` |
 | `Host.fn`, `Host.durableFn`, `Host.effect`, `Host.namespace` | `HostFunction`, `DurableFunction`, `HostEffect`, `Namespace` |
@@ -50,7 +50,7 @@ Host effect handlers receive a `HostContinuation` handle supporting `.resume(val
 
 - **Full algebraic effects parity with TypeScript:** `Effect.op` (unforgeable lexical keys), `Effect.named`, `Effect.perform`, `Effect.handle` (`shallow`, `oneShot`, `isolate`), `Effect.shallow`, `Effect.shared`, `Effect.guard` (`oneShotOnly`, `allowSerialize`, `onFork`, `onSuspend`, `onAbort`), `Effect.runDelimited`, `Effect.explorePromises`, `Effect.serialize`/`deserialize`, `Continuation.fromBytes`, `k.resume`/`resumeShallow`/`throw`/`abort`/`clone`/`toBytes`, and the 3-level progressive SDK (`defineEffect`, `returns`, `Effect.intercept`/`handler`/`collector`, `Handlers.*`).
 - **Write-barrier trail-based CoW worlds:** `Heap::world` is packed alongside the single-byte GC+trail write barrier so non-effect JS runs at zero extra cost while multi-shot continuations preserve capture-time state in O(mutated objects) with incremental GC reclamation.
-- **Zero-new-dependency continuation sealing:** Pure safe Rust SHA-256, HMAC-SHA256, and SHA-256-CTR verified byte-for-byte against RFC 4231 and the TypeScript wire conformance vector (`EFFSEAL1` header), with fail-closed OS CSPRNG key/nonce generation and SHA-256 program digest binding.
+- **Zero-new-dependency continuation sealing:** Pure safe Rust SHA-256, HMAC-SHA256, and SHA-256-CTR verified byte-for-byte against RFC 4231 and the TypeScript wire conformance vector (`FRKSEAL1` header), with fail-closed OS CSPRNG key/nonce generation and SHA-256 program digest binding.
 - **Rust-only capabilities:** `Limits::max_heap_bytes` (including trail & before-image accounting), `Clock::ThreadCpu`, `Limits::slice_ms`, `TranslateFunctions::Mark`, `Limits::max_value_depth`, zero-copy borrowed `TypedArray` views for sync host calls, and lazy built-in groups (`LAZY_EFFECTS`).
 - **Known intentional differences from TypeScript:**
   - Performing or resuming an effect across an implicit native coercion (`valueOf`, `toString`, computed property key) throws a `TypeError` (matching PsychoScript Rust's `parkable()` rule for host calls).
@@ -65,10 +65,10 @@ Run from `rust/`:
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace                                   # includes 32-case TS <-> Rust differential suite & all conformance recordings
-EFFSCRIPT_ROUNDTRIP=1 cargo test --locked -p effscript --test effects
-EFFSCRIPT_GC_STRESS=1 cargo test --locked -p effscript --test effects
+FORKSCRIPT_ROUNDTRIP=1 cargo test --locked -p forkscript --test effects
+FORKSCRIPT_GC_STRESS=1 cargo test --locked -p forkscript --test effects
 ```
 
 ## Attribution & License
 
-EffScript is a fork of [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly), licensed under the [MIT License](../LICENSE).
+ForkScript is a fork of [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly), licensed under the [MIT License](../LICENSE).

@@ -1,8 +1,8 @@
-//! Runs the reference's pinned test262 file set through EffScript with the reference harness semantics
+//! Runs the reference's pinned test262 file set through ForkScript with the reference harness semantics
 //! (`test/test262/run.ts`) and checks the outcome in both directions: against
 //! `test262/rust-skipped.txt` (gaps here) and `test262/reference-gaps.txt` (gaps in the reference).
 //!
-//! Usage: effscript-test262 --root DIR --reference-skipped FILE --skipped FILE --reference-gaps FILE
+//! Usage: forkscript-test262 --root DIR --reference-skipped FILE --skipped FILE --reference-gaps FILE
 //!        [--write] [--jobs N] [prefix]
 //!
 //! - `--root` is the synced tree holding `built-ins/` and `language/`; see `test262/run.sh`.
@@ -23,7 +23,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use effscript::DiagnosticKind;
+use forkscript::DiagnosticKind;
 
 /// The reference's per-file limit.
 const TIMEOUT_MS: u64 = 5000;
@@ -274,7 +274,7 @@ fn main() -> ExitCode {
 fn usage(problem: &str) -> ExitCode {
     eprintln!("{problem}");
     eprintln!(
-        "usage: effscript-test262 --root DIR --reference-skipped FILE --skipped FILE --reference-gaps FILE [--write] [--jobs N] [prefix]"
+        "usage: forkscript-test262 --root DIR --reference-skipped FILE --skipped FILE --reference-gaps FILE [--write] [--jobs N] [prefix]"
     );
     ExitCode::FAILURE
 }
@@ -532,7 +532,7 @@ fn run_file(path: &Path) -> Result<(), String> {
     };
     // The trailing `void 0` keeps the script's completion value (a Uint8Array, say) from becoming the result.
     let code = format!("\"use strict\"; {PRELUDE}\n{source}{drain}\nvoid 0");
-    let run = effscript::test262::run(&code, TIMEOUT_MS);
+    let run = forkscript::test262::run(&code, TIMEOUT_MS);
     if let Some((phase, kind)) = &meta.negative {
         return match &run.result {
             Ok(()) => Err(format!("expected {kind} but completed")),

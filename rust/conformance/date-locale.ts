@@ -200,7 +200,7 @@ writeRecording(join(import.meta.dir, "date-locale.json"), recorded)
 
 const rustDir = join(import.meta.dir, "..")
 const proc = Bun.spawnSync({
-  cmd: ["cargo", "run", "--quiet", "-p", "effscript-bench", "--example", "date_locale", "--", join(import.meta.dir, "date-locale.json")],
+  cmd: ["cargo", "run", "--quiet", "-p", "forkscript-bench", "--example", "date_locale", "--", join(import.meta.dir, "date-locale.json")],
   cwd: rustDir,
   stdout: "pipe",
   stderr: "pipe",

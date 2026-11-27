@@ -9,12 +9,12 @@
  *  - `Host.effect` pausing mid-workflow and sealing live execution state to authenticated bytes (`k.toBytes()`)
  *  - Cryptographic rejection of wrong keys and 1-bit tampering
  *  - Resuming the exact same bytes in a brand-new runtime with a hot-swapped production LLM handler
- *  - Optional `effscript/effect` Effect TS `Layer` / `Context.Service` variant
+ *  - Optional `forkscript/effect` Effect TS `Layer` / `Context.Service` variant
  */
 
 import { Context, Effect as Fx } from "effect"
-import { EffScript, Host } from "../src/index.js"
-import { EffScript as EffectEffScript, Host as EffectHost } from "../src/effect/index.js"
+import { ForkScript, Host } from "../src/index.js"
+import { ForkScript as EffectForkScript, Host as EffectHost } from "../src/effect/index.js"
 
 export const AGENT_GUEST_TS = `
 interface CandidateResult {
@@ -187,7 +187,7 @@ export async function runDurableBranchingAgent(): Promise<DurableAgentDemoOutput
   let sealedBytes: Uint8Array | undefined
 
   // Runtime V1: Draft model + Approval gate that freezes the continuation to authenticated bytes
-  const runtimeV1 = EffScript.make({
+  const runtimeV1 = ForkScript.make({
     continuationKey,
     effects: () => ({
       "LLM.complete": async (prompt: unknown) => `v1-draft[${String(prompt)}]`,
@@ -216,14 +216,14 @@ export async function runDurableBranchingAgent(): Promise<DurableAgentDemoOutput
   // Security check 1: a different runtime without the shared key refuses the bytes before decoding
   let wrongKeyRejected = ""
   try {
-    await EffScript.make().resumeContinuation(sealedBytes, { approved: true, reviewer: "mallory" })
+    await ForkScript.make().resumeContinuation(sealedBytes, { approved: true, reviewer: "mallory" })
     throw new Error("Expected wrong key to reject continuation bytes.")
   } catch (err) {
     wrongKeyRejected = err instanceof Error ? err.message : String(err)
   }
 
   // Runtime V2: Fresh runtime sharing continuationKey with a hot-swapped production LLM handler
-  const runtimeV2 = EffScript.make({
+  const runtimeV2 = ForkScript.make({
     continuationKey,
     effects: () => ({
       "LLM.complete": async (prompt: unknown) => `v2-prod-verified[${String(prompt)}]`,
@@ -298,7 +298,7 @@ export async function runEffectLayerVariant() {
   }
 
   const continuationKey = crypto.getRandomValues(new Uint8Array(32))
-  const fxRuntime = EffectEffScript.make({
+  const fxRuntime = EffectForkScript.make({
     continuationKey,
     effects: () => ({
       "LLM.complete": EffectHost.fn(([prompt]) => Fx.map(ModelService, (svc) => svc.complete(String(prompt)))),

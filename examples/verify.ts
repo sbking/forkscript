@@ -1,5 +1,5 @@
 /**
- * End-to-end verification runner for all 4 EffScript flagship demos.
+ * End-to-end verification runner for all 4 ForkScript flagship demos.
  */
 
 import { runDurableBranchingAgent, runEffectLayerVariant } from "./01-durable-branching-agent.js"
@@ -19,7 +19,7 @@ async function main() {
   const d1 = await runDurableBranchingAgent()
   const d1Fx = await runEffectLayerVariant()
   assert(d1.paused.status === "awaiting_approval", "Demo 1 paused status")
-  assert(d1.paused.magic === "EFFSEAL1", "Demo 1 continuation envelope header")
+  assert(d1.paused.magic === "FRKSEAL1", "Demo 1 continuation envelope header")
   assert(d1.paused.sealedBytesLength > 100, "Demo 1 sealed byte count")
   assert(d1.security.wrongKeyRejected.includes("authentication failed"), "Demo 1 wrong-key rejection")
   assert(d1.security.tamperedBitRejected.includes("authentication failed"), "Demo 1 bit-flip rejection")
@@ -99,7 +99,7 @@ async function main() {
     `[PASS] Demo 4: SMC (${d4.smc.posteriorMean} vs ${d4.smc.trueFinalPosition}) & Capability Sandbox (${(performance.now() - t4).toFixed(1)}ms)`,
   )
 
-  console.log(`\nAll 4 EffScript flagship demos passed in ${(performance.now() - startAll).toFixed(1)}ms.`)
+  console.log(`\nAll 4 ForkScript flagship demos passed in ${(performance.now() - startAll).toFixed(1)}ms.`)
 }
 
 main().catch((err) => {

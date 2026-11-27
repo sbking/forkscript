@@ -3,7 +3,7 @@ import type { ErrorType } from "./runtime/intrinsics.js"
 import { getActiveWorld } from "./world.js"
 
 /** Uninitialized lexical binding sentinel (temporal dead zone). */
-export const HOLE: unique symbol = Symbol("effscript.hole")
+export const HOLE: unique symbol = Symbol("forkscript.hole")
 
 /** Mutable box for a binding captured by a closure. */
 export class Cell {

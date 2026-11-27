@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
-use effscript::{
+use forkscript::{
     HostFunction, HostValue, Interrupted, Limits, Outcome, ProgramOptions, Run, Runtime,
 };
 use serde_json::{Value as Json, json};
@@ -195,7 +195,7 @@ fn event(i: usize) -> HostValue {
     ])
 }
 
-fn heap_json(s: &effscript::HeapStats) -> Json {
+fn heap_json(s: &forkscript::HeapStats) -> Json {
     let mut pauses: Vec<u64> = s.pauses_ns.iter().map(|p| *p as u64).collect();
     json!({
         "objects": s.objects, "peak_objects": s.peak_objects,
@@ -370,7 +370,7 @@ impl LiveRun {
         }
     }
 
-    fn stats(&self) -> effscript::HeapStats {
+    fn stats(&self) -> forkscript::HeapStats {
         self.run
             .lock()
             .unwrap()

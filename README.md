@@ -1,36 +1,36 @@
-# EffScript
+# ForkScript
 
 A confined, resumable JavaScript/TypeScript bytecode VM with **algebraic effects**, **multi-shot transactional worlds**, **delimited Promise sub-schedulers**, **linear/affine resource guards**, and **authenticated portable continuations** — implemented in both **TypeScript** and **pure Rust**, verified against a shared 32-case differential conformance suite, with **zero runtime tax** on non-effect JavaScript.
 
-Built as a fork of [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly), EffScript keeps PsychoScript's confined security model (no ambient I/O, no `eval`, no prototype mutation, deterministic snapshots) and adds first-class delimited continuations without introducing any non-standard syntax. Guest programs are **100% valid TypeScript**.
+Built as a fork of [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly), ForkScript keeps PsychoScript's confined security model (no ambient I/O, no `eval`, no prototype mutation, deterministic snapshots) and adds first-class delimited continuations without introducing any non-standard syntax. Guest programs are **100% valid TypeScript**.
 
 ## Install
 
 ```sh
 # TypeScript / JavaScript (Node >= 24 or Bun >= 1.4, zero Effect dependency)
-npm install effscript
-bun add effscript
+npm install forkscript
+bun add forkscript
 
-# Optional Effect TS host bridge (effscript/effect)
-npm install effscript effect
+# Optional Effect TS host bridge (forkscript/effect)
+npm install forkscript effect
 ```
 
 ```toml
 # Pure Rust embeddable VM (zero JS engine at build or run time)
 [dependencies]
-effscript = "0.1.0-alpha.1"
+forkscript = "0.1.0-alpha.1"
 ```
 
 ## Progressive 3-Level SDK (100% Valid TypeScript)
 
-EffScript programs use ordinary TypeScript functions, `try`/`finally`, `async`/`await`, and `Promise.all` — no custom keywords or language extensions.
+ForkScript programs use ordinary TypeScript functions, `try`/`finally`, `async`/`await`, and `Promise.all` — no custom keywords or language extensions.
 
 ### Level 1 — Typed Effects & Tail-Resumptive Interception
 
 Define an effect interface with `defineEffect` and supply an implementation with `Effect.intercept`. Call sites look like regular synchronous function calls:
 
 ```ts
-import { Runtime } from "effscript"
+import { Runtime } from "forkscript"
 
 const runtime = Runtime.make()
 
@@ -97,7 +97,7 @@ const result = await runtime.execute(`
 Compose handlers into reusable capability stacks with `Handlers.use` / `.provide` / `.concat`, or bridge effects directly to host code with `Host.effect`:
 
 ```ts
-import { Host, Runtime } from "effscript"
+import { Host, Runtime } from "forkscript"
 
 const key = crypto.getRandomValues(new Uint8Array(32))
 let saved: Uint8Array | undefined
@@ -131,11 +131,11 @@ const resumed = await workerB.resumeContinuation(saved!, true)
 // { ok: true, value: "charged 250", metadata: null }
 ```
 
-When using [Effect](https://effect.website) as your host control plane, import from `effscript/effect`: `Host.effect` handlers return `Effect<A, E, R>`, service requirements flow into `Runtime<R>`, `HostContinuation` methods (`resume`, `throw`, `abort`) return native `Effect`s wired to the resuming fiber's context and abort signal, and fiber interruption cancels in-flight VM host work.
+When using [Effect](https://effect.website) as your host control plane, import from `forkscript/effect`: `Host.effect` handlers return `Effect<A, E, R>`, service requirements flow into `Runtime<R>`, `HostContinuation` methods (`resume`, `throw`, `abort`) return native `Effect`s wired to the resuming fiber's context and abort signal, and fiber interruption cancels in-flight VM host work.
 
 ## Authenticated Portable Continuations
 
-Both guest continuations (`k.toBytes()` / `Continuation.fromBytes(bytes)`) and host continuations (`k.toBytes()` / `runtime.resumeContinuation(bytes, value)`) are wrapped in a zero-dependency synchronous Encrypt-then-MAC envelope (`EFFSEAL1` wire header):
+Both guest continuations (`k.toBytes()` / `Continuation.fromBytes(bytes)`) and host continuations (`k.toBytes()` / `runtime.resumeContinuation(bytes, value)`) are wrapped in a zero-dependency synchronous Encrypt-then-MAC envelope (`FRKSEAL1` wire header):
 
 - Domain-separated encryption and authentication keys derived from `continuationKey` (ephemeral per-runtime CSPRNG key by default; pass a shared 32-byte key for cross-process / cross-worker migration).
 - 16-byte CSPRNG nonce, SHA-256-CTR encryption, constant-time HMAC-SHA256 verification over header + domain + nonce + ciphertext, and private byte-copying before MAC verification.
@@ -165,7 +165,7 @@ const outcomes = await runtime.execute(`
 
 ## Benchmarks
 
-Measured on Apple Silicon macOS (`--release` with thin LTO for Rust; Bun for TypeScript), comparing EffScript against the upstream PsychoScript baseline (`abd7ad3`):
+Measured on Apple Silicon macOS (`--release` with thin LTO for Rust; Bun for TypeScript), comparing ForkScript against the upstream PsychoScript baseline (`abd7ad3`):
 
 ### 1. Zero-Tax Proof (Non-Effect JavaScript)
 
@@ -191,18 +191,18 @@ Non-effect JavaScript pays zero overhead: `Effect` globals initialize lazily on 
 
 ## Flagship Demos & Interactive Website
 
-Run all four 100%-valid-TypeScript demos against the real EffScript VM with `bun run examples/verify.ts`:
+Run all four 100%-valid-TypeScript demos against the real ForkScript VM with `bun run examples/verify.ts`:
 
-- [`examples/01-durable-branching-agent.ts`](examples/01-durable-branching-agent.ts) — Tree-of-thought AI agent with isolated transactional worlds, shared token budget, `k.abort()` lock cleanup, continuation pause/tamper-rejection/resume across runtimes, and an `effscript/effect` `Layer` variant.
+- [`examples/01-durable-branching-agent.ts`](examples/01-durable-branching-agent.ts) — Tree-of-thought AI agent with isolated transactional worlds, shared token budget, `k.abort()` lock cleanup, continuation pause/tamper-rejection/resume across runtimes, and an `forkscript/effect` `Layer` variant.
 - [`examples/02-deterministic-fault-simulation.ts`](examples/02-deterministic-fault-simulation.ts) — Exhaustive interleaving exploration and deterministic multi-shot fault injection over `async/await` + `Promise.all`.
 - [`examples/03-seaside-multitab-flow.ts`](examples/03-seaside-multitab-flow.ts) — Seaside-style multi-tab / back-button checkout flow driven by straight-line code and portable continuation tokens.
 - [`examples/04-smc-probabilistic-and-sandbox.ts`](examples/04-smc-probabilistic-and-sandbox.ts) — Sequential Monte Carlo particle filtering (`k.clone()` / `k.abort()`) and attenuated lexical capability sandboxes (`{ lexical: true }`, `oneShotOnly` `ResourceGuard`).
 
-The [`website/`](website/) directory contains the **Chrono-Prism** interactive showcase and live in-browser EffScript VM workbench (WebGPU + Canvas2D fallback, Web Audio synthesis, and four editable playgrounds running the real EffScript VM in-browser).
+The [`website/`](website/) directory contains the **Chrono-Prism** interactive showcase and live in-browser ForkScript VM workbench (WebGPU + Canvas2D fallback, Web Audio synthesis, and four editable playgrounds running the real ForkScript VM in-browser).
 
 ## Security Model & Limits
 
-EffScript inherits PsychoScript's strict confinement guarantees:
+ForkScript inherits PsychoScript's strict confinement guarantees:
 
 - **No ambient I/O:** No `fetch`, `fs`, `process`, timers, or host globals; programs only reach capabilities passed explicitly in `globals` or `effects`.
 - **No dynamic code or prototype mutation:** Strict mode only; no `eval`, `Function`, `with`, `Object.setPrototypeOf`, `__proto__`, `Proxy`, or `Reflect`.
@@ -212,4 +212,4 @@ EffScript inherits PsychoScript's strict confinement guarantees:
 
 ## Attribution & License
 
-EffScript is a fork of [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly), licensed under the [MIT License](LICENSE).
+ForkScript is a fork of [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly), licensed under the [MIT License](LICENSE).

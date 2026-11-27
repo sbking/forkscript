@@ -9,7 +9,7 @@
  *  - Tampered URL token rejection before deserialization
  */
 
-import { EffScript, Host } from "../src/index.js"
+import { ForkScript, Host } from "../src/index.js"
 
 export const SEASIDE_WIZARD_TS = `
 interface StepPrompt {
@@ -102,7 +102,7 @@ const decodeToken = (token: string): Uint8Array => new Uint8Array(Buffer.from(to
 export async function runSeasideMultiTabFlow(): Promise<SeasideDemoOutput> {
   const continuationKey = crypto.getRandomValues(new Uint8Array(32))
 
-  const runtime = EffScript.make({
+  const runtime = ForkScript.make({
     continuationKey,
     effects: () => ({
       "UI.render": Host.effect((prompt: Record<string, unknown>, k) => ({

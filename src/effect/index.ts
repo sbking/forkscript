@@ -4,8 +4,8 @@ export { Host } from "./host-function.js"
 export { Runtime } from "./runtime.js"
 import { Runtime as EffectRuntime, type Globals, type Options, type Services } from "./runtime.js"
 
-/** Convenience Effect TS EffScript runtime preset with TypeScript guest stripping enabled by default. */
-export const EffScript = {
+/** Convenience Effect TS ForkScript runtime preset with TypeScript guest stripping enabled by default. */
+export const ForkScript = {
   make: <const G extends Globals = {}, const E extends Globals = {}>(
     options: Options<G, E> = {},
   ): EffectRuntime.Runtime<Services<G> | Services<E>> => EffectRuntime.make({ typescript: true, ...options }),

@@ -6,6 +6,6 @@ import { accessorRule, nativeRule } from "../src/runtime/objects.js"
 nativeRule.check = true
 accessorRule.check = true
 
-if (process.env.EFFSCRIPT_ROUNDTRIP === "1" || process.env.PSYCHOSCRIPT_ROUNDTRIP === "1") {
+if (process.env.FORKSCRIPT_ROUNDTRIP === "1" || process.env.PSYCHOSCRIPT_ROUNDTRIP === "1") {
   setRoundTrip(true)
 }

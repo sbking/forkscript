@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test"
 import path from "node:path"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { EffScript, Host } from "../src/index.js"
+import { ForkScript, Host } from "../src/index.js"
 import { createHash, createHmac } from "node:crypto"
 import { continuationKeyBytes, hmacSha256, openSealed, seal, sealWithNonce, sha256 } from "../src/runtime/seal.js"
 import { codeFromJson } from "../src/code.js"
@@ -14,7 +14,7 @@ import { HostWork } from "../src/runtime/contract.js"
 import { deserializeContinuation } from "../src/effects.js"
 import { hostsId } from "../src/snapshot/snapshot.js"
 
-const CONTINUATION_FORMAT = "effscript-continuation-v1"
+const CONTINUATION_FORMAT = "forkscript-continuation-v1"
 const SHARED_KEY = "shared-continuation-test-key"
 const sharedKeyBytes = new TextEncoder().encode(SHARED_KEY)
 
@@ -31,10 +31,10 @@ const openPayload = (bytes: ReadonlyArray<number>): any => {
 
 const runTS = async (
   code: string,
-  options?: Parameters<typeof EffScript.make>[0],
+  options?: Parameters<typeof ForkScript.make>[0],
   bindings?: Readonly<Record<string, any>>,
 ) => {
-  const runtime = EffScript.make(options)
+  const runtime = ForkScript.make(options)
   const result = await runtime.execute(code, bindings === undefined ? undefined : { bindings })
   if (!result.ok) {
     throw new Error(`Program failed (${result.error.kind}): ${result.error.message}`)
@@ -107,7 +107,7 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
       for (const name of Object.keys(forged)) out[name] = testReject(forged[name])
 
       // Unauthenticated bytes (plain unsealed JSON) are refused before anything is parsed
-      out.unsealed = testReject(Array.from(new TextEncoder().encode(JSON.stringify({ format: "effscript-continuation-v1" }))))
+      out.unsealed = testReject(Array.from(new TextEncoder().encode(JSON.stringify({ format: "forkscript-continuation-v1" }))))
 
       // Verify live Array.prototype and Promise scheduler are 100% unharmed!
       const mapped = [1, 2, 3].map((x) => x * 10)
@@ -156,7 +156,7 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
   })
 
   it("isolates answer promises across async multi-shot resumptions ([6, 10])", async () => {
-    const runtime = EffScript.make({
+    const runtime = ForkScript.make({
       globals: () => ({
         tick: Host.fn(async () => {
           await new Promise((r) => setTimeout(r, 5))
@@ -250,7 +250,7 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
   })
 
   it("preserves closures created after cross-program deserialization AND BigInt / special number constants", async () => {
-    const runtime = EffScript.make()
+    const runtime = ForkScript.make()
     const progA = await runtime.execute(`
       const Pause = Effect.op("Pause")
       const bytes = Effect.handle(() => {
@@ -429,7 +429,7 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
 
   it("enforces suspend eligibility on Host.effect, replays idempotent calls, and cancels hung Host.effect on timeout/signal", async () => {
     // (a) Non-suspendable in-flight host call blocks Host.effect capture with SuspendError
-    const blockingRuntime = EffScript.make({
+    const blockingRuntime = ForkScript.make({
       globals: () => ({
         fastTick: Host.fn(async () => "tick", { type: "async", idempotent: true }),
         nonIdempotent: Host.fn(
@@ -460,7 +460,7 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
 
     // (b) Idempotent in-flight host call replays cleanly across Host.effect capture/resume!
     let idempotentCalls = 0
-    const replayRuntime = EffScript.make({
+    const replayRuntime = ForkScript.make({
       globals: () => ({
         fastTick: Host.fn(async () => "tick", { type: "async", idempotent: true }),
         fetchData: Host.fn(
@@ -492,7 +492,7 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
 
     // (c) timeoutMs cancels a hung Host.effect handler promptly and aborts its Call.signal!
     let signalAborted = false
-    const timeoutRuntime = EffScript.make({
+    const timeoutRuntime = ForkScript.make({
       limits: { timeoutMs: 60 },
       effects: () => ({
         "Gate.hang": Host.effect((_arg, _k, call) => {
@@ -574,7 +574,7 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
     const val = await runTS(`
       const Branch = Effect.op("Branch")
       return Effect.handle(() => {
-        const u = new URL("https://effscript.dev/path?a=1")
+        const u = new URL("https://forkscript.dev/path?a=1")
         const h = new Headers({ "x-tag": "base" })
         const b = Buffer.from("hello")
         const td = new TextDecoder()
@@ -603,8 +603,8 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
     `)
 
     expect(val).toEqual([
-      { side: "left", url: "https://effscript.dev/path?a=LEFT", hdr: "LEFT", buf: "Xello" },
-      { side: "right", url: "https://effscript.dev/path?a=RIGHT", hdr: "RIGHT", buf: "Yello" },
+      { side: "left", url: "https://forkscript.dev/path?a=LEFT", hdr: "LEFT", buf: "Xello" },
+      { side: "right", url: "https://forkscript.dev/path?a=RIGHT", hdr: "RIGHT", buf: "Yello" },
     ])
   })
 
@@ -709,7 +709,7 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
 
   it("installs from a real packed tarball and runs with no 'effect' package present", async () => {
     const root = path.resolve(import.meta.dir, "..")
-    const work = await mkdtemp(path.join(tmpdir(), "effscript-pack-"))
+    const work = await mkdtemp(path.join(tmpdir(), "forkscript-pack-"))
     try {
       const run = (cmd: Array<string>, cwd: string) => {
         const proc = Bun.spawnSync(cmd, { cwd, stdout: "pipe", stderr: "pipe" })
@@ -729,9 +729,9 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
       const tarball = [...new Bun.Glob("*.tgz").scanSync(work)][0]
       expect(tarball).toBeDefined()
 
-      // A clean consumer: the tarball extracted as node_modules/effscript, its one dependency, and nothing else.
+      // A clean consumer: the tarball extracted as node_modules/forkscript, its one dependency, and nothing else.
       const consumer = path.join(work, "consumer")
-      const installed = path.join(consumer, "node_modules", "effscript")
+      const installed = path.join(consumer, "node_modules", "forkscript")
       run(["mkdir", "-p", installed], work)
       run(["tar", "-xzf", path.join(work, tarball!), "-C", installed, "--strip-components=1"], work)
       run(["cp", "-R", path.join(root, "node_modules", "acorn"), path.join(consumer, "node_modules", "acorn")], work)
@@ -740,9 +740,9 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
       await Bun.write(
         path.join(consumer, "example.mjs"),
         `
-        import { EffScript } from "effscript"
-        import { defineEffect } from "effscript/sdk"
-        const rt = EffScript.make()
+        import { ForkScript } from "forkscript"
+        import { defineEffect } from "forkscript/sdk"
+        const rt = ForkScript.make()
         const res = await rt.execute("const Ask = Effect.op('Ask'); return Effect.handle(() => 1 + Effect.perform(Ask, 2), { [Ask](n, k) { return k.resume(n) } })")
         let effectResolvable = true
         try {
@@ -799,7 +799,7 @@ const EXPORT_NESTED = `
 
 describe("Authenticated continuation envelopes, atomic import, and async/guard isolation", () => {
   it("authenticates continuation bytes: tampered, truncated, and foreign-key bytes are refused; a shared key migrates", async () => {
-    const exporter = EffScript.make({ continuationKey: SHARED_KEY })
+    const exporter = ForkScript.make({ continuationKey: SHARED_KEY })
     const exported = await exporter.execute(EXPORT_NESTED)
     expect(exported.ok).toBe(true)
     if (!exported.ok) return
@@ -828,11 +828,11 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
     // A runtime with its own random key refuses them.
     const otherKey = (await runTS(restore, undefined, { bytes, tampered })) as Record<string, string>
     expect(otherKey.legit).toContain("authentication failed")
-    expect(() => EffScript.make({ continuationKey: "" })).toThrow(RangeError)
+    expect(() => ForkScript.make({ continuationKey: "" })).toThrow(RangeError)
   })
 
   it("rejects an import atomically: code caches, worlds, and scheduler counters are unchanged", async () => {
-    const exporter = EffScript.make({ continuationKey: SHARED_KEY })
+    const exporter = ForkScript.make({ continuationKey: SHARED_KEY })
     const exported = await exporter.execute(EXPORT_NESTED)
     if (!exported.ok) throw new Error(exported.error.message)
     const bytes = exported.value as Array<number>
@@ -902,13 +902,13 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
   })
 
   it("full-snapshot restore re-validates and re-hashes imported bytecode units", async () => {
-    const exporter = EffScript.make({ continuationKey: SHARED_KEY })
+    const exporter = ForkScript.make({ continuationKey: SHARED_KEY })
     const exported = await exporter.execute(EXPORT_NESTED)
     if (!exported.ok) throw new Error(exported.error.message)
 
     const waiting = Promise.withResolvers<void>()
     const gate = Promise.withResolvers<string>()
-    const runtime = EffScript.make({
+    const runtime = ForkScript.make({
       continuationKey: SHARED_KEY,
       globals: () => ({
         gate: Host.durableFn({
@@ -1010,7 +1010,7 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
   })
 
   it("remaps donor worlds in their own namespace: colliding receiver world ids keep multi-shot isolation", async () => {
-    const exporter = EffScript.make({ continuationKey: SHARED_KEY })
+    const exporter = ForkScript.make({ continuationKey: SHARED_KEY })
     const exported = await exporter.execute(EXPORT_NESTED)
     if (!exported.ok) throw new Error(exported.error.message)
     const val = await runTS(
@@ -1027,7 +1027,7 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
   })
 
   it("an awaited helper performing after it wakes keeps the async body's post-await work on every shot", async () => {
-    const runtime = EffScript.make({
+    const runtime = ForkScript.make({
       globals: () => ({
         tick: Host.fn(async () => {
           await new Promise((r) => setTimeout(r, 5))
@@ -1196,7 +1196,7 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
     let cancels = 0
     let starts = 0
     const pending = Promise.withResolvers<number>()
-    const runtime = EffScript.make({
+    const runtime = ForkScript.make({
       globals: () => ({
         fastTick: Host.fn(async () => "tick", { type: "async", idempotent: true }),
         job: Host.durableFn({
@@ -1237,7 +1237,7 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
     const controller = new AbortController()
     let stopped = false
     let handlerCalls = 0
-    const runtime = EffScript.make({
+    const runtime = ForkScript.make({
       effects: () => ({
         "Gate.hang": Host.effect(() => {
           handlerCalls++
@@ -1283,7 +1283,7 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
       return Effect.handle(() => {
         // Only the pair is a local, with searchParams ahead of its URL, so the clone reaches searchParams first.
         const pair = (() => {
-          const u = new URL("https://effscript.dev/p?a=1")
+          const u = new URL("https://forkscript.dev/p?a=1")
           return [u.searchParams, u] as const
         })()
         const side = Effect.perform(Branch, null)
@@ -1295,7 +1295,7 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
         },
       })
     `)
-    expect(val).toEqual(["https://effscript.dev/p?a=LEFT", "https://effscript.dev/p?a=RIGHT"])
+    expect(val).toEqual(["https://forkscript.dev/p?a=LEFT", "https://forkscript.dev/p?a=RIGHT"])
   })
 
   it("defineEffect pads defaulted spec parameters so k never shifts into one", async () => {
@@ -1334,7 +1334,7 @@ const containsBytes = (haystack: ArrayLike<number>, needle: Uint8Array): boolean
 const durableRuntime = (handler: (arg: unknown, k: any) => unknown) => {
   const counts = { starts: 0, cancels: 0 }
   const pending = Promise.withResolvers<number>()
-  const runtime = EffScript.make({
+  const runtime = ForkScript.make({
     globals: () => ({
       fastTick: Host.fn(async () => "tick", { type: "async", idempotent: true }),
       job: Host.durableFn({
@@ -1402,7 +1402,7 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
     const keyBuffer = Buffer.from("buffer-held-continuation-key")
     const keyBytes = continuationKeyBytes(keyBuffer)
     expect(keyBytes.buffer).not.toBe(keyBuffer.buffer)
-    const runtime = EffScript.make({ continuationKey: keyBuffer })
+    const runtime = ForkScript.make({ continuationKey: keyBuffer })
     const exported = await runtime.execute(EXPORT_NESTED)
     if (!exported.ok) throw new Error(exported.error.message)
     keyBuffer.fill(0)
@@ -1426,7 +1426,7 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
   })
 
   it("sealed bytes are encrypted: no lexical capability key or readable handler text, and any tampering fails first", async () => {
-    const exporter = EffScript.make({ continuationKey: SHARED_KEY })
+    const exporter = ForkScript.make({ continuationKey: SHARED_KEY })
     const exported = await exporter.execute(`
       const Secret = Effect.op("Secret")
       return Effect.handle(() => {
@@ -1469,7 +1469,7 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
   })
 
   it("isolate: false keeps an awaited helper's multi-shot answers per shot while program objects stay shared", async () => {
-    const runtime = EffScript.make({
+    const runtime = ForkScript.make({
       globals: () => ({
         tick: Host.fn(async () => {
           await new Promise((r) => setTimeout(r, 5))
@@ -1600,7 +1600,7 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
 
   it("a failed import never leaves a cursor registered on a live host Map", async () => {
     const hostMap = () => new Map([["a", 1], ["b", 2], ["c", 3]])
-    const exporter = EffScript.make({ continuationKey: SHARED_KEY, globals: () => ({ hostMap: hostMap() }) })
+    const exporter = ForkScript.make({ continuationKey: SHARED_KEY, globals: () => ({ hostMap: hostMap() }) })
     const exported = await exporter.execute(`
       const Pause = Effect.op("Pause")
       return Effect.handle(() => {
@@ -1681,7 +1681,7 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
   })
 
   it("a Code's content hash covers finallyOffsets, so a swapped finally table fails import", async () => {
-    const exporter = EffScript.make({ continuationKey: SHARED_KEY })
+    const exporter = ForkScript.make({ continuationKey: SHARED_KEY })
     const exported = await exporter.execute(`
       const Pause = Effect.op("Pause")
       return Effect.handle(() => {
@@ -1723,7 +1723,7 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
   })
 
   it("toBytes() refuses a continuation the reader would refuse (a host function's hooked result)", async () => {
-    const runtime = EffScript.make({
+    const runtime = ForkScript.make({
       globals: () => ({
         mk: Host.fn(() => ({ greet: () => "hi" }), {
           snapshot: { encode: () => "made", decode: () => ({ greet: () => "hi" }) },
@@ -1779,14 +1779,14 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
       },
       cancel: () => {},
     })
-    const saver = EffScript.make({ globals: () => ({ gate, limit: 1 }) })
+    const saver = ForkScript.make({ globals: () => ({ gate, limit: 1 }) })
     const program = saver.program(`const tag = await gate(); return tag + limit`)
     const running = program.run()
     await waiting.promise
     const suspended = await program.suspend()
     await running
     if (suspended.ok !== "suspended") throw new Error("expected a suspended run")
-    const other = EffScript.make({ globals: () => ({ gate, limit: "1" }) })
+    const other = ForkScript.make({ globals: () => ({ gate, limit: "1" }) })
     await expect(other.resume(suspended.state).run()).rejects.toThrow("other host globals")
   })
 })
@@ -1964,17 +1964,17 @@ describe("Guard ownership, failed resume cleanup, deep cloning, and wire conform
     expect(hostsId(make({ tool, limit: 1, alias: tool, tools: { a, b } }) as any)).not.toBe(forward)
   })
 
-  it("EFFSEAL1 full-envelope conformance vector: fixed key, nonce and plaintext give these exact bytes", () => {
+  it("FRKSEAL1 full-envelope conformance vector: fixed key, nonce and plaintext give these exact bytes", () => {
     const key = Uint8Array.from({ length: 32 }, (_, i) => i)
     const nonce = Uint8Array.from({ length: 16 }, (_, i) => 0xa0 + i)
     const domain = CONTINUATION_FORMAT
-    const plaintext = ascii('{"format":"effscript-continuation-v1","vector":"EFFSEAL1 wire conformance"}')
+    const plaintext = ascii('{"format":"forkscript-continuation-v1","vector":"FRKSEAL1 wire conformance"}')
     // Computed independently (Python hashlib/hmac) from the format in seal.ts; a Rust port must produce these bytes.
     const expected =
-      "4546465345414c31" + // "EFFSEAL1"
+      "46524b5345414c31" + // "FRKSEAL1"
       "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf" + // nonce
-      "6b7a170f3b101f88e0efecbf70d6b47c3281a9808a02218292d0b0a8070225db" + // tag
-      "b9458b2bc858472dbd41caadc054164b010d47ad9dad817c2675467cb19a782a572fb997a7dc5f7540d94f6b53d3fde02862416b82e2f333ea5b7528dcc55fbb61ff64748bb427e65b61ea" // ciphertext
+      "f1cda2d567ad09526b06776658fa22b7e05eb1a5dd1fd68f9cbda36335a4b2cd" + // tag
+      "7cfcc3ca714e2bbc7c511b97c51be0d000dd0aab87d4b287a5c04a5dcf7ccd4474541d1857e80293cab0335847bd5edc77fc6f42cedd377dde292ffc610ab608c4b4beb88b445053255583f0" // ciphertext
 
     // node:crypto, from the documented construction: SHA-256-CTR under encKey, then HMAC-SHA256 under macKey.
     const nodeHmac = (k: Uint8Array, ...parts: Array<Uint8Array>) => {
@@ -1982,8 +1982,8 @@ describe("Guard ownership, failed resume cleanup, deep cloning, and wire conform
       for (const part of parts) mac.update(part)
       return new Uint8Array(mac.digest())
     }
-    const encKey = nodeHmac(key, ascii("effscript-seal-v1 encryption\0"))
-    const macKey = nodeHmac(key, ascii("effscript-seal-v1 authentication\0"))
+    const encKey = nodeHmac(key, ascii("forkscript-seal-v1 encryption\0"))
+    const macKey = nodeHmac(key, ascii("forkscript-seal-v1 authentication\0"))
     const ciphertext = new Uint8Array(plaintext.byteLength)
     for (let block = 0; block * 32 < plaintext.byteLength; block++) {
       const counter = new Uint8Array(4)
@@ -1993,7 +1993,7 @@ describe("Guard ownership, failed resume cleanup, deep cloning, and wire conform
         ciphertext[block * 32 + i] = plaintext[block * 32 + i]! ^ stream[i]!
       }
     }
-    const magic = ascii("EFFSEAL1")
+    const magic = ascii("FRKSEAL1")
     const tag = nodeHmac(macKey, magic, ascii(domain + "\0"), nonce, ciphertext)
     const independent = hex(magic) + hex(nonce) + hex(tag) + hex(ciphertext)
     expect(independent).toBe(expected)
@@ -2004,7 +2004,7 @@ describe("Guard ownership, failed resume cleanup, deep cloning, and wire conform
     const opened = openSealed(key, domain, Uint8Array.from(Buffer.from(expected, "hex")))
     expect(opened.ok).toBe(true)
     if (opened.ok) expect(hex(opened.payload)).toBe(hex(plaintext))
-    expect(openSealed(key, "effscript-host-continuation-v1", sealed).ok).toBe(false)
+    expect(openSealed(key, "forkscript-host-continuation-v1", sealed).ok).toBe(false)
     expect(() => sealWithNonce(key, domain, plaintext, nonce.subarray(1))).toThrow("16 bytes")
   })
 })

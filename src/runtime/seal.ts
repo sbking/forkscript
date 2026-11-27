@@ -6,7 +6,7 @@
 // encrypted and then authenticated with keys derived from the runtime's continuation key (a random per-runtime secret by
 // default, or the host's `continuationKey` so processes that share it can move continuations between them):
 //
-//   envelope = MAGIC ("EFFSEAL1", 8 bytes) || nonce (16 random bytes) || tag (32) || ciphertext
+//   envelope = MAGIC ("FRKSEAL1", 8 bytes) || nonce (16 random bytes) || tag (32) || ciphertext
 //   ciphertext = payload XOR SHA-256-CTR(encKey, nonce)
 //   tag = HMAC-SHA256(macKey, MAGIC || domain || nonce || ciphertext)
 //
@@ -129,7 +129,7 @@ export const continuationKeyBytes = (key: Uint8Array | string | undefined): Uint
   return bytes
 }
 
-const MAGIC = new Uint8Array([0x45, 0x46, 0x46, 0x53, 0x45, 0x41, 0x4c, 0x31]) // "EFFSEAL1"
+const MAGIC = new Uint8Array([0x46, 0x52, 0x4b, 0x53, 0x45, 0x41, 0x4c, 0x31]) // "FRKSEAL1"
 const NONCE_BYTES = 16
 const TAG_BYTES = 32
 const NONCE_AT = MAGIC.byteLength
@@ -140,8 +140,8 @@ const HEADER_BYTES = TAG_AT + TAG_BYTES
 export const SEAL_OVERHEAD = HEADER_BYTES
 
 const encoder = new TextEncoder()
-const ENC_LABEL = encoder.encode("effscript-seal-v1 encryption\0")
-const MAC_LABEL = encoder.encode("effscript-seal-v1 authentication\0")
+const ENC_LABEL = encoder.encode("forkscript-seal-v1 encryption\0")
+const MAC_LABEL = encoder.encode("forkscript-seal-v1 authentication\0")
 const domainBytes = (domain: string) => encoder.encode(`${domain}\0`)
 
 /** The encryption and authentication keys derived from a continuation key. */

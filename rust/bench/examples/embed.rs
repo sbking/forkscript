@@ -1,6 +1,6 @@
 //! Minimal embedding: the `tools` namespace of the conformance harness, one program, print the result.
 
-use effscript::{HostValue, Runtime};
+use forkscript::{HostValue, Runtime};
 
 #[path = "../../conformance/reference.rs"]
 mod reference;

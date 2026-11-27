@@ -1,6 +1,6 @@
-# EffScript Flagship Demos
+# ForkScript Flagship Demos
 
-Four runnable TypeScript demos showing algebraic effects, multi-shot transactional worlds, delimited Promise sub-schedulers, linear resource guards, and authenticated portable continuations executing on the real EffScript VM.
+Four runnable TypeScript demos showing algebraic effects, multi-shot transactional worlds, delimited Promise sub-schedulers, linear resource guards, and authenticated portable continuations executing on the real ForkScript VM.
 
 | Demo | File | What It Proves |
 | --- | --- | --- |

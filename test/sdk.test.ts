@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test"
 import { Context, Effect as Fx } from "effect"
 import * as EffectIndex from "../src/effect/index.js"
 import * as Index from "../src/index.js"
-import { EffScript, Host, Runtime } from "../src/index.js"
+import { ForkScript, Host, Runtime } from "../src/index.js"
 
 // The guest SDK (`defineEffect`, `Effect.handler`, `Handlers`, `Effect.explorePromises`) and the host's `Host.effect`
 // seams: what crosses into a host handler, what a run in one refuses, and how the Effect adapter shoots continuations.
@@ -75,8 +75,8 @@ describe("SDK hardening", () => {
     ])
   })
 
-  it("exports the same SDK names from the package root and effscript/effect", () => {
-    for (const name of ["defineEffect", "returns", "EffScript", "Host", "Runtime", "toBytes", "fromBytes"]) {
+  it("exports the same SDK names from the package root and forkscript/effect", () => {
+    for (const name of ["defineEffect", "returns", "ForkScript", "Host", "Runtime", "toBytes", "fromBytes"]) {
       expect(name in Index).toBe(true)
       expect(name in EffectIndex).toBe(true)
     }
@@ -87,7 +87,7 @@ describe("SDK hardening", () => {
 
 describe("Host.effect seams", () => {
   const takeRuntime = (seen: Array<unknown>, options?: { readonly translate?: Runtime.Translate }) =>
-    EffScript.make({
+    ForkScript.make({
       ...options,
       effects: () => ({
         "Probe.take": Host.effect(async (arg: unknown, k) => {
@@ -127,7 +127,7 @@ describe("Host.effect seams", () => {
   it("refuses program.suspend() while a Host.effect handler is running", async () => {
     const gate = Promise.withResolvers<void>()
     const entered = Promise.withResolvers<void>()
-    const runtime = EffScript.make({
+    const runtime = ForkScript.make({
       effects: () => ({
         "Gate.wait": Host.effect(async (_arg: unknown, k) => {
           entered.resolve()
@@ -147,7 +147,7 @@ describe("Host.effect seams", () => {
 
   it("runs an Effect adapter continuation's shot with the resuming fiber's services", async () => {
     class Tag extends Context.Service<Tag, { readonly name: string }>()("Tag") {}
-    const runtime = EffectIndex.EffScript.make({
+    const runtime = EffectIndex.ForkScript.make({
       effects: () => ({
         "Ask.who": EffectIndex.Host.effect((_arg: unknown, k) =>
           Fx.map(k.resume("r"), (resumed) => (resumed.ok ? resumed.value : null)),

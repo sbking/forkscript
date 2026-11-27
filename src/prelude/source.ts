@@ -732,7 +732,7 @@ function replaceWith(matches, rest, callback) {
   return result + rest
 }
 
-// --- EffScript 3-Level Progressive Algebraic Effects SDK (compiled to pure VM bytecode!) ---
+// --- ForkScript 3-Level Progressive Algebraic Effects SDK (compiled to pure VM bytecode!) ---
 //
 // The SDK reaches the effect operations through privileged helpers ($EffectOp, $Handle, $PerformTuple, ...), never
 // through the program's Effect global, and builds its records with $Define/$ArraySet, so a program that rewrites

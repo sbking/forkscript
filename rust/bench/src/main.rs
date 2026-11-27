@@ -1,9 +1,9 @@
 //! Interpreter benchmarks, mirroring the reference `script/bench.ts`: median and fastest wall-clock milliseconds per
 //! program. Each iteration calls `execute` on the source, with one warm-up run that also checks the program succeeds.
-//! Usage: effscript-bench [--iterations N] [--filter name] [--json] [--cases DIR] [--async]
+//! Usage: forkscript-bench [--iterations N] [--filter name] [--json] [--cases DIR] [--async]
 //! `--iterations 0` runs only the warm-up, for one-shot measurements such as peak RSS.
 //!
-//! `effscript-bench --plugin [--runs N] SOURCE...` is the plugin-event benchmark instead: the conformance
+//! `forkscript-bench --plugin [--runs N] SOURCE...` is the plugin-event benchmark instead: the conformance
 //! reducer handling a `git.status` command, N warm-up runs then N timed runs, as JSON lines of µs per execute: from
 //! the source, and from the program `Runtime::compile` made of it once (`compiled_*`).
 //!
@@ -13,7 +13,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use effscript::{HostValue, Json, ProgramOptions, Runtime};
+use forkscript::{HostValue, Json, ProgramOptions, Runtime};
 use serde_json::json;
 
 mod counters;
@@ -73,7 +73,7 @@ fn main() {
     }
 
     let runtime = runtime();
-    let options = effscript::ProgramOptions::new();
+    let options = forkscript::ProgramOptions::new();
     // `--async` drives each run as a future, where a long one computes on a worker thread.
     let execute = |code: &str| {
         if future {
@@ -185,7 +185,7 @@ fn timed(
     runs: usize,
     source: &str,
     expected: &Json,
-    mut execute: impl FnMut() -> effscript::Outcome,
+    mut execute: impl FnMut() -> forkscript::Outcome,
 ) -> (f64, f64, f64, u64) {
     match execute().result {
         Ok(value) if value == *expected => {}

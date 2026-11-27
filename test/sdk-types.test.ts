@@ -7,7 +7,7 @@ declare const Effect: EffectGlobal
 declare const Handlers: HandlersGlobal
 declare const Continuation: ContinuationGlobal
 
-describe("EffScript SDK Type-Level Checks", () => {
+describe("ForkScript SDK Type-Level Checks", () => {
   it("tracks capability injection, missing capability errors, and return-type transformations in tsc", () => {
     const _typecheckOnly = () => {
       const LLM = defineEffect("LLM", {

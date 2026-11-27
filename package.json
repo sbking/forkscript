@@ -1,6 +1,6 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
-  "name": "effscript",
+  "name": "forkscript",
   "version": "0.1.0-alpha.1",
   "description": "A confined, resumable JavaScript/TypeScript VM with algebraic effects, multi-shot transactional worlds, delimited Promise sub-schedulers, and authenticated portable continuations",
   "keywords": [
@@ -17,9 +17,9 @@
     "snapshot",
     "effect"
   ],
-  "homepage": "https://github.com/effscript/effscript",
+  "homepage": "https://github.com/sbking/forkscript",
   "bugs": {
-    "url": "https://github.com/effscript/effscript/issues"
+    "url": "https://github.com/sbking/forkscript/issues"
   },
   "type": "module",
   "license": "MIT",
@@ -30,7 +30,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/effscript/effscript.git"
+    "url": "git+https://github.com/sbking/forkscript.git"
   },
   "publishConfig": {
     "access": "public"
@@ -59,7 +59,7 @@
     "check": "bun run typecheck && bun test && bun run test:roundtrip && bun run pack",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
-    "test:roundtrip": "EFFSCRIPT_ROUNDTRIP=1 bun test",
+    "test:roundtrip": "FORKSCRIPT_ROUNDTRIP=1 bun test",
     "bench": "bun run script/bench.ts",
     "prepublishOnly": "bun run build"
   },

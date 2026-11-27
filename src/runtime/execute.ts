@@ -280,7 +280,7 @@ const restoreInto = (saved: unknown, vm: Vm): Snapshot =>
     interruption: () => new Interruption(),
   })
 
-const HOST_CONTINUATION_FORMAT = "effscript-host-continuation-v1"
+const HOST_CONTINUATION_FORMAT = "forkscript-host-continuation-v1"
 
 type HostContinuationEnvelope = {
   readonly format: typeof HOST_CONTINUATION_FORMAT
@@ -321,7 +321,7 @@ const continuationShots = new WeakMap<
 
 /**
  * Runs a shot of a `Host.effect` continuation `k` under `options` rather than the run that made it: the Effect adapter
- * (`effscript/effect`) runs each shot with the resuming fiber's abort signal and services. Counts shots, refuses an
+ * (`forkscript/effect`) runs each shot with the resuming fiber's abort signal and services. Counts shots, refuses an
  * aborted continuation, and hands durable work over, as `k.resume`/`k.throw`/`k.abort` do. An abort (or a repeated
  * one) gives no result.
  */
