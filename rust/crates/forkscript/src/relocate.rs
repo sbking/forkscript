@@ -44,6 +44,7 @@ struct Cloner {
     isolate: bool,
     /// The new world the continuation's own world becomes.
     root: u32,
+    source_root: u32,
     worlds: FxHashMap<u32, u32>,
     objs: FxHashMap<Id, Id>,
     cells: FxHashMap<u32, u32>,
@@ -72,6 +73,9 @@ impl Cloner {
     /// The copy of world `w`, made on first use under the copy of its parent; a world outside the set is its own.
     /// Walks ancestors iteratively so deeply nested handler trees cannot overflow the Rust stack.
     fn world(&mut self, vm: &mut Vm, w: u32) -> u32 {
+        if w == self.source_root {
+            return self.root;
+        }
         if !self.in_set(w) {
             return w;
         }
@@ -82,6 +86,9 @@ impl Cloner {
         let mut cur = w;
         let mut np = self.root;
         while self.in_set(cur) {
+            if cur == self.source_root {
+                break;
+            }
             if let Some(&mapped) = self.worlds.get(&cur) {
                 np = mapped;
                 break;
@@ -242,15 +249,15 @@ impl Cloner {
         })
     }
 
-    fn upvals(&mut self, vm: &mut Vm, upvals: &Arc<[u32]>) -> Result<Arc<[u32]>, Value> {
-        if upvals.is_empty() {
-            return Ok(upvals.clone());
+    fn upvals(&mut self, vm: &mut Vm, upvals: &mut Arc<[u32]>) -> Result<(), Value> {
+        for index in 0..upvals.len() {
+            let old = upvals[index];
+            let new = self.cell(vm, old)?;
+            if old != new {
+                Arc::make_mut(upvals)[index] = new;
+            }
         }
-        let mut out = Vec::with_capacity(upvals.len());
-        for c in upvals.iter() {
-            out.push(self.cell(vm, *c)?);
-        }
-        Ok(Arc::from(out))
+        Ok(())
     }
 
     /// Relocates a parked frame. An async frame gets a coroutine record of its own, for the promise `asyncs` (the
@@ -264,7 +271,7 @@ impl Cloner {
         made: Option<&mut Vec<(u32, Id)>>,
     ) -> Result<(), Value> {
         self.vals(vm, &mut f.extra)?;
-        f.upvals = self.upvals(vm, &f.upvals)?;
+        self.upvals(vm, &mut f.upvals)?;
         match f.kind {
             FrameKind::Generator(g, r) => {
                 let g = self.obj(vm, g)?;
@@ -654,7 +661,7 @@ impl Cloner {
             Kind::SharedCell(v) => *v = self.val(vm, *v)?,
             Kind::Array(items) | Kind::Arguments(items) => self.vals(vm, items)?,
             Kind::Closure(c) => {
-                c.upvals = self.upvals(vm, &c.upvals)?;
+                self.upvals(vm, &mut c.upvals)?;
                 c.this = self.val(vm, c.this)?;
                 c.home = self.val(vm, c.home)?;
                 c.fields = self.val(vm, c.fields)?;
@@ -912,9 +919,10 @@ fn copy(
     let root = vm.alloc_world(vm.heap.world);
     let mut c = Cloner {
         src: Some(k),
-        set: src.worlds.clone(),
+        set: src.worlds,
         isolate: src.flags & ISOLATE != 0,
         root,
+        source_root: src.world,
         worlds: FxHashMap::default(),
         objs: FxHashMap::default(),
         cells: FxHashMap::default(),
@@ -924,7 +932,6 @@ fn copy(
         arm: Vec::new(),
         coroutines: Vec::new(),
     };
-    c.worlds.insert(src.world, root);
     if let Some((orig_outer, shot_outer)) = sub_outer {
         c.objs.insert(orig_outer, shot_outer);
     }

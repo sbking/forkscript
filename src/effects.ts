@@ -369,8 +369,8 @@ const collectWorldSubtreeParents = (vm: Vm, rootWorld: number): Array<readonly [
 /** Looks a world's parent up in the VM's record first, then in `extra` (a continuation's own record of its worlds). */
 const parentLookup = (vm: Vm, extra: ReadonlyArray<readonly [number, number]> | undefined): WorldParents => {
   if (extra === undefined || extra.length === 0) return vm.worldParents
-  const own = new Map(extra)
-  return { get: (w) => vm.worldParents.get(w) ?? own.get(w) }
+  let own: Map<number, number> | undefined
+  return { get: (w) => vm.worldParents.get(w) ?? (own ??= new Map(extra)).get(w) }
 }
 
 // --- Transactional World Graph Cloner (Bijective Subtree Remapping + Exhaustive Subclass Support) ---
@@ -546,7 +546,7 @@ export const cloneWorldGraph = (
     return fresh
   }
 
-  const memo = new Map<unknown, unknown>(options.substitutions ?? [])
+  const memo = new Map<unknown, unknown>(options.substitutions)
   // Filling in a copy (an object's properties, an array's items, a cell's value, a collection's entries) recurses into
   // what it holds. Past `CLONE_NESTING` nested fills the fill is queued instead, to run once the current one unwinds:
   // a long chain (a linked list thousands deep) clones in bounded stack, as the serializer walks it. Each copy is in the
@@ -2121,9 +2121,14 @@ const execAbortContinuation = (
     return 0
   }
   k.aborted = true
-  // A one-shot continuation that already resumed has run (or is running) its `finally` blocks in that shot: aborting
-  // it only marks it aborted.
-  if (k.spec.oneShot && k.shotState.count > 0) {
+  // An already resumed one-shot has run its cleanup. Plain isolated synchronous frames without handlers or guards
+  // have nothing to unwind: pruning this branch need not copy its entire captured graph just to discard it.
+  if (
+    (k.spec.oneShot && k.shotState.count > 0) ||
+    (k.spec.isolate && k.guards.length === 0 && k.savedDelimited === undefined &&
+      k.asyncSettling === undefined && k.asyncInner === undefined &&
+      k.frames.every((frame) => frame.mode === Mode.CALLER && frame.code.handlers.length === 0))
+  ) {
     callerFrame.regs[callerFrame.sp++] = undefined
     return 0
   }
