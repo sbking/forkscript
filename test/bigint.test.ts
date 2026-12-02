@@ -1,10 +1,36 @@
 import { describe, expect, test } from "bun:test"
 import { Host, Runtime } from "../src/index.js"
+import { checkBigIntSize, fitsBigIntSize, MAX_BIGINT_BITS } from "../src/runtime/limits.js"
 import { failure, value } from "./run.js"
 
 // BigInts live inside the program. They cross no boundary: results, host arguments and JSON need text.
 
 describe("BigInt", () => {
+  test.skipIf(process.platform !== "darwin")("imports the limits in the system JavaScriptCore", async () => {
+    const bundle = await Bun.build({
+      entrypoints: [`${import.meta.dir}/fixtures/webkit-bigint.ts`],
+      target: "browser",
+      format: "iife",
+    })
+    const source = await bundle.outputs[0]!.text()
+    const run = Bun.spawnSync(["/usr/bin/osascript", "-l", "JavaScript", "-"], {
+      stdin: Buffer.from(`function run() {\n${source}\nreturn "loaded";\n}`),
+    })
+    expect(run.exitCode, run.stderr.toString()).toBe(0)
+    expect(run.stdout.toString().trim()).toBe("loaded")
+  })
+
+  test("checks the exact magnitude limit for either sign", () => {
+    const firstOversize = 1n << BigInt(MAX_BIGINT_BITS)
+    for (const sign of [1n, -1n]) {
+      const limit = sign * (firstOversize - 1n)
+      expect(fitsBigIntSize(limit)).toBe(true)
+      expect(checkBigIntSize(limit) === limit).toBe(true)
+      expect(fitsBigIntSize(sign * firstOversize)).toBe(false)
+      expect(() => checkBigIntSize(sign * firstOversize)).toThrow("Maximum BigInt size exceeded")
+    }
+  })
+
   test("literals and arithmetic", async () => {
     expect(
       await value(`const big = 2n ** 64n

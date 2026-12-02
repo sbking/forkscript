@@ -14,11 +14,16 @@ export const MAX_VALUE_DEPTH = 32
 
 /** Most bits a BigInt may have. Past about a million bits, one multiplication, division or decimal conversion can take tens of milliseconds. */
 export const MAX_BIGINT_BITS = 1 << 20
-// Both bounds are made once: negating a million-bit BigInt on every check would copy it each time.
-const bigintBound = 1n << BigInt(MAX_BIGINT_BITS)
-const negativeBigintBound = -bigintBound
+const MAX_BIGINT_SHIFT = BigInt(MAX_BIGINT_BITS)
+// Fast-path guard stays well below WebKit/JavaScriptCore's 2^20-bit BigInt allocation ceiling
+// (materializing `1n << 1048576n` at module load throws RangeError in Safari/WebKit).
+const FAST_BIGINT_BOUND = 1n << 1024n
+const NEG_FAST_BIGINT_BOUND = -FAST_BIGINT_BOUND
 
-export const fitsBigIntSize = (value: bigint): boolean => value < bigintBound && value > negativeBigintBound
+export const fitsBigIntSize = (value: bigint): boolean => {
+  if (value < FAST_BIGINT_BOUND && value > NEG_FAST_BIGINT_BOUND) return true
+  return ((value < 0n ? -value : value) >> MAX_BIGINT_SHIFT) === 0n
+}
 
 export const checkBigIntSize = (value: bigint): bigint => {
   if (!fitsBigIntSize(value)) throw rangeError("Maximum BigInt size exceeded")
