@@ -879,6 +879,20 @@ function Effect$collector(effectDef, implOrFactory, options) {
 // ready job, and forks for another only while the forks taken so far leave room for one more result.
 function Effect$explorePromises(asyncFn, options) {
   const maxBranches = options && typeof options.maxBranches === "number" ? options.maxBranches : 1024
+  return effExplorePromises(asyncFn, maxBranches, false)
+}
+
+function Effect$explorePromisesReport(asyncFn, options) {
+  if (typeof asyncFn !== "function") $Throw("TypeError", "Effect.explorePromisesReport expects a function as its first argument.")
+  const requested = $IsObject(options) ? options.maxBranches : undefined
+  const maxBranches = requested === undefined ? 1024 : requested
+  if (!(typeof maxBranches === "number" && maxBranches >= 1 && maxBranches <= 9007199254740991 && maxBranches % 1 === 0)) {
+    $Throw("RangeError", "maxBranches must be a positive safe integer.")
+  }
+  return effExplorePromises(asyncFn, maxBranches, true)
+}
+
+function effExplorePromises(asyncFn, maxBranches, report) {
   const forks = $Shared(0)
   const clauses = {
     return(value) {
@@ -892,7 +906,10 @@ function Effect$explorePromises(asyncFn, options) {
       const out = []
       for (let i = 0; i < readyCount; i++) {
         if (i > 0) {
-          if (forks.value + 1 >= maxBranches) break
+          if (forks.value === null || forks.value + 1 >= maxBranches) {
+            forks.value = null
+            break
+          }
           forks.value++
         }
         const branchResults = k.resume(i)
@@ -906,7 +923,8 @@ function Effect$explorePromises(asyncFn, options) {
     },
     true,
   )
-  return $Handle(() => $RunDelimited(asyncFn), clauses, undefined)
+  const outcomes = $Handle(() => $RunDelimited(asyncFn), clauses, undefined)
+  return report ? { outcomes, truncated: forks.value === null, exploredBranches: outcomes.length, maxBranches } : outcomes
 }
 
 function effMakePipeline(entries) {

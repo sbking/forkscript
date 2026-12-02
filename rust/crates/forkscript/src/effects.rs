@@ -56,6 +56,7 @@ pub const SDK_INTERCEPT: u16 = 9;
 pub const SDK_PIPELINE: u16 = 10;
 pub const HOST_EFFECT_WAIT: u16 = 11;
 pub const SUSPEND_SERIALIZE: u16 = 12;
+const EXPLORE_REPORT: u16 = 13;
 
 /// `HandlerSpec::flags` and `Cont::flags`.
 pub const SHALLOW: u8 = 1;
@@ -401,6 +402,7 @@ pub fn setup(vm: &mut Vm) {
             ("guard", 1, effect_guard),
             ("runDelimited", 1, effect_run_delimited),
             ("explorePromises", 2, effect_explore_promises),
+            ("explorePromisesReport", 2, effect_explore_promises_report),
             ("intercept", 3, sdk_effect_intercept),
             ("handler", 3, sdk_effect_handler),
             ("collector", 3, sdk_effect_collector),
@@ -1160,6 +1162,7 @@ pub(crate) fn step(vm: &mut Vm, sub: u16, fr: Slots, input: Input) -> Result<Ste
         FORK_RESUME => fork_resume_step(vm, fr, input),
         DELIMITED_RUN => delimited_run_step(vm, fr, input),
         EXPLORE_SCHEDULE => explore_schedule_step(vm, fr, input),
+        EXPLORE_REPORT => explore_report_step(vm, fr, input),
         SDK_APPLY => sdk_apply_step(vm, fr, input),
         SDK_CALL => sdk_call_step(vm, fr, input),
         SDK_INTERCEPT => sdk_intercept_step(vm, fr, input),
@@ -1722,29 +1725,94 @@ fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
 }
 
 fn effect_explore_promises(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+    explore_promises(vm, args, callee, false)
+}
+
+fn effect_explore_promises_report(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+    explore_promises(vm, args, callee, true)
+}
+
+fn explore_promises(vm: &mut Vm, args: &[Value], callee: Id, report: bool) -> Res {
     let async_fn = arg(args, 0);
     if !vm.is_callable(&async_fn) {
-        return Err(
-            vm.type_error("Effect.explorePromises expects a function as its first argument.")
-        );
+        return Err(vm.type_error(if report {
+            "Effect.explorePromisesReport expects a function as its first argument."
+        } else {
+            "Effect.explorePromises expects a function as its first argument."
+        }));
     }
     let mut max_branches = 1024.0;
     let opts = arg(args, 1);
     if let Value::Obj(_) = opts {
         let k = vm.atoms.intern_static("maxBranches");
-        if let Value::Num(n) = vm.get(&opts, k)?
-            && !n.is_nan()
-        {
-            max_branches = n;
+        match vm.get(&opts, k)? {
+            Value::Num(n) if report || !n.is_nan() => max_branches = n,
+            Value::Undef => (),
+            _ if report => {
+                return Err(vm.range_error("maxBranches must be a positive safe integer."));
+            }
+            _ => (),
         }
     }
+    if report
+        && (!(1.0..=9_007_199_254_740_991.0).contains(&max_branches) || max_branches.fract() != 0.0)
+    {
+        return Err(vm.range_error("maxBranches must be a positive safe integer."));
+    }
+    let budget = Value::Obj(new_shot_state(vm));
+    let max = Value::Num(max_branches);
+    if report {
+        vm.enter_native_sub(
+            NativeOp::Effects,
+            EXPLORE_REPORT,
+            callee,
+            Value::Undef,
+            &[async_fn, budget, max],
+        )
+    } else {
+        start_exploration(vm, async_fn, budget, max, Value::Obj(callee))
+    }
+}
+
+fn explore_report_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
+    let budget = fr.get(vm, 1);
+    let max = fr.get(vm, 2);
+    match input {
+        Input::Start => {
+            start_exploration(vm, fr.get(vm, 0), budget, max, fr.callee(vm).get())?;
+            Ok(Step::Pushed)
+        }
+        Input::Returned(result) | Input::Finished(result) => {
+            let outcomes = result.get();
+            let count = outcomes.as_obj().map_or(0, |id| vm.array_len(id));
+            let truncated = budget.as_obj().is_some_and(|id| {
+                matches!(vm.heap[id as usize].kind, Kind::SharedCell(Value::Null))
+            });
+            let report = vm.new_object();
+            for (name, value) in [
+                ("outcomes", outcomes),
+                ("truncated", Value::Bool(truncated)),
+                ("exploredBranches", Value::Num(count as f64)),
+                ("maxBranches", max),
+            ] {
+                let key = vm.atoms.intern_static(name);
+                vm.define(report, key, value);
+            }
+            Ok(Step::Done(Value::Obj(report)))
+        }
+        Input::Threw(error) => Err(error),
+    }
+}
+
+fn start_exploration(
+    vm: &mut Vm,
+    async_fn: Value,
+    budget: Value,
+    max: Value,
+    callee: Value,
+) -> Res {
     let world = std::mem::take(&mut vm.heap.world);
-    let cell_proto = vm.realm.std.shared_cell;
-    let seen = vm.alloc(Obj::new(
-        Some(cell_proto),
-        Kind::SharedCell(Value::Num(0.0)),
-    ));
-    let state = vm.new_array(vec![Value::Obj(seen), Value::Num(max_branches)]);
+    let state = vm.new_array(vec![budget, max]);
     let body = vm.native_fn("", 0, explore_body, async_fn);
     let ret = vm.native_fn("return", 1, explore_return, Value::Undef);
     let sched_clause = vm.native_fn("Effect.Schedule", 2, explore_schedule, state);
@@ -1757,7 +1825,7 @@ fn effect_explore_promises(vm: &mut Vm, _this: Value, args: &[Value], callee: Id
         throw: Value::Undef,
         flags: ISOLATE,
     };
-    enter_handle_spec(vm, body, spec, false, Value::Obj(callee))
+    enter_handle_spec(vm, body, spec, false, callee)
 }
 
 fn explore_body(vm: &mut Vm, _this: Value, _args: &[Value], callee: Id) -> Res {
@@ -1866,13 +1934,19 @@ fn explore_schedule_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, V
     {
         let cur = match &vm.heap[seen_id as usize].kind {
             Kind::SharedCell(Value::Num(n)) => *n,
+            Kind::SharedCell(Value::Null) => return Ok(Step::Done(out)),
             _ => 0.0,
         };
-        if cur + 1.0 >= max_branches {
-            return Ok(Step::Done(out));
-        }
+        let cutoff = cur + 1.0 >= max_branches;
         if let Kind::SharedCell(v) = &mut vm.heap[seen_id as usize].kind {
-            *v = Value::Num(cur + 1.0);
+            *v = if cutoff {
+                Value::Null
+            } else {
+                Value::Num(cur + 1.0)
+            };
+        }
+        if cutoff {
+            return Ok(Step::Done(out));
         }
     }
     fr.set_index(vm, ES_IDX, idx + 1);

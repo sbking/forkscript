@@ -368,6 +368,13 @@ export type PromiseInterleaving<T> = {
   readonly schedule: ReadonlyArray<number>
 }
 
+export type PromiseExplorationReport<T> = {
+  readonly outcomes: Array<PromiseInterleaving<T>>
+  readonly truncated: boolean
+  readonly exploredBranches: number
+  readonly maxBranches: number
+}
+
 // --- Guest Global Declarations (for `.ts` files authoring guest programs) ---
 
 export type EffectGlobal = {
@@ -412,6 +419,10 @@ export type EffectGlobal = {
     asyncFn: () => Promise<T>,
     options?: { readonly maxBranches?: number },
   ): Array<PromiseInterleaving<T>>
+  explorePromisesReport<T>(
+    asyncFn: () => Promise<T>,
+    options?: { readonly maxBranches?: number },
+  ): PromiseExplorationReport<T>
   serialize(k: Continuation<any, any>): Uint8Array
   deserialize<Arg = any, Out = any>(bytes: Uint8Array): Continuation<Arg, Out>
 }

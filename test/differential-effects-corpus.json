@@ -287,5 +287,21 @@
       "valid": "1970-01-01T00:00:00.000Z",
       "query": "q=a+b&n=1"
     }
+  },
+  {
+    "name": "36_explore_promises_report_exact_fit_and_unvisited_sibling",
+    "code": "const completed = Effect.shared(0);\nconst fn = async () => { const deposits = []; async function deposit(amount) { await null; const balance = deposits.length; await null; deposits.push(balance + amount); } await Promise.all([deposit(1), deposit(2)]); completed.value++; return deposits; };\nconst legacy = Effect.explorePromises(fn);\nfunction check(limit) { completed.value = 0; const r = Effect.explorePromisesReport(fn, { maxBranches: limit }); return [completed.value, r.outcomes.length, r.truncated, r.exploredBranches, r.maxBranches, JSON.stringify(r.outcomes) === JSON.stringify(legacy.slice(0, limit))]; }\nreturn [check(20), check(19), check(1), Effect.explorePromisesReport(async () => 7, { maxBranches: 1 }), Effect.explorePromisesReport(async () => 7).maxBranches];",
+    "expected": [
+      [20, 20, false, 20, 20, true],
+      [19, 19, true, 19, 19, true],
+      [1, 1, true, 1, 1, true],
+      { "outcomes": [{ "value": 7, "schedule": [] }], "truncated": false, "exploredBranches": 1, "maxBranches": 1 },
+      1024
+    ]
+  },
+  {
+    "name": "37_explore_report_validates_the_budget_before_running_any_guest_job",
+    "code": "let calls = 0; const fn = async () => ++calls; const errors = []; for (const maxBranches of [0, -1, 2.5, NaN, Infinity, '1', null]) { try { Effect.explorePromisesReport(fn, { maxBranches }); } catch (e) { errors.push(e.name); } }\ntry { Effect.explorePromisesReport(null); } catch (e) { errors.push(e.message); } return [calls, errors];",
+    "expected": [0, ["RangeError", "RangeError", "RangeError", "RangeError", "RangeError", "RangeError", "RangeError", "Effect.explorePromisesReport expects a function as its first argument."]]
   }
 ]

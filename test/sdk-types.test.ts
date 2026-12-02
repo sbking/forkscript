@@ -111,7 +111,9 @@ describe("ForkScript SDK Type-Level Checks", () => {
         return n
       }
 
-      return { winners, winners2, nested, _embedRes, _level3 }
+      const report = Effect.explorePromisesReport(async () => "done", { maxBranches: 1 })
+      const values: string[] = report.outcomes.map((outcome) => outcome.value)
+      return { winners, winners2, nested, _embedRes, _level3, values }
     }
 
     expect(typeof _typecheckOnly).toBe("function")

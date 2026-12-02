@@ -48,6 +48,7 @@ export {
   type InterceptImpl,
   type Jsonify,
   type PromiseInterleaving,
+  type PromiseExplorationReport,
   type ResourceGuard,
   type ResourceGuardOptions,
   type SharedCell,
