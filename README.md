@@ -1,22 +1,21 @@
 # ForkScript
 
-**Save-scum your JavaScript.**
+ForkScript is an MIT-licensed fork of [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly) that adds algebraic effects and multi-shot branching to its confined JavaScript bytecode VM, across both the **TypeScript** and **pure Rust** implementations.
 
-ForkScript is a sandboxed JavaScript/TypeScript VM built on [PsychoScript](https://github.com/anomalyco/psychoscript), a confined bytecode interpreter by [Anomaly](https://anoma.ly). It comes in two implementations, **TypeScript** and **pure Rust**, and it lets you treat a running program like a video-game save file:
+Upstream PsychoScript already pauses a running program and serializes its stack and heap. On top of that foundation, ForkScript lets ordinary JavaScript pause mid-function and branch down multiple isolated paths:
 
-- Pause a function in the middle and save its call stack, loops, and local variables as a few KB of encrypted bytes (about 1 KB in Rust). Store them in Postgres or a URL and wake the function up days later on another server.
-- Resume the same paused line several times with different answers. Each branch works on its own copy of the objects it creates, so branches can't trample each other, and you keep whichever outcome wins.
-- Abort a branch you don't want. Its `finally` blocks still run, but its `catch` blocks don't, so untrusted code can't swallow the cancellation.
-- Find async race conditions deterministically: ForkScript can run ordinary `async`/`await` and `Promise.all` code under every possible ordering of its promise jobs.
+- **Swappable algebraic effect handlers:** declare named operations and layer middleware, branch collectors, custom handlers, or server-side host effects without changing guest code.
+- **Multi-shot branching with isolated state:** resume the same paused point multiple times with different answers. Each branch mutates its own copy of the objects it creates inside the active handler — no manual cloning or undo code — while explicit shared cells let branches coordinate counters or budgets on purpose.
+- **Uncatchable cancellation with cleanup:** abort an unwanted branch so its `finally` blocks and resource guards still run while its `catch` blocks are skipped.
+- **Deterministic `async`/`await` race exploration:** run ordinary `async`/`await` and `Promise.all` code across promise scheduling orders up to a configurable branch budget.
+- **Authenticated encrypted continuations:** seal a captured continuation into encrypted bytes (around 1–2 KB for small frames in Rust), store it in Postgres or a URL, and wake it later on another server, even with different host effects.
 
-Guest code is ordinary TypeScript or JavaScript, with no custom syntax. Programs that don't use effects pay no added interpreter overhead: they run within 2% of upstream PsychoScript on its own benchmark suite (see [Benchmarks](#benchmarks)).
+Guest code is ordinary JavaScript (or TypeScript in the TypeScript runtime, stripped on the host), with no custom syntax. On upstream PsychoScript's benchmarks, programs without effects ran within 2% of upstream on geometric mean wall time (see [Benchmarks](#benchmarks)). The TypeScript and Rust VMs are checked against each other on a shared differential suite of 37 programs, on top of the language conformance tests inherited from PsychoScript.
 
 ### Where ForkScript fits (and where it doesn't)
 
-- **Good fits:** sandboxed tool scripts for AI agents that pause for human approval; tree search and rollouts that need to rewind state; multi-step, multi-tab web flows written as straight-line code; deterministic tests of state machines and async interleavings.
-- **Not a fit:** ForkScript is a confined bytecode interpreter, not V8. CPU-heavy code runs much slower than under a JIT, and guest code has no ambient I/O (`fetch`, `fs`, timers) and can't load npm packages, so it isn't a drop-in runtime for Node services. It reaches the outside world only through the functions and effects your host hands it.
-
-ForkScript keeps PsychoScript's sandbox guarantees (no ambient I/O, no `eval`, no prototype mutation). The TypeScript and Rust VMs are checked against each other with a shared differential suite of 32 multi-feature effect programs, on top of the language conformance tests inherited from PsychoScript.
+- **Good fits:** sandboxed tool scripts for AI agents that pause for human approval or branch across candidate actions; tree search and rollouts that rewind mutable state; multi-step, multi-tab web flows written as straight-line code; deterministic tests of state machines and async interleavings.
+- **Not a fit:** ForkScript is a confined bytecode interpreter, not a JIT engine like V8, so it isn't meant for CPU-heavy compute. It keeps PsychoScript's sandbox guarantees — per-run prototypes, no `eval`, no npm package loading, and no ambient I/O (`fetch`, `fs`, timers) — so guest code reaches the outside world only through the functions and effects your host hands it.
 
 ---
 
@@ -37,7 +36,7 @@ npm install --save-dev @forkscript/content-mapper@alpha
 ```toml
 # Pure Rust embeddable VM (no Node, Bun, or external JS engine)
 [dependencies]
-forkscript = "0.1.0-alpha.1"
+forkscript = "0.1.0-alpha.2"
 ```
 
 ---
@@ -46,8 +45,8 @@ forkscript = "0.1.0-alpha.1"
 
 Think of `try`/`catch`, except the `catch` handler also gets **`k`**, a handle on "the rest of the function, starting right after the pause":
 
-1. Code inside a sandboxed script calls an effect (like `Search.choose(["a", "b"])` or `Effect.perform("WaitForApproval", draft)`).
-2. Execution pauses on that exact line and jumps out to whoever is handling it — either a handler pipeline inside the script (`Handlers.use(...)`) or a handler in your Node/Rust server (`Host.effect(...)`).
+1. Code inside a sandboxed script calls a declared effect (like `Search.choose(["a", "b"])` or `Approval.wait(draft)`).
+2. Execution pauses on that exact line and jumps out to whoever is handling it — either a handler pipeline inside the script (`Handlers.use(...)`) or a handler in your Node, Bun, or Rust host (`Host.effect(...)`).
 3. That handler receives **`k`** and decides what happens next:
    - Call **`k.resume(answer)`** once to hand back a value and keep going.
    - Call **`k.resume(a)`**, then **`k.resume(b)`** on the *same* `k` to fork that paused moment into independent, isolated timelines.
@@ -201,35 +200,40 @@ import { ForkScript, Host } from "forkscript"
 const continuationKey = crypto.getRandomValues(new Uint8Array(32))
 let savedBytes: Uint8Array | undefined
 
-// Worker A: the script pauses at WaitForApproval; the server saves the sealed bytes and answers for now
+// Worker A: the script pauses at Approval.wait(...); the server saves the sealed bytes and answers for now
 const workerA = ForkScript.make({
   continuationKey,
   effects: () => ({
-    WaitForApproval: Host.effect((request, k) => {
+    "Approval.wait": Host.effect((request: { amount: number }, k) => {
       savedBytes = k.toBytes()
       return { status: "waiting", amount: request.amount }
     }),
   }),
 })
 
-const paused = await workerA.run(({ Effect }, order) => {
-  const approved = Effect.perform<boolean>("WaitForApproval", { amount: order.amount })
+const paused = await workerA.run(({ defineEffect, returns }, order) => {
+  const Approval = defineEffect("Approval", {
+    wait: (request: { amount: number }) => returns<boolean>(),
+  })
+  const approved = Approval.wait({ amount: order.amount })
   return approved ? `charged ${order.amount} ${order.currency}` : "cancelled"
 }, { amount: 250, currency: "USD" })
 // { ok: true, value: { status: "waiting", amount: 250 }, metadata: null }
 
+if (!savedBytes) throw new Error("Expected paused continuation")
+
 // Worker B, days later in another process: the same key opens the bytes, and the script continues right after
-// the pause, with `true` as WaitForApproval's answer
+// the pause, with `true` as Approval.wait's answer
 const workerB = ForkScript.make({ continuationKey })
-const resumed = await workerB.resumeContinuation(savedBytes!, true)
+const resumed = await workerB.resumeContinuation(savedBytes, true)
 // { ok: true, value: "charged 250 USD", metadata: null }
 ```
 
-Host effects are looked up by op name, which is why the guest performs the string `"WaitForApproval"` (with `Effect.perform<boolean>` typing the answer). Worker B needs the same host `globals` as worker A, but not the same `effects`.
+A `defineEffect("Approval", { wait })` operation dispatches under the name `"Approval.wait"`, which the server matches in `effects`. Worker B needs the same host `globals` as worker A, but not the same `effects`.
 
 The bytes are sealed, not single-use: anyone holding a copy can resume it again. If you hand them out in a URL, record each continuation as used (by an ID in your database, say) and refuse a second resume.
 
-The Rust VM does the same from a Rust host. Both implementations seal with the same `FRKSEAL1` envelope format, but what's inside is each VM's own state, so TypeScript bytes resume in the TypeScript VM and Rust bytes in the Rust VM. TypeScript bundles the bytecode the continuation needs; Rust binds the program's SHA-256 and resumes only into the same program.
+The Rust VM does the same from a Rust host. Both implementations seal with the same `FRKSEAL1` envelope format, carrying each VM's own internal state, so TypeScript bytes resume in the TypeScript VM and Rust bytes in the Rust VM. (For guest `k.toBytes()` inside a script, TypeScript bundles the bytecode units it needs, while Rust binds the program's SHA-256 and resumes only into the same program.)
 
 ```rust
 use forkscript::{HostEffect, HostValue, Runtime};
@@ -240,12 +244,15 @@ let saved = Arc::new(Mutex::new(None::<Vec<u8>>));
 let slot = saved.clone();
 let worker_a = Runtime::make().continuation_key(key).effects(move |_| {
     let slot = slot.clone();
-    [("WaitForApproval", HostEffect::new(move |_order, k, _| {
+    [("Approval.wait", HostEffect::new(move |_amount, k, _| {
         *slot.lock().unwrap() = Some(k.to_bytes()); // seal the paused call stack
         Ok(HostValue::from("waiting"))
     }))]
 });
-worker_a.execute(r#"return Effect.perform("WaitForApproval", 250) ? "charged 250" : "cancelled""#);
+worker_a.execute(r#"
+    const Approval = defineEffect("Approval", { wait: (amount) => returns() });
+    return Approval.wait(250) ? "charged 250" : "cancelled";
+"#);
 
 let worker_b = Runtime::make().continuation_key(key);
 let bytes = saved.lock().unwrap().take().unwrap();
@@ -283,6 +290,8 @@ const result = await runtime.run(({ Effect }) => {
 
 All 20 interleavings run, and two of the three final balances (110 and 125) are lost updates: one deposit read the balance before the other wrote it.
 
+Use `Effect.explorePromisesReport(fn, { maxBranches: 20 })` when you need to know whether a search finished. It returns `{ outcomes, truncated, exploredBranches, maxBranches }`. For this example a cap of 20 returns 20 outcomes and `truncated: false`; a cap of 19 returns the first 19 and `truncated: true`. The report takes a positive safe integer budget (default 1024), and `exploredBranches` counts schedules, not distinct balances.
+
 ### 5. Keep guest code in its own file
 
 When guest code lives on disk or in a database, write it as a plain `.ts` program and add one reference line for the guest built-ins' types. That line works through `declare global`, which TypeScript applies to every file in the same program, not just the file that has the line. So give guest files their own folder and `tsconfig.json`, and keep that folder out of your host's `tsconfig.json`:
@@ -318,8 +327,11 @@ const tryEach = Effect.collector(Branch, {
 })
 
 const totals = Handlers.use(tryEach).run(() => {
+  const cart = { total: 100 }
   const coupon = Branch.choose(coupons)
-  return { coupon, total: coupon === "SAVE20" ? 80 : 50 }
+  if (coupon === "SAVE20") cart.total -= 20
+  else cart.total /= 2
+  return { coupon, total: cart.total }
 })
 
 totals // the program's result: its last expression, as in a REPL
@@ -421,7 +433,7 @@ Both guest continuations (`k.toBytes()` / `Continuation.fromBytes(bytes)`) and h
 ForkScript inherits PsychoScript's strict confinement model:
 - **No ambient I/O:** No `fetch`, `fs`, `process`, timers, or host globals — guest code only sees capabilities passed explicitly in `globals` or `effects`.
 - **No dynamic code or prototype mutation:** Strict mode only; no `eval`, `Function`, `with`, `Object.setPrototypeOf`, `__proto__`, `Proxy`, or `Reflect`.
-- **Unforgeable lexical capabilities:** `Effect.op("Name")` (and `defineEffect(..., { lexical: true })`) creates lexical capabilities that cannot be intercepted by string name or wildcard handlers.
+- **Unforgeable lexical capabilities:** `defineEffect(..., { lexical: true })` (or the low-level `Effect.op("Name")` primitive) creates lexical capabilities that cannot be intercepted by string name or wildcard handlers.
 - **Resource bounds:** `limits.timeoutMs`, `limits.maxOutputBytes`, plus Rust-specific `Limits::max_heap_bytes`, `Clock::ThreadCpu`, `Limits::slice_ms`, and `Limits::max_value_depth`. See [`rust/README.md`](rust/README.md) and [`interpreter-support.md`](interpreter-support.md).
 
 ---

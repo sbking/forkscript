@@ -155,6 +155,30 @@ describe("runtime.run", () => {
     expect(valueOf(result)).toEqual({ runs: 20, balances: [110, 125, 135] })
   })
 
+  it("reports whether Effect.explorePromisesReport finished within its branch budget", async () => {
+    const result = await runtime.run(({ Effect }) => {
+      const search = async () => {
+        const account = { balance: 100 }
+        async function deposit(amount: number) {
+          await Promise.resolve()
+          const current = account.balance
+          await Promise.resolve()
+          account.balance = current + amount
+        }
+        await Promise.all([deposit(10), deposit(25)])
+        return account.balance
+      }
+      return [20, 19].map((maxBranches) => {
+        const report = Effect.explorePromisesReport(search, { maxBranches })
+        return [report.outcomes.length, report.truncated, report.exploredBranches, report.maxBranches]
+      })
+    })
+    expect(valueOf(result)).toEqual([
+      [20, false, 20, 20],
+      [19, true, 19, 19],
+    ])
+  })
+
   it("round-trips a guest continuation through Continuation.fromBytes", async () => {
     const result = await runtime.run(({ defineEffect, returns, Effect, Handlers, Continuation }) => {
       const Ask = defineEffect("Ask", { number: () => returns<number>() })
@@ -166,28 +190,37 @@ describe("runtime.run", () => {
     expect(valueOf(result)).toEqual([[11], [42]])
   })
 
-  it("pauses at a Host.effect, saves k.toBytes(), and resumes in another runtime", async () => {
+  it("pauses at a declared Host.effect, saves k.toBytes(), and resumes in another runtime", async () => {
+    // Mirrors the README's "Pause to encrypted bytes, resume days later on another server" example.
     const continuationKey = crypto.getRandomValues(new Uint8Array(32))
-    let saved: Uint8Array | undefined
+    let savedBytes: Uint8Array | undefined
     const workerA = ForkScript.make({
       continuationKey,
       effects: () => ({
-        WaitForApproval: Host.effect((_draft, k) => {
-          saved = k.toBytes()
-          return { status: "waiting" }
+        "Approval.wait": Host.effect((request: { amount: number }, k) => {
+          savedBytes = k.toBytes()
+          return { status: "waiting", amount: request.amount }
         }),
       }),
     })
-    const paused = await workerA.run(({ Effect }, draft) => {
-      const approved = Effect.perform<boolean>("WaitForApproval", draft)
-      return approved ? `charged ${draft.amount}` : "cancelled"
+    const paused = await workerA.run(({ defineEffect, returns }, order) => {
+      const Approval = defineEffect("Approval", {
+        wait: (request: { amount: number }) => returns<boolean>(),
+      })
+      const approved = Approval.wait({ amount: order.amount })
+      return approved ? `charged ${order.amount} ${order.currency}` : "cancelled"
     }, { amount: 250, currency: "USD" })
-    expect(valueOf(paused)).toEqual({ status: "waiting" })
-    expect(saved).toBeInstanceOf(Uint8Array)
+    // `paused` is typed from the guest function's return (a string), but the host effect answered first with its own
+    // value, so the result holds that instead.
+    expect(paused as unknown).toEqual({ ok: true, value: { status: "waiting", amount: 250 }, metadata: null })
 
-    const workerB = ForkScript.make({ continuationKey, effects: () => ({ WaitForApproval: Host.fn(() => true) }) })
-    expect(valueOf(await workerB.resumeContinuation(saved!, true))).toBe("charged 250")
-    expect(valueOf(await workerB.resumeContinuation(saved!, false))).toBe("cancelled")
+    if (!savedBytes) throw new Error("Expected paused continuation")
+
+    // Worker B has the same key but none of worker A's effects.
+    const workerB = ForkScript.make({ continuationKey })
+    const resumed = await workerB.resumeContinuation(savedBytes, true)
+    expect(resumed).toEqual({ ok: true, value: "charged 250 USD", metadata: null })
+    expect(valueOf(await workerB.resumeContinuation(savedBytes, false))).toBe("cancelled")
   })
 
   it("runs confined: a host variable the function closes over is a ReferenceError in the VM", async () => {
