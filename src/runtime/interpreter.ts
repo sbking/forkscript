@@ -37,7 +37,7 @@ export class Interpreter<R> {
   readonly hostNamespaces = new Map<string, NamespaceHandler>()
   /** Host effect comodels registered via `Runtime.make({ effects })`, keyed by effect op name. */
   readonly hostEffects = new Map<string, Value>()
-  /** Full host algebraic effect handlers (`Host.effect((arg, k, call) => ...)`), keyed by effect op name. */
+  /** Full host algebraic effect handlers (`Host.fx((arg, k, call) => ...)`), keyed by effect op name. */
   readonly hostEffectHandlers = new Map<string, EffectHandler<unknown>>()
   /** The secret that seals and authenticates this runtime's continuation bytes (see `Options.continuationKey`). */
   readonly continuationKey: Uint8Array
@@ -68,7 +68,7 @@ export class Interpreter<R> {
     readonly globals?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
     /** Host effect comodels (keyed by effect op name) invoked when guest code performs an unhandled named op. */
     readonly effects?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
-    /** Full host algebraic effect handlers (`Host.effect((arg, k, call) => ...)`) keyed by effect op name. */
+    /** Full host algebraic effect handlers (`Host.fx((arg, k, call) => ...)`) keyed by effect op name. */
     readonly effectHandlers?: ReadonlyArray<readonly [string, EffectHandler<unknown>]>
     /** Data bound for this program, part of its saved state; host globals of the same name win. */
     readonly bindings?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>

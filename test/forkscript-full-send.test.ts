@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test"
-import { Context, Effect as Fx } from "effect"
+import { Context, Effect } from "effect"
 import { ForkScript, Host } from "../src/index.js"
 import { ForkScript as EffectForkScript, Host as EffectHost } from "../src/effect/index.js"
 
@@ -13,7 +13,7 @@ const runTS = async (code: string, options?: Parameters<typeof ForkScript.make>[
 }
 
 describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", () => {
-  it("runs 100% valid TypeScript with defineEffect, 3-level handlers, flat pipelines, and dual ambient/capability styles", async () => {
+  it("runs 100% valid TypeScript with Fx.define, 3-level handlers, flat pipelines, and dual ambient/capability styles", async () => {
     const val = await runTS(`
       interface Issue {
         id: string
@@ -25,21 +25,16 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
         files: Record<string, string>
       }
 
-      const LLM = defineEffect("LLM", {
-        complete: (prompt: string) => returns<string>(),
-      })
-      const FS = defineEffect("FS", {
-        read: (path: string) => returns<string>(),
-        write: (path: string, content: string) => returns<void>(),
-        snapshot: () => returns<Record<string, string>>(),
-      })
-      const Search = defineEffect("Search", {
-        branch: <T>(options: T[]) => returns<T>(),
-        prune: (reason?: string) => returns<never>(),
-      })
+      const LLM = Fx.define<{ complete(prompt: string): string }>("LLM")
+      const FS = Fx.define<{
+        read(path: string): string
+        write(path: string, content: string): void
+        snapshot(): Record<string, string>
+      }>("FS")
+      const Search = Fx.define<{ branch<T>(options: T[]): T; prune(reason?: string): never }>("Search")
 
       // Level 1 middleware: live/mock LLM (no k!)
-      const mockLLM = Effect.intercept(LLM, {
+      const mockLLM = Fx.intercept(LLM, {
         complete(prompt: string) {
           return "llm:" + prompt
         },
@@ -47,7 +42,7 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
 
       // Level 1 middleware: stateful per-branch copy-on-write overlay FS (no k!)
       const overlayFS = (base: Record<string, string>) =>
-        Effect.intercept(FS, () => {
+        Fx.intercept(FS, () => {
           const files: Record<string, string> = { ...base }
           return {
             read(path: string) {
@@ -64,7 +59,7 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
 
       // Level 1 middleware: shared dollar budget delegating via next(prompt)
       const withBudget = (spent: { value: number }, maxDollars: number) =>
-        Effect.intercept(LLM, {
+        Fx.intercept(LLM, {
           complete(prompt: string, next: (p: string) => string) {
             if (spent.value >= maxDollars) {
               return Search.prune("budget exceeded")
@@ -76,7 +71,7 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
 
       // Level 2 control-flow handler: beam search with k.resume + k.abort + return clause
       const beamSearch = ({ maxBranches }: { maxBranches: number }) =>
-        Effect.collector(Search, {
+        Fx.collector(Search, {
           return(val: Winner) {
             return [val]
           },
@@ -110,10 +105,10 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
         return { strategy, patch, files: cap.fs.snapshot() }
       }
 
-      const spent = Effect.shared(0)
+      const spent = Fx.shared(0)
       // Notice: beamSearch outside overlayFS => each branch gets its own isolated overlayFS!
       // withBudget inside beamSearch => Search.prune cleanly aborts just the over-budget branch!
-      const winners = Handlers
+      const winners = Fx
         .use(mockLLM)
         .use(beamSearch({ maxBranches: 3 }))
         .use(overlayFS({ "app.ts": "v0" }))
@@ -121,7 +116,7 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
         .run(fixBugAmbient, { id: "BUG-1", title: "fix" })
 
       // Reusable preset pipeline with capability injection ('provide' + 'runWith')
-      const dryRun = Handlers
+      const dryRun = Fx
         .provide("llm", mockLLM)
         .provide("search", beamSearch({ maxBranches: 2 }))
         .provide("fs", overlayFS({ "out.ts": "" }))
@@ -146,12 +141,12 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
 
   it("unwinds finally blocks (skipping catch) on k.abort() and enforces linear/affine resource guards", async () => {
     const val = await runTS(`
-      const Pause = Effect.op("Pause")
+      const Pause = Fx.op("Pause")
       const events: string[] = []
 
       // 1. k.abort() skips user catch blocks, runs inner + outer finally blocks, and runs guard onAbort!
-      const abortOutcome = Effect.handle(() => {
-        const g = Effect.guard({
+      const abortOutcome = Fx.handle(() => {
+        const g = Fx.guard({
           name: "db-conn",
           onAbort(reason: unknown) {
             events.push("guard:abort:" + String(reason))
@@ -160,7 +155,7 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
         try {
           try {
             events.push("body:before")
-            Effect.perform(Pause, "wait")
+            Fx.perform(Pause, "wait")
             events.push("body:unreachable")
           } catch (e) {
             events.push("catch:SHOULD_NOT_RUN:" + String(e))
@@ -186,9 +181,9 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
       })
 
       // 2. oneShotOnly resource guard blocks 2nd-shot fork AND serialization
-      const oneShotResult = Effect.handle(() => {
-        const tx = Effect.guard({ name: "linear-tx", oneShotOnly: true })
-        const x = Effect.perform(Pause, 1)
+      const oneShotResult = Fx.handle(() => {
+        const tx = Fx.guard({ name: "linear-tx", oneShotOnly: true })
+        const x = Fx.perform(Pause, 1)
         tx.release()
         return x
       }, {
@@ -212,8 +207,8 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
 
       // 3. Custom onFork & onSuspend hooks
       const hookLog: string[] = []
-      const customHooksResult = Effect.handle(() => {
-        const g = Effect.guard({
+      const customHooksResult = Fx.handle(() => {
+        const g = Fx.guard({
           name: "custom-res",
           allowSerialize: true,
           onFork(info: { op: string; shot: number }) {
@@ -223,7 +218,7 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
             hookLog.push("suspend:" + info.op)
           },
         })
-        const v = Effect.perform(Pause, 0)
+        const v = Fx.perform(Pause, 0)
         g.release()
         return v
       }, {
@@ -256,7 +251,7 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
   it("automatically detects Promise.all race conditions via Delimited Sub-Schedulers (zero manual Yield effects!)", async () => {
     const val = await runTS(`
       // Ordinary untouched async/await + Promise.all code with a classic lost-update bug!
-      const explored = Effect.explorePromises(async () => {
+      const explored = Fx.explorePromises(async () => {
         const account = { balance: 100 }
 
         async function deposit(delta: number) {
@@ -301,8 +296,8 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
           return "prefix-done"
         }),
       }),
-      effects: () => ({
-        "Decision.ask": Host.effect(async (question: string, k) => {
+      fx: () => ({
+        "Decision.ask": Host.fx(async (question: string, k) => {
           const [yesRes, noRes] = await Promise.all([k.resume({ ok: true }), k.resume({ ok: false })])
           return {
             question,
@@ -315,9 +310,7 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
     })
 
     const branchOut = await branchRuntime.execute(`
-      const Decision = defineEffect("Decision", {
-        ask: (q: string) => returns<{ ok: boolean }>(),
-      })
+      const Decision = Fx.define<{ ask(q: string): { ok: boolean } }>("Decision")
       const p = markPrefix()
       const answer = Decision.ask("ship it?")
       return p + ":" + (answer.ok ? "SHIPPED" : "HELD")
@@ -340,9 +333,9 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
     const continuationKey = crypto.getRandomValues(new Uint8Array(32))
     const runtimeV1 = ForkScript.make({
       continuationKey,
-      effects: () => ({
+      fx: () => ({
         "LLM.complete": async (prompt: unknown) => `v1-draft:${String(prompt)}`,
-        "Approval.request": Host.effect(async (req: { action: string }, k) => {
+        "Approval.request": Host.fx(async (req: { action: string }, k) => {
           savedBytes = k.toBytes()
           return { status: "awaiting_approval", action: req.action }
         }),
@@ -350,12 +343,8 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
     })
 
     const agentCode = `
-      const LLM = defineEffect("LLM", {
-        complete: (prompt: string) => returns<string>(),
-      })
-      const Approval = defineEffect("Approval", {
-        request: (req: { action: string }) => returns<{ approved: boolean; by: string }>(),
-      })
+      const LLM = Fx.define<{ complete(prompt: string): string }>("LLM")
+      const Approval = Fx.define<{ request(req: { action: string }): { approved: boolean; by: string } }>("Approval")
 
       const draft = LLM.complete("plan")
       const decision = Approval.request({ action: "deploy:" + draft })
@@ -374,7 +363,7 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
     // Days later on a brand-new Runtime V2 with HOT-SWAPPED LLM.complete comodel!
     const runtimeV2 = ForkScript.make({
       continuationKey,
-      effects: () => ({
+      fx: () => ({
         "LLM.complete": async (prompt: unknown) => `v2-prod:${String(prompt)}`,
       }),
     })
@@ -415,8 +404,8 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
           abortLog.push(String(msg))
         }),
       }),
-      effects: () => ({
-        "Gate.wait": Host.effect(async (_arg, k) => {
+      fx: () => ({
+        "Gate.wait": Host.fx(async (_arg, k) => {
           await k.abort("host-cancelled")
           return { aborted: k.aborted }
         }),
@@ -424,7 +413,7 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
     })
 
     const abortRes = await abortRuntime.execute(`
-      const Gate = defineEffect("Gate", { wait: () => returns<void>() })
+      const Gate = Fx.define<{ wait(): void }>("Gate")
       try {
         record("enter")
         Gate.wait()
@@ -439,7 +428,7 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
     expect(abortLog).toEqual(["enter", "finally:cleaned-up"])
   })
 
-  it("integrates Host.effect continuations with Effect TS Layers (compile-time service propagation + hot-swapped Layer on resume)", async () => {
+  it("integrates Host.fx continuations with Effect TS Layers (compile-time service propagation + hot-swapped Layer on resume)", async () => {
     class ModelService extends Context.Service<ModelService, { readonly complete: (p: string) => string }>()(
       "ModelService",
     ) {}
@@ -450,10 +439,10 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
     const saved = new Map<string, Uint8Array>()
 
     const fxRuntime = EffectForkScript.make({
-      effects: () => ({
-        "LLM.complete": EffectHost.fn(([prompt]) => Fx.map(ModelService, (m) => m.complete(String(prompt)))),
-        "Approval.request": EffectHost.effect((req: { title: string }, k) =>
-          Fx.map(ApprovalStore, (store) => {
+      fx: () => ({
+        "LLM.complete": EffectHost.fn(([prompt]) => Effect.map(ModelService, (m) => m.complete(String(prompt)))),
+        "Approval.request": EffectHost.fx((req: { title: string }, k) =>
+          Effect.map(ApprovalStore, (store) => {
             const ticketId = store.save(k.toBytes())
             return { status: "paused", ticketId, title: req.title }
           }),
@@ -462,8 +451,8 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
     })
 
     const guestTs = `
-      const LLM = defineEffect("LLM", { complete: (p: string) => returns<string>() })
-      const Approval = defineEffect("Approval", { request: (r: { title: string }) => returns<string>() })
+      const LLM = Fx.define<{ complete(p: string): string }>("LLM")
+      const Approval = Fx.define<{ request(r: { title: string }): string }>("Approval")
 
       const plan = LLM.complete("draft")
       const approver = Approval.request({ title: plan })
@@ -472,10 +461,10 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
     `
 
     // Phase 1: run against Draft ModelService + ApprovalStore Layer -> pauses cleanly!
-    const paused = await Fx.runPromise(
+    const paused = await Effect.runPromise(
       fxRuntime.execute(guestTs).pipe(
-        Fx.provideService(ModelService, { complete: (p) => `draft-model(${p})` }),
-        Fx.provideService(ApprovalStore, {
+        Effect.provideService(ModelService, { complete: (p) => `draft-model(${p})` }),
+        Effect.provideService(ApprovalStore, {
           save: (bytes) => {
             saved.set("T-42", bytes)
             return "T-42"
@@ -490,10 +479,10 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
     }
 
     // Phase 2: resume from bytes against a HOT-SWAPPED Prod ModelService Layer!
-    const finished = await Fx.runPromise(
+    const finished = await Effect.runPromise(
       fxRuntime.resumeContinuation(saved.get("T-42")!, "stephen").pipe(
-        Fx.provideService(ModelService, { complete: (p) => `prod-model(${p})` }),
-        Fx.provideService(ApprovalStore, { save: () => "unused" }),
+        Effect.provideService(ModelService, { complete: (p) => `prod-model(${p})` }),
+        Effect.provideService(ApprovalStore, { save: () => "unused" }),
       ),
     )
 

@@ -75,7 +75,10 @@ async function main() {
   const d4 = await runSmcAndSandbox()
   assert(d4.smc.finalParticles === 24, "Demo 4 SMC kept 24 particles")
   assert(d4.smc.error < 1.2, `Demo 4 SMC accurate posterior (err=${d4.smc.error})`)
-  assert(d4.sandbox.leakedOpPrint === "<lexical:Vault.sign>", "Demo 4 lexical op redaction")
+  assert(
+    d4.sandbox.leakedOpPrint === "[object FxNamespace] | {} | " && !d4.sandbox.leakedOpPrint.includes("eff-cap"),
+    "Demo 4 lexical capability redaction",
+  )
   assert(d4.sandbox.spoofResult.signedByRealVault === "sig_ed25519:tx-884", "Demo 4 spoof attacks bypassed")
   assert(
     JSON.stringify(d4.sandbox.spoofResult.wildcardSawOther) === JSON.stringify(["ping"]),

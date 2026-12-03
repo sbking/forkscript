@@ -138,7 +138,7 @@ export class HostCalls {
   }
 
   /**
-   * Crosses a `Host.effect` handler's argument to the host the way a host call's arguments cross: program getters in it
+   * Crosses a `Host.fx` handler's argument to the host the way a host call's arguments cross: program getters in it
    * are read first (a `Prefetch`, after which `callee(...values)` runs again), and when the runtime awaits promises in
    * arguments, the pending ones are waited for first (`ENTERED`: `$vmHostWait` then calls `callee(...values)` again).
    * The copy otherwise; a value that can't cross throws. Without a `callee` to run again, a value that needs either

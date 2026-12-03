@@ -105,7 +105,7 @@ export class VmScheduler {
   pending = 0
   nextID = 0
   readonly unhandled = new Map<PromiseObj, Diagnostic>()
-  /** Active delimited sub-scheduler when running inside `Effect.runDelimited(...)`. */
+  /** Active delimited sub-scheduler when running inside `Fx.runDelimited(...)`. */
   activeDelimited: DelimitedSchedulerObj | undefined = undefined
 
   constructor(readonly vm: Vm) {}

@@ -1088,6 +1088,7 @@ pub(crate) fn opaque(kind: &Kind) -> bool {
             | Kind::HandlerSpec(_)
             | Kind::HandlerEnv(_)
             | Kind::EffectOp(_)
+            | Kind::EffectNamespace(_)
             | Kind::ResourceGuard(_)
             | Kind::DelimitedScheduler(_)
             | Kind::Abort(_)

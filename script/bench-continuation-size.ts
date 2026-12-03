@@ -6,13 +6,13 @@ const key = crypto.getRandomValues(new Uint8Array(32))
 const domain = "forkscript-continuation-v1"
 const runtime = Runtime.make({ continuationKey: key })
 const rules = Array.from({ length: 32 }, (_, tile) => `case ${tile}: return (position + ${tile}) % 64`).join("\n")
-const guest = `const pause = Effect.op("pause")
+const guest = `const pause = Fx.op("pause")
 function move(position, tile) { switch (tile) { ${rules} } }
-return Effect.handle(() => {
+return Fx.handle(() => {
   const actors = [{ position: 1 }, { position: 3 }]
   for (let turn = 0; turn < 12; turn++) {
     const actor = actors[turn % 2]
-    actor.position = move(actor.position, Effect.perform(pause))
+    actor.position = move(actor.position, Fx.perform(pause))
   }
   return actors
 }, { [pause](_, k) { return Array.from(k.toBytes()) } })`

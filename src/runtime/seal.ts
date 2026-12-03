@@ -1,6 +1,6 @@
 // Authenticated, encrypted continuation envelopes (encrypt-then-MAC), keyed by a runtime secret.
 //
-// Continuation bytes (`k.toBytes()` in a program, and a `Host.effect` continuation's `toBytes()`) carry bytecode and a
+// Continuation bytes (`k.toBytes()` in a program, and a `Host.fx` continuation's `toBytes()`) carry bytecode and a
 // VM object graph, including the unguessable capability keys of lexical effect operations. Restoring them is only sound
 // for bytes a trusted runtime wrote, and reading them must not hand a holder those capabilities, so every envelope is
 // encrypted and then authenticated with keys derived from the runtime's continuation key (a random per-runtime secret by

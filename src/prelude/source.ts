@@ -735,8 +735,8 @@ function replaceWith(matches, rest, callback) {
 // --- ForkScript 3-Level Progressive Algebraic Effects SDK (compiled to pure VM bytecode!) ---
 //
 // The SDK reaches the effect operations through privileged helpers ($EffectOp, $Handle, $PerformTuple, ...), never
-// through the program's Effect global, and builds its records with $Define/$ArraySet, so a program that rewrites
-// Effect, Object.prototype or Array.prototype can't redirect what it does.
+// through the program's Fx global, and builds its records with $Define/$ArraySet, so a program that rewrites Fx,
+// Object.prototype or Array.prototype can't redirect what it does.
 
 // A copy of list with items appended, made without the program's array iterator.
 function effAppend(list, items) {
@@ -754,33 +754,22 @@ function effAppend(list, items) {
   return out
 }
 
-function effDefineEffect(namespace, spec, options) {
+// Fx.define<Shape>(namespace, options?): a namespace that makes each operation the first time it is read, so it
+// needs no runtime spec (see EffectNamespaceObj).
+function Fx$define(namespace, options) {
   if (typeof namespace !== "string" || namespace.length === 0) {
-    $Throw("TypeError", "defineEffect expects a non-empty string namespace.")
+    $Throw("TypeError", "Fx.define expects a non-empty string namespace.")
   }
-  if (spec === null || typeof spec !== "object") {
-    $Throw("TypeError", "defineEffect expects an operations object.")
-  }
-  const lexical = Boolean(options && options.lexical)
-  const ops = {}
-  const arity = {}
-  const def = { $name: namespace, $ops: ops, $arity: arity }
-  const names = $Keys(spec)
-  for (let i = 0; i < names.length; i++) {
-    const methodName = names[i]
-    const op = $EffectOp(namespace + "." + methodName, !lexical)
-    $Define(ops, methodName, op, true)
-    // Every declared parameter, defaulted ones too (a function's length stops at the first default), so a handler's
-    // k or next always lands after them however many arguments a perform passes.
-    const declared = spec[methodName]
-    $Define(arity, methodName, typeof declared === "function" ? $FormalCount(declared) : 0, true)
-    $Define(def, methodName, (...args) => $PerformTuple(op, args), true)
-  }
-  return def
+  return $EffectNamespace(namespace, Boolean(options && options.lexical))
 }
 
-// A clause's arguments: the performed call's own when the perform was a defineEffect operation's (the VM marks its
-// continuation, so a box a program passed to Effect.perform itself is never unpacked), padded to the declared arity.
+// What each of a namespace's operations calls, with its op bound: one perform of the call's arguments as a tuple.
+function effNamespaceOpCall(op, ...args) {
+  return $PerformTuple(op, args)
+}
+
+// A clause's arguments: the performed call's own when the perform was a namespace operation's (the VM marks its
+// continuation, so a box a program passed to Fx.perform itself is never unpacked), padded to the declared arity.
 function effClauseArgs(rawArg, k, declaredArity) {
   const args = []
   if ($IsPerformedTuple(k)) {
@@ -797,7 +786,7 @@ function effClauseArgs(rawArg, k, declaredArity) {
   return args
 }
 
-function effBuildClauses(effectDef, impl, isIntercept, isCollector) {
+function effBuildClauses(fx, impl, isIntercept, isCollector) {
   if (impl === null || typeof impl !== "object") {
     $Throw("TypeError", "An effect handler's implementation must be an object of clauses.")
   }
@@ -817,10 +806,12 @@ function effBuildClauses(effectDef, impl, isIntercept, isCollector) {
       $Define(clauses, "throw", userFn, true)
       continue
     }
-    const ops = effectDef ? effectDef.$ops : undefined
-    const arities = effectDef ? effectDef.$arity : undefined
-    const op = ops && methodName in ops ? ops[methodName] : methodName
-    const declaredArity = arities && methodName in arities ? arities[methodName] : 0
+    // The same op the namespace's own function performs, made now if the program has not read it yet (a reserved
+    // name, such as the wildcard, stays a plain clause key). An operation declares no arity, so the clause's
+    // parameters before its k (or next) say where k goes.
+    const made = $NamespaceOp(fx, methodName)
+    const op = made === undefined ? methodName : made
+    const declaredArity = $FormalCount(userFn) - 1
     if (isIntercept) {
       const next = (...nextArgs) => $PerformTuple(op, nextArgs)
       $Define(
@@ -852,38 +843,39 @@ function effBuildClauses(effectDef, impl, isIntercept, isCollector) {
   return clauses
 }
 
-function effMakeHandler(effectDef, implOrFactory, options, isIntercept, isCollector) {
+function effMakeHandler(fx, implOrFactory, options, isIntercept, isCollector, label) {
+  if (!$IsEffectNamespace(fx)) $Throw("TypeError", label + " expects an Fx.define namespace as its first argument.")
   return {
     $effHandler: true,
-    effect: effectDef,
+    effect: fx,
     apply(bodyFn) {
       const impl = typeof implOrFactory === "function" ? implOrFactory() : implOrFactory
-      return $Handle(bodyFn, effBuildClauses(effectDef, impl, isIntercept, isCollector), options)
+      return $Handle(bodyFn, effBuildClauses(fx, impl, isIntercept, isCollector), options)
     },
   }
 }
 
-function Effect$intercept(effectDef, implOrFactory, options) {
-  return effMakeHandler(effectDef, implOrFactory, options, true, false)
+function Fx$intercept(fx, implOrFactory, options) {
+  return effMakeHandler(fx, implOrFactory, options, true, false, "Fx.intercept")
 }
 
-function Effect$handler(effectDef, implOrFactory, options) {
-  return effMakeHandler(effectDef, implOrFactory, options, false, false)
+function Fx$handler(fx, implOrFactory, options) {
+  return effMakeHandler(fx, implOrFactory, options, false, false, "Fx.handler")
 }
 
-function Effect$collector(effectDef, implOrFactory, options) {
-  return effMakeHandler(effectDef, implOrFactory, options, false, true)
+function Fx$collector(fx, implOrFactory, options) {
+  return effMakeHandler(fx, implOrFactory, options, false, true, "Fx.collector")
 }
 
 // Every interleaving of asyncFn's promise jobs, up to maxBranches results in all: each schedule point runs its first
 // ready job, and forks for another only while the forks taken so far leave room for one more result.
-function Effect$explorePromises(asyncFn, options) {
+function Fx$explorePromises(asyncFn, options) {
   const maxBranches = options && typeof options.maxBranches === "number" ? options.maxBranches : 1024
   return effExplorePromises(asyncFn, maxBranches, false)
 }
 
-function Effect$explorePromisesReport(asyncFn, options) {
-  if (typeof asyncFn !== "function") $Throw("TypeError", "Effect.explorePromisesReport expects a function as its first argument.")
+function Fx$explorePromisesReport(asyncFn, options) {
+  if (typeof asyncFn !== "function") $Throw("TypeError", "Fx.explorePromisesReport expects a function as its first argument.")
   const requested = $IsObject(options) ? options.maxBranches : undefined
   const maxBranches = requested === undefined ? 1024 : requested
   if (!(typeof maxBranches === "number" && maxBranches >= 1 && maxBranches <= 9007199254740991 && maxBranches % 1 === 0)) {
@@ -947,8 +939,8 @@ function effMakePipeline(entries) {
       const effect = entry.handler.effect
       if (entry.capKey !== undefined) {
         if (effect !== undefined) $Define(caps, entry.capKey, effect, true)
-      } else if (effect && effect.$name) {
-        $Define(caps, effect.$name, effect, true)
+      } else if ($IsEffectNamespace(effect)) {
+        $Define(caps, $NamespaceName(effect), effect, true)
       }
     }
     return caps
@@ -982,25 +974,25 @@ function effMakePipeline(entries) {
   }
 }
 
-function Handlers$use(handlerOrPipeline) {
+function Fx$use(handlerOrPipeline) {
   return effMakePipeline([]).use(handlerOrPipeline)
 }
 
-function Handlers$provide(capKey, handler) {
+function Fx$provide(capKey, handler) {
   return effMakePipeline([]).provide(capKey, handler)
 }
 
-function Handlers$stack(...items) {
+function Fx$stack(...items) {
   let pipe = effMakePipeline([])
   for (let i = 0; i < items.length; i++) pipe = pipe.use(items[i])
   return pipe
 }
 
-function Handlers$run(fn, ...args) {
+function Fx$run(fn, ...args) {
   return $Apply(fn, undefined, args)
 }
 
-function Handlers$runWith(fn, ...args) {
+function Fx$runWith(fn, ...args) {
   return $Apply(fn, undefined, effAppend([{}], args))
 }
 `

@@ -3,7 +3,7 @@
  *
  * Demonstrates:
  *  - Exact same straight-line `async/await` + `Promise.all` workflow runs on real async I/O in production
- *    AND inside a ~40-line deterministic simulation harness (`Effect.explorePromises` + multi-shot `Choose`
+ *    AND inside a ~40-line deterministic simulation harness (`Fx.explorePromises` + multi-shot `Choose`
  *    fault injection).
  *  - Automatically discovers lost-update races and non-idempotent double-debit faults across microtask
  *    interleavings without modifying the application logic.
@@ -13,10 +13,9 @@
 import { ForkScript, Host } from "../src/index.js"
 
 export const BUGGY_WORKFLOW_TS = `
-const Gateway = defineEffect("Gateway", {
-  charge: (legId: string, amount: number, idempotencyKey?: string) =>
-    returns<{ ok: boolean; debited: number; err?: string }>(),
-})
+const Gateway = Fx.define<{
+  charge(legId: string, amount: number, idempotencyKey?: string): { ok: boolean; debited: number; err?: string }
+}>("Gateway")
 
 async function runTransferBatch(): Promise<{
   finalBalance: number
@@ -48,10 +47,9 @@ async function runTransferBatch(): Promise<{
 `
 
 export const FIXED_WORKFLOW_TS = `
-const Gateway = defineEffect("Gateway", {
-  charge: (legId: string, amount: number, idempotencyKey?: string) =>
-    returns<{ ok: boolean; debited: number; err?: string }>(),
-})
+const Gateway = Fx.define<{
+  charge(legId: string, amount: number, idempotencyKey?: string): { ok: boolean; debited: number; err?: string }
+}>("Gateway")
 
 async function runTransferBatch(): Promise<{
   finalBalance: number
@@ -84,22 +82,23 @@ async function runTransferBatch(): Promise<{
 
 // ~35-line deterministic simulator exploring EVERY Promise interleaving x multi-shot fault scenario!
 export const SIMULATION_HARNESS_TS = `
-const Choose = defineEffect("Choose", {
-  fault: (legId: string) => returns<"ok" | "timeout_after_debit" | "partial_503">(),
-})
+const Choose = Fx.define<{
+  fault(legId: string): "ok" | "timeout_after_debit" | "partial_503"
+}>("Choose")
 
 function exploreAllFaultsAndSchedules() {
-  return Effect.handle(
+  return Fx.handle(
     () => {
       const faultMode = Choose.fault("leg-A")
       const seenIdemKeys = new Set<string>()
       let injected = false
 
-      const runs = Effect.handle(() => Effect.explorePromises(runTransferBatch, { maxBranches: 128 }), {
+      const runs = Fx.handle(() => Fx.explorePromises(runTransferBatch, { maxBranches: 128 }), {
         return(explored: Array<{ value: any; schedule: number[] }>) {
           return explored.map((r) => ({ ...r, fault: faultMode }))
         },
-        [Gateway.$ops.charge](rawArg: any, k: any) {
+        // A raw clause is keyed by the named operation's name.
+        "Gateway.charge"(rawArg: any, k: any) {
           const [legId, amount, idemKey] = rawArg.$effTuple ? rawArg.args : [rawArg, 0, undefined]
           const isDup = typeof idemKey === "string" && seenIdemKeys.has(idemKey)
           if (legId === "leg-A" && faultMode === "timeout_after_debit" && !injected) {
@@ -123,7 +122,7 @@ function exploreAllFaultsAndSchedules() {
       return(x: any) {
         return x
       },
-      [Choose.$ops.fault](_legId: any, k: any) {
+      "Choose.fault"(_legId: any, k: any) {
         return [
           ...k.resume("ok"),
           ...k.resume("timeout_after_debit"),
@@ -169,7 +168,7 @@ export type FaultSimulationOutput = {
 export async function runDeterministicFaultSimulation(): Promise<FaultSimulationOutput> {
   // 1. Production mode: same straight-line async workflow running against real async host I/O (colorless!)
   const prodRuntime = ForkScript.make({
-    effects: () => ({
+    fx: () => ({
       "Gateway.charge": Host.fn(
         async ([payload]) => {
           const [_legId, amount] = Array.isArray(payload) ? payload : [payload, 0]

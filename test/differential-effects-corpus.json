@@ -1,12 +1,12 @@
 [
   {
     "name": "01_basic_one_shot_and_return_clause",
-    "code": "const Ask = Effect.op('Ask');\nconst res = Effect.handle(() => {\n  const a = Effect.perform(Ask, 'first');\n  const b = Effect.perform(Ask, 'second');\n  return a + ':' + b;\n}, {\n  [Ask](arg, k) { return k.resume(arg.toUpperCase()); },\n  return(v) { return 'wrapped:' + v; },\n}, { oneShot: true });\nreturn res;",
+    "code": "const Ask = Fx.op('Ask');\nconst res = Fx.handle(() => {\n  const a = Fx.perform(Ask, 'first');\n  const b = Fx.perform(Ask, 'second');\n  return a + ':' + b;\n}, {\n  [Ask](arg, k) { return k.resume(arg.toUpperCase()); },\n  return(v) { return 'wrapped:' + v; },\n}, { oneShot: true });\nreturn res;",
     "expected": "wrapped:FIRST:SECOND"
   },
   {
     "name": "02_k_throw_catch_finally_and_handler_throw",
-    "code": "const Fail = Effect.op('Fail');\nconst log = [];\nconst caught = Effect.handle(() => {\n  try {\n    Effect.perform(Fail, 'boom');\n    return 'unreachable';\n  } catch (e) {\n    log.push('catch:' + e.message);\n    return 'recovered';\n  } finally {\n    log.push('finally');\n  }\n}, {\n  [Fail](msg, k) { return k.throw(new Error(msg)); },\n});\nconst uncaught = Effect.handle(() => {\n  Effect.perform(Fail, 'outer');\n}, {\n  [Fail](msg, k) { return k.throw(new Error(msg)); },\n  throw(e) { return 'handler-throw:' + e.message; },\n});\nreturn { caught, uncaught, log };",
+    "code": "const Fail = Fx.op('Fail');\nconst log = [];\nconst caught = Fx.handle(() => {\n  try {\n    Fx.perform(Fail, 'boom');\n    return 'unreachable';\n  } catch (e) {\n    log.push('catch:' + e.message);\n    return 'recovered';\n  } finally {\n    log.push('finally');\n  }\n}, {\n  [Fail](msg, k) { return k.throw(new Error(msg)); },\n});\nconst uncaught = Fx.handle(() => {\n  Fx.perform(Fail, 'outer');\n}, {\n  [Fail](msg, k) { return k.throw(new Error(msg)); },\n  throw(e) { return 'handler-throw:' + e.message; },\n});\nreturn { caught, uncaught, log };",
     "expected": {
       "caught": "recovered",
       "uncaught": "handler-throw:outer",
@@ -15,7 +15,7 @@
   },
   {
     "name": "03_multishot_isolate_true_all_containers",
-    "code": "const Choose = Effect.op('Choose');\nconst results = Effect.handle(() => {\n  const obj = { n: 1 };\n  const arr = [10];\n  const map = new Map([['k', 1]]);\n  const set = new Set(['init']);\n  const bytes = new Uint8Array([5, 6]);\n  let counter = 0;\n  const inc = (d) => { counter += d; return counter; };\n  const a = Effect.perform(Choose, [1, 2]);\n  obj.n += a;\n  arr.push(a);\n  map.set('k', map.get('k') + a);\n  set.add('a' + a);\n  bytes[0] += a;\n  const c1 = inc(a);\n  const b = Effect.perform(Choose, [10, 20]);\n  obj.n += b;\n  return [obj.n, arr.length, map.get('k'), set.size, bytes[0], c1, inc(b)];\n}, {\n  return(v) { return [v]; },\n  [Choose](opts, k) {\n    const out = [];\n    for (const o of opts) out.push(...k.resume(o));\n    return out;\n  },\n});\nreturn results;",
+    "code": "const Choose = Fx.op('Choose');\nconst results = Fx.handle(() => {\n  const obj = { n: 1 };\n  const arr = [10];\n  const map = new Map([['k', 1]]);\n  const set = new Set(['init']);\n  const bytes = new Uint8Array([5, 6]);\n  let counter = 0;\n  const inc = (d) => { counter += d; return counter; };\n  const a = Fx.perform(Choose, [1, 2]);\n  obj.n += a;\n  arr.push(a);\n  map.set('k', map.get('k') + a);\n  set.add('a' + a);\n  bytes[0] += a;\n  const c1 = inc(a);\n  const b = Fx.perform(Choose, [10, 20]);\n  obj.n += b;\n  return [obj.n, arr.length, map.get('k'), set.size, bytes[0], c1, inc(b)];\n}, {\n  return(v) { return [v]; },\n  [Choose](opts, k) {\n    const out = [];\n    for (const o of opts) out.push(...k.resume(o));\n    return out;\n  },\n});\nreturn results;",
     "expected": [
       [12, 2, 2, 2, 6, 1, 11],
       [22, 2, 2, 2, 6, 1, 21],
@@ -25,12 +25,12 @@
   },
   {
     "name": "04_multishot_isolate_false_shared_heap",
-    "code": "const Choose = Effect.op('Choose');\nconst out = Effect.handle(() => {\n  const state = { hits: 0 };\n  const pick = Effect.perform(Choose, ['a', 'b', 'c']);\n  state.hits += 1;\n  return pick + ':' + state.hits;\n}, {\n  return(v) { return [v]; },\n  [Choose](opts, k) {\n    const res = [];\n    for (const o of opts) res.push(...k.resume(o));\n    return res;\n  },\n}, { isolate: false });\nreturn out;",
+    "code": "const Choose = Fx.op('Choose');\nconst out = Fx.handle(() => {\n  const state = { hits: 0 };\n  const pick = Fx.perform(Choose, ['a', 'b', 'c']);\n  state.hits += 1;\n  return pick + ':' + state.hits;\n}, {\n  return(v) { return [v]; },\n  [Choose](opts, k) {\n    const res = [];\n    for (const o of opts) res.push(...k.resume(o));\n    return res;\n  },\n}, { isolate: false });\nreturn out;",
     "expected": ["a:1", "b:2", "c:3"]
   },
   {
     "name": "05_capture_time_trail_isolation",
-    "code": "const Park = Effect.op('Park');\nlet leakObj, bump;\nconst k = Effect.handle(() => {\n  const box = { v: 10 };\n  let cell = 20;\n  leakObj = box;\n  bump = () => { cell += 5; };\n  const delta = Effect.perform(Park, 0);\n  return [box.v + delta, cell + delta];\n}, { [Park](_v, kk) { return kk; } });\nleakObj.v = 999;\nbump();\nbump();\nreturn { s1: k.resume(1), s2: k.resume(2), leaked: leakObj.v };",
+    "code": "const Park = Fx.op('Park');\nlet leakObj, bump;\nconst k = Fx.handle(() => {\n  const box = { v: 10 };\n  let cell = 20;\n  leakObj = box;\n  bump = () => { cell += 5; };\n  const delta = Fx.perform(Park, 0);\n  return [box.v + delta, cell + delta];\n}, { [Park](_v, kk) { return kk; } });\nleakObj.v = 999;\nbump();\nbump();\nreturn { s1: k.resume(1), s2: k.resume(2), leaked: leakObj.v };",
     "expected": {
       "s1": [11, 21],
       "s2": [12, 22],
@@ -39,7 +39,7 @@
   },
   {
     "name": "06_shared_cell_across_isolated_worlds",
-    "code": "const Choose = Effect.op('Choose');\nconst budget = Effect.shared(0);\nconst out = Effect.handle(() => {\n  const local = { n: 0 };\n  const x = Effect.perform(Choose, [1, 2, 3]);\n  local.n += x;\n  budget.value += x;\n  return [x, local.n, budget.value];\n}, {\n  return(v) { return [v]; },\n  [Choose](opts, k) {\n    const res = [];\n    for (const o of opts) res.push(...k.resume(o));\n    return res;\n  },\n});\nreturn { out, total: budget.value };",
+    "code": "const Choose = Fx.op('Choose');\nconst budget = Fx.shared(0);\nconst out = Fx.handle(() => {\n  const local = { n: 0 };\n  const x = Fx.perform(Choose, [1, 2, 3]);\n  local.n += x;\n  budget.value += x;\n  return [x, local.n, budget.value];\n}, {\n  return(v) { return [v]; },\n  [Choose](opts, k) {\n    const res = [];\n    for (const o of opts) res.push(...k.resume(o));\n    return res;\n  },\n});\nreturn { out, total: budget.value };",
     "expected": {
       "out": [[1, 1, 1], [2, 2, 3], [3, 3, 6]],
       "total": 6
@@ -47,7 +47,7 @@
   },
   {
     "name": "07_shallow_handlers_and_resume_shallow",
-    "code": "const Step = Effect.op('Step');\nconst outer = Effect.handle(() => {\n  return Effect.shallow(() => {\n    const a = Effect.perform(Step, 1);\n    const b = Effect.perform(Step, 2);\n    return [a, b];\n  }, {\n    [Step](v, k) { return k.resume('shallow:' + v); },\n  });\n}, {\n  [Step](v, k) { return k.resume('outer:' + v); },\n});\nconst switched = Effect.handle(() => {\n  return Effect.handle(() => {\n    const a = Effect.perform(Step, 10);\n    const b = Effect.perform(Step, 20);\n    return [a, b];\n  }, {\n    [Step](v, k) { return k.resumeShallow('first:' + v); },\n  });\n}, {\n  [Step](v, k) { return k.resume('fallback:' + v); },\n});\nreturn { outer, switched };",
+    "code": "const Step = Fx.op('Step');\nconst outer = Fx.handle(() => {\n  return Fx.shallow(() => {\n    const a = Fx.perform(Step, 1);\n    const b = Fx.perform(Step, 2);\n    return [a, b];\n  }, {\n    [Step](v, k) { return k.resume('shallow:' + v); },\n  });\n}, {\n  [Step](v, k) { return k.resume('outer:' + v); },\n});\nconst switched = Fx.handle(() => {\n  return Fx.handle(() => {\n    const a = Fx.perform(Step, 10);\n    const b = Fx.perform(Step, 20);\n    return [a, b];\n  }, {\n    [Step](v, k) { return k.resumeShallow('first:' + v); },\n  });\n}, {\n  [Step](v, k) { return k.resume('fallback:' + v); },\n});\nreturn { outer, switched };",
     "expected": {
       "outer": ["shallow:1", "outer:2"],
       "switched": ["first:10", "fallback:20"]
@@ -55,17 +55,17 @@
   },
   {
     "name": "08_lexical_vs_named_and_wildcard",
-    "code": "const LexA = Effect.op('Ping');\nconst LexB = Effect.op('Ping');\nconst Named = Effect.named('Ping');\nconst res = Effect.handle(() => {\n  return Effect.handle(() => {\n    const r1 = Effect.perform(LexA, 1);\n    const r2 = Effect.perform(LexB, 2);\n    const r3 = Effect.perform(Named, 3);\n    const r4 = Effect.perform('Other', 4);\n    return [r1, r2, r3, r4];\n  }, {\n    [LexB](v, k) { return k.resume('lexB:' + v); },\n    '*'(v, k, op) { return k.resume('wild:' + String(op) + ':' + v); },\n  });\n}, {\n  [LexA](v, k) { return k.resume('lexA:' + v); },\n});\nreturn res;",
+    "code": "const LexA = Fx.op('Ping');\nconst LexB = Fx.op('Ping');\nconst Named = Fx.named('Ping');\nconst res = Fx.handle(() => {\n  return Fx.handle(() => {\n    const r1 = Fx.perform(LexA, 1);\n    const r2 = Fx.perform(LexB, 2);\n    const r3 = Fx.perform(Named, 3);\n    const r4 = Fx.perform('Other', 4);\n    return [r1, r2, r3, r4];\n  }, {\n    [LexB](v, k) { return k.resume('lexB:' + v); },\n    '*'(v, k, op) { return k.resume('wild:' + String(op) + ':' + v); },\n  });\n}, {\n  [LexA](v, k) { return k.resume('lexA:' + v); },\n});\nreturn res;",
     "expected": ["lexA:1", "lexB:2", "wild:Ping:3", "wild:Other:4"]
   },
   {
     "name": "09_multishot_through_array_hofs",
-    "code": "const Flip = Effect.op('Flip');\nconst res = Effect.handle(() => {\n  const mapped = [1, 2].map((x) => x * Effect.perform(Flip, x));\n  return mapped.reduce((a, b) => a + b, 0);\n}, {\n  return(v) { return [v]; },\n  [Flip](_x, k) { return [...k.resume(1), ...k.resume(10)]; },\n});\nreturn res;",
+    "code": "const Flip = Fx.op('Flip');\nconst res = Fx.handle(() => {\n  const mapped = [1, 2].map((x) => x * Fx.perform(Flip, x));\n  return mapped.reduce((a, b) => a + b, 0);\n}, {\n  return(v) { return [v]; },\n  [Flip](_x, k) { return [...k.resume(1), ...k.resume(10)]; },\n});\nreturn res;",
     "expected": [3, 21, 12, 30]
   },
   {
     "name": "10_k_abort_finally_and_guard",
-    "code": "const Pause = Effect.op('Pause');\nconst events = [];\nconst info = Effect.handle(() => {\n  const g = Effect.guard({\n    name: 'conn',\n    onAbort(r) { events.push('guard:' + r); },\n  });\n  try {\n    try {\n      events.push('before');\n      Effect.perform(Pause, 0);\n      events.push('unreachable');\n    } catch (_e) {\n      events.push('catch:bad');\n    } finally {\n      events.push('finally:inner');\n    }\n  } finally {\n    events.push('finally:outer');\n  }\n  g.release();\n}, {\n  [Pause](_v, k) {\n    k.abort('cancel');\n    k.abort('dup');\n    let err = '';\n    try { k.resume(1); } catch (e) { err = e.name; }\n    return { aborted: k.aborted, err };\n  },\n});\nreturn { events, info };",
+    "code": "const Pause = Fx.op('Pause');\nconst events = [];\nconst info = Fx.handle(() => {\n  const g = Fx.guard({\n    name: 'conn',\n    onAbort(r) { events.push('guard:' + r); },\n  });\n  try {\n    try {\n      events.push('before');\n      Fx.perform(Pause, 0);\n      events.push('unreachable');\n    } catch (_e) {\n      events.push('catch:bad');\n    } finally {\n      events.push('finally:inner');\n    }\n  } finally {\n    events.push('finally:outer');\n  }\n  g.release();\n}, {\n  [Pause](_v, k) {\n    k.abort('cancel');\n    k.abort('dup');\n    let err = '';\n    try { k.resume(1); } catch (e) { err = e.name; }\n    return { aborted: k.aborted, err };\n  },\n});\nreturn { events, info };",
     "expected": {
       "events": ["before", "finally:inner", "finally:outer", "guard:cancel"],
       "info": { "aborted": true, "err": "TypeError" }
@@ -73,7 +73,7 @@
   },
   {
     "name": "11_resource_guard_one_shot_and_on_fork",
-    "code": "const Choice = Effect.op('Choice');\nlet cloneDenied = '';\nlet secondDenied = '';\nEffect.handle(() => {\n  const g = Effect.guard({ name: 'fd', oneShotOnly: true });\n  const v = Effect.perform(Choice, 0);\n  g.release();\n  return v;\n}, {\n  [Choice](_v, k) {\n    try { k.clone(); } catch (e) { cloneDenied = e.name; }\n    const first = k.resume('a');\n    try { k.resume('b'); } catch (e) { secondDenied = e.name; }\n    return first;\n  },\n});\nconst forkLog = [];\nconst forked = Effect.handle(() => {\n  const g = Effect.guard({\n    name: 'pool',\n    oneShotOnly: true,\n    onFork(info) { forkLog.push(info.op + '#' + info.shot); },\n  });\n  const v = Effect.perform(Choice, 0);\n  g.release();\n  return v;\n}, {\n  [Choice](_v, k) { return [k.resume(1), k.resume(2), k.resume(3)]; },\n});\nreturn { cloneDenied, secondDenied, forkLog, forked };",
+    "code": "const Choice = Fx.op('Choice');\nlet cloneDenied = '';\nlet secondDenied = '';\nFx.handle(() => {\n  const g = Fx.guard({ name: 'fd', oneShotOnly: true });\n  const v = Fx.perform(Choice, 0);\n  g.release();\n  return v;\n}, {\n  [Choice](_v, k) {\n    try { k.clone(); } catch (e) { cloneDenied = e.name; }\n    const first = k.resume('a');\n    try { k.resume('b'); } catch (e) { secondDenied = e.name; }\n    return first;\n  },\n});\nconst forkLog = [];\nconst forked = Fx.handle(() => {\n  const g = Fx.guard({\n    name: 'pool',\n    oneShotOnly: true,\n    onFork(info) { forkLog.push(info.op + '#' + info.shot); },\n  });\n  const v = Fx.perform(Choice, 0);\n  g.release();\n  return v;\n}, {\n  [Choice](_v, k) { return [k.resume(1), k.resume(2), k.resume(3)]; },\n});\nreturn { cloneDenied, secondDenied, forkLog, forked };",
     "expected": {
       "cloneDenied": "TypeError",
       "secondDenied": "TypeError",
@@ -83,7 +83,7 @@
   },
   {
     "name": "12_resource_guard_allow_serialize_and_on_suspend",
-    "code": "const Pause = Effect.op('Pause');\nlet refused = '';\nEffect.handle(() => {\n  Effect.guard({ name: 'sock', allowSerialize: false });\n  return Effect.perform(Pause, 0);\n}, {\n  [Pause](_v, k) {\n    try { k.toBytes(); } catch (e) { refused = e.name; }\n  },\n});\nconst log = [];\nconst ok = Effect.handle(() => {\n  const g = Effect.guard({\n    name: 'tx',\n    allowSerialize: true,\n    onSuspend(info) { log.push('susp:' + info.op); },\n  });\n  const v = Effect.perform(Pause, 0);\n  g.release();\n  return v * 2;\n}, {\n  [Pause](_v, k) {\n    const b = k.toBytes();\n    return Continuation.fromBytes(b).resume(21);\n  },\n});\nreturn { refused, log, ok };",
+    "code": "const Pause = Fx.op('Pause');\nlet refused = '';\nFx.handle(() => {\n  Fx.guard({ name: 'sock', allowSerialize: false });\n  return Fx.perform(Pause, 0);\n}, {\n  [Pause](_v, k) {\n    try { k.toBytes(); } catch (e) { refused = e.name; }\n  },\n});\nconst log = [];\nconst ok = Fx.handle(() => {\n  const g = Fx.guard({\n    name: 'tx',\n    allowSerialize: true,\n    onSuspend(info) { log.push('susp:' + info.op); },\n  });\n  const v = Fx.perform(Pause, 0);\n  g.release();\n  return v * 2;\n}, {\n  [Pause](_v, k) {\n    const b = k.toBytes();\n    return Continuation.fromBytes(b).resume(21);\n  },\n});\nreturn { refused, log, ok };",
     "expected": {
       "refused": "TypeError",
       "log": ["susp:Pause"],
@@ -92,7 +92,7 @@
   },
   {
     "name": "13_async_handler_after_await_multishot",
-    "code": "const Ask = Effect.op('Ask');\nconst Choose = Effect.op('Choose');\nconst single = await Effect.handle(async () => {\n  const a = await Promise.resolve(10);\n  const b = Effect.perform(Ask, a);\n  const c = await Promise.resolve(b + 5);\n  return a + b + c;\n}, {\n  [Ask](n, k) { return k.resume(n * 2); },\n  return(v) { return v + 1; },\n});\nconst multi = await Effect.handle(async () => {\n  const base = await Promise.resolve(10);\n  const pick = Effect.perform(Choose, [1, 2, 3]);\n  return await Promise.resolve(base + pick);\n}, {\n  async [Choose](opts, k) {\n    const out = [];\n    for (const o of opts) out.push(await k.resume(o));\n    return out;\n  },\n});\nreturn { single, multi };",
+    "code": "const Ask = Fx.op('Ask');\nconst Choose = Fx.op('Choose');\nconst single = await Fx.handle(async () => {\n  const a = await Promise.resolve(10);\n  const b = Fx.perform(Ask, a);\n  const c = await Promise.resolve(b + 5);\n  return a + b + c;\n}, {\n  [Ask](n, k) { return k.resume(n * 2); },\n  return(v) { return v + 1; },\n});\nconst multi = await Fx.handle(async () => {\n  const base = await Promise.resolve(10);\n  const pick = Fx.perform(Choose, [1, 2, 3]);\n  return await Promise.resolve(base + pick);\n}, {\n  async [Choose](opts, k) {\n    const out = [];\n    for (const o of opts) out.push(await k.resume(o));\n    return out;\n  },\n});\nreturn { single, multi };",
     "expected": {
       "single": 56,
       "multi": [11, 12, 13]
@@ -100,7 +100,7 @@
   },
   {
     "name": "14_promise_then_finally_and_thenable_propagation",
-    "code": "const Tag = Effect.op('Tag');\nconst r1 = await Effect.handle(() => {\n  return Promise.resolve('a')\n    .then((x) => x + ':' + Effect.perform(Tag, 'then'))\n    .finally(() => { Effect.perform(Tag, 'fin'); });\n}, {\n  [Tag](v, k) { return k.resume('[' + v + ']'); },\n});\nconst r2 = await Effect.handle(async () => {\n  const thenable = {\n    then(resolve) {\n      resolve(Effect.perform(Tag, 'thenable'));\n    },\n  };\n  return await thenable;\n}, {\n  [Tag](v, k) { return k.resume('ok:' + v); },\n});\nreturn { r1, r2 };",
+    "code": "const Tag = Fx.op('Tag');\nconst r1 = await Fx.handle(() => {\n  return Promise.resolve('a')\n    .then((x) => x + ':' + Fx.perform(Tag, 'then'))\n    .finally(() => { Fx.perform(Tag, 'fin'); });\n}, {\n  [Tag](v, k) { return k.resume('[' + v + ']'); },\n});\nconst r2 = await Fx.handle(async () => {\n  const thenable = {\n    then(resolve) {\n      resolve(Fx.perform(Tag, 'thenable'));\n    },\n  };\n  return await thenable;\n}, {\n  [Tag](v, k) { return k.resume('ok:' + v); },\n});\nreturn { r1, r2 };",
     "expected": {
       "r1": "a:[then]",
       "r2": "ok:thenable"
@@ -108,7 +108,7 @@
   },
   {
     "name": "15_delimited_scheduler_reverse_order",
-    "code": "const run = (pickLast) => Effect.handle(() => Effect.runDelimited(async () => {\n  const order = [];\n  async function task(label) {\n    await Promise.resolve();\n    order.push(label);\n  }\n  await Promise.all([task('A'), task('B'), task('C')]);\n  return order;\n}), {\n  [Effect.Schedule](count, k) { return k.resume(pickLast ? count - 1 : 0); },\n});\nreturn { fifo: run(false), lifo: run(true) };",
+    "code": "const run = (pickLast) => Fx.handle(() => Fx.runDelimited(async () => {\n  const order = [];\n  async function task(label) {\n    await Promise.resolve();\n    order.push(label);\n  }\n  await Promise.all([task('A'), task('B'), task('C')]);\n  return order;\n}), {\n  [Fx.Schedule](count, k) { return k.resume(pickLast ? count - 1 : 0); },\n});\nreturn { fifo: run(false), lifo: run(true) };",
     "expected": {
       "fifo": ["A", "B", "C"],
       "lifo": ["C", "B", "A"]
@@ -116,7 +116,7 @@
   },
   {
     "name": "16_explore_promises_lost_update_detector",
-    "code": "const outcomes = Effect.explorePromises(async () => {\n  const acct = { bal: 100 };\n  async function deposit(amt) {\n    await Promise.resolve();\n    const cur = acct.bal;\n    await Promise.resolve();\n    acct.bal = cur + amt;\n  }\n  await Promise.all([deposit(10), deposit(25)]);\n  return acct.bal;\n});\nconst unique = Array.from(new Set(outcomes.map((o) => o.value))).sort((a, b) => a - b);\nreturn { count: outcomes.length, unique };",
+    "code": "const outcomes = Fx.explorePromises(async () => {\n  const acct = { bal: 100 };\n  async function deposit(amt) {\n    await Promise.resolve();\n    const cur = acct.bal;\n    await Promise.resolve();\n    acct.bal = cur + amt;\n  }\n  await Promise.all([deposit(10), deposit(25)]);\n  return acct.bal;\n});\nconst unique = Array.from(new Set(outcomes.map((o) => o.value))).sort((a, b) => a - b);\nreturn { count: outcomes.length, unique };",
     "expected": {
       "count": 20,
       "unique": [110, 125, 135]
@@ -124,7 +124,7 @@
   },
   {
     "name": "17_sync_finally_throwing_on_abort_still_runs_guards",
-    "code": "const Pause = Effect.op('Pause');\nconst log = [];\nlet caught = '';\nEffect.handle(() => {\n  Effect.guard({\n    name: 'tx-lock',\n    onAbort(r) { log.push('guard:' + r); },\n  });\n  try {\n    Effect.perform(Pause, 0);\n  } finally {\n    log.push('finally:throw');\n    throw new Error('cleanup-boom');\n  }\n}, {\n  [Pause](_v, k) {\n    try {\n      k.abort('stop');\n    } catch (e) {\n      caught = e.message;\n    }\n  },\n});\nreturn { log, caught };",
+    "code": "const Pause = Fx.op('Pause');\nconst log = [];\nlet caught = '';\nFx.handle(() => {\n  Fx.guard({\n    name: 'tx-lock',\n    onAbort(r) { log.push('guard:' + r); },\n  });\n  try {\n    Fx.perform(Pause, 0);\n  } finally {\n    log.push('finally:throw');\n    throw new Error('cleanup-boom');\n  }\n}, {\n  [Pause](_v, k) {\n    try {\n      k.abort('stop');\n    } catch (e) {\n      caught = e.message;\n    }\n  },\n});\nreturn { log, caught };",
     "expected": {
       "log": ["finally:throw", "guard:stop"],
       "caught": "cleanup-boom"
@@ -132,12 +132,12 @@
   },
   {
     "name": "18_sdk_level1_define_effect_and_intercept",
-    "code": "const MathEff = defineEffect('MathEff', {\n  add: (a, b) => returns(),\n  zero: () => returns(),\n  sum: (a, b, c) => returns(),\n});\nconst h = Effect.intercept(MathEff, {\n  add: (a, b) => a + b,\n  zero: () => 42,\n  sum: (a, b, c) => (a ?? 0) + (b ?? 0) + (c ?? 100),\n});\nreturn h.apply(() => [MathEff.add(3, 4), MathEff.zero(), MathEff.sum(1, 2)]);",
+    "code": "const MathEff = Fx.define('MathEff');\nconst h = Fx.intercept(MathEff, {\n  add: (a, b) => a + b,\n  zero: () => 42,\n  sum: (a, b, c, next) => (a ?? 0) + (b ?? 0) + (c ?? 100),\n});\nreturn h.apply(() => [MathEff.add(3, 4), MathEff.zero(), MathEff.sum(1, 2)]);",
     "expected": [7, 42, 103]
   },
   {
     "name": "19_sdk_level2_handler_and_collector",
-    "code": "const Choice = defineEffect('Choice', { pick: (xs) => returns() });\nconst Log = defineEffect('Log', { write: (msg) => returns() });\nconst explore = Effect.collector(Choice, {\n  pick(xs, k) {\n    const out = [];\n    for (const x of xs) out.push(...k.resume(x));\n    return out;\n  },\n});\nconst collect = Effect.handler(Log, () => {\n  const entries = [];\n  return {\n    write(msg, k) { entries.push(msg); return k.resume(undefined); },\n    return(value) { return { value, entries }; },\n  };\n});\nreturn collect.apply(() => explore.apply(() => {\n  const x = Choice.pick(['a', 'b']);\n  Log.write('picked:' + x);\n  return x.toUpperCase();\n}));",
+    "code": "const Choice = Fx.define('Choice');\nconst Log = Fx.define('Log');\nconst explore = Fx.collector(Choice, {\n  pick(xs, k) {\n    const out = [];\n    for (const x of xs) out.push(...k.resume(x));\n    return out;\n  },\n});\nconst collect = Fx.handler(Log, () => {\n  const entries = [];\n  return {\n    write(msg, k) { entries.push(msg); return k.resume(undefined); },\n    return(value) { return { value, entries }; },\n  };\n});\nreturn collect.apply(() => explore.apply(() => {\n  const x = Choice.pick(['a', 'b']);\n  Log.write('picked:' + x);\n  return x.toUpperCase();\n}));",
     "expected": {
       "value": ["A", "B"],
       "entries": ["picked:a", "picked:b"]
@@ -145,7 +145,7 @@
   },
   {
     "name": "20_sdk_level3_handlers_pipeline_composition",
-    "code": "const KV = defineEffect('KV', { get: (k) => returns() });\nconst Log = defineEffect('Log', { info: (m) => returns() });\nconst kv1 = Effect.intercept(KV, { get: (k) => 'v1:' + k });\nconst kv2 = Effect.intercept(KV, { get: (k) => 'v2:' + k });\nconst logs = [];\nconst logger = Effect.intercept(Log, { info: (m) => { logs.push(m); } });\nconst base = Handlers.use(kv1).use(logger);\nconst overridden = base.concat(Handlers.use(kv2));\nconst r1 = base.run(() => { const v = KV.get('x'); Log.info(v); return v; });\nconst r2 = overridden.run(() => { const v = KV.get('x'); Log.info(v); return v; });\nreturn { r1, r2, logs };",
+    "code": "const KV = Fx.define('KV');\nconst Log = Fx.define('Log');\nconst kv1 = Fx.intercept(KV, { get: (k) => 'v1:' + k });\nconst kv2 = Fx.intercept(KV, { get: (k) => 'v2:' + k });\nconst logs = [];\nconst logger = Fx.intercept(Log, { info: (m) => { logs.push(m); } });\nconst base = Fx.use(kv1).use(logger);\nconst overridden = base.concat(Fx.use(kv2));\nconst r1 = base.run(() => { const v = KV.get('x'); Log.info(v); return v; });\nconst r2 = overridden.run(() => { const v = KV.get('x'); Log.info(v); return v; });\nreturn { r1, r2, logs };",
     "expected": {
       "r1": "v1:x",
       "r2": "v2:x",
@@ -154,7 +154,7 @@
   },
   {
     "name": "21_guest_to_bytes_from_bytes_multishot_and_trail",
-    "code": "const Pause = Effect.op('Pause');\nconst Inner = Effect.op('Inner');\nlet leak;\nconst bytes = Effect.handle(() => {\n  const box = { n: 10 };\n  const big = 9007199254740993n;\n  const arr = new Uint8Array([3, 4]);\n  const m = new Map([['k', 7]]);\n  leak = box;\n  return Effect.handle(() => {\n    const x = Effect.perform(Pause, 0);\n    const y = Effect.perform(Inner, x);\n    box.n += x;\n    arr[0] += x;\n    return [box.n, String(big + BigInt(x)), arr[0], m.get('k'), y];\n  }, {\n    [Inner](v, k) { return k.resume(v * 3); },\n  });\n}, {\n  [Pause](_v, k) {\n    leak.n = 999;\n    return k.toBytes();\n  },\n});\nconst magic = Array.from(bytes.slice(0, 8)).map((c) => String.fromCharCode(c)).join('');\nconst k2 = Continuation.fromBytes(bytes);\nreturn { magic, s1: k2.resume(2), s2: k2.resume(5) };",
+    "code": "const Pause = Fx.op('Pause');\nconst Inner = Fx.op('Inner');\nlet leak;\nconst bytes = Fx.handle(() => {\n  const box = { n: 10 };\n  const big = 9007199254740993n;\n  const arr = new Uint8Array([3, 4]);\n  const m = new Map([['k', 7]]);\n  leak = box;\n  return Fx.handle(() => {\n    const x = Fx.perform(Pause, 0);\n    const y = Fx.perform(Inner, x);\n    box.n += x;\n    arr[0] += x;\n    return [box.n, String(big + BigInt(x)), arr[0], m.get('k'), y];\n  }, {\n    [Inner](v, k) { return k.resume(v * 3); },\n  });\n}, {\n  [Pause](_v, k) {\n    leak.n = 999;\n    return k.toBytes();\n  },\n});\nconst magic = Array.from(bytes.slice(0, 8)).map((c) => String.fromCharCode(c)).join('');\nconst k2 = Continuation.fromBytes(bytes);\nreturn { magic, s1: k2.resume(2), s2: k2.resume(5) };",
     "expected": {
       "magic": "FRKSEAL1",
       "s1": [12, "9007199254740995", 5, 7, 6],
@@ -163,12 +163,12 @@
   },
   {
     "name": "22_async_guest_to_bytes_from_bytes",
-    "code": "const Pause = Effect.op('Pause');\nconst res = await Effect.handle(async () => {\n  const a = await Promise.resolve(5);\n  const b = Effect.perform(Pause, a);\n  const c = await Promise.resolve(b * 2);\n  return a + b + c;\n}, {\n  [Pause](v, k) {\n    const b = k.toBytes();\n    return Continuation.fromBytes(b).resume(v + 3);\n  },\n});\nreturn res;",
+    "code": "const Pause = Fx.op('Pause');\nconst res = await Fx.handle(async () => {\n  const a = await Promise.resolve(5);\n  const b = Fx.perform(Pause, a);\n  const c = await Promise.resolve(b * 2);\n  return a + b + c;\n}, {\n  [Pause](v, k) {\n    const b = k.toBytes();\n    return Continuation.fromBytes(b).resume(v + 3);\n  },\n});\nreturn res;",
     "expected": 29
   },
   {
     "name": "23_guest_from_bytes_tamper_rejection",
-    "code": "const Pause = Effect.op('Pause');\nconst bytes = Effect.handle(() => Effect.perform(Pause, 0) + 1, {\n  [Pause](_v, k) { return k.toBytes(); },\n});\nconst bad = new Uint8Array(bytes);\nbad[bad.length - 1] ^= 1;\nlet rejected = false;\ntry {\n  Continuation.fromBytes(bad);\n} catch (e) {\n  rejected = String(e.message).includes('Invalid continuation');\n}\nreturn { rejected, ok: Continuation.fromBytes(bytes).resume(41) };",
+    "code": "const Pause = Fx.op('Pause');\nconst bytes = Fx.handle(() => Fx.perform(Pause, 0) + 1, {\n  [Pause](_v, k) { return k.toBytes(); },\n});\nconst bad = new Uint8Array(bytes);\nbad[bad.length - 1] ^= 1;\nlet rejected = false;\ntry {\n  Continuation.fromBytes(bad);\n} catch (e) {\n  rejected = String(e.message).includes('Invalid continuation');\n}\nreturn { rejected, ok: Continuation.fromBytes(bytes).resume(41) };",
     "expected": {
       "rejected": true,
       "ok": 42
@@ -176,7 +176,7 @@
   },
   {
     "name": "24_continuation_error_contracts",
-    "code": "const Op = Effect.op('Op');\nconst errs = {};\nEffect.handle(() => Effect.perform(Op, 0), {\n  [Op](_v, k) {\n    try { k.clone(); } catch (e) { errs.cloneOneShot = e.name; }\n    k.resume(1);\n    try { k.resume(2); } catch (e) { errs.doubleOneShot = e.name; }\n  },\n}, { oneShot: true });\nEffect.handle(() => Effect.perform(Op, 0), {\n  [Op](_v, k) {\n    k.abort('x');\n    try { k.resume(1); } catch (e) { errs.resumeAborted = e.name; }\n    try { k.clone(); } catch (e) { errs.cloneAborted = e.name; }\n    try { k.toBytes(); } catch (e) { errs.serAborted = e.name; }\n  },\n});\nreturn errs;",
+    "code": "const Op = Fx.op('Op');\nconst errs = {};\nFx.handle(() => Fx.perform(Op, 0), {\n  [Op](_v, k) {\n    try { k.clone(); } catch (e) { errs.cloneOneShot = e.name; }\n    k.resume(1);\n    try { k.resume(2); } catch (e) { errs.doubleOneShot = e.name; }\n  },\n}, { oneShot: true });\nFx.handle(() => Fx.perform(Op, 0), {\n  [Op](_v, k) {\n    k.abort('x');\n    try { k.resume(1); } catch (e) { errs.resumeAborted = e.name; }\n    try { k.clone(); } catch (e) { errs.cloneAborted = e.name; }\n    try { k.toBytes(); } catch (e) { errs.serAborted = e.name; }\n  },\n});\nreturn errs;",
     "expected": {
       "cloneOneShot": "TypeError",
       "doubleOneShot": "TypeError",
@@ -187,7 +187,7 @@
   },
   {
     "name": "25_generator_yield_with_multishot_effects",
-    "code": "const Choose = Effect.op('Choose');\nfunction* gen() {\n  const a = Effect.perform(Choose, [1, 2]);\n  yield a * 10;\n  const b = Effect.perform(Choose, [3, 4]);\n  yield a * 10 + b;\n}\nconst all = Effect.handle(() => {\n  const out = [];\n  for (const v of gen()) out.push(v);\n  return out;\n}, {\n  return(v) { return [v]; },\n  [Choose](opts, k) {\n    const res = [];\n    for (const o of opts) res.push(...k.resume(o));\n    return res;\n  },\n});\nreturn all;",
+    "code": "const Choose = Fx.op('Choose');\nfunction* gen() {\n  const a = Fx.perform(Choose, [1, 2]);\n  yield a * 10;\n  const b = Fx.perform(Choose, [3, 4]);\n  yield a * 10 + b;\n}\nconst all = Fx.handle(() => {\n  const out = [];\n  for (const v of gen()) out.push(v);\n  return out;\n}, {\n  return(v) { return [v]; },\n  [Choose](opts, k) {\n    const res = [];\n    for (const o of opts) res.push(...k.resume(o));\n    return res;\n  },\n});\nreturn all;",
     "expected": [
       [10, 13],
       [10, 14],
@@ -197,7 +197,7 @@
   },
   {
     "name": "26_tree_of_thought_budget_and_abort_pruning",
-    "code": "const Branch = Effect.op('Branch');\nconst Cost = Effect.op('Cost');\nconst budget = Effect.shared(10);\nconst pruned = Effect.shared(0);\nconst results = Effect.handle(() => {\n  const path = [];\n  const step1 = Effect.perform(Branch, ['fast', 'expensive', 'safe']);\n  path.push(step1);\n  Effect.perform(Cost, step1 === 'expensive' ? 9 : 3);\n  const step2 = Effect.perform(Branch, ['finish', 'extra']);\n  path.push(step2);\n  Effect.perform(Cost, 2);\n  return path.join('->');\n}, {\n  return(v) { return [v]; },\n  [Branch](opts, k) {\n    const out = [];\n    for (const o of opts) out.push(...k.resume(o));\n    return out;\n  },\n  [Cost](amount, k) {\n    if (budget.value < amount) {\n      pruned.value += 1;\n      k.abort('over-budget');\n      return [];\n    }\n    budget.value -= amount;\n    return k.resume(undefined);\n  },\n});\nreturn { results, remaining: budget.value, pruned: pruned.value };",
+    "code": "const Branch = Fx.op('Branch');\nconst Cost = Fx.op('Cost');\nconst budget = Fx.shared(10);\nconst pruned = Fx.shared(0);\nconst results = Fx.handle(() => {\n  const path = [];\n  const step1 = Fx.perform(Branch, ['fast', 'expensive', 'safe']);\n  path.push(step1);\n  Fx.perform(Cost, step1 === 'expensive' ? 9 : 3);\n  const step2 = Fx.perform(Branch, ['finish', 'extra']);\n  path.push(step2);\n  Fx.perform(Cost, 2);\n  return path.join('->');\n}, {\n  return(v) { return [v]; },\n  [Branch](opts, k) {\n    const out = [];\n    for (const o of opts) out.push(...k.resume(o));\n    return out;\n  },\n  [Cost](amount, k) {\n    if (budget.value < amount) {\n      pruned.value += 1;\n      k.abort('over-budget');\n      return [];\n    }\n    budget.value -= amount;\n    return k.resume(undefined);\n  },\n});\nreturn { results, remaining: budget.value, pruned: pruned.value };",
     "expected": {
       "results": ["fast->finish", "fast->extra"],
       "remaining": 0,
@@ -206,7 +206,7 @@
   },
   {
     "name": "27_k_abort_closes_for_of_iterators",
-    "code": "const Ask = Effect.op('Ask');\nconst log = [];\nconst iterable = {\n  [Symbol.iterator]() {\n    let i = 0;\n    return {\n      next() { i++; return { value: i, done: i > 3 }; },\n      return() { log.push('return'); return { done: true }; },\n    };\n  },\n};\nfunction* gen() {\n  try { yield 'a'; yield 'b'; } finally { log.push('gen-finally'); }\n}\nlet saved;\nEffect.handle(() => {\n  try {\n    for (const x of iterable) {\n      for (const y of gen()) {\n        log.push(x + y);\n        Effect.perform(Ask, y);\n      }\n    }\n  } catch (e) {\n    log.push('catch:bad');\n  } finally {\n    log.push('finally');\n  }\n}, { [Ask](v, k) { saved = k; return 'parked'; } });\nsaved.abort('stop');\nreturn log;",
+    "code": "const Ask = Fx.op('Ask');\nconst log = [];\nconst iterable = {\n  [Symbol.iterator]() {\n    let i = 0;\n    return {\n      next() { i++; return { value: i, done: i > 3 }; },\n      return() { log.push('return'); return { done: true }; },\n    };\n  },\n};\nfunction* gen() {\n  try { yield 'a'; yield 'b'; } finally { log.push('gen-finally'); }\n}\nlet saved;\nFx.handle(() => {\n  try {\n    for (const x of iterable) {\n      for (const y of gen()) {\n        log.push(x + y);\n        Fx.perform(Ask, y);\n      }\n    }\n  } catch (e) {\n    log.push('catch:bad');\n  } finally {\n    log.push('finally');\n  }\n}, { [Ask](v, k) { saved = k; return 'parked'; } });\nsaved.abort('stop');\nreturn log;",
     "expected": [
       "1a",
       "gen-finally",
@@ -216,7 +216,7 @@
   },
   {
     "name": "28_consumed_one_shot_refuses_serialization",
-    "code": "const Ask = Effect.op('Ask');\nlet k1;\nconst r = Effect.handle(() => Effect.perform(Ask, 1) + 1, {\n  [Ask](v, k) { k1 = k; return k.resume(v); },\n}, { oneShot: true });\nconst errs = [];\ntry { k1.toBytes(); errs.push('no-error'); } catch (e) { errs.push(e.name + ':' + e.message); }\ntry { Effect.serialize(k1); errs.push('no-error'); } catch (e) { errs.push(e.name + ':' + e.message); }\nreturn { r, errs };",
+    "code": "const Ask = Fx.op('Ask');\nlet k1;\nconst r = Fx.handle(() => Fx.perform(Ask, 1) + 1, {\n  [Ask](v, k) { k1 = k; return k.resume(v); },\n}, { oneShot: true });\nconst errs = [];\ntry { k1.toBytes(); errs.push('no-error'); } catch (e) { errs.push(e.name + ':' + e.message); }\ntry { Fx.serialize(k1); errs.push('no-error'); } catch (e) { errs.push(e.name + ':' + e.message); }\nreturn { r, errs };",
     "expected": {
       "r": 2,
       "errs": [
@@ -227,7 +227,7 @@
   },
   {
     "name": "29_k_abort_async_finally_await_defers_guards",
-    "code": "const Ask = Effect.op('Ask');\nconst log = [];\nlet saved;\nEffect.handle(async () => {\n  Effect.guard({ name: 'conn', onAbort(reason) { log.push('onAbort:' + reason); } });\n  try {\n    Effect.perform(Ask, 1);\n    log.push('unreachable');\n  } catch (e) {\n    log.push('catch:bad');\n  } finally {\n    log.push('finally-start');\n    await null;\n    log.push('finally-end');\n  }\n}, { [Ask](v, k) { saved = k; return 'parked'; } });\nconst pending = saved.abort('stop');\nlog.push('abort-returned:' + (pending instanceof Promise));\nconst settled = await pending;\nlog.push('settled:' + settled);\nreturn log;",
+    "code": "const Ask = Fx.op('Ask');\nconst log = [];\nlet saved;\nFx.handle(async () => {\n  Fx.guard({ name: 'conn', onAbort(reason) { log.push('onAbort:' + reason); } });\n  try {\n    Fx.perform(Ask, 1);\n    log.push('unreachable');\n  } catch (e) {\n    log.push('catch:bad');\n  } finally {\n    log.push('finally-start');\n    await null;\n    log.push('finally-end');\n  }\n}, { [Ask](v, k) { saved = k; return 'parked'; } });\nconst pending = saved.abort('stop');\nlog.push('abort-returned:' + (pending instanceof Promise));\nconst settled = await pending;\nlog.push('settled:' + settled);\nreturn log;",
     "expected": [
       "finally-start",
       "abort-returned:true",
@@ -238,7 +238,7 @@
   },
   {
     "name": "30_delimited_promise_then_chains",
-    "code": "const direct = Effect.runDelimited(() => Promise.resolve(1).then(x => x + 1));\nconst chained = Effect.runDelimited(() => Promise.resolve(1).then(x => x + 1).then(x => x * 10));\nconst scheduled = Effect.handle(() => Effect.runDelimited(() => Promise.all([\n  Promise.resolve(1).then(x => x + 1),\n  Promise.resolve(2).then(x => x + 1),\n])), {\n  [Effect.Schedule](n, k) { return k.resume(n - 1); },\n});\nreturn { direct, chained, scheduled };",
+    "code": "const direct = Fx.runDelimited(() => Promise.resolve(1).then(x => x + 1));\nconst chained = Fx.runDelimited(() => Promise.resolve(1).then(x => x + 1).then(x => x * 10));\nconst scheduled = Fx.handle(() => Fx.runDelimited(() => Promise.all([\n  Promise.resolve(1).then(x => x + 1),\n  Promise.resolve(2).then(x => x + 1),\n])), {\n  [Fx.Schedule](n, k) { return k.resume(n - 1); },\n});\nreturn { direct, chained, scheduled };",
     "expected": {
       "direct": 2,
       "chained": 20,
@@ -250,7 +250,7 @@
   },
   {
     "name": "31_explore_promises_max_branches_cap_and_no_perform_tuple",
-    "code": "const capped = Effect.explorePromises(async () => {\n  const out = [];\n  async function step(tag) {\n    await Promise.resolve();\n    out.push(tag);\n  }\n  await Promise.all([step('a'), step('b'), step('c')]);\n  return out.join('');\n}, { maxBranches: 3 });\nreturn { count: capped.length, hasPerformTuple: '_performTuple' in Effect };",
+    "code": "const capped = Fx.explorePromises(async () => {\n  const out = [];\n  async function step(tag) {\n    await Promise.resolve();\n    out.push(tag);\n  }\n  await Promise.all([step('a'), step('b'), step('c')]);\n  return out.join('');\n}, { maxBranches: 3 });\nreturn { count: capped.length, hasPerformTuple: '_performTuple' in Fx };",
     "expected": {
       "count": 3,
       "hasPerformTuple": false
@@ -258,7 +258,7 @@
   },
   {
     "name": "32_async_finally_throw_on_abort_surfaces_program_error",
-    "code": "const Ask = Effect.op('Ask');\nconst log = [];\nlet saved;\nEffect.handle(async () => {\n  Effect.guard({ name: 'tx', onAbort(r) { log.push('guard:' + r); } });\n  try {\n    Effect.perform(Ask, 1);\n  } finally {\n    await null;\n    log.push('finally-throw');\n    throw new Error('async-cleanup-boom');\n  }\n}, { [Ask](_v, k) { saved = k; return 'parked'; } });\nlet caught = '';\ntry {\n  await saved.abort('stop');\n} catch (e) {\n  caught = e.name + ':' + e.message;\n}\nreturn { log, caught };",
+    "code": "const Ask = Fx.op('Ask');\nconst log = [];\nlet saved;\nFx.handle(async () => {\n  Fx.guard({ name: 'tx', onAbort(r) { log.push('guard:' + r); } });\n  try {\n    Fx.perform(Ask, 1);\n  } finally {\n    await null;\n    log.push('finally-throw');\n    throw new Error('async-cleanup-boom');\n  }\n}, { [Ask](_v, k) { saved = k; return 'parked'; } });\nlet caught = '';\ntry {\n  await saved.abort('stop');\n} catch (e) {\n  caught = e.name + ':' + e.message;\n}\nreturn { log, caught };",
     "expected": {
       "log": ["finally-throw", "guard:stop"],
       "caught": "Error:async-cleanup-boom"
@@ -290,7 +290,7 @@
   },
   {
     "name": "36_explore_promises_report_exact_fit_and_unvisited_sibling",
-    "code": "const completed = Effect.shared(0);\nconst fn = async () => { const deposits = []; async function deposit(amount) { await null; const balance = deposits.length; await null; deposits.push(balance + amount); } await Promise.all([deposit(1), deposit(2)]); completed.value++; return deposits; };\nconst legacy = Effect.explorePromises(fn);\nfunction check(limit) { completed.value = 0; const r = Effect.explorePromisesReport(fn, { maxBranches: limit }); return [completed.value, r.outcomes.length, r.truncated, r.exploredBranches, r.maxBranches, JSON.stringify(r.outcomes) === JSON.stringify(legacy.slice(0, limit))]; }\nreturn [check(20), check(19), check(1), Effect.explorePromisesReport(async () => 7, { maxBranches: 1 }), Effect.explorePromisesReport(async () => 7).maxBranches];",
+    "code": "const completed = Fx.shared(0);\nconst fn = async () => { const deposits = []; async function deposit(amount) { await null; const balance = deposits.length; await null; deposits.push(balance + amount); } await Promise.all([deposit(1), deposit(2)]); completed.value++; return deposits; };\nconst legacy = Fx.explorePromises(fn);\nfunction check(limit) { completed.value = 0; const r = Fx.explorePromisesReport(fn, { maxBranches: limit }); return [completed.value, r.outcomes.length, r.truncated, r.exploredBranches, r.maxBranches, JSON.stringify(r.outcomes) === JSON.stringify(legacy.slice(0, limit))]; }\nreturn [check(20), check(19), check(1), Fx.explorePromisesReport(async () => 7, { maxBranches: 1 }), Fx.explorePromisesReport(async () => 7).maxBranches];",
     "expected": [
       [20, 20, false, 20, 20, true],
       [19, 19, true, 19, 19, true],
@@ -301,7 +301,95 @@
   },
   {
     "name": "37_explore_report_validates_the_budget_before_running_any_guest_job",
-    "code": "let calls = 0; const fn = async () => ++calls; const errors = []; for (const maxBranches of [0, -1, 2.5, NaN, Infinity, '1', null]) { try { Effect.explorePromisesReport(fn, { maxBranches }); } catch (e) { errors.push(e.name); } }\ntry { Effect.explorePromisesReport(null); } catch (e) { errors.push(e.message); } return [calls, errors];",
-    "expected": [0, ["RangeError", "RangeError", "RangeError", "RangeError", "RangeError", "RangeError", "RangeError", "Effect.explorePromisesReport expects a function as its first argument."]]
+    "code": "let calls = 0; const fn = async () => ++calls; const errors = []; for (const maxBranches of [0, -1, 2.5, NaN, Infinity, '1', null]) { try { Fx.explorePromisesReport(fn, { maxBranches }); } catch (e) { errors.push(e.name); } }\ntry { Fx.explorePromisesReport(null); } catch (e) { errors.push(e.message); } return [calls, errors];",
+    "expected": [0, ["RangeError", "RangeError", "RangeError", "RangeError", "RangeError", "RangeError", "RangeError", "Fx.explorePromisesReport expects a function as its first argument."]]
+  },
+  {
+    "name": "38_effect_define_calls_and_clause_arity_padding",
+    "code": "const Nav = Fx.define('Nav');\nconst log = [];\nconst h = Fx.handler(Nav, {\n  pick: (exits, k) => k.resume(exits[exits.length - 1]),\n  step: (cell, energy, k) => { log.push(cell + ':' + String(energy)); return k.resume(); },\n  ping: (k) => k.resume('pong'),\n  spread: (...all) => all[all.length - 1].resume(all.length - 1),\n  head: (first, ...rest) => rest[rest.length - 1].resume(String(first) + '/' + (rest.length - 1)),\n  dflt: (a, b = 'B', k) => k.resume(a + b + k.op),\n});\nconst out = h.apply(() => ({\n  a: Nav.pick(['A', 'B', 'C']),\n  s1: Nav.step('B1'),\n  s2: Nav.step('B2', 7),\n  p: Nav.ping(),\n  r0: Nav.spread(),\n  r3: Nav.spread(1, 2, 3),\n  h1: Nav.head(9, 8),\n  d: Nav.dflt('a'),\n}));\nreturn { out, log };",
+    "expected": {
+      "out": { "a": "C", "p": "pong", "r0": 0, "r3": 3, "h1": "9/1", "d": "aBNav.dflt" },
+      "log": ["B1:undefined", "B2:7"]
+    }
+  },
+  {
+    "name": "39_effect_define_lazy_members_reserved_names_and_identity",
+    "code": "const Nav = Fx.define('Nav');\nconst h = Fx.handler(Nav, { pick: (xs, k) => k.resume(xs[0]) });\nconst fresh = Object.getOwnPropertyNames(Nav);\nconst first = h.apply(() => Nav.pick(['x', 'y']));\nObject.prototype.hijack = () => 'hijacked';\nconst notInherited = Nav.hijack !== Object.prototype.hijack && typeof Nav.hijack === 'function';\ndelete Object.prototype.hijack;\nlet assigned = 'ignored';\ntry { Nav.extra = 1; } catch (e) { assigned = e.name; }\nlet deleted;\ntry { deleted = delete Nav.pick; } catch (e) { deleted = e.name; }\nreturn {\n  fresh, first, notInherited, assigned, deleted,\n  same: Nav.pick === Nav.pick,\n  meta: [Nav.namespace, Nav.name, Nav.lexical],\n  reserved: [typeof Nav.then, typeof Nav.ops, typeof Nav.toJSON, typeof Nav.constructor, typeof Nav.toString, typeof Nav.return, typeof Nav['*']],\n  fn: [Nav.pick.name, Nav.pick.length, typeof Nav.step],\n  inBefore: 'later' in Nav,\n  keys: Object.keys(Nav),\n  names: Object.getOwnPropertyNames(Nav),\n  frozen: Object.isFrozen(Nav),\n  kinds: [typeof Nav, String(Nav), Object.prototype.toString.call(Nav)],\n};",
+    "expected": {
+      "fresh": ["namespace", "name", "lexical"],
+      "first": "x",
+      "notInherited": true,
+      "assigned": "TypeError",
+      "deleted": "TypeError",
+      "same": true,
+      "meta": ["Nav", "Nav", false],
+      "reserved": ["undefined", "undefined", "undefined", "function", "function", "undefined", "undefined"],
+      "fn": ["pick", 0, "function"],
+      "inBefore": false,
+      "keys": [],
+      "names": ["namespace", "name", "lexical", "pick", "hijack", "step"],
+      "frozen": true,
+      "kinds": ["object", "[object FxNamespace]", "[object FxNamespace]"]
+    }
+  },
+  {
+    "name": "40_effect_define_collector_multishot_cow_and_handlers_use",
+    "code": "const Nav = Fx.define('Nav');\nconst branchAll = Fx.collector(Nav, {\n  return: (result) => [result],\n  pick: (exits, k) => exits.flatMap((e) => k.resume(e)),\n  step: (_cell, _energy, k) => k.resume(),\n});\nconst budgetCap = Fx.handler(Nav, {\n  return: (v) => v,\n  step: (cell, energy, k) => (energy < 40 ? (k.abort('cap'), 'capped:' + cell) : k.resume()),\n});\nconst seen = [];\nfunction findExit() {\n  const path = [];\n  const state = { energy: 100 };\n  const first = Nav.pick(['N', 'S']);\n  path.push(first);\n  state.energy -= first === 'N' ? 30 : 70;\n  Nav.step(first, state.energy);\n  const second = Nav.pick(['E', 'W']);\n  path.push(second);\n  state.energy -= 10;\n  Nav.step(second, state.energy);\n  seen.push(path.length);\n  return path.join('>') + '@' + state.energy;\n}\nreturn { results: Fx.use(branchAll).use(budgetCap).run(findExit), seen };",
+    "expected": { "results": ["N>E@60", "N>W@60", "capped:S"], "seen": [2, 2] }
+  },
+  {
+    "name": "41_effect_define_intercept_next_lexical_isolation_and_named_interop",
+    "code": "const A = Fx.define('Secret', { lexical: true });\nconst B = Fx.define('Secret', { lexical: true });\nconst N = Fx.define('Secret');\nconst readA = Fx.intercept(A, { read: () => 'from-A' });\nconst readB = Fx.intercept(B, { read: () => 'from-B' });\nconst readN = Fx.intercept(N, { read: () => 'from-N' });\nconst wrapN = Fx.intercept(N, { read: (next) => 'wrapped:' + next() });\nconst each = Fx.use(readB).use(readN).use(readA).run(() => [A.read(), B.read(), N.read()]);\nconst wrapped = Fx.use(readN).use(wrapN).run(() => N.read());\nconst crossed = readA.apply(() => { try { return B.read(); } catch (e) { return 'unhandled'; } });\nconst byName = readA.apply(() => { try { return Fx.perform('Secret.read'); } catch (e) { return 'unhandled'; } });\nconst raw = Fx.handle(() => N.read(1, 2), {\n  [Fx.named('Secret.read')]: (box, k) => k.resume('raw:' + box.args.join('+')),\n});\nconst lexicalRaw = Fx.handle(() => { try { return A.read(); } catch (e) { return 'unhandled'; } }, {\n  [Fx.named('Secret.read')]: (box, k) => k.resume('leaked'),\n});\nreturn { each, wrapped, crossed, byName, raw, lexicalRaw, lexical: [A.lexical, N.lexical] };",
+    "expected": {
+      "each": ["from-A", "from-B", "from-N"],
+      "wrapped": "wrapped:from-N",
+      "crossed": "unhandled",
+      "byName": "unhandled",
+      "raw": "raw:1+2",
+      "lexicalRaw": "unhandled",
+      "lexical": [true, false]
+    }
+  },
+  {
+    "name": "42_effect_define_to_bytes_from_bytes_lexical_and_late_members",
+    "code": "const Nav = Fx.define('Nav');\nconst Lex = Fx.define('Lex', { lexical: true });\nconst bytes = Fx.handle(() => {\n  const tagger = Fx.handler(Lex, { tag: (s, k) => k.resume('<' + s + '>') });\n  return tagger.apply(() => {\n    const a = Nav.pick(['x', 'y']);\n    const b = Lex.tag(a);\n    const c = Nav.step(b);\n    return [a, b, c];\n  });\n}, {\n  [Fx.named('Nav.pick')](_box, k) { return k.toBytes(); },\n  [Fx.named('Nav.step')](box, k) { return k.resume('stepped:' + box.args[0]); },\n});\nconst k2 = Continuation.fromBytes(bytes);\nreturn { s1: k2.resume('x'), s2: k2.resume('y'), op: k2.op, lateMember: typeof Nav.later };",
+    "expected": {
+      "s1": ["x", "<x>", "stepped:<x>"],
+      "s2": ["y", "<y>", "stepped:<y>"],
+      "op": "Nav.pick",
+      "lateMember": "function"
+    }
+  },
+  {
+    "name": "43_fx_define_options_lexical_and_multi_arg_padding",
+    "code": "const Dice = Fx.define('Dice');\nconst Lx = Fx.define('Lx', { lexical: true });\nconst Legacy = Fx.define('Legacy');\nconst Empty = Fx.define('Empty', {});\nconst rolls = Fx.handler(Dice, { d20: (k) => k.resume(20), d6: (k) => k.resume(6) });\nconst lx = Fx.handler(Lx, { flip: (k) => k.resume('lx') });\nconst leg = Fx.handler(Legacy, { roll: (sides, bonus, k) => k.resume(sides + (bonus ?? 0)) });\nconst legacyCollector = Fx.collector(Legacy, { roll: (sides, _bonus, k) => [...k.resume(sides), ...k.resume(sides * 2)] });\nreturn {\n  dice: rolls.apply(() => Dice.d20() + Dice.d6()),\n  lx: lx.apply(() => Lx.flip()),\n  legacy: leg.apply(() => [Legacy.roll(6), Legacy.roll(6, 2)]),\n  legacyMulti: legacyCollector.apply(() => Legacy.roll(5) + 1),\n  legacyName: Legacy.name,\n  empty: [typeof Empty.anything, Empty.name],\n  forms: [Dice.namespace, Dice.lexical, Lx.lexical, typeof Dice.d20],\n};",
+    "expected": {
+      "dice": 26,
+      "lx": "lx",
+      "legacy": [6, 8],
+      "legacyMulti": [6, 11],
+      "legacyName": "Legacy",
+      "empty": ["function", "Empty"],
+      "forms": ["Dice", false, true, "function"]
+    }
+  },
+  {
+    "name": "44_effect_define_validation_run_with_caps_and_await_safety",
+    "code": "const errors = [];\nfor (const bad of [undefined, '', 42]) {\n  try { Fx.define(bad); } catch (e) { errors.push(e.name + ': ' + e.message); }\n}\nconst strict = [() => Fx.handler({ pick: () => 1 }, {}), () => Fx.intercept('Nav', {}), () => Fx.collector(undefined, {})];\nfor (const call of strict) {\n  try { call(); } catch (e) { errors.push(e.name + ': ' + e.message); }\n}\nconst Nav = Fx.define('Nav');\nconst viaCaps = Fx.use(Fx.intercept(Nav, { pick: (xs) => xs[1] })).runWith((cap, extra) => cap.Nav.pick(['a', 'b']) + extra, '!');\nconst awaited = await Nav;\nconst resolved = await Promise.resolve(Nav).then((v) => v === Nav);\nconst asyncBody = await Fx.handler(Nav, { pick: (xs, k) => k.resume(xs.length) }).apply(async () => {\n  const n = await Promise.resolve(Nav.pick([1, 2, 3]));\n  return n * 10;\n});\nreturn { errors, viaCaps, awaitedSame: awaited === Nav, resolved, asyncBody, own: Object.getOwnPropertyNames(Nav) };",
+    "expected": {
+      "errors": [
+        "TypeError: Fx.define expects a non-empty string namespace.",
+        "TypeError: Fx.define expects a non-empty string namespace.",
+        "TypeError: Fx.define expects a non-empty string namespace.",
+        "TypeError: Fx.handler expects an Fx.define namespace as its first argument.",
+        "TypeError: Fx.intercept expects an Fx.define namespace as its first argument.",
+        "TypeError: Fx.collector expects an Fx.define namespace as its first argument."
+      ],
+      "viaCaps": "b!",
+      "awaitedSame": true,
+      "resolved": true,
+      "asyncBody": 30,
+      "own": ["namespace", "name", "lexical", "pick"]
+    }
   }
 ]

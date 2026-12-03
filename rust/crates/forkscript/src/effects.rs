@@ -1,15 +1,15 @@
-//! Algebraic effects: `Effect.op`, `Effect.handle`, `Effect.perform` and first-class delimited continuations, as the
+//! Algebraic effects: `Fx.op`, `Fx.handle`, `Fx.perform` and first-class delimited continuations, as the
 //! reference's `src/effects.ts` has them.
 //!
-//! - `Effect.handle(body, handlers, options)` pushes a marker: a native frame (`NativeOp::Effects`, `HANDLE`) whose
+//! - `Fx.handle(body, handlers, options)` pushes a marker: a native frame (`NativeOp::Effects`, `HANDLE`) whose
 //!   slots are `[handler, body, phase]`, the handler a `Kind::Handler` object no program sees (its clauses, its
 //!   options and its world). The frame's step calls the body, and applies the `return` or `throw` clause to how it
 //!   ends. A marker whose body runs keeps its handler's id in the frame's `yield_pc`, which native frames do not
-//!   otherwise use, so `Effect.perform` finds it from the frames alone, whatever stack the slots are on.
-//! - `Effect.perform(op, arg)` looks down the frames for the nearest marker with a clause for `op`, parks the frames
+//!   otherwise use, so `Fx.perform` finds it from the frames alone, whatever stack the slots are on.
+//! - `Fx.perform(op, arg)` looks down the frames for the nearest marker with a clause for `op`, parks the frames
 //!   above it as they are (`Vm::park_range`, which keeps running generators and native frames such as
 //!   `Array.prototype.map`'s), pops the marker and calls the clause with `arg` and a `Kind::Continuation` holding the
-//!   parked frames, in the marker's place: what the clause returns is what `Effect.handle` returns.
+//!   parked frames, in the marker's place: what the clause returns is what `Fx.handle` returns.
 //! - `k.resume(v)` (or `k(v)`) pushes a marker for the handler again, the parked frames above it (as they were, not as
 //!   the base of a run) and a `DELIVER` frame whose step hands `v` to the frame that performed, as that call's result;
 //!   `k.throw(e)` throws `e` there instead. A one-shot continuation (`oneShot: true`) gives its own frames back; a
@@ -25,8 +25,8 @@
 //!   include the base of a nested run (a getter, a conversion such as `valueOf`, a callback a built-in calls from Rust)
 //!   or a conversion's restartable frame, or where `perform` or `resume` themselves were called from Rust.
 //! - Also implements `k.abort()` finally unwinding + `ResourceGuard`, async `HandlerEnv` propagation +
-//!   `DelimitedScheduler` (`Effect.runDelimited`, `Effect.explorePromises`), the native 3-level progressive SDK
-//!   (`defineEffect`, `returns`, `Effect.intercept`/`handler`/`collector`, `Handlers.*`), and `HostEffect` bridges.
+//!   `DelimitedScheduler` (`Fx.runDelimited`, `Fx.explorePromises`), the native 3-level progressive SDK
+//!   (`Fx.define`, `Fx.intercept`/`handler`/`collector`, `Fx.use`/`provide`/`stack`/`run`), and `HostEffect` bridges.
 
 use std::collections::VecDeque;
 
@@ -38,9 +38,12 @@ use crate::object::*;
 use crate::value::{Id, Slot, Value};
 use crate::vm::{FrameKind, Handler, NO_YIELD, Res, SavedFrame, Vm};
 
-/// What every lexical op's key starts with, followed by its random nonce; a string `Effect.perform` names can never
+/// What every lexical op's key starts with, followed by its random nonce; a string `Fx.perform` names can never
 /// match a clause whose key starts with it.
 pub const LEXICAL_PREFIX: &str = "\0eff-cap:";
+
+/// The name (and key) of the op a delimited sub-scheduler performs at each scheduling point: `Fx.Schedule`.
+pub const SCHEDULE_OP_NAME: &str = "Fx.Schedule";
 
 /// The native frame steps of `NativeOp::Effects`.
 pub const HANDLE: u16 = 0;
@@ -71,7 +74,7 @@ pub const ABORTED: u8 = 32;
 /// `Cont::flags`: captured after an `await` or inside a `.then`/`.finally`/thenable callback; resuming clones the
 /// pending promise chain onto a fresh per-shot answer promise.
 pub const ASYNC_CHAINED: u8 = 64;
-/// `Cont::flags`: captured via `Effect._performTuple` / `defineEffect` op method (unforgeable tuple-arg marker).
+/// `Cont::flags`: captured via an `Fx.define` namespace operation's perform (unforgeable tuple-arg marker).
 pub const PERFORMED_TUPLE: u8 = 128;
 
 /// Maximum argument count accepted by SDK arity padding (matches `u16::MAX`).
@@ -126,7 +129,7 @@ const ES_MAX: usize = 3;
 const ES_OUT: usize = 4;
 const ES_IDX: usize = 5;
 
-/// Linear / affine resource lifecycle guard (`Effect.guard`).
+/// Linear / affine resource lifecycle guard (`Fx.guard`).
 #[derive(Clone)]
 pub struct ResourceGuard {
     pub name: Atom,
@@ -164,9 +167,46 @@ pub struct EffectOp {
     pub name: Atom,
     pub key: Atom,
     pub named: bool,
-    /// Private formal parameter count declared by `defineEffect` (0 for raw `Effect.op`), used for safe SDK padding.
-    pub arity: u16,
 }
+
+/// An `Fx.define(namespace, options?)` namespace: a frozen object whose operations are made the first time a program
+/// reads them (`namespace_member`), so it needs no runtime spec. Each made operation is a native performing the op
+/// `<name>.<op>` (or, for a lexical namespace, the capability `<prefix>.<op>`) with its arguments as one tuple, kept as
+/// a hidden, frozen own property. A namespace and what it makes belong to the whole run, as ops do: no world owns them.
+#[derive(Clone)]
+pub struct EffectNamespace {
+    pub name: Atom,
+    /// The namespace itself for a named one; a lexical one's capability, `LEXICAL_PREFIX` and a random nonce.
+    pub prefix: Atom,
+    pub lexical: bool,
+}
+
+/// Names a namespace never makes an operation for: its own metadata, `ops`, `then` (so `await` never takes it for a
+/// thenable), the handler clause keys, `Object.prototype`'s members and `toJSON`. The reference's
+/// `NAMESPACE_RESERVED` is the same list.
+pub const NAMESPACE_RESERVED: &[&str] = &[
+    "namespace",
+    "name",
+    "lexical",
+    "ops",
+    "then",
+    "return",
+    "throw",
+    "*",
+    "constructor",
+    "toString",
+    "toLocaleString",
+    "valueOf",
+    "hasOwnProperty",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "__proto__",
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+    "toJSON",
+];
 
 /// Immutable handler clauses and options, shared by a `HandlerData` activation and any `HandlerEnv` captured across
 /// `await` / `.then` boundaries.
@@ -223,7 +263,7 @@ pub struct HandlerEnv {
     pub ops_off: bool,
 }
 
-/// First-class delimited microtask scheduler (`Effect.runDelimited` / `Effect.explorePromises`).
+/// First-class delimited microtask scheduler (`Fx.runDelimited` / `Fx.explorePromises`).
 #[derive(Clone, Default)]
 pub struct DelimitedScheduler {
     pub queue: VecDeque<crate::vm::Job>,
@@ -275,7 +315,7 @@ pub struct Cont {
     pub asyncs: Vec<(u32, Id)>,
     /// Unreleased `ResourceGuard`s active in `worlds` at capture, paired with each guard's logical owning world.
     pub guards: Vec<(Id, u32)>,
-    /// Active delimited scheduler at the moment of `Effect.perform`, restored on resume / abort.
+    /// Active delimited scheduler at the moment of `Fx.perform`, restored on resume / abort.
     pub saved_delimited: Option<Id>,
     /// Outer answer promise for async handlers / `.then` callbacks (`ASYNC_CHAINED` substitutes this per shot).
     pub async_settling: Option<Id>,
@@ -389,10 +429,19 @@ pub fn setup(vm: &mut Vm) {
     let sched_proto = vm.plain(op);
     vm.realm.std.delimited_scheduler = sched_proto;
 
-    let effect = vm.new_object();
+    let fx = vm.new_object();
     vm.methods(
-        effect,
+        fx,
         &[
+            ("define", 2, fx_define),
+            ("intercept", 3, sdk_fx_intercept),
+            ("handler", 3, sdk_fx_handler),
+            ("collector", 3, sdk_fx_collector),
+            ("use", 1, sdk_fx_use),
+            ("provide", 2, sdk_fx_provide),
+            ("stack", 0, sdk_fx_stack),
+            ("run", 1, sdk_fx_run),
+            ("runWith", 1, sdk_fx_run_with),
             ("op", 1, effect_op),
             ("named", 1, effect_named),
             ("perform", 2, effect_perform),
@@ -403,49 +452,28 @@ pub fn setup(vm: &mut Vm) {
             ("runDelimited", 1, effect_run_delimited),
             ("explorePromises", 2, effect_explore_promises),
             ("explorePromisesReport", 2, effect_explore_promises_report),
-            ("intercept", 3, sdk_effect_intercept),
-            ("handler", 3, sdk_effect_handler),
-            ("collector", 3, sdk_effect_collector),
             ("serialize", 1, effect_serialize),
             ("deserialize", 1, effect_deserialize),
         ],
     );
     let star = vm.str_val("*");
-    vm.constant(effect, "wildcard", star);
-    let schedule = vm.atoms.intern("Effect.Schedule");
+    vm.constant(fx, "wildcard", star);
+    let schedule = vm.atoms.intern(SCHEDULE_OP_NAME);
     let schedule = vm.alloc(Obj::new(
         Some(op_proto),
         Kind::EffectOp(Box::new(EffectOp {
             name: schedule,
             key: schedule,
             named: true,
-            arity: 0,
         })),
     ));
     vm.realm.std.schedule_op = schedule;
-    vm.constant(effect, "Schedule", Value::Obj(schedule));
-    vm.global("Effect", Value::Obj(effect));
-
-    let ret_fn = vm.native_fn("returns", 0, sdk_returns, Value::Undef);
-    vm.global("returns", ret_fn);
-    let def_fn = vm.native_fn("defineEffect", 3, sdk_define_effect, Value::Undef);
-    vm.global("defineEffect", def_fn);
-    let handlers_obj = vm.new_object();
-    vm.methods(
-        handlers_obj,
-        &[
-            ("use", 1, sdk_handlers_use),
-            ("provide", 2, sdk_handlers_provide),
-            ("stack", 0, sdk_handlers_stack),
-            ("run", 1, sdk_handlers_run),
-            ("runWith", 1, sdk_handlers_run_with),
-        ],
-    );
-    vm.global("Handlers", Value::Obj(handlers_obj));
+    vm.constant(fx, "Schedule", Value::Obj(schedule));
+    vm.global("Fx", Value::Obj(fx));
 }
 
-/// Internal native functions created at run time by `Effect.explorePromises`, `Effect.runDelimited`, `k.abort()`,
-/// `HostEffect`, and the 3-level progressive SDK (`defineEffect`, `Effect.intercept`/`handler`/`collector`, `Handlers`).
+/// Internal native functions created at run time by `Fx.explorePromises`, `Fx.runDelimited`, `k.abort()`,
+/// `HostEffect`, and the 3-level progressive SDK (`Fx.intercept`/`handler`/`collector`, `Fx.use` pipelines).
 pub(crate) fn snapshot_natives() -> [crate::vm::NativeFn; 18] {
     [
         explore_body,
@@ -478,7 +506,31 @@ fn op_name_arg(vm: &mut Vm, v: &Value, what: &str) -> Result<String, Value> {
     }
 }
 
-fn make_op_with_arity(vm: &mut Vm, name: String, named: bool, arity: u16) -> Res {
+/// A fresh lexical capability: `LEXICAL_PREFIX` and a random version-4 UUID.
+fn lexical_capability(vm: &mut Vm) -> String {
+    let n = {
+        let st = vm.effects.get_or_insert_with(Default::default);
+        st.ops += 1;
+        st.ops
+    };
+    let mut b = crate::builtins::web::random_bytes(vm, 16);
+    for (i, x) in n.to_le_bytes().iter().enumerate() {
+        b[i] ^= x;
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h = crate::builtins::bytes::hex_encode(&b);
+    format!(
+        "{LEXICAL_PREFIX}{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+fn make_op(vm: &mut Vm, name: String, named: bool) -> Res {
     if name.starts_with(LEXICAL_PREFIX) {
         return Err(vm.type_error(
             "Effect operation names cannot start with the reserved lexical capability prefix.",
@@ -487,26 +539,7 @@ fn make_op_with_arity(vm: &mut Vm, name: String, named: bool, arity: u16) -> Res
     let key = if named {
         name.clone()
     } else {
-        let n = {
-            let st = vm.effects.get_or_insert_with(Default::default);
-            st.ops += 1;
-            st.ops
-        };
-        let mut b = crate::builtins::web::random_bytes(vm, 16);
-        for (i, x) in n.to_le_bytes().iter().enumerate() {
-            b[i] ^= x;
-        }
-        b[6] = (b[6] & 0x0f) | 0x40;
-        b[8] = (b[8] & 0x3f) | 0x80;
-        let h = crate::builtins::bytes::hex_encode(&b);
-        format!(
-            "{LEXICAL_PREFIX}{}-{}-{}-{}-{}",
-            &h[0..8],
-            &h[8..12],
-            &h[12..16],
-            &h[16..20],
-            &h[20..32]
-        )
+        lexical_capability(vm)
     };
     let name = vm.atoms.intern(&name);
     let key = vm.atoms.intern(&key);
@@ -515,23 +548,14 @@ fn make_op_with_arity(vm: &mut Vm, name: String, named: bool, arity: u16) -> Res
     let world = std::mem::take(&mut vm.heap.world);
     let id = vm.alloc(Obj::new(
         Some(proto),
-        Kind::EffectOp(Box::new(EffectOp {
-            name,
-            key,
-            named,
-            arity,
-        })),
+        Kind::EffectOp(Box::new(EffectOp { name, key, named })),
     ));
     vm.heap.world = world;
     Ok(Value::Obj(id))
 }
 
-fn make_op(vm: &mut Vm, name: String, named: bool) -> Res {
-    make_op_with_arity(vm, name, named, 0)
-}
-
 fn effect_op(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
-    let name = op_name_arg(vm, &arg(args, 0), "Effect.op")?;
+    let name = op_name_arg(vm, &arg(args, 0), "Fx.op")?;
     let named = match arg(args, 1) {
         opts @ Value::Obj(_) => {
             let k = vm.atoms.intern_static("named");
@@ -544,8 +568,147 @@ fn effect_op(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
 }
 
 fn effect_named(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
-    let name = op_name_arg(vm, &arg(args, 0), "Effect.named")?;
+    let name = op_name_arg(vm, &arg(args, 0), "Fx.named")?;
     make_op(vm, name, true)
+}
+
+// ---------- Fx.define namespaces ----------
+
+/// A new `Fx.define` namespace, frozen, with its metadata as hidden own properties.
+fn make_namespace(vm: &mut Vm, name: String, lexical: bool) -> Value {
+    let prefix = if lexical {
+        lexical_capability(vm)
+    } else {
+        name.clone()
+    };
+    let name = vm.atoms.intern(&name);
+    let prefix = vm.atoms.intern(&prefix);
+    let proto = vm.realm.object_proto;
+    let world = std::mem::take(&mut vm.heap.world);
+    let id = vm.alloc(Obj::new(
+        Some(proto),
+        Kind::EffectNamespace(Box::new(EffectNamespace {
+            name,
+            prefix,
+            lexical,
+        })),
+    ));
+    vm.heap.world = world;
+    let text = Value::Str(vm.atoms.atom_str(name));
+    for (key, value) in [
+        ("namespace", text),
+        ("name", text),
+        ("lexical", Value::Bool(lexical)),
+    ] {
+        let key = vm.atoms.intern_static(key);
+        vm.heap[id as usize].props.insert(key, value, FIXED);
+    }
+    vm.heap[id as usize].flags |= NON_EXTENSIBLE | SEALED | FROZEN;
+    Value::Obj(id)
+}
+
+/// The operation a namespace makes for a read of `key` it has no own property for: the native performing
+/// `<name>.<key>`, now kept as a hidden, frozen own property. `None` for a symbol or a reserved name.
+pub(crate) fn namespace_member(vm: &mut Vm, id: Id, key: Atom) -> Option<Value> {
+    if key <= SYM_LAST {
+        return None;
+    }
+    let Kind::EffectNamespace(ns) = &vm.heap[id as usize].kind else {
+        return None;
+    };
+    let ns = (**ns).clone();
+    let member = vm.atoms.text(key).to_owned();
+    if NAMESPACE_RESERVED.contains(&member.as_str())
+        || vm.heap[id as usize].props.find(key).is_some()
+    {
+        return None;
+    }
+    let name = format!("{}.{member}", vm.atoms.text(ns.name));
+    let op_key = format!("{}.{member}", vm.atoms.text(ns.prefix));
+    let name = vm.atoms.intern(&name);
+    let op_key = vm.atoms.intern(&op_key);
+    let op_proto = vm.realm.std.effect_op;
+    let fn_proto = vm.realm.function_proto;
+    let world = std::mem::take(&mut vm.heap.world);
+    let op = vm.alloc(Obj::new(
+        Some(op_proto),
+        Kind::EffectOp(Box::new(EffectOp {
+            name,
+            key: op_key,
+            named: !ns.lexical,
+        })),
+    ));
+    let perform = vm.alloc(Obj::new(
+        Some(fn_proto),
+        Kind::Native {
+            f: sdk_perform_op_method,
+            data: Value::Obj(op),
+            name: key,
+            length: 0,
+            ctor: false,
+        },
+    ));
+    vm.heap.world = world;
+    vm.heap[id as usize]
+        .props
+        .insert(key, Value::Obj(perform), FIXED);
+    Some(Value::Obj(perform))
+}
+
+/// The op a namespace's operation `key` performs, made now if the program has not read it yet; `None` for a reserved
+/// name.
+fn namespace_op(vm: &mut Vm, id: Id, key: Atom) -> Option<Value> {
+    let own = vm.heap[id as usize]
+        .props
+        .prop(key)
+        .filter(|p| p.flags & ACCESSOR == 0)
+        .map(|p| p.value);
+    let perform = match own {
+        Some(v) => v,
+        None => namespace_member(vm, id, key)?,
+    };
+    let Value::Obj(fid) = perform else {
+        return None;
+    };
+    match &vm.heap[fid as usize].kind {
+        Kind::Native {
+            data: Value::Obj(op),
+            ..
+        } if matches!(vm.heap[*op as usize].kind, Kind::EffectOp(_)) => Some(Value::Obj(*op)),
+        _ => None,
+    }
+}
+
+fn namespace_id(vm: &Vm, v: &Value) -> Option<Id> {
+    match v {
+        Value::Obj(id) if matches!(vm.heap[*id as usize].kind, Kind::EffectNamespace(_)) => {
+            Some(*id)
+        }
+        _ => None,
+    }
+}
+
+/// `{ lexical }` of an `Fx.define` options value, read as the reference's
+/// `Boolean(options && options.lexical)`.
+fn lexical_option(vm: &mut Vm, options: &Value) -> Result<bool, Value> {
+    match options {
+        opts @ Value::Obj(_) => {
+            let k = vm.atoms.intern_static("lexical");
+            let v = vm.get(opts, k)?;
+            Ok(vm.truthy(&v))
+        }
+        _ => Ok(false),
+    }
+}
+
+/// `Fx.define(namespace, options?)`.
+fn fx_define(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    let name = match arg(args, 0) {
+        Value::Str(s) if !vm.text(s).is_empty() => vm.text(s).to_owned(),
+        _ => return Err(vm.type_error("Fx.define expects a non-empty string namespace.")),
+    };
+    let lexical = lexical_option(vm, &arg(args, 1))?;
+    Ok(make_namespace(vm, name, lexical))
 }
 
 fn this_op(vm: &mut Vm, this: &Value, method: &str) -> Result<EffectOp, Value> {
@@ -556,7 +719,7 @@ fn this_op(vm: &mut Vm, this: &Value, method: &str) -> Result<EffectOp, Value> {
     }
     Err(crate::builtins::incompatible(
         vm,
-        &format!("EffectOp.prototype.{method}"),
+        &format!("FxOp.prototype.{method}"),
         this,
     ))
 }
@@ -660,9 +823,7 @@ fn effect_guard(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
                 continue;
             }
             if !vm.is_callable(&v) {
-                return Err(
-                    vm.type_error(&format!("Effect.guard '{key}' hook must be a function."))
-                );
+                return Err(vm.type_error(&format!("Fx.guard '{key}' hook must be a function.")));
             }
             *dst = v;
         }
@@ -784,9 +945,9 @@ pub(crate) fn inspect(vm: &Vm, id: Id) -> Option<String> {
         Kind::EffectOp(op) => {
             let name = serde_json::to_string(vm.atoms.text(op.name)).unwrap_or_default();
             if op.named {
-                format!("EffectOp.named({name})")
+                format!("FxOp.named({name})")
             } else {
-                format!("EffectOp({name})")
+                format!("FxOp({name})")
             }
         }
         Kind::Continuation(c) => format!(
@@ -796,6 +957,10 @@ pub(crate) fn inspect(vm: &Vm, id: Id) -> Option<String> {
             c.aborted(),
         ),
         Kind::SharedCell(_) => "[SharedCell]".to_owned(),
+        Kind::EffectNamespace(ns) => {
+            let name = serde_json::to_string(vm.atoms.text(ns.name)).unwrap_or_default();
+            format!("FxNamespace({name})")
+        }
         Kind::ResourceGuard(g) => {
             let name = serde_json::to_string(vm.atoms.text(g.name)).unwrap_or_default();
             format!("ResourceGuard({name}, released={})", g.released())
@@ -819,12 +984,10 @@ fn handler_key(vm: &mut Vm, k: &Value) -> Result<(Atom, bool), Value> {
     match k {
         Value::Obj(id) => match op_key(vm, *id) {
             Some(a) => Ok((a, false)),
-            None => {
-                Err(vm.type_error("Effect handler Map keys must be EffectOp values or strings."))
-            }
+            None => Err(vm.type_error("Effect handler Map keys must be FxOp values or strings.")),
         },
         Value::Str(s) => Ok((vm.atoms.intern_id(*s), true)),
-        _ => Err(vm.type_error("Effect handler Map keys must be EffectOp values or strings.")),
+        _ => Err(vm.type_error("Effect handler Map keys must be FxOp values or strings.")),
     }
 }
 
@@ -860,7 +1023,7 @@ fn clause_label(vm: &Vm, key: Atom) -> String {
 fn parse_handlers(vm: &mut Vm, handlers: &Value, options: &Value) -> Result<HandlerSpec, Value> {
     let Value::Obj(hid) = *handlers else {
         return Err(
-            vm.type_error("Effect.handle expects a handler object or Map as its second argument.")
+            vm.type_error("Fx.handle expects a handler object or Map as its second argument.")
         );
     };
     let mut d = HandlerSpec {
@@ -930,7 +1093,7 @@ fn effect_shallow(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res 
 fn enter_handle(vm: &mut Vm, args: &[Value], callee: Id, shallow: bool) -> Res {
     let body = arg(args, 0);
     if !vm.is_callable(&body) {
-        return Err(vm.type_error("Effect.handle expects a function as its first argument."));
+        return Err(vm.type_error("Fx.handle expects a function as its first argument."));
     }
     let mut spec = parse_handlers(vm, &arg(args, 1), &arg(args, 2))?;
     if shallow {
@@ -1503,7 +1666,7 @@ fn close_delimited(vm: &mut Vm, sched: Id) {
 
 fn enter_delimited_run(vm: &mut Vm, async_fn: Value, callee: Value) -> Res {
     if !vm.is_callable(&async_fn) {
-        return Err(vm.type_error("Effect.runDelimited expects a function as its first argument."));
+        return Err(vm.type_error("Fx.runDelimited expects a function as its first argument."));
     }
     let proto = vm.realm.std.delimited_scheduler;
     let prev = vm.delimited;
@@ -1563,7 +1726,7 @@ fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
                 fr.set_slot(vm, DR_PROMISE, r);
                 fr.set_index(vm, DR_PHASE, 2);
             } else if phase == 3 {
-                // Returned from `Effect.perform(Effect.Schedule, count)` with the chosen job index.
+                // Returned from `Fx.perform(Fx.Schedule, count)` with the chosen job index.
                 let count = match &vm.heap[sched as usize].kind {
                     Kind::DelimitedScheduler(s) => s.queue.len(),
                     _ => 0,
@@ -1655,7 +1818,7 @@ fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
                     }
                     continue;
                 }
-                // More than one ready job: perform `Effect.Schedule(count)` directly without allocating a wrapper fn!
+                // More than one ready job: perform `Fx.Schedule(count)` directly without allocating a wrapper fn!
                 fr.set_index(vm, DR_PHASE, 3);
                 let schedule_op = vm.realm.std.schedule_op;
                 vm.handlers_mut()
@@ -1736,9 +1899,9 @@ fn explore_promises(vm: &mut Vm, args: &[Value], callee: Id, report: bool) -> Re
     let async_fn = arg(args, 0);
     if !vm.is_callable(&async_fn) {
         return Err(vm.type_error(if report {
-            "Effect.explorePromisesReport expects a function as its first argument."
+            "Fx.explorePromisesReport expects a function as its first argument."
         } else {
-            "Effect.explorePromises expects a function as its first argument."
+            "Fx.explorePromises expects a function as its first argument."
         }));
     }
     let mut max_branches = 1024.0;
@@ -1815,9 +1978,9 @@ fn start_exploration(
     let state = vm.new_array(vec![budget, max]);
     let body = vm.native_fn("", 0, explore_body, async_fn);
     let ret = vm.native_fn("return", 1, explore_return, Value::Undef);
-    let sched_clause = vm.native_fn("Effect.Schedule", 2, explore_schedule, state);
+    let sched_clause = vm.native_fn(SCHEDULE_OP_NAME, 2, explore_schedule, state);
     vm.heap.world = world;
-    let sched_key = vm.atoms.intern("Effect.Schedule");
+    let sched_key = vm.atoms.intern(SCHEDULE_OP_NAME);
     let spec = HandlerSpec {
         clauses: vec![(sched_key, sched_clause)],
         wildcard: Value::Undef,
@@ -2062,9 +2225,7 @@ fn effect_perform_impl(vm: &mut Vm, opv: Value, raw_payload: Value, is_tuple: bo
         Value::Obj(id) => match &vm.heap[id as usize].kind {
             Kind::EffectOp(op) => (op.key, op.name, !op.named),
             _ => {
-                return Err(
-                    vm.type_error("Effect.perform expects an EffectOp or operation name string.")
-                );
+                return Err(vm.type_error("Fx.perform expects an FxOp or operation name string."));
             }
         },
         Value::Str(s) => {
@@ -2072,9 +2233,7 @@ fn effect_perform_impl(vm: &mut Vm, opv: Value, raw_payload: Value, is_tuple: bo
             (a, a, false)
         }
         _ => {
-            return Err(
-                vm.type_error("Effect.perform expects an EffectOp or operation name string.")
-            );
+            return Err(vm.type_error("Fx.perform expects an FxOp or operation name string."));
         }
     };
     // A plain string can never name a lexical op's clause, even one spelling its key.
@@ -2117,7 +2276,7 @@ fn effect_perform_impl(vm: &mut Vm, opv: Value, raw_payload: Value, is_tuple: bo
                             || vm.run_depth > 1
                             || vm.frames.iter().skip(1).any(|f| f.is_base)
                         {
-                            return Err(boundary_error(vm, "Effect.perform"));
+                            return Err(boundary_error(vm, "Fx.perform"));
                         }
                         let crossed = crate::host::cross_host_effect_arg(vm, host_arg, &op_name)?;
                         let op_str = vm.string_val(op_name.clone());
@@ -2146,7 +2305,7 @@ fn effect_perform_impl(vm: &mut Vm, opv: Value, raw_payload: Value, is_tuple: bo
             .iter()
             .any(|f| f.is_base || matches!(f.kind, FrameKind::Native(NativeOp::Convert, _)))
     {
-        return Err(boundary_error(vm, "Effect.perform"));
+        return Err(boundary_error(vm, "Fx.perform"));
     }
     let payload = wrap_guest_arg(vm, raw_payload, is_tuple);
     let op_arg = if wildcard { opv } else { Value::Uninit };
@@ -2331,7 +2490,7 @@ fn finish_serialize_continuation(vm: &mut Vm, k: Id) -> Res {
 fn serialize_cont_with_hooks(vm: &mut Vm, k: Id, skip_hooks: bool) -> Res {
     let (flags, op, aborted, consumed, guards) = match &vm.heap[k as usize].kind {
         Kind::Continuation(c) => (c.flags, c.op, c.aborted(), c.consumed(vm), c.guards.clone()),
-        _ => return Err(vm.type_error("Effect.serialize expects a Continuation.")),
+        _ => return Err(vm.type_error("Fx.serialize expects a Continuation.")),
     };
     if aborted {
         let name = vm.atoms.text(op).to_owned();
@@ -2413,7 +2572,7 @@ fn suspend_serialize_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, 
                 return fr.call_slots(vm, Slot::pack(hook), Slot::UNDEF, [info]);
             }
             let Some(k) = fr.get(vm, SS_K).as_obj() else {
-                return Err(vm.type_error("Effect.serialize expects a Continuation."));
+                return Err(vm.type_error("Fx.serialize expects a Continuation."));
             };
             let bytes = serialize_cont_with_hooks(vm, k, true)?;
             Ok(Step::Done(bytes))
@@ -2434,7 +2593,7 @@ fn effect_serialize(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
             Some(Kind::Continuation(_))
         )
     }) else {
-        return Err(vm.type_error("Effect.serialize expects a Continuation."));
+        return Err(vm.type_error("Fx.serialize expects a Continuation."));
     };
     serialize_cont_with_hooks(vm, k, false)
 }
@@ -2445,15 +2604,15 @@ fn effect_deserialize(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         Value::Obj(id) => match &vm.heap[id as usize].kind {
             Kind::Bytes(b) if b.elem == crate::builtins::bytes::Elem::U8 => b.data(vm).to_vec(),
             _ => {
-                return Err(vm.type_error(
-                    "Effect.deserialize expects a Uint8Array produced by Effect.serialize.",
-                ));
+                return Err(
+                    vm.type_error("Fx.deserialize expects a Uint8Array produced by Fx.serialize.")
+                );
             }
         },
         _ => {
-            return Err(vm.type_error(
-                "Effect.deserialize expects a Uint8Array produced by Effect.serialize.",
-            ));
+            return Err(
+                vm.type_error("Fx.deserialize expects a Uint8Array produced by Fx.serialize.")
+            );
         }
     };
     match crate::snapshot::deserialize_continuation(vm, &raw) {
@@ -3031,79 +3190,28 @@ pub(crate) fn install_host_action(
 
 // ---------- Guest 3-level progressive SDK ----------
 
-fn sdk_returns(_vm: &mut Vm, _this: Value, _args: &[Value], _: Id) -> Res {
-    Ok(Value::Undef)
-}
-
-fn sdk_define_effect(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
-    let ns = match arg(args, 0) {
-        Value::Str(s) if !vm.text(s).is_empty() => vm.text(s).to_owned(),
-        _ => return Err(vm.type_error("defineEffect expects a non-empty string namespace.")),
-    };
-    let spec = arg(args, 1);
-    let Value::Obj(spec_id) = spec else {
-        return Err(vm.type_error("defineEffect expects an operations object."));
-    };
-    if vm.is_callable(&spec) {
-        return Err(vm.type_error("defineEffect expects an operations object."));
-    }
-    let lexical = match arg(args, 2) {
-        opts @ Value::Obj(_) => {
-            let k = vm.atoms.intern_static("lexical");
-            let v = vm.get(&opts, k)?;
-            vm.truthy(&v)
-        }
-        _ => false,
-    };
-    let ops = vm.new_object();
-    let arity = vm.new_object();
-    let def = vm.new_object();
-    let k_name = vm.atoms.intern_static("$name");
-    let k_ops = vm.atoms.intern_static("$ops");
-    let k_arity = vm.atoms.intern_static("$arity");
-    let ns_val = vm.string_val(ns.clone());
-    vm.define(def, k_name, ns_val);
-    vm.define(def, k_ops, Value::Obj(ops));
-    vm.define(def, k_arity, Value::Obj(arity));
-
-    let keys: Vec<Atom> = vm.heap[spec_id as usize]
-        .props
-        .items
-        .iter()
-        .filter(|p| p.flags & ENUMERABLE != 0 && p.key > SYM_LAST)
-        .map(|p| p.key)
-        .collect();
-    for key in keys {
-        let method_name = vm.atoms.text(key).to_owned();
-        let full_name = format!("{ns}.{method_name}");
-        let spec_val = vm.get(&spec, key)?;
-        let formal_count: usize = match spec_val {
-            Value::Obj(fid) => match &vm.heap[fid as usize].kind {
-                Kind::Closure(c) => c.proto.nparams as usize,
-                Kind::Native { length, .. } => *length as usize,
-                Kind::Bound(b) => {
-                    let base_n = match b.0 {
-                        Value::Obj(tid) => match &vm.heap[tid as usize].kind {
-                            Kind::Closure(c) => c.proto.nparams as usize,
-                            Kind::Native { length, .. } => *length as usize,
-                            _ => 0,
-                        },
+/// How many parameters a function declares before any rest parameter, defaulted ones too (the reference's
+/// `$FormalCount`); a native's or bound function's `length`.
+fn formal_count(vm: &Vm, f: &Value) -> usize {
+    match f {
+        Value::Obj(fid) => match &vm.heap[*fid as usize].kind {
+            Kind::Closure(c) => c.proto.nparams as usize,
+            Kind::Native { length, .. } => *length as usize,
+            Kind::Bound(b) => {
+                let base_n = match b.0 {
+                    Value::Obj(tid) => match &vm.heap[tid as usize].kind {
+                        Kind::Closure(c) => c.proto.nparams as usize,
+                        Kind::Native { length, .. } => *length as usize,
                         _ => 0,
-                    };
-                    base_n.saturating_sub(b.2.len())
-                }
-                _ => 0,
-            },
+                    },
+                    _ => 0,
+                };
+                base_n.saturating_sub(b.2.len())
+            }
             _ => 0,
-        };
-        let arity_u16 = formal_count.min(MAX_SDK_ARITY) as u16;
-        let op = make_op_with_arity(vm, full_name, !lexical, arity_u16)?;
-        vm.define(ops, key, op);
-        vm.define(arity, key, Value::Num(arity_u16 as f64));
-        let method_fn = vm.native_fn("", 0, sdk_perform_op_method, op);
-        vm.define(def, key, method_fn);
+        },
+        _ => 0,
     }
-    Ok(Value::Obj(def))
 }
 
 fn sdk_perform_op_method(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
@@ -3115,8 +3223,13 @@ fn sdk_perform_op_method(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) 
     effect_perform_impl(vm, op, arr, true)
 }
 
-fn make_sdk_handler(vm: &mut Vm, args: &[Value], mode: u8) -> Res {
+fn make_sdk_handler(vm: &mut Vm, args: &[Value], mode: u8, label: &str) -> Res {
     let effect_def = arg(args, 0);
+    if namespace_id(vm, &effect_def).is_none() {
+        return Err(vm.type_error(&format!(
+            "{label} expects an Fx.define namespace as its first argument."
+        )));
+    }
     let impl_or_factory = arg(args, 1);
     let options = arg(args, 2);
     let data = vm.new_array(vec![
@@ -3136,16 +3249,16 @@ fn make_sdk_handler(vm: &mut Vm, args: &[Value], mode: u8) -> Res {
     Ok(Value::Obj(obj))
 }
 
-fn sdk_effect_intercept(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
-    make_sdk_handler(vm, args, 1)
+fn sdk_fx_intercept(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    make_sdk_handler(vm, args, 1, "Fx.intercept")
 }
 
-fn sdk_effect_handler(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
-    make_sdk_handler(vm, args, 0)
+fn sdk_fx_handler(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    make_sdk_handler(vm, args, 0, "Fx.handler")
 }
 
-fn sdk_effect_collector(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
-    make_sdk_handler(vm, args, 2)
+fn sdk_fx_collector(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    make_sdk_handler(vm, args, 2, "Fx.collector")
 }
 
 fn sdk_handler_apply(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
@@ -3209,7 +3322,7 @@ fn sdk_apply_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
 fn sdk_finish_apply(vm: &mut Vm, fr: Slots, impl_obj: Value) -> Result<Step, Value> {
     let body_fn = fr.get(vm, 1);
     if !vm.is_callable(&body_fn) {
-        return Err(vm.type_error("Effect.handle expects a function as its first argument."));
+        return Err(vm.type_error("Fx.handle expects a function as its first argument."));
     }
     let effect_def = fr.get(vm, 2);
     let options = fr.get(vm, 4);
@@ -3251,11 +3364,7 @@ fn sdk_finish_apply(vm: &mut Vm, fr: Slots, impl_obj: Value) -> Result<Step, Val
     } else {
         false
     };
-    let k_ops = vm.atoms.intern_static("$ops");
-    let ops_val = match effect_def {
-        Value::Obj(_) => vm.get(&effect_def, k_ops)?,
-        _ => Value::Undef,
-    };
+    let namespace = namespace_id(vm, &effect_def);
     let keys: Vec<Atom> = vm.heap[impl_id as usize]
         .props
         .items
@@ -3285,21 +3394,16 @@ fn sdk_finish_apply(vm: &mut Vm, fr: Slots, impl_obj: Value) -> Result<Step, Val
             spec.throw = user_fn;
             continue;
         }
-        let op_val = if let Value::Obj(oid) = ops_val
-            && vm.heap[oid as usize].props.get(key).is_some()
-        {
-            vm.get(&ops_val, key)?
-        } else {
-            Value::Str(vm.atoms.atom_str(key))
+        // The same op the namespace's own function performs, made now if the program has not read it yet (a reserved
+        // name, such as the wildcard, stays a plain clause key). An operation declares no arity, so the clause's
+        // parameters before its k (or next) say where k goes.
+        let op_val = match namespace.and_then(|ns| namespace_op(vm, ns, key)) {
+            Some(op) => op,
+            None => Value::Str(vm.atoms.atom_str(key)),
         };
-        // Read declared arity privately from the immutable EffectOp, never from mutable guest properties.
-        let declared_arity = match op_val {
-            Value::Obj(oid) => match &vm.heap[oid as usize].kind {
-                Kind::EffectOp(op) => op.arity as f64,
-                _ => 0.0,
-            },
-            _ => 0.0,
-        };
+        let declared_arity = formal_count(vm, &user_fn)
+            .saturating_sub(1)
+            .min(MAX_SDK_ARITY) as f64;
         let (clause_key, special) = handler_key(vm, &op_val)?;
         let wrapper = if is_intercept {
             let data = vm.new_array(vec![user_fn, Value::Num(declared_arity), op_val]);
@@ -3585,7 +3689,6 @@ fn enter_pipeline_run(
         let k_h = vm.atoms.intern_static("handler");
         let k_c = vm.atoms.intern_static("capKey");
         let k_eff = vm.atoms.intern_static("effect");
-        let k_name = vm.atoms.intern_static("$name");
         for entry in &entries {
             let h = vm.get(entry, k_h)?;
             let cap_key = vm.get(entry, k_c)?;
@@ -3598,11 +3701,11 @@ fn enter_pipeline_run(
                 let key = vm.atoms.intern(&s);
                 vm.define(caps, key, eff);
             }
-            if let Value::Obj(_) = eff
-                && let Value::Str(s) = vm.get(&eff, k_name)?
-                && !vm.text(s).is_empty()
+            if let Some(ns) = namespace_id(vm, &eff)
+                && let Kind::EffectNamespace(n) = &vm.heap[ns as usize].kind
             {
-                let key = vm.atoms.intern_id(s);
+                // A namespace's name is its own; reading it as a property would make an operation.
+                let key = n.name;
                 vm.define(caps, key, eff);
             }
         }
@@ -3715,17 +3818,17 @@ fn sdk_pipeline_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value
     }
 }
 
-fn sdk_handlers_use(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+fn sdk_fx_use(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let entries = extract_pipeline_entries(vm, arg(args, 0))?;
     Ok(make_pipeline(vm, entries))
 }
 
-fn sdk_handlers_provide(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+fn sdk_fx_provide(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let entry = make_pipeline_entry(vm, arg(args, 1), arg(args, 0));
     Ok(make_pipeline(vm, vec![entry]))
 }
 
-fn sdk_handlers_stack(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+fn sdk_fx_stack(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let mut entries = Vec::new();
     for item in args {
         entries.extend(extract_pipeline_entries(vm, *item)?);
@@ -3733,13 +3836,13 @@ fn sdk_handlers_stack(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     Ok(make_pipeline(vm, entries))
 }
 
-fn sdk_handlers_run(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+fn sdk_fx_run(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let fn_val = arg(args, 0);
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
     enter_pipeline_run(vm, Vec::new(), fn_val, rest, false)
 }
 
-fn sdk_handlers_run_with(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+fn sdk_fx_run_with(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let fn_val = arg(args, 0);
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
     enter_pipeline_run(vm, Vec::new(), fn_val, rest, true)

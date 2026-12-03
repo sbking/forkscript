@@ -111,6 +111,7 @@ pub fn inspect(vm: &mut Vm, id: Id) -> Option<String> {
         Kind::Headers(_) => Some(web::headers_inspect(vm, id)),
         Kind::WeakSet(_) => Some("WeakSet { <items unknown> }".into()),
         Kind::EffectOp(_)
+        | Kind::EffectNamespace(_)
         | Kind::Continuation(_)
         | Kind::SharedCell(_)
         | Kind::ResourceGuard(_) => crate::effects::inspect(vm, id),

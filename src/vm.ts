@@ -41,6 +41,7 @@ import {
   hasOwn,
   HostNamespace,
   IteratorObj,
+  LazyMembers,
   Native,
   type NativeResult,
   Obj,
@@ -305,7 +306,7 @@ export class Vm {
   handlerDepth = 0
   /** How many `Mode.ABORT_BARRIER` frames are on the job stack: whether `k.abort()` is unwinding a continuation. */
   abortDepth = 0
-  /** Pending full host-side algebraic effect stop (`Host.effect((arg, k, call) => ...)`). */
+  /** Pending full host-side algebraic effect stop (`Host.fx((arg, k, call) => ...)`). */
   pendingHostEffect:
     | {
         readonly opName: string
@@ -446,7 +447,7 @@ export class Vm {
     return this.invokeCallable(callerFrame, hostEffect, undefined, args, site, callerFrame.pc)
   }
 
-  /** Resumes a VM paused at a `hostEffect` stop by delivering `value` as the return value of `Effect.perform(...)`. */
+  /** Resumes a VM paused at a `hostEffect` stop by delivering `value` as the return value of `Fx.perform(...)`. */
   resumeFromHostEffect(value: Value): void {
     this.pendingHostEffect = undefined
     const frame = this.frames[this.frames.length - 1]
@@ -456,7 +457,7 @@ export class Vm {
     }
   }
 
-  /** Resumes a VM paused at a `hostEffect` stop by throwing `error` at the `Effect.perform(...)` call site. */
+  /** Resumes a VM paused at a `hostEffect` stop by throwing `error` at the `Fx.perform(...)` call site. */
   throwFromHostEffect(error: unknown): void {
     this.pendingHostEffect = undefined
     this.unwind(error)
@@ -2397,6 +2398,10 @@ export class Vm {
           throw locate(err, fcode.siteAt(pc))
         }
       }
+      if (cur === target && cur instanceof LazyMembers) {
+        const made = cur.member(key)
+        if (made !== undefined) return made
+      }
     }
     return undefined
   }
@@ -2926,7 +2931,7 @@ export class Vm {
         callerFrame.regs[callerFrame.sp++] = res as unknown as Value
         return 0
       }
-      // An intrinsic that asks for program getters first (`$PerformTuple` crossing to a `Host.effect` handler) runs
+      // An intrinsic that asks for program getters first (`$PerformTuple` crossing to a `Host.fx` handler) runs
       // again through `$vmReplay`, as a built-in does.
       return this.settleNativeResult(callerFrame, res, callee, thisVal, args, false, site, pc)
     }

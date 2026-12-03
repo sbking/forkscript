@@ -104,7 +104,7 @@ export class Namespace<R = never> {
 }
 
 /**
- * First-class host-side delimited continuation handle passed to `Host.effect((arg, k, call) => ...)`.
+ * First-class host-side delimited continuation handle passed to `Host.fx((arg, k, call) => ...)`.
  * Supports multi-shot `resume`, `throw`, `abort` (running guest `finally` blocks), and durable `toBytes()`.
  */
 export type HostContinuation<Res = unknown> = {
@@ -117,7 +117,7 @@ export type HostContinuation<Res = unknown> = {
   readonly abort: (reason?: unknown) => unknown
 }
 
-/** A full algebraic host effect handler receiving `(arg, k, call)`; see `Host.effect`. */
+/** A full algebraic host effect handler receiving `(arg, k, call)`; see `Host.fx`. */
 export class EffectHandler<R = never> {
   declare readonly requirements?: (_: never) => R
   constructor(readonly handle: (arg: unknown, k: HostContinuation<Promise<unknown>>, call: Call) => unknown) {}

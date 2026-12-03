@@ -75,7 +75,7 @@ const setterOnly = (slot: Slot): boolean => !("value" in slot) && slot.get === u
 
 /** One run's host globals as program bindings, and its host effect comodels converted the same way. */
 export type HostGlobals = ReadonlyArray<readonly [string, Value]> & {
-  /** The tail-resumptive host effects (`Runtime.make({ effects })`), by op name, for `Interpreter.hostEffects`. */
+  /** The tail-resumptive host effects (`Runtime.make({ fx })`), by op name, for `Interpreter.hostEffects`. */
   readonly effects: ReadonlyArray<readonly [string, Value]>
 }
 

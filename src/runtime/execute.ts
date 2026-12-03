@@ -151,8 +151,8 @@ export type Setup<R> = {
   readonly adapt?: ((value: unknown, call: Call) => unknown) | undefined
   /** Each run's host globals (see `Host`): made when it starts, and again for a restored run. */
   readonly globals?: ((run: Run) => Readonly<Record<string, unknown>>) | undefined
-  /** Each run's host effect comodels, invoked for unhandled guest `Effect.perform(...)` calls. */
-  readonly effects?: ((run: Run) => Readonly<Record<string, unknown>>) | undefined
+  /** Each run's host effect handlers, invoked for unhandled guest `Fx.perform(...)` calls. */
+  readonly fx?: ((run: Run) => Readonly<Record<string, unknown>>) | undefined
   /** Module names that load a global, beyond its own name; see `Runtime.Options`. */
   readonly modules?: Readonly<Record<string, string>> | undefined
   /** Globals made as program values (a test harness), made again the same way for a restored run. */
@@ -335,14 +335,14 @@ const decodeHostContinuation = (key: Uint8Array, bytes: Uint8Array): HostContinu
   return parsed as HostContinuationEnvelope
 }
 
-// How each `Host.effect` continuation handed to a handler runs a shot (see `Running`'s host effect stop).
+// How each `Host.fx` continuation handed to a handler runs a shot (see `Running`'s host effect stop).
 const continuationShots = new WeakMap<
   object,
   (action: RestoreAction, options: RunOptions | undefined) => Promise<Result | undefined>
 >()
 
 /**
- * Runs a shot of a `Host.effect` continuation `k` under `options` rather than the run that made it: the Effect adapter
+ * Runs a shot of a `Host.fx` continuation `k` under `options` rather than the run that made it: the Effect adapter
  * (`forkscript/effect`) runs each shot with the resuming fiber's abort signal and services. Counts shots, refuses an
  * aborted continuation, and hands durable work over, as `k.resume`/`k.throw`/`k.abort` do. An abort (or a repeated
  * one) gives no result.
@@ -353,11 +353,11 @@ export const runHostContinuation = (
   options: RunOptions,
 ): Promise<Result | undefined> => {
   const shoot = continuationShots.get(k)
-  if (shoot === undefined) return Promise.reject(new TypeError("Not a host continuation handed to a Host.effect handler."))
+  if (shoot === undefined) return Promise.reject(new TypeError("Not a host continuation handed to a Host.fx handler."))
   return shoot(action, options)
 }
 
-/** What a restored host continuation does at its paused `Effect.perform`. */
+/** What a restored host continuation does at its paused `Fx.perform`. */
 export type RestoreAction =
   | { readonly kind: "resume"; readonly value: unknown }
   | { readonly kind: "throw"; readonly error: unknown }
@@ -418,7 +418,7 @@ const hostErrorTypes: Readonly<Record<string, ErrorConstructor>> = {
   EvalError,
 }
 
-/** A fresh instance holding `snapshot`'s state, with `action` applied at the paused `Effect.perform`. */
+/** A fresh instance holding `snapshot`'s state, with `action` applied at the paused `Fx.perform`. */
 const prepareRestored = <R>(
   resumed: Setup<R>,
   run: Run,
@@ -464,7 +464,7 @@ export const resumeHostContinuation = async <R>(
   return runRestoredHostContinuation(setup, env.snapshot, { kind: "resume", value }, options)
 }
 
-/** Resumes a serialized host continuation (`k.toBytes()`) by throwing `error` at the paused `Effect.perform` site. */
+/** Resumes a serialized host continuation (`k.toBytes()`) by throwing `error` at the paused `Fx.perform` site. */
 export const throwHostContinuation = async <R>(
   setup: Setup<R>,
   bytes: Uint8Array,
@@ -486,7 +486,7 @@ export const abortHostContinuation = async <R>(
   await runRestoredHostContinuation(setup, env.snapshot, { kind: "abort", reason }, options)
 }
 
-// Wraps a Promise returned by a host effect comodel into a blocking HostWork so `Effect.perform` stays colorless.
+// Wraps a Promise returned by a host effect comodel into a blocking HostWork so `Fx.perform` stays colorless.
 const promiseToHostWork = (promise: Promise<unknown>): HostWork =>
   new HostWork((_context, done) => {
     let cancelled = false
@@ -503,7 +503,7 @@ const promiseToHostWork = (promise: Promise<unknown>): HostWork =>
     }
   })
 
-// Normalizes a host effect entry (Host.fn or plain function) into a blocking HostFn for colorless `Effect.perform`.
+// Normalizes a host effect entry (Host.fn or plain function) into a blocking HostFn for colorless `Fx.perform`.
 const wrapHostEffect = (
   entry: unknown,
   adapt: ((value: unknown, call: Call) => unknown) | undefined,
@@ -541,9 +541,9 @@ const instantiate = <R>(
     globals: (ctx) => {
       const programGlobals = setup.programGlobals?.(ctx) ?? []
       const userGlobals = setup.globals?.(run)
-      const userEffects = setup.effects?.(run)
+      const userEffects = setup.fx?.(run)
       if (userGlobals === undefined && userEffects === undefined) return [...programGlobals]
-      // Full `Host.effect` handlers stop the VM with their continuation; every other effect is a tail-resumptive
+      // Full `Host.fx` handlers stop the VM with their continuation; every other effect is a tail-resumptive
       // comodel, a blocking host call converted along with the globals (and kept apart from them).
       const tailEffects: Record<string, unknown> = {}
       for (const [name, handler] of Object.entries(userEffects ?? {})) {

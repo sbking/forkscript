@@ -2,17 +2,17 @@
  * Flagship Demo 1: Durable Branching AI Agent + Portable Continuation Teleportation
  *
  * Demonstrates:
- *  - Level 1 (`Effect.intercept`), Level 2 (`Effect.collector`), and flat `Handlers` pipelines
+ *  - Level 1 (`Fx.intercept`), Level 2 (`Fx.collector`), and flat `Fx.use(...)` pipelines
  *  - Isolated transactional worlds per candidate branch (failed/pruned mutations vanish cleanly)
- *  - Shared `Effect.shared` dollar budget across branches
+ *  - Shared `Fx.shared` dollar budget across branches
  *  - `k.abort()` unwinding `finally` resource cleanup while skipping `catch`
- *  - `Host.effect` pausing mid-workflow and sealing live execution state to authenticated bytes (`k.toBytes()`)
+ *  - `Host.fx` pausing mid-workflow and sealing live execution state to authenticated bytes (`k.toBytes()`)
  *  - Cryptographic rejection of wrong keys and 1-bit tampering
  *  - Resuming the exact same bytes in a brand-new runtime with a hot-swapped production LLM handler
  *  - Optional `forkscript/effect` Effect TS `Layer` / `Context.Service` variant
  */
 
-import { Context, Effect as Fx } from "effect"
+import { Context, Effect } from "effect"
 import { ForkScript, Host } from "../src/index.js"
 import { ForkScript as EffectForkScript, Host as EffectHost } from "../src/effect/index.js"
 
@@ -30,35 +30,33 @@ interface ApprovalDecision {
   readonly note?: string
 }
 
-const LLM = defineEffect("LLM", {
-  complete: (prompt: string) => returns<string>(),
-})
+const LLM = Fx.define<{ complete(prompt: string): string }>("LLM")
 
-const Workspace = defineEffect("Workspace", {
-  read: (path: string) => returns<string>(),
-  write: (path: string, content: string) => returns<void>(),
-  snapshot: () => returns<Record<string, string>>(),
-})
+const Workspace = Fx.define<{
+  read(path: string): string
+  write(path: string, content: string): void
+  snapshot(): Record<string, string>
+}>("Workspace")
 
-const Planner = defineEffect("Planner", {
-  branch: <T>(options: T[]) => returns<T>(),
-  prune: (reason: string) => returns<never>(),
-})
+const Planner = Fx.define<{
+  branch<T>(options: T[]): T
+  prune(reason: string): never
+}>("Planner")
 
-const Approval = defineEffect("Approval", {
-  request: (payload: {
+const Approval = Fx.define<{
+  request(payload: {
     readonly ticketId: string
     readonly winner: CandidateResult
     readonly budgetUsed: number
-  }) => returns<ApprovalDecision>(),
-})
+  }): ApprovalDecision
+}>("Approval")
 
 const lockTrace: string[] = []
-const budgetSpent = Effect.shared(0)
+const budgetSpent = Fx.shared(0)
 
 // Level 1 middleware: copy-on-write transactional workspace overlay per branch (no k!)
 const overlayWorkspace = (initialFiles: Record<string, string>) =>
-  Effect.intercept(Workspace, () => {
+  Fx.intercept(Workspace, () => {
     const files: Record<string, string> = { ...initialFiles }
     return {
       read(path: string) {
@@ -73,11 +71,11 @@ const overlayWorkspace = (initialFiles: Record<string, string>) =>
     }
   })
 
-// Level 2 handler: shared dollar budget across ALL forked branches via Effect.shared.
+// Level 2 handler: shared dollar budget across ALL forked branches via Fx.shared.
 // When a candidate exceeds the budget, k.abort() unwinds the candidate's try/finally locks
 // (skipping catch) before pruning the branch cleanly in the outer Planner collector.
 const withDollarBudget = (spent: { value: number }, limitDollars: number, costPerCall: number) =>
-  Effect.handler(LLM, {
+  Fx.handler(LLM, {
     complete(prompt: string, k: any) {
       if (spent.value + costPerCall > limitDollars) {
         const reason = "budget exceeded ($" + spent.value.toFixed(2) + "/$" + limitDollars.toFixed(2) + ")"
@@ -91,7 +89,7 @@ const withDollarBudget = (spent: { value: number }, limitDollars: number, costPe
 
 // Level 2 collector: forks every candidate into its own isolated transactional world
 const beamSearch = () =>
-  Effect.collector(Planner, {
+  Fx.collector(Planner, {
     return(candidate: CandidateResult) {
       return [candidate]
     },
@@ -128,7 +126,7 @@ function exploreFixCandidates(): CandidateResult {
   }
 }
 
-const candidates = Handlers
+const candidates = Fx
   .use(beamSearch())
   .use(overlayWorkspace({ "src/router.ts": "export const route = (p: string) => p;" }))
   .use(withDollarBudget(budgetSpent, 1.0, 0.5))
@@ -136,7 +134,7 @@ const candidates = Handlers
 
 const winner = candidates.reduce((best, cur) => (cur.score > best.score ? cur : best))
 
-// Unhandled effect handled on the host by Host.effect -> captures authenticated continuation bytes and suspends!
+// Unhandled effect handled on the host by Host.fx -> captures authenticated continuation bytes and suspends!
 const decision = Approval.request({
   ticketId: "CHG-409",
   winner,
@@ -189,9 +187,9 @@ export async function runDurableBranchingAgent(): Promise<DurableAgentDemoOutput
   // Runtime V1: Draft model + Approval gate that freezes the continuation to authenticated bytes
   const runtimeV1 = ForkScript.make({
     continuationKey,
-    effects: () => ({
+    fx: () => ({
       "LLM.complete": async (prompt: unknown) => `v1-draft[${String(prompt)}]`,
-      "Approval.request": Host.effect(async (req: { ticketId: string; winner: unknown; budgetUsed: number }, k) => {
+      "Approval.request": Host.fx(async (req: { ticketId: string; winner: unknown; budgetUsed: number }, k) => {
         sealedBytes = k.toBytes()
         return {
           status: "awaiting_approval",
@@ -208,7 +206,7 @@ export async function runDurableBranchingAgent(): Promise<DurableAgentDemoOutput
     throw new Error(`Demo 1 pause failed (${pausedRes.error.kind}): ${pausedRes.error.message}`)
   }
   if (!sealedBytes) {
-    throw new Error("Expected Host.effect to capture sealed continuation bytes.")
+    throw new Error("Expected Host.fx to capture sealed continuation bytes.")
   }
 
   const magic = new TextDecoder().decode(sealedBytes.subarray(0, 8))
@@ -225,7 +223,7 @@ export async function runDurableBranchingAgent(): Promise<DurableAgentDemoOutput
   // Runtime V2: Fresh runtime sharing continuationKey with a hot-swapped production LLM handler
   const runtimeV2 = ForkScript.make({
     continuationKey,
-    effects: () => ({
+    fx: () => ({
       "LLM.complete": async (prompt: unknown) => `v2-prod-verified[${String(prompt)}]`,
     }),
   })
@@ -300,10 +298,10 @@ export async function runEffectLayerVariant() {
   const continuationKey = crypto.getRandomValues(new Uint8Array(32))
   const fxRuntime = EffectForkScript.make({
     continuationKey,
-    effects: () => ({
-      "LLM.complete": EffectHost.fn(([prompt]) => Fx.map(ModelService, (svc) => svc.complete(String(prompt)))),
-      "Approval.request": EffectHost.effect((req: { ticketId: string; summary: string }, k) =>
-        Fx.map(TicketStore, (store) => {
+    fx: () => ({
+      "LLM.complete": EffectHost.fn(([prompt]) => Effect.map(ModelService, (svc) => svc.complete(String(prompt)))),
+      "Approval.request": EffectHost.fx((req: { ticketId: string; summary: string }, k) =>
+        Effect.map(TicketStore, (store) => {
           store.save(req.ticketId, k.toBytes())
           return { status: "paused", ticketId: req.ticketId, summary: req.summary }
         }),
@@ -312,10 +310,10 @@ export async function runEffectLayerVariant() {
   })
 
   const guestCode = `
-    const LLM = defineEffect("LLM", { complete: (p: string) => returns<string>() })
-    const Approval = defineEffect("Approval", {
-      request: (r: { ticketId: string; summary: string }) => returns<{ approved: boolean; by: string }>(),
-    })
+    const LLM = Fx.define<{ complete(p: string): string }>("LLM")
+    const Approval = Fx.define<{
+      request(r: { ticketId: string; summary: string }): { approved: boolean; by: string }
+    }>("Approval")
     const draft = LLM.complete("migration-plan")
     const gate = Approval.request({ ticketId: "FX-101", summary: draft })
     if (!gate.approved) return { status: "rejected", by: gate.by }
@@ -323,18 +321,18 @@ export async function runEffectLayerVariant() {
     return { status: "shipped", draft, report, by: gate.by }
   `
 
-  const paused = await Fx.runPromise(
+  const paused = await Effect.runPromise(
     fxRuntime.execute(guestCode).pipe(
-      Fx.provideService(ModelService, { complete: (p) => `draft-layer(${p})` }),
-      Fx.provideService(TicketStore, storeImpl),
+      Effect.provideService(ModelService, { complete: (p) => `draft-layer(${p})` }),
+      Effect.provideService(TicketStore, storeImpl),
     ),
   )
   if (!paused.ok) throw new Error(`Effect Layer pause failed: ${paused.error.message}`)
 
-  const resumed = await Fx.runPromise(
+  const resumed = await Effect.runPromise(
     fxRuntime.resumeContinuation(storeImpl.get("FX-101"), { approved: true, by: "staff-eng" }).pipe(
-      Fx.provideService(ModelService, { complete: (p) => `prod-layer(${p})` }),
-      Fx.provideService(TicketStore, storeImpl),
+      Effect.provideService(ModelService, { complete: (p) => `prod-layer(${p})` }),
+      Effect.provideService(TicketStore, storeImpl),
     ),
   )
   if (!resumed.ok) throw new Error(`Effect Layer resume failed: ${resumed.error.message}`)

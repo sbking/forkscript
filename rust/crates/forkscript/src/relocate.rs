@@ -195,7 +195,11 @@ impl Cloner {
         let image = self.image(vm, id);
         let copy = match &image.kind {
             // Shared by every branch, or immutable.
-            Kind::EffectOp(_) | Kind::SharedCell(_) | Kind::Namespace(_) | Kind::BigInt(_) => false,
+            Kind::EffectOp(_)
+            | Kind::EffectNamespace(_)
+            | Kind::SharedCell(_)
+            | Kind::Namespace(_)
+            | Kind::BigInt(_) => false,
             // Control state, each shot's own: a promise and the functions that settle it go together.
             _ if crate::worlds::is_control(&vm.heap, &image) => true,
             _ => self.isolate,
@@ -657,6 +661,7 @@ impl Cloner {
             | Kind::Headers(_)
             | Kind::BigInt(_)
             | Kind::EffectOp(_)
+            | Kind::EffectNamespace(_)
             | Kind::StrIter { .. } => {}
             Kind::SharedCell(v) => *v = self.val(vm, *v)?,
             Kind::Array(items) | Kind::Arguments(items) => self.vals(vm, items)?,

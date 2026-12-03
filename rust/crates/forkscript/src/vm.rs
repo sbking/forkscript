@@ -402,7 +402,7 @@ pub struct Vm {
     /// Set while a native function runs called from Rust (`call`), not from the dispatch loop: a Rust frame waits on
     /// it, so it must not capture or reinstate a continuation.
     pub(crate) rust_native: bool,
-    /// Active delimited microtask sub-scheduler (`Kind::DelimitedScheduler`), if inside `Effect.runDelimited`.
+    /// Active delimited microtask sub-scheduler (`Kind::DelimitedScheduler`), if inside `Fx.runDelimited`.
     pub(crate) delimited: Option<Id>,
     /// Number of active `HANDLE` markers (`yield_pc != NO_YIELD`) currently on `self.frames` (O(1) fast path for async).
     pub(crate) active_handlers: u32,
@@ -2323,7 +2323,7 @@ impl Vm {
                     return Ok(());
                 }
                 // `k.abort()` unwinds only `finally` blocks and stops at `ABORT_BARRIER`: it skips user `catch`
-                // blocks and `Effect.handle` `throw` clauses (restoring each handler's world as its marker pops).
+                // blocks and `Fx.handle` `throw` clauses (restoring each handler's world as its marker pops).
                 let fkind = f.kind;
                 let hbase = f.hbase as usize;
                 if fkind

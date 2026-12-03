@@ -1,10 +1,10 @@
 import { describe, expect, it } from "bun:test"
-import { Context, Effect as Fx } from "effect"
+import { Context, Effect } from "effect"
 import * as EffectIndex from "../src/effect/index.js"
 import * as Index from "../src/index.js"
 import { ForkScript, Host, Runtime } from "../src/index.js"
 
-// The guest SDK (`defineEffect`, `Effect.handler`, `Handlers`, `Effect.explorePromises`) and the host's `Host.effect`
+// The guest SDK (`Fx.define`, `Fx.handler`, `Fx.explorePromises`) and the host's `Host.fx`
 // seams: what crosses into a host handler, what a run in one refuses, and how the Effect adapter shoots continuations.
 
 const rt = Runtime.make()
@@ -16,37 +16,37 @@ const run = async (code: string): Promise<unknown> => {
 }
 
 describe("SDK hardening", () => {
-  it("unpacks only a defineEffect call's arguments, never a box a program passes to Effect.perform", async () => {
+  it("unpacks only an Fx.define operation call's arguments, never a box a program passes to Fx.perform", async () => {
     const value = await run(`
-      const Echo = defineEffect("Echo", { say: (a, b) => returns() });
+      const Echo = Fx.define("Echo");
       const forged = { $effTuple: true, args: ["x", "y"] };
-      const handler = (impl) => Handlers.use(Effect.handler(Echo, impl));
+      const handler = (impl) => Fx.use(Fx.handler(Echo, impl));
       const forgedSeen = handler({ say(a, b, k) { return k.resume([typeof a, a.$effTuple, b === undefined]) } })
-        .run(() => Effect.perform(Echo.$ops.say, forged));
+        .run(() => Fx.perform("Echo.say", forged));
       const called = handler({ say(a, b, k) { return k.resume([a, b]) } }).run(() => Echo.say("p", "q"));
-      const raw = Effect.handle(() => Echo.say("p", "q"), { [Echo.$ops.say](arg, k) { return k.resume([arg.$effTuple, arg.args]) } });
-      return { forgedSeen, called, raw, performTuple: typeof Effect._performTuple };`)
+      const raw = Fx.handle(() => Echo.say("p", "q"), { "Echo.say"(arg, k) { return k.resume([arg.$effTuple, arg.args]) } });
+      return { forgedSeen, called, raw, performTuple: typeof Fx._performTuple };`)
     expect(value).toEqual({ forgedSeen: ["object", true, true], called: ["p", "q"], raw: [true, ["p", "q"]], performTuple: "undefined" })
   })
 
-  it("keeps working after a program reassigns Effect's own members", async () => {
+  it("keeps working after a program reassigns Fx's own members", async () => {
     const value = await run(`
-      Effect.handle = () => "hijacked";
-      Effect.perform = () => "hijacked";
-      Effect.op = () => "hijacked";
-      const C = defineEffect("C", { n: () => returns() });
-      return Handlers.use(Effect.handler(C, { n(k) { return k.resume(7) } })).run(() => C.n());`)
+      const C = Fx.define("C");
+      Fx.handle = () => "hijacked";
+      Fx.perform = () => "hijacked";
+      Fx.op = () => "hijacked";
+      Fx.define = () => "hijacked";
+      return Fx.use(Fx.handler(C, { n(k) { return k.resume(7) } })).run(() => C.n());`)
     expect(value).toBe(7)
   })
 
-  it("puts a provided effect under its key only, even one with no $name", async () => {
+  it("puts a provided namespace under its key only, never under its name", async () => {
     const value = await run(`
-      const DB = defineEffect("DB", { get: (key) => returns() });
-      const Cache = defineEffect("Cache", { get: (key) => returns() });
-      const anonymous = { $ops: Cache.$ops, $arity: Cache.$arity, get: Cache.get };
-      const pipeline = Handlers.provide("db", Effect.handler(DB, { get(key, k) { return k.resume("db:" + key) } }))
-        .provide("cache", Effect.handler(anonymous, { get(key, k) { return k.resume("cache:" + key) } }))
-        .use(Effect.handler(DB, { get(key, k) { return k.resume("inner") } }));
+      const DB = Fx.define("DB");
+      const Cache = Fx.define("Cache");
+      const pipeline = Fx.provide("db", Fx.handler(DB, { get(key, k) { return k.resume("db:" + key) } }))
+        .provide("cache", Fx.handler(Cache, { get(key, k) { return k.resume("cache:" + key) } }))
+        .use(Fx.handler(DB, { get(key, k) { return k.resume("inner") } }));
       return pipeline.runWith((caps) => [Object.keys(caps).sort(), caps.cache.get("a")]);`)
     expect(value).toEqual([["DB", "cache", "db"], "cache:a"])
   })
@@ -55,7 +55,7 @@ describe("SDK hardening", () => {
     const value = await run(`
       const counts = [];
       for (const maxBranches of [1, 2, 3, 5]) {
-        const out = Effect.explorePromises(async () => {
+        const out = Fx.explorePromises(async () => {
           const log = [];
           await Promise.all([1, 2, 3].map(async (n) => { await null; log.push(n) }));
           return log.join("");
@@ -66,38 +66,37 @@ describe("SDK hardening", () => {
     expect(value).toEqual([1, 2, 3, 5])
   })
 
-  it("returns() is an annotation that evaluates to undefined", async () => {
-    expect(await run(`return [returns() === undefined, returns(1, 2) === undefined, returns.name, returns.length]`)).toEqual([
-      true,
-      true,
-      "returns",
-      0,
-    ])
+  it("exposes only Fx and Continuation as guest globals, not the removed Effect, Handlers, defineEffect or returns", async () => {
+    expect(
+      await run(`return [typeof Fx !== "undefined", typeof Continuation !== "undefined", typeof Effect, typeof Handlers, typeof defineEffect, typeof returns]`),
+    ).toEqual([true, true, "undefined", "undefined", "undefined", "undefined"])
   })
 
   it("exports the same SDK names from the package root and forkscript/effect", () => {
-    for (const name of ["defineEffect", "returns", "ForkScript", "Host", "Runtime", "toBytes", "fromBytes"]) {
+    for (const name of ["ForkScript", "Host", "Runtime", "toBytes", "fromBytes"]) {
       expect(name in Index).toBe(true)
       expect(name in EffectIndex).toBe(true)
     }
-    expect(Index.defineEffect).toBe(EffectIndex.defineEffect)
-    expect(Index.returns).toBe(EffectIndex.returns)
+    for (const removed of ["defineEffect", "returns"]) {
+      expect(removed in Index).toBe(false)
+      expect(removed in EffectIndex).toBe(false)
+    }
   })
 })
 
-describe("Host.effect seams", () => {
+describe("Host.fx seams", () => {
   const takeRuntime = (seen: Array<unknown>, options?: { readonly translate?: Runtime.Translate }) =>
     ForkScript.make({
       ...options,
-      effects: () => ({
-        "Probe.take": Host.effect(async (arg: unknown, k) => {
+      fx: () => ({
+        "Probe.take": Host.fx(async (arg: unknown, k) => {
           seen.push(arg)
           const resumed = await k.resume("ok")
           return resumed.ok ? resumed.value : resumed.error.message
         }),
       }),
     })
-  const PROBE = `const Probe = defineEffect("Probe", { take: (x) => returns() });`
+  const PROBE = `const Probe = Fx.define("Probe");`
 
   it("crosses the argument into the host as a copy, reading getters once", async () => {
     const seen: Array<unknown> = []
@@ -107,7 +106,7 @@ describe("Host.effect seams", () => {
       const r = Probe.take({ get x() { reads++; return 42 }, y: [1, 2] });
       return [r, reads];`)
     expect(out.ok && out.value).toEqual(["ok", 1])
-    const direct = await runtime.execute(`${PROBE} return Effect.perform(Probe.$ops.take, { z: 1 })`)
+    const direct = await runtime.execute(`${PROBE} return Fx.perform("Probe.take", { z: 1 })`)
     expect(direct.ok && direct.value).toBe("ok")
     expect(seen).toEqual([{ x: 42, y: [1, 2] }, { z: 1 }])
   })
@@ -124,12 +123,12 @@ describe("Host.effect seams", () => {
     expect(seen).toEqual([3])
   })
 
-  it("refuses program.suspend() while a Host.effect handler is running", async () => {
+  it("refuses program.suspend() while a Host.fx handler is running", async () => {
     const gate = Promise.withResolvers<void>()
     const entered = Promise.withResolvers<void>()
     const runtime = ForkScript.make({
-      effects: () => ({
-        "Gate.wait": Host.effect(async (_arg: unknown, k) => {
+      fx: () => ({
+        "Gate.wait": Host.fx(async (_arg: unknown, k) => {
           entered.resolve()
           await gate.promise
           const resumed = await k.resume("done")
@@ -137,10 +136,10 @@ describe("Host.effect seams", () => {
         }),
       }),
     })
-    const program = runtime.program(`const Gate = defineEffect("Gate", { wait: () => returns() }); return Gate.wait()`)
+    const program = runtime.program(`const Gate = Fx.define("Gate"); return Gate.wait()`)
     const running = program.run()
     await entered.promise
-    await expect(program.suspend()).rejects.toThrow("can't be suspended while Host.effect Gate.wait is running")
+    await expect(program.suspend()).rejects.toThrow("can't be suspended while Host.fx Gate.wait is running")
     gate.resolve()
     expect(await running).toMatchObject({ ok: true, value: "done" })
   })
@@ -148,20 +147,20 @@ describe("Host.effect seams", () => {
   it("runs an Effect adapter continuation's shot with the resuming fiber's services", async () => {
     class Tag extends Context.Service<Tag, { readonly name: string }>()("Tag") {}
     const runtime = EffectIndex.ForkScript.make({
-      effects: () => ({
-        "Ask.who": EffectIndex.Host.effect((_arg: unknown, k) =>
-          Fx.map(k.resume("r"), (resumed) => (resumed.ok ? resumed.value : null)),
+      fx: () => ({
+        "Ask.who": EffectIndex.Host.fx((_arg: unknown, k) =>
+          Effect.map(k.resume("r"), (resumed) => (resumed.ok ? resumed.value : null)),
         ),
-        "Svc.name": EffectIndex.Host.fn(() => Fx.map(Tag, (t) => t.name)),
+        "Svc.label": EffectIndex.Host.fn(() => Effect.map(Tag, (t) => t.name)),
       }),
     })
-    const out = await Fx.runPromise(
+    const out = await Effect.runPromise(
       runtime
         .execute(`
-          const Ask = defineEffect("Ask", { who: () => returns() });
-          const Svc = defineEffect("Svc", { name: () => returns() });
-          return Ask.who() + ":" + Svc.name();`)
-        .pipe(Fx.provideService(Tag, { name: "fiber" })) as Fx.Effect<Index.Runtime.Result>,
+          const Ask = Fx.define("Ask");
+          const Svc = Fx.define("Svc");
+          return Ask.who() + ":" + Svc.label();`)
+        .pipe(Effect.provideService(Tag, { name: "fiber" })) as Effect.Effect<Index.Runtime.Result>,
     )
     expect(out.ok && out.value).toBe("r:fiber")
   })

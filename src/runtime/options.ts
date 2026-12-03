@@ -41,10 +41,12 @@ export type Options<G extends Globals = Globals, E extends Globals = Globals> = 
    */
   readonly globals?: ((run: Run) => G) | undefined
   /**
-   * Host effect comodels invoked when guest code calls `Effect.perform(op, arg)` for an unhandled named effect.
-   * Async Promises and Effect TS Effects block the guest transparently (colorless effects!).
+   * Host handlers for the program's unhandled named effects, by operation name (`"Nav.pick"`), made for each run when
+   * it starts and again when it resumes: a `Host.fx((arg, k, call) => ...)` handler gets the paused continuation; any
+   * other function is a tail-resumptive comodel whose result answers the `Fx.perform`, a Promise or an Effect TS Effect
+   * blocking the program until it settles.
    */
-  readonly effects?: ((run: Run) => E) | undefined
+  readonly fx?: ((run: Run) => E) | undefined
   /** Module names that load a global, beyond its own name: `{ bun: "Bun" }` makes `import "bun"` load `Bun`. */
   readonly modules?: Readonly<Record<string, string>> | undefined
   /** Budgets every run gets; none by default. */
@@ -54,7 +56,7 @@ export type Options<G extends Globals = Globals, E extends Globals = Globals> = 
   /** When true, strip TypeScript type annotations from guest source code before compiling to bytecode. */
   readonly typescript?: boolean | undefined
   /**
-   * The secret that seals continuation bytes (`k.toBytes()` in a program, and a `Host.effect` continuation's
+   * The secret that seals continuation bytes (`k.toBytes()` in a program, and a `Host.fx` continuation's
    * `toBytes()`) in an authenticated, encrypted continuation envelope: Encrypt-then-MAC, with the payload encrypted
    * (SHA-256 in counter mode under a fresh nonce) and the envelope authenticated with HMAC-SHA256, under keys derived
    * from this one (see `seal.ts`).
@@ -88,7 +90,7 @@ export const makeSetup = <R>(options: Options<Globals, Globals>): Setup<R> => ({
     maxOutputBytes: validateLimit("maxOutputBytes", options.limits?.maxOutputBytes, 0),
   },
   globals: options.globals,
-  effects: options.effects,
+  fx: options.fx,
   modules: options.modules,
   translate: {
     functions: options.translate?.functions ?? "error",

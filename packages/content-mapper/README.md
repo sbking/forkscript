@@ -8,14 +8,14 @@ import type { Ticket } from "./types.js"
 
 declare const ticket: Ticket // bound by the host
 
-const Triage = defineEffect("Triage", {
-  label: (title: string) => returns<"bug" | "feature">(),
-})
-const both = Effect.collector(Triage, {
+const Triage = Fx.define<{
+  label(title: string): "bug" | "feature"
+}>("Triage")
+const both = Fx.collector(Triage, {
   label: (_title, k) => [...k.resume("bug"), ...k.resume("feature")],
 })
 
-const labels = Handlers.use(both).run(() => Triage.label(ticket.title))
+const labels = Fx.use(both).run(() => Triage.label(ticket.title))
 return { id: ticket.id, labels }
 ```
 
@@ -30,7 +30,7 @@ if (result.ok && !result.valueTruncated) result.value.labels // ("bug" | "featur
 
 Inside a `.fork` file:
 
-- The guest built-ins (`defineEffect`, `returns`, `Effect`, `Handlers`, `Continuation`, and the `Cap<E>` and `Continuation` types) are in scope with no reference line, and they stay in that file: a host `.ts` file that names `Effect` without importing it is still an error, and `import { Effect } from "effect"` means what it always did. A standalone guest's `/// <reference types="forkscript/globals" />` (or `import type {} from "forkscript/globals"`) is left out, so moving one in leaks nothing.
+- The guest built-ins (`Fx`, `Continuation`, and the `Cap<E>` and `Continuation` types) are in scope with no reference line, and they stay in that file: a host `.ts` file that names `Fx` without importing it is still an error, and `import { Effect } from "effect"` never collides with guest globals. A standalone guest's `/// <reference types="forkscript/globals" />` (or `import type {} from "forkscript/globals"`) is left out, so moving one in leaks nothing.
 - A top-level `return` and `await` are legal, as they are in the VM. The file's default export is a `ForkProgram<T>`, a plain string at run time, whose `T` is the JSON the top-level `return` becomes; `runtime.execute(program)` resolves with a `Result<T>`. A program that can fall off its end gives its last statement's value when that is an expression, which no type can see, so it types as `ForkProgram<Json>` (`if (flag) return 1` alone is `1 | null`; followed by `"fallback"` it is `Json`).
 - Host globals the VM doesn't have (`fetch`, `process`, `setTimeout`, `globalThis`, `eval`, `Function`, `Proxy`, `Reflect`, `require`, and the rest) are errors that say so, at the line that uses them. A local `const process = 42` still works. `Symbol` has only its well-known symbols (`Symbol.iterator`, ...), as in the VM.
 - `import type`, `declare`, `type` and `interface` statements work at the top of the file (hover, go to definition and rename included), so `type Ticket = { id: string }` then `declare const ticket: Ticket` typechecks; a type that names the program's own variables (`ReturnType<typeof Triage.label>`) works too. Positions are exact: every error is reported at its line and column in the `.fork` file.

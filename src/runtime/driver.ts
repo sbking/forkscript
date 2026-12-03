@@ -48,7 +48,7 @@ export class Driver {
   private interrupted = false
   /** Called at every slice and host stop, before queued calls start: the round-trip test mode swaps the VM. */
   checkpoint: (() => void) | undefined
-  /** Called when an unhandled guest `Effect.perform` hits a full `Host.effect((arg, k, call) => ...)` handler. */
+  /** Called when an unhandled guest `Fx.perform` hits a full `Host.fx((arg, k, call) => ...)` handler. */
   onHostEffect:
     | ((
         stop: {
@@ -60,10 +60,10 @@ export class Driver {
       ) => Promise<Completion | typeof CANCELLED>)
     | undefined
   private activeHostEffectController: AbortController | undefined
-  /** The `Host.effect` handler running now, by op name: its continuation is live host work, so it blocks a suspend. */
+  /** The `Host.fx` handler running now, by op name: its continuation is live host work, so it blocks a suspend. */
   private activeHostEffect: string | undefined
   /**
-   * Durable calls a `Host.effect` continuation took over: it was captured while they were `started`, and its handler
+   * Durable calls a `Host.fx` continuation took over: it was captured while they were `started`, and its handler
    * then exported it (`k.toBytes()`) or ran it (`k.resume`, `k.throw`, `k.abort`), so their work belongs to it
    * (restored runs of it wait on or cancel them), and ending this run must not cancel that work. Until a handler does
    * one of those, the work stays this run's, and ending the run cancels it.
@@ -143,7 +143,7 @@ export class Driver {
 
   /**
    * The host work that blocks a suspend now: every call in progress except an idempotent call, or a durable call in
-   * `started`, and a `Host.effect` handler that is running (it holds the run's continuation). A call queued but not
+   * `started`, and a `Host.fx` handler that is running (it holds the run's continuation). A call queued but not
    * started starts on resume, unless its arguments hold host functions, which can't be saved. The handler's own
    * continuation capture leaves that handler out (`withHostEffect` false).
    */
@@ -157,7 +157,7 @@ export class Driver {
       )
       .map((call) => ({ key: call.key, path: call.label }))
     if (withHostEffect && this.activeHostEffect !== undefined) {
-      calls.push({ key: `${this.vm.hosts.runId}:effect:${this.activeHostEffect}`, path: `Host.effect ${this.activeHostEffect}` })
+      calls.push({ key: `${this.vm.hosts.runId}:effect:${this.activeHostEffect}`, path: `Host.fx ${this.activeHostEffect}` })
     }
     return calls
   }

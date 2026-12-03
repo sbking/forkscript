@@ -59,9 +59,7 @@ const corpus: Record<string, string> = {
 import type { Weather } from "./types.js"
 declare const city: string
 
-const WeatherFX = defineEffect("weather", {
-  get: (name: string) => returns<Weather>(),
-})
+const WeatherFX = Fx.define<{ get(name: string): Weather }>("weather")
 declare const later: number; const current = WeatherFX.get(city)
 const enriched = await Promise.resolve({ ...current, checked: true, later })
 return enriched`,
@@ -109,20 +107,20 @@ describe("transformFork", () => {
     expect(text).toContain('declare const process: __ForkScriptForbiddenGlobal<"process">;')
     expect(text).toContain('declare const Symbol: Pick<SymbolConstructor, "asyncIterator" | "iterator" | "toPrimitive" | "toStringTag">;')
     expect(text).not.toContain('declare const fetch: __ForkScriptForbiddenGlobal<"fetch">;')
-    expect(text).toContain("declare const defineEffect: typeof __fs_defineEffect;")
+    expect(text).toContain("declare const Fx: __fs_FxGlobal;")
     const browser = transformFork("return 1", { forbidden: ["Buffer", "fetch"] })
     expect(browser.text).toContain('declare const Buffer: __ForkScriptForbiddenGlobal<"Buffer">;')
     expect(browser.text).not.toContain('"process">')
   })
 
   it("imports only the SDK types the preamble uses", () => {
-    const { text } = transformFork('import { type Cap } from "forkscript"\ndeclare const Effect: unknown\nreturn 1')
+    const { text } = transformFork('import { type Cap } from "forkscript"\ndeclare const Fx: unknown\nreturn 1')
     const sdk = text.split("\n").find((line) => line.includes("__fs_ForkProgram") && line.startsWith("import type"))!
     expect(sdk).not.toContain("__fs_Cap")
-    expect(sdk).not.toContain("__fs_EffectGlobal")
-    expect(sdk).toContain("__fs_HandlersGlobal")
+    expect(sdk).not.toContain("__fs_FxGlobal")
+    expect(sdk).toContain("__fs_ContinuationGlobal")
     expect(text).not.toContain("type Cap<E>")
-    expect(text).not.toContain("declare const Effect: __fs_EffectGlobal")
+    expect(text).not.toContain("declare const Fx: __fs_FxGlobal")
   })
 
   it("declares host globals from the project's globals file", () => {
@@ -154,7 +152,7 @@ interface Extra extends Base {
   n: number
 }
 declare const ticket: Ticket & Extra
-const Triage = defineEffect("Triage", { label: (_t: string) => returns<"a" | "b">() })
+const Triage = Fx.define<{ label(t: string): "a" | "b" }>("Triage")
 type Label = ReturnType<typeof Triage.label>
 type Labels = Array<Label>
 type Plain = { label: string; Triage: number }

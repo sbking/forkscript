@@ -347,6 +347,16 @@ export abstract class Opaque extends Obj {
   }
 }
 
+/**
+ * Opaque machinery whose own properties are partly made on their first read: an `Fx.define` namespace makes each
+ * operation's function the first time a program reads it. Only a read ([[Get]]) makes one; `in`, `hasOwnProperty`
+ * and the key lists see the properties made so far.
+ */
+export abstract class LazyMembers extends Opaque {
+  /** The own property `key` made now (and kept), or undefined when this object makes none for that key. */
+  abstract member(key: PropertyKey): Value | undefined
+}
+
 export abstract class Callable extends Opaque {
   override readonly tag = "Function"
   constructor(
@@ -1088,6 +1098,11 @@ export const get = (target: Obj, key: PropertyKey, receiver: Value = target): Va
   for (let current: Obj | null = target; current !== null; current = current.proto) {
     const slot = own(current, key)
     if (slot !== undefined) return read(slot, receiver, key)
+    // Made before the prototype chain is consulted, so an inherited property can never stand in for one.
+    if (current === target && current instanceof LazyMembers) {
+      const made = current.member(key)
+      if (made !== undefined) return made
+    }
   }
   return undefined
 }
@@ -1101,6 +1116,10 @@ export class GetterCall {
 export const access = (target: Obj, key: PropertyKey, receiver: Value = target): Value | GetterCall => {
   if (typeof key === "number" && target instanceof Arr && key in target.items && parseArrayIndex(key) !== undefined)
     return target.items[key]
+  if (target instanceof LazyMembers && own(target, key) === undefined) {
+    const made = target.member(key)
+    if (made !== undefined) return made
+  }
   const slot = lookup(target, key)
   if (slot === undefined || "value" in slot) return slot?.value
   const getter = slot.get

@@ -22,6 +22,7 @@ import {
   defineAccessor,
   ErrorObj,
   Fn,
+  frozen,
   type GeneratorEntry,
   GeneratorObj,
   get,
@@ -30,6 +31,7 @@ import {
   HostNamespace,
   IteratorObj,
   keys,
+  LazyMembers,
   MapObj,
   Native,
   type NativeResult,
@@ -75,7 +77,7 @@ import { ENTERED } from "./host.js"
 export const WILDCARD_KEY = "*"
 
 /** Built-in named operation emitted by delimited sub-schedulers whenever > 1 microtask is ready. */
-export const SCHEDULE_OP_NAME = "Effect.Schedule"
+export const SCHEDULE_OP_NAME = "Fx.Schedule"
 
 /** Prefix for unforgeable lexical capability keys (paired with a 128-bit random UUID; plain strings can NEVER match it). */
 const LEXICAL_KEY_PREFIX = "\0eff-cap:"
@@ -106,13 +108,13 @@ export class AbortBarrierTarget {
 /**
  * First-class algebraic effect operation descriptor.
  *
- * - Lexical ops (`Effect.op("Choose")`) carry a 128-bit random unforgeable key (`\0eff-cap:<uuid>`), and plain
- *   string operands to `Effect.perform(...)` are NEVER allowed to match lexical clauses.
- * - Named ops (`Effect.named("AskLLM")`) carry `key === name` so they match host comodels and cross-program
+ * - Lexical ops (`Fx.op("Choose")`) carry a 128-bit random unforgeable key (`\0eff-cap:<uuid>`), and plain
+ *   string operands to `Fx.perform(...)` are NEVER allowed to match lexical clauses.
+ * - Named ops (`Fx.named("AskLLM")`) carry `key === name` so they match host comodels and cross-program
  *   serialized continuations by name.
  */
 export class EffectOpObj extends Opaque {
-  override readonly tag = "EffectOp"
+  override readonly tag = "FxOp"
   constructor(
     proto: Obj,
     readonly name: string,
@@ -137,12 +139,122 @@ export class EffectOpObj extends Opaque {
   }
 
   override inspect(): string {
-    return this.named ? `EffectOp.named(${JSON.stringify(this.name)})` : `EffectOp(${JSON.stringify(this.name)})`
+    return this.named ? `FxOp.named(${JSON.stringify(this.name)})` : `FxOp(${JSON.stringify(this.name)})`
   }
 }
 
 /**
- * Explicit shared mutable cell (`Effect.shared(initial)`).
+ * Names an `Fx.define` namespace never makes an operation for: its own metadata (`namespace`, `name`, `lexical`),
+ * `ops`, `then` (so `await` never takes a namespace for a thenable), the handler clause keys (`return`, `throw`, the
+ * wildcard `*`), `Object.prototype`'s members and `toJSON`, which display, conversion and `JSON.stringify` read. The
+ * Rust VM's `NAMESPACE_RESERVED` is the same list.
+ */
+export const NAMESPACE_RESERVED: ReadonlySet<string> = new Set([
+  "namespace",
+  "name",
+  "lexical",
+  "ops",
+  "then",
+  "return",
+  "throw",
+  "*",
+  "constructor",
+  "toString",
+  "toLocaleString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "__proto__",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+  "toJSON",
+])
+
+/**
+ * An `Fx.define(namespace, options?)` namespace: a frozen object whose operations are made the first time a program
+ * reads them, so no runtime spec is needed. `Nav.pick` is a function performing the op `Nav.pick` (or, for a lexical
+ * namespace, the capability `<prefix>.pick`, which only this namespace's handlers match) with its arguments as one
+ * tuple. Each made function is kept as a frozen, hidden own property, so a
+ * namespace answers the same function every time and an inherited property never stands in for an operation.
+ *
+ * Like an effect op, a namespace belongs to the whole run: it and what it makes are allocated in the root world, so no
+ * multi-shot branch copies them. Its op keys follow from `prefix` and the name read alone, so a namespace restored from
+ * bytes makes the very keys the original did.
+ */
+export class EffectNamespaceObj extends LazyMembers {
+  override readonly tag = "FxNamespace"
+  constructor(
+    proto: Obj,
+    readonly namespace: string,
+    /** The namespace for a named one; a lexical one's capability, `\0eff-cap:<uuid>`, which is never shown. */
+    readonly prefix: string,
+    readonly lexical: boolean,
+    /** The prelude's `effNamespaceOpCall(op, ...args)`, which each made function calls with its op bound. */
+    readonly call: Callable,
+    readonly opProto: Obj,
+    readonly fnProto: Obj,
+  ) {
+    super(proto)
+  }
+
+  /** Sets the namespace's own metadata and freezes it; called once, as it is made. */
+  seal(): this {
+    define(this, "namespace", this.namespace, frozen)
+    define(this, "name", this.namespace, frozen)
+    define(this, "lexical", this.lexical, frozen)
+    this.extensible = false
+    return this
+  }
+
+  override member(key: PropertyKey): Value | undefined {
+    if (typeof key !== "string" || NAMESPACE_RESERVED.has(key)) return undefined
+    const previous = setActiveWorld(0)
+    try {
+      const op = new EffectOpObj(this.opProto, `${this.namespace}.${key}`, `${this.prefix}.${key}`, !this.lexical)
+      const perform = new BoundFn(this.fnProto, this.call, undefined, [op], key, 0)
+      define(perform, "name", key, readonly)
+      define(this, key, perform, frozen)
+      return perform
+    } finally {
+      setActiveWorld(previous)
+    }
+  }
+
+  /** The op `name` performs, made now if it has not been read yet; undefined for a reserved name. */
+  op(name: string): EffectOpObj | undefined {
+    const slot = this.props.get(name)
+    const perform = slot !== undefined && "value" in slot ? slot.value : this.member(name)
+    return perform instanceof BoundFn && perform.boundArgs[0] instanceof EffectOpObj ? perform.boundArgs[0] : undefined
+  }
+
+  override get describe(): string {
+    return `effect namespace ${this.namespace}`
+  }
+
+  override inspect(): string {
+    return `FxNamespace(${JSON.stringify(this.namespace)})`
+  }
+}
+
+/** Why a decoded `Fx.define` namespace is not one a runtime could have made, or undefined when it is well-formed. */
+const effectNamespaceProblem = (ns: EffectNamespaceObj): string | undefined => {
+  if (typeof ns.namespace !== "string" || ns.namespace.length === 0 || typeof ns.lexical !== "boolean") {
+    return "effect namespace is malformed."
+  }
+  if (!(ns.call instanceof Fn) || !(ns.opProto instanceof Obj) || !(ns.fnProto instanceof Obj)) {
+    return `effect namespace '${ns.namespace}' is malformed.`
+  }
+  if (ns.lexical ? !LEXICAL_KEY_PATTERN.test(ns.prefix) : ns.prefix !== ns.namespace) {
+    return `effect namespace '${ns.namespace}' is inconsistent.`
+  }
+  return undefined
+}
+
+/**
+ * Explicit shared mutable cell (`Fx.shared(initial)`).
  * Excluded from transactional multi-shot world cloning so branches can explicitly share state
  * while all other local mutations isolate per branch.
  */
@@ -165,7 +277,7 @@ export class SharedCellObj extends Opaque {
 }
 
 /**
- * Linear / affine resource lifecycle guard (`Effect.guard`).
+ * Linear / affine resource lifecycle guard (`Fx.guard`).
  * Cloned per transactional branch so releasing a guard in branch 1 never clears it in branch 2;
  * fork/shot enforcement uses `ContinuationObj.shotState` (shared across `k.clone()`).
  */
@@ -194,7 +306,7 @@ export class ResourceGuardObj extends Opaque {
 }
 
 /**
- * First-class delimited microtask sub-scheduler allocated inside a handler world (`Effect.runDelimited`).
+ * First-class delimited microtask sub-scheduler allocated inside a handler world (`Fx.runDelimited`).
  */
 export class DelimitedSchedulerObj extends Opaque {
   override readonly tag = "DelimitedScheduler"
@@ -290,9 +402,9 @@ export class ContinuationObj extends Opaque {
   used = 0
   aborted = false
   /**
-   * Captured by a perform of a `defineEffect` operation (`$PerformTuple`): its argument is the `{ $effTuple, args }`
+   * Captured by a perform of a namespace operation (`$PerformTuple`): its argument is the `{ $effTuple, args }`
    * box of the call's arguments. Only the VM sets it, so an SDK handler unpacks a box only from such a perform, never
-   * one a program passed to `Effect.perform` itself (Rust's `PERFORMED_TUPLE`).
+   * one a program passed to `Fx.perform` itself (Rust's `PERFORMED_TUPLE`).
    */
   performedTuple = false
   constructor(
@@ -691,11 +803,12 @@ export const cloneWorldGraph = (
         return copy as unknown as T
       }
       if (val instanceof Obj) {
-        // Never clone intrinsics, shared cells, effect ops, natives, or host namespaces.
+        // Never clone intrinsics, shared cells, effect ops and namespaces, natives, or host namespaces.
         if (
           val.intrinsic !== 0 ||
           val instanceof SharedCellObj ||
           val instanceof EffectOpObj ||
+          val instanceof EffectNamespaceObj ||
           val instanceof Native ||
           val instanceof HostNamespace
         ) {
@@ -1384,7 +1497,7 @@ const findMarkerReturnPc = (code: Code): number => {
 
 const parseHandlerSpec = (handlersVal: Value, optionsVal: Value): HandlerSpec => {
   if (!(handlersVal instanceof Obj)) {
-    throw typeError("Effect.handle expects a handler object or Map as its second argument.")
+    throw typeError("Fx.handle expects a handler object or Map as its second argument.")
   }
   const clauses = new Map<string, Callable>()
   let wildcardClause: Callable | undefined
@@ -1407,7 +1520,7 @@ const parseHandlerSpec = (handlersVal: Value, optionsVal: Value): HandlerSpec =>
         else if (k === WILDCARD_KEY) wildcardClause = v
         else clauses.set(k, v)
       } else {
-        throw typeError("Effect handler Map keys must be EffectOp values or strings.")
+        throw typeError("Effect handler Map keys must be FxOp values or strings.")
       }
     }
   } else {
@@ -1454,7 +1567,7 @@ const resolveOpArg = (
   if (typeof opVal === "string") {
     return { key: opVal, name: opVal, named: true, lexical: false, obj: undefined }
   }
-  throw typeError("Effect.perform expects an EffectOp or operation name string.")
+  throw typeError("Fx.perform expects an FxOp or operation name string.")
 }
 
 // --- Core VM Operations ---
@@ -1462,7 +1575,7 @@ const resolveOpArg = (
 const isAsyncFn = (v: Value): boolean =>
   v instanceof Fn && (v.code.flags & CodeFlags.ASYNC) !== 0 && (v.code.flags & CodeFlags.GENERATOR) === 0
 
-/** Handles `Push` kinds for `Effect.*` built-ins from `Vm.settleNativeResult`. */
+/** Handles `Push` kinds for `Fx.*` built-ins from `Vm.settleNativeResult`. */
 export const handleEffectPush = (
   vm: Vm,
   callerFrame: Frame,
@@ -1471,7 +1584,7 @@ export const handleEffectPush = (
   site: AstNode | undefined,
 ): number | undefined => {
   switch (kindName) {
-    case "Effect.op": {
+    case "Fx.op": {
       const name = slots[0] as string
       const named = slots[1] as boolean
       if (name.startsWith(LEXICAL_KEY_PREFIX)) {
@@ -1481,12 +1594,12 @@ export const handleEffectPush = (
       callerFrame.regs[callerFrame.sp++] = new EffectOpObj(vm.ctx.builtins.EffectOp, name, key, named)
       return 0
     }
-    case "Effect.handle": {
+    case "Fx.handle": {
       const bodyFn = slots[0] as Value
       const handlersVal = slots[1] as Value
       const optionsVal = slots[2] as Value
       if (!(bodyFn instanceof Callable)) {
-        throw typeError("Effect.handle expects a function as its first argument.", site)
+        throw typeError("Fx.handle expects a function as its first argument.", site)
       }
       const spec = parseHandlerSpec(handlersVal, optionsVal)
       const parentWorld = vm.activeWorld
@@ -1497,13 +1610,13 @@ export const handleEffectPush = (
       vm.pushInternal(internalCode("$vmHandleMarker"), [bodyFn], site ?? callerFrame.origin, Mode.HANDLE, target)
       return 1
     }
-    case "Effect.perform": {
+    case "Fx.perform": {
       const opVal = slots[0] as Value
       const arg = slots[1] as Value
       const isTuple = Boolean(slots[2])
       return execPerform(vm, callerFrame, opVal, arg, isTuple, site, slots[3] as { readonly arg: unknown } | undefined)
     }
-    case "Effect.resume": {
+    case "Fx.resume": {
       const k = slots[0] as ContinuationObj
       const val = slots[1] as Value
       const shallowOverride = slots[2] as boolean
@@ -1511,17 +1624,17 @@ export const handleEffectPush = (
       const asThrow = Boolean(slots[4])
       return execResumeContinuation(vm, callerFrame, k, val, shallowOverride, asThrow, skipHooks, site)
     }
-    case "Effect.throw": {
+    case "Fx.throw": {
       const k = slots[0] as ContinuationObj
       const errVal = slots[1] as Value
       return execResumeContinuation(vm, callerFrame, k, errVal, false, true, false, site)
     }
-    case "Effect.abort": {
+    case "Fx.abort": {
       const k = slots[0] as ContinuationObj
       const reason = slots[1] as Value
       return execAbortContinuation(vm, callerFrame, k, reason, site)
     }
-    case "Effect.guard": {
+    case "Fx.guard": {
       const opts = slots[0] as Value
       const name =
         opts instanceof Obj && typeof get(opts, "name") === "string" ? (get(opts, "name") as string) : "resource"
@@ -1532,7 +1645,7 @@ export const handleEffectPush = (
         if (!(opts instanceof Obj)) return undefined
         const v = get(opts, key)
         if (v === undefined || v === null) return undefined
-        if (!(v instanceof Callable)) throw typeError(`Effect.guard '${key}' hook must be a function.`, site)
+        if (!(v instanceof Callable)) throw typeError(`Fx.guard '${key}' hook must be a function.`, site)
         return v
       }
       const guard = new ResourceGuardObj(
@@ -1550,7 +1663,7 @@ export const handleEffectPush = (
       callerFrame.regs[callerFrame.sp++] = guard
       return 0
     }
-    case "Effect.clone": {
+    case "Fx.clone": {
       const k = slots[0] as ContinuationObj
       if (k.aborted) throw typeError(`Cannot clone aborted continuation for '${k.opName}'.`, site)
       if (k.spec.oneShot) {
@@ -1591,11 +1704,11 @@ export const handleEffectPush = (
       callerFrame.regs[callerFrame.sp++] = cont
       return 0
     }
-    case "Effect.serialize": {
+    case "Fx.serialize": {
       const k = slots[0] as Value
       const skipHooks = Boolean(slots[1])
       if (!(k instanceof ContinuationObj)) {
-        throw typeError("Effect.serialize expects a Continuation.", site)
+        throw typeError("Fx.serialize expects a Continuation.", site)
       }
       if (k.aborted) {
         throw typeError(`Cannot serialize aborted continuation for '${k.opName}'.`, site)
@@ -1630,30 +1743,30 @@ export const handleEffectPush = (
       callerFrame.regs[callerFrame.sp++] = out
       return 0
     }
-    case "Effect.deserialize": {
+    case "Fx.deserialize": {
       const input = slots[0] as Value
       if (!(input instanceof Bytes)) {
-        throw typeError("Effect.deserialize expects a Uint8Array produced by Effect.serialize.", site)
+        throw typeError("Fx.deserialize expects a Uint8Array produced by Fx.serialize.", site)
       }
       const k = deserializeContinuation(vm, input.bytes)
       callerFrame.regs[callerFrame.sp++] = k
       return 0
     }
-    case "Effect.delimitedRun": {
+    case "Fx.delimitedRun": {
       const asyncFn = slots[0] as Value
       if (!(asyncFn instanceof Callable)) {
-        throw typeError("Effect.runDelimited expects a function as its first argument.", site)
+        throw typeError("Fx.runDelimited expects a function as its first argument.", site)
       }
       vm.pushInternal(internalCode("$vmRunDelimited"), [asyncFn], site ?? callerFrame.origin, Mode.CALLER)
       return 1
     }
-    case "Effect.delimitedStart": {
+    case "Fx.delimitedStart": {
       const sched = new DelimitedSchedulerObj(vm.ctx.builtins.DelimitedScheduler, vm.scheduler.activeDelimited)
       vm.scheduler.activeDelimited = sched
       callerFrame.regs[callerFrame.sp++] = sched
       return 0
     }
-    case "Effect.delimitedStep": {
+    case "Fx.delimitedStep": {
       const sched = slots[0] as DelimitedSchedulerObj
       const rawIdx = slots[1] as Value
       const idx = typeof rawIdx === "number" && Number.isInteger(rawIdx) ? rawIdx : 0
@@ -1667,7 +1780,7 @@ export const handleEffectPush = (
       vm.scheduler.beginJob(job)
       return 1
     }
-    case "Effect.delimitedFinish": {
+    case "Fx.delimitedFinish": {
       const sched = slots[0] as DelimitedSchedulerObj
       const promise = slots[1] as Value
       if (!(promise instanceof PromiseObj)) {
@@ -1687,7 +1800,7 @@ export const handleEffectPush = (
         site,
       )
     }
-    case "Effect.delimitedClose": {
+    case "Fx.delimitedClose": {
       const sched = slots[0] as DelimitedSchedulerObj
       sched.active = false
       if (vm.scheduler.activeDelimited === sched) {
@@ -1732,8 +1845,8 @@ const findClause = (
 }
 
 /**
- * What a perform built-in (`Effect.perform`, `$PerformTuple`) called as `callee(...values)` answers. A perform that
- * reaches a full `Host.effect` handler (a named op no handler on the stack takes) crosses its argument to the host
+ * What a perform built-in (`Fx.perform`, `$PerformTuple`) called as `callee(...values)` answers. A perform that
+ * reaches a full `Host.fx` handler (a named op no handler on the stack takes) crosses its argument to the host
  * here, inside the built-in's call, as a host call's arguments cross: program getters are read first and pending
  * promises waited for when the runtime awaits them, each running the built-in again (see `HostCalls.crossEffectArg`).
  */
@@ -1753,10 +1866,10 @@ const performPush = (
       const crossed = vm.hosts.crossEffectArg(unwrapHostArg(arg, isTuple), `effect:${op.name}`, callee as Value, values, site)
       if (crossed instanceof Prefetch) return crossed
       if (crossed === ENTERED) return crossed as unknown as NativeResult
-      return new Push("Effect.perform", [opVal, arg, isTuple, crossed])
+      return new Push("Fx.perform", [opVal, arg, isTuple, crossed])
     }
   }
-  return new Push("Effect.perform", [opVal, arg, isTuple])
+  return new Push("Fx.perform", [opVal, arg, isTuple])
 }
 
 const execPerform = (
@@ -1773,7 +1886,7 @@ const execPerform = (
   // Search down the active stack for the nearest enclosing Mode.HANDLE that matches `op`.
   const { index: hIdx, matched } = findClause(vm, op)
 
-  // No guest handler found: check full Host.effect continuation handlers first, then tail-resumptive host comodels!
+  // No guest handler found: check full Host.fx continuation handlers first, then tail-resumptive host comodels!
   if (hIdx < 0) {
     if (op.named) {
       const hostArg = unwrapHostArg(arg, isTuple)
@@ -1918,7 +2031,7 @@ const execPerform = (
     return 1
   }
 
-  // Standard synchronous/nested case: caller of `Effect.handle` is now at top of `vm.frames` (at its Op.CALL).
+  // Standard synchronous/nested case: caller of `Fx.handle` is now at top of `vm.frames` (at its Op.CALL).
   if (clauseArgs.length === 2) {
     vm.pushInternal(internalCode("$vmHandleCall2"), [matched!.clause, clauseArgs[0], clauseArgs[1]], site, Mode.CALLER)
   } else {
@@ -2599,7 +2712,7 @@ export const deserializeContinuation = (vm: Vm, sealed: Uint8Array): Continuatio
         interruption: () => new Interruption(),
         hosts: undefined,
         specs: continuationOnlySpecs((op) => {
-          const problem = effectOpProblem(op)
+          const problem = op instanceof EffectNamespaceObj ? effectNamespaceProblem(op) : effectOpProblem(op)
           if (problem !== undefined) badOps.push(problem)
         }),
         external: (data) => {
@@ -2742,22 +2855,29 @@ const effectOpProblem = (op: EffectOpObj): string | undefined => {
     if (op.key !== op.name || op.name.startsWith(LEXICAL_KEY_PREFIX)) return `named effect op '${op.name}' is inconsistent.`
     return undefined
   }
-  if (!LEXICAL_KEY_PATTERN.test(op.key)) return `lexical effect op '${op.name}' is not a well-formed capability.`
+  // An `Fx.define` namespace's lexical op is its capability and the op's own name: `<capability>.pick` for `Nav.pick`.
+  const capability = LEXICAL_OP_KEY_PATTERN.exec(op.key)
+  if (capability === null || (capability[1] !== undefined && !op.name.endsWith(capability[1]))) {
+    return `lexical effect op '${op.name}' is not a well-formed capability.`
+  }
   return undefined
 }
 
 const LEXICAL_KEY_PATTERN = /^\0eff-cap:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const LEXICAL_OP_KEY_PATTERN = /^\0eff-cap:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[^]+)?$/
 
 /**
  * Restricted class specs safe for untrusted guest continuation deserialization: a job stack's own classes (checked as a
  * full snapshot checks them) and the effect classes, and nothing that reaches the VM, its scheduler, the interpreter or
  * the host bridge. `checkOp` sees every decoded effect op.
  */
-const continuationOnlySpecs = (checkOp?: (op: EffectOpObj) => void): ReadonlyArray<ClassSpec> => [
+const continuationOnlySpecs = (
+  checkOp?: (op: EffectOpObj | EffectNamespaceObj) => void,
+): ReadonlyArray<ClassSpec> => [
   ...frameClassSpecs(),
   ...effectClassSpecs().map((spec) =>
-    checkOp !== undefined && spec.name === "EffectOpObj"
-      ? { ...spec, reset: (op: never) => checkOp(op as EffectOpObj) }
+    checkOp !== undefined && (spec.name === "EffectOpObj" || spec.name === "EffectNamespaceObj")
+      ? { ...spec, reset: (op: never) => checkOp(op as EffectOpObj | EffectNamespaceObj) }
       : spec,
   ),
 ]
@@ -2769,7 +2889,14 @@ export const effectClassSpecs = (): ReadonlyArray<ClassSpec> => [
     ctor: EffectOpObj,
     fields: ["name", "key", "named"],
     obj: true,
-    constants: { tag: "EffectOp" },
+    constants: { tag: "FxOp" },
+  },
+  {
+    name: "EffectNamespaceObj",
+    ctor: EffectNamespaceObj,
+    fields: ["namespace", "prefix", "lexical", "call", "opProto", "fnProto"],
+    obj: true,
+    constants: { tag: "FxNamespace" },
   },
   {
     name: "SharedCellObj",
@@ -2871,42 +2998,65 @@ export const registerEffectIntrinsics = (map: Map<string, unknown>, vm: Vm): voi
     return guard.onAbort
   })
   add("$IsContinuationAbort", ([error]) => (error as unknown) instanceof ContinuationAbort)
-  // A `defineEffect` operation's perform: its arguments travel as one tuple (see `ContinuationObj.performedTuple`).
+  // A namespace operation's perform: its arguments travel as one tuple (see `ContinuationObj.performedTuple`).
   const performTuple: VmIntrinsic = new VmIntrinsic("$PerformTuple", ([op, args]) =>
     performPush(vm, performTuple, [op, args], op, args, true, vm.currentSite()),
   )
   map.set("$PerformTuple", performTuple)
-  // Whether `k` was captured by a `defineEffect` operation's perform, so its argument is the VM's tuple box.
+  // Whether `k` was captured by a namespace operation's perform, so its argument is the VM's tuple box.
   add("$IsPerformedTuple", ([k]) => k instanceof ContinuationObj && k.performedTuple)
-  // `Effect.runDelimited`'s scheduling question, performed by the VM itself so a program can't redirect it.
-  add("$DelimitedSchedule", ([count]) => new Push("Effect.perform", [scheduleOp(vm), count, false]))
-  // The SDK's (`defineEffect`, `Effect.handler`, `Handlers`) own way to the effect operations, which a program that
-  // rewrites its `Effect` global can't redirect.
-  add("$EffectOp", ([name, named]) => new Push("Effect.op", [name, Boolean(named)]))
-  add("$Handle", ([body, handlers, options]) => new Push("Effect.handle", [body, handlers, options]))
+  // `Fx.runDelimited`'s scheduling question, performed by the VM itself so a program can't redirect it.
+  add("$DelimitedSchedule", ([count]) => new Push("Fx.perform", [scheduleOp(vm), count, false]))
+  // The SDK's (`Fx.define`, `Fx.handler`, `Fx.use`, ...) own way to the effect operations, which a program that
+  // rewrites its `Fx` global can't redirect.
+  add("$EffectOp", ([name, named]) => new Push("Fx.op", [name, Boolean(named)]))
+  add("$Handle", ([body, handlers, options]) => new Push("Fx.handle", [body, handlers, options]))
+  // `Fx.define`: a namespace that makes its operations as they are read.
+  add("$EffectNamespace", ([namespace, lexical]) => {
+    const builtins = vm.ctx.builtins
+    const name = namespace as string
+    const previous = setActiveWorld(0)
+    try {
+      return new EffectNamespaceObj(
+        builtins.Object,
+        name,
+        lexical === true ? `${LEXICAL_KEY_PREFIX}${crypto.randomUUID()}` : name,
+        lexical === true,
+        vm.ctx.prelude.fn("effNamespaceOpCall"),
+        builtins.EffectOp,
+        builtins.Function,
+      ).seal()
+    } finally {
+      setActiveWorld(previous)
+    }
+  })
+  add("$IsEffectNamespace", ([value]) => value instanceof EffectNamespaceObj)
+  add("$NamespaceName", ([ns]) => (ns as EffectNamespaceObj).namespace)
+  // The op a namespace's operation `name` performs, or undefined for a name it reserves (see `NAMESPACE_RESERVED`).
+  add("$NamespaceOp", ([ns, name]) => (ns as EffectNamespaceObj).op(name as string))
   add("$Shared", ([initial]) => new SharedCellObj(vm.ctx.builtins.SharedCell, initial))
-  add("$RunDelimited", ([fn]) => new Push("Effect.delimitedRun", [fn]))
+  add("$RunDelimited", ([fn]) => new Push("Fx.delimitedRun", [fn]))
   add("$ScheduleOp", () => scheduleOp(vm))
   add("$ResumeDirect", ([k, val, shallow, asThrow]) =>
-    new Push("Effect.resume", [k, val, Boolean(shallow), true, Boolean(asThrow)]),
+    new Push("Fx.resume", [k, val, Boolean(shallow), true, Boolean(asThrow)]),
   )
-  add("$SerializeDirect", ([k]) => new Push("Effect.serialize", [k, true]))
-  add("$DelimitedStart", () => new Push("Effect.delimitedStart", []))
+  add("$SerializeDirect", ([k]) => new Push("Fx.serialize", [k, true]))
+  add("$DelimitedStart", () => new Push("Fx.delimitedStart", []))
   add("$DelimitedCount", ([sched]) => {
     const s = sched as DelimitedSchedulerObj
     if (s.active) vm.scheduler.activeDelimited = s
     return s.queue.length
   })
-  add("$DelimitedStep", ([sched, pick]) => new Push("Effect.delimitedStep", [sched, pick]))
-  add("$DelimitedFinish", ([sched, promise]) => new Push("Effect.delimitedFinish", [sched, promise]))
-  add("$DelimitedClose", ([sched]) => new Push("Effect.delimitedClose", [sched]))
+  add("$DelimitedStep", ([sched, pick]) => new Push("Fx.delimitedStep", [sched, pick]))
+  add("$DelimitedFinish", ([sched, promise]) => new Push("Fx.delimitedFinish", [sched, promise]))
+  add("$DelimitedClose", ([sched]) => new Push("Fx.delimitedClose", [sched]))
 }
 
-// The `Effect.Schedule` op of each runtime's `Effect` global, which `$DelimitedSchedule` performs.
+// The `Fx.Schedule` op of each runtime's `Fx` global, which `$DelimitedSchedule` performs.
 const scheduleOps = new WeakMap<object, EffectOpObj>()
 const scheduleOp = (vm: Vm): Value => scheduleOps.get(vm.ctx) ?? SCHEDULE_OP_NAME
 
-// --- Guest Globals: `Effect` & `Continuation` ---
+// --- Guest Globals: `Fx` & `Continuation` ---
 
 export const continuationGlobal = <R>(ctx: Interpreter<R>): Obj => {
   const builtins = ctx.builtins
@@ -2917,19 +3067,19 @@ export const continuationGlobal = <R>(ctx: Interpreter<R>): Obj => {
     native(builtins, {
       name: "fromBytes",
       length: 1,
-      call: (_, args) => new Push("Effect.deserialize", [args[0]]),
+      call: (_, args) => new Push("Fx.deserialize", [args[0]]),
     }),
     hidden,
   )
   return contObj
 }
 
-export const effectGlobal = <R>(ctx: Interpreter<R>): Obj => {
+export const fxGlobal = <R>(ctx: Interpreter<R>): Obj => {
   const builtins = ctx.builtins
 
   // EffectOp.prototype
   const opSelf = (thisValue: Value, method: string): EffectOpObj =>
-    receiver(EffectOpObj, thisValue, `EffectOp.prototype.${method}`)
+    receiver(EffectOpObj, thisValue, `FxOp.prototype.${method}`)
   methods(builtins, builtins.EffectOp, [
     // What an op prints as: a lexical op's key is its capability, so it never comes out as a string.
     ["toString", 0, (thisValue) => opSelf(thisValue, "toString").toString()],
@@ -2974,23 +3124,23 @@ export const effectGlobal = <R>(ctx: Interpreter<R>): Obj => {
   const contSelf = (thisValue: Value, method: string): ContinuationObj =>
     receiver(ContinuationObj, thisValue, `Continuation.prototype.${method}`)
   methods(builtins, builtins.Continuation, [
-    ["resume", 1, (thisValue, args) => new Push("Effect.resume", [contSelf(thisValue, "resume"), args[0], false])],
+    ["resume", 1, (thisValue, args) => new Push("Fx.resume", [contSelf(thisValue, "resume"), args[0], false])],
     [
       "resumeShallow",
       1,
-      (thisValue, args) => new Push("Effect.resume", [contSelf(thisValue, "resumeShallow"), args[0], true]),
+      (thisValue, args) => new Push("Fx.resume", [contSelf(thisValue, "resumeShallow"), args[0], true]),
     ],
-    ["throw", 1, (thisValue, args) => new Push("Effect.throw", [contSelf(thisValue, "throw"), args[0]])],
-    ["abort", 1, (thisValue, args) => new Push("Effect.abort", [contSelf(thisValue, "abort"), args[0]])],
-    ["clone", 0, (thisValue) => new Push("Effect.clone", [contSelf(thisValue, "clone")])],
-    ["toBytes", 0, (thisValue) => new Push("Effect.serialize", [contSelf(thisValue, "toBytes")])],
+    ["throw", 1, (thisValue, args) => new Push("Fx.throw", [contSelf(thisValue, "throw"), args[0]])],
+    ["abort", 1, (thisValue, args) => new Push("Fx.abort", [contSelf(thisValue, "abort"), args[0]])],
+    ["clone", 0, (thisValue) => new Push("Fx.clone", [contSelf(thisValue, "clone")])],
+    ["toBytes", 0, (thisValue) => new Push("Fx.serialize", [contSelf(thisValue, "toBytes")])],
   ])
   defineAccessor(builtins.Continuation, "used", (thisValue) => contSelf(thisValue, "used").used)
   defineAccessor(builtins.Continuation, "aborted", (thisValue) => contSelf(thisValue, "aborted").aborted)
   defineAccessor(builtins.Continuation, "op", (thisValue) => contSelf(thisValue, "op").opName)
   defineAccessor(builtins.Continuation, "oneShot", (thisValue) => contSelf(thisValue, "oneShot").spec.oneShot)
 
-  // Effect namespace object
+  // Fx namespace object
   const effectObj = new Obj(builtins.Object)
   define(effectObj, "wildcard", WILDCARD_KEY, readonly)
   const schedule = new EffectOpObj(builtins.EffectOp, SCHEDULE_OP_NAME, SCHEDULE_OP_NAME, true)
@@ -3005,11 +3155,11 @@ export const effectGlobal = <R>(ctx: Interpreter<R>): Obj => {
       call: (_, args) => {
         const name = args[0]
         if (typeof name !== "string" || name.length === 0) {
-          throw typeError("Effect.op expects a non-empty string name.")
+          throw typeError("Fx.op expects a non-empty string name.")
         }
         const opts = args[1]
         const named = opts instanceof Obj ? Boolean(get(opts, "named")) : false
-        return new Push("Effect.op", [name, named])
+        return new Push("Fx.op", [name, named])
       },
     }),
     hidden,
@@ -3023,9 +3173,9 @@ export const effectGlobal = <R>(ctx: Interpreter<R>): Obj => {
       call: (_, args) => {
         const name = args[0]
         if (typeof name !== "string" || name.length === 0) {
-          throw typeError("Effect.named expects a non-empty string name.")
+          throw typeError("Fx.named expects a non-empty string name.")
         }
-        return new Push("Effect.op", [name, true])
+        return new Push("Fx.op", [name, true])
       },
     }),
     hidden,
@@ -3042,7 +3192,7 @@ export const effectGlobal = <R>(ctx: Interpreter<R>): Obj => {
     native(builtins, {
       name: "handle",
       length: 3,
-      call: (_, args) => new Push("Effect.handle", [args[0], args[1], args[2]]),
+      call: (_, args) => new Push("Fx.handle", [args[0], args[1], args[2]]),
     }),
     hidden,
   )
@@ -3058,7 +3208,7 @@ export const effectGlobal = <R>(ctx: Interpreter<R>): Obj => {
           for (const k of keys(args[2])) define(opts, k, get(args[2], k))
         }
         define(opts, "shallow", true)
-        return new Push("Effect.handle", [args[0], args[1], opts])
+        return new Push("Fx.handle", [args[0], args[1], opts])
       },
     }),
     hidden,
@@ -3075,7 +3225,7 @@ export const effectGlobal = <R>(ctx: Interpreter<R>): Obj => {
     native(builtins, {
       name: "guard",
       length: 1,
-      call: (_, args) => new Push("Effect.guard", [args[0]]),
+      call: (_, args) => new Push("Fx.guard", [args[0]]),
     }),
     hidden,
   )
@@ -3085,7 +3235,7 @@ export const effectGlobal = <R>(ctx: Interpreter<R>): Obj => {
     native(builtins, {
       name: "runDelimited",
       length: 1,
-      call: (_, args) => new Push("Effect.delimitedRun", [args[0]]),
+      call: (_, args) => new Push("Fx.delimitedRun", [args[0]]),
     }),
     hidden,
   )
@@ -3095,7 +3245,7 @@ export const effectGlobal = <R>(ctx: Interpreter<R>): Obj => {
     native(builtins, {
       name: "serialize",
       length: 1,
-      call: (_, args) => new Push("Effect.serialize", [args[0], false]),
+      call: (_, args) => new Push("Fx.serialize", [args[0], false]),
     }),
     hidden,
   )
@@ -3105,7 +3255,7 @@ export const effectGlobal = <R>(ctx: Interpreter<R>): Obj => {
     native(builtins, {
       name: "deserialize",
       length: 1,
-      call: (_, args) => new Push("Effect.deserialize", [args[0]]),
+      call: (_, args) => new Push("Fx.deserialize", [args[0]]),
     }),
     hidden,
   )

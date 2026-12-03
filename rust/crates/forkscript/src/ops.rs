@@ -222,6 +222,12 @@ impl Vm {
                 }
                 // A Map's or Set's only own accessor is `size`, above.
                 Kind::Map(_) | Kind::Set(_) => {}
+                // Made before the prototype chain is consulted, so an inherited property never stands in for one.
+                Kind::EffectNamespace(_) if cur == id && o.props.find(key).is_none() => {
+                    if let Some(v) = crate::effects::namespace_member(self, id, key) {
+                        return v;
+                    }
+                }
                 k if cur == id && exotic::is_exotic(k) => {
                     if let Some(v) = exotic::get(self, id, key) {
                         return v;
@@ -504,6 +510,7 @@ impl Vm {
             Kind::AsyncFromSync { .. } => "[object AsyncFromSyncIterator]",
             Kind::Continuation(_) => "[object Continuation]",
             Kind::SharedCell(_) => "[object SharedCell]",
+            Kind::EffectNamespace(_) => "[object FxNamespace]",
             Kind::ResourceGuard(_) => "[object ResourceGuard]",
             Kind::DelimitedScheduler(_) => "[object DelimitedScheduler]",
             _ if self.heap[id as usize].is_callable() => "[object Function]",

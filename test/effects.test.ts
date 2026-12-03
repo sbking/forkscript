@@ -39,16 +39,16 @@ describe("generator requests in a multi-shot continuation", () => {
   // Two `it.return(...)` calls queue behind each other on an async generator; each shot gets its own copy of the queue
   // (the first entry's gate promise is shot-local), and settling the first must still find it at the queue's head.
   const queued = (isolate: boolean) => `
-    const Ask = Effect.op('Ask');
+    const Ask = Fx.op('Ask');
     const log = [];
     async function* g() { try { yield 1; yield 2 } finally { log.push('fin') } }
-    const out = await Effect.handle(async () => {
+    const out = await Fx.handle(async () => {
       const it = g();
       await it.next();
       const { promise: gate, resolve } = Promise.withResolvers();
       const a = it.return(gate);
       const b = it.return('second');
-      const v = Effect.perform(Ask, 0);
+      const v = Fx.perform(Ask, 0);
       resolve('gate' + v);
       return [v, await a, await b];
     }, { [Ask](v, k) { return Promise.all([k.resume(1), k.resume(2)]) } }, { isolate: ${isolate} });
@@ -72,14 +72,14 @@ describe("generator requests in a multi-shot continuation", () => {
   // The abort shot holds the generator's body mid-run again, after the first shot left it suspended at a yield: the
   // generator's own finally re-entering it must see it running, not resume the first shot's frame.
   const takeover = (isolate: boolean) => `
-    const Ask = Effect.op('Ask');
+    const Ask = Fx.op('Ask');
     const log = [];
     let it, saved, first;
     function* g() {
-      try { const x = Effect.perform(Ask, 0); yield x; }
+      try { const x = Fx.perform(Ask, 0); yield x; }
       finally { try { it.next(); log.push('reentered') } catch (e) { log.push('finally:' + e.message) } }
     }
-    Effect.handle(() => { it = g(); return it.next().value }, {
+    Fx.handle(() => { it = g(); return it.next().value }, {
       [Ask](v, k) { saved = k; first = k.resume(5); return 'parked' },
     }, { isolate: ${isolate} });
     saved.abort('stop');
@@ -93,12 +93,12 @@ describe("generator requests in a multi-shot continuation", () => {
 
   it("keeps cyclic identity through an Iterator.from wrapper in every shot", async () => {
     const value = await run(`
-      const Ask = Effect.op('Ask');
-      return Effect.handle(() => {
+      const Ask = Fx.op('Ask');
+      return Fx.handle(() => {
         const it = { i: 0, next() { return { value: this.i++, done: this.i > 3 } } };
         const w = Iterator.from(it);
         it.self = w;
-        const n = Effect.perform(Ask, 0);
+        const n = Fx.perform(Ask, 0);
         return [n, it.self === w, [...w].length];
       }, { [Ask](v, k) { return [k.resume(1), k.resume(2)] } })`)
     expect(value).toEqual([
@@ -152,19 +152,19 @@ describe("VM bookkeeping", () => {
     const value = runOnVm(
       ctx,
       `
-      const Ask = Effect.op('Ask');
+      const Ask = Fx.op('Ask');
       const log = [];
-      const multi = Effect.handle(() => Effect.handle(() => Effect.perform(Ask, 1) * 10, {}), {
+      const multi = Fx.handle(() => Fx.handle(() => Fx.perform(Ask, 1) * 10, {}), {
         [Ask](v, k) { return [k.resume(v), k.resume(v + 1)] },
       });
       let saved;
-      Effect.handle(() => { try { Effect.perform(Ask, 0) } finally { log.push('fin') } }, {
+      Fx.handle(() => { try { Fx.perform(Ask, 0) } finally { log.push('fin') } }, {
         [Ask](v, k) { saved = k; return 'parked' },
       });
       saved.abort('stop');
       let caught;
-      try { Effect.handle(() => { throw new Error('boom') }, {}) } catch (e) { caught = e.message }
-      const later = await Effect.handle(async () => { await null; return Effect.perform(Ask, 2) }, {
+      try { Fx.handle(() => { throw new Error('boom') }, {}) } catch (e) { caught = e.message }
+      const later = await Fx.handle(async () => { await null; return Fx.perform(Ask, 2) }, {
         [Ask](v, k) { return k.resume(v * 2) },
       });
       return { multi, log, caught, later };
@@ -190,11 +190,11 @@ describe("VM bookkeeping", () => {
     const value = runOnVm(
       ctx,
       `
-      const Ask = Effect.op('Ask');
-      return Effect.handle(() => {
-        const g = Effect.guard({ name: 'conn' });
+      const Ask = Fx.op('Ask');
+      return Fx.handle(() => {
+        const g = Fx.guard({ name: 'conn' });
         g.release();
-        return Effect.perform(Ask, 1);
+        return Fx.perform(Ask, 1);
       }, { [Ask](v, k) { return k.resume(v + 1) } });
       `,
     )
@@ -240,17 +240,17 @@ describe("cleanup handler marks", () => {
   it("closes a for...of iterator on abort in a function wide enough to need EXTRA operands", async () => {
     const locals = Array.from({ length: 300 }, (_, i) => `let v${i} = ${i};`).join("\n")
     const code = `
-      const Ask = Effect.op('Ask');
+      const Ask = Fx.op('Ask');
       const log = [];
       const iterable = { [Symbol.iterator]() { let i = 0; return {
         next() { i++; return { value: i, done: i > 3 } },
         return() { log.push('return'); return { done: true } },
       } } };
       let saved;
-      Effect.handle(() => {
+      Fx.handle(() => {
         ${locals}
         try {
-          for (const x of iterable) { log.push('x' + x + ':' + v299); Effect.perform(Ask, x); }
+          for (const x of iterable) { log.push('x' + x + ':' + v299); Fx.perform(Ask, x); }
         } catch (e) { log.push('catch:bad') } finally { log.push('finally') }
       }, { [Ask](v, k) { saved = k; return 'parked' } });
       saved.abort('stop');
@@ -269,7 +269,7 @@ describe("cleanup handler marks", () => {
 describe("k.abort() unwinding (Rust parity)", () => {
   it("closes for...of iterators and generators, skipping catch", async () => {
     const value = await run(`
-      const Ask = Effect.op('Ask');
+      const Ask = Fx.op('Ask');
       const log = [];
       const iterable = { [Symbol.iterator]() { let i = 0; return {
         next() { i++; return { value: i, done: i > 3 } },
@@ -277,9 +277,9 @@ describe("k.abort() unwinding (Rust parity)", () => {
       } } };
       function* gen() { try { yield 'a'; yield 'b' } finally { log.push('gen-finally') } }
       let saved;
-      Effect.handle(() => {
+      Fx.handle(() => {
         try {
-          for (const x of iterable) for (const y of gen()) { log.push(x + y); Effect.perform(Ask, y) }
+          for (const x of iterable) for (const y of gen()) { log.push(x + y); Fx.perform(Ask, y) }
         } catch (e) { log.push('catch:bad') } finally { log.push('finally') }
       }, { [Ask](v, k) { saved = k; return 'parked' } });
       saved.abort('stop');
@@ -287,14 +287,14 @@ describe("k.abort() unwinding (Rust parity)", () => {
     expect(value).toEqual(["1a", "gen-finally", "return", "finally"])
   })
 
-  it("refuses to serialize a consumed one-shot continuation, by toBytes and by Effect.serialize", async () => {
+  it("refuses to serialize a consumed one-shot continuation, by toBytes and by Fx.serialize", async () => {
     const value = await run(`
-      const Ask = Effect.op('Ask');
+      const Ask = Fx.op('Ask');
       let k1;
-      const r = Effect.handle(() => Effect.perform(Ask, 1) + 1, { [Ask](v, k) { k1 = k; return k.resume(v) } }, { oneShot: true });
+      const r = Fx.handle(() => Fx.perform(Ask, 1) + 1, { [Ask](v, k) { k1 = k; return k.resume(v) } }, { oneShot: true });
       const errs = [];
       try { k1.toBytes(); errs.push('no-error') } catch (e) { errs.push(e.name + ':' + e.message) }
-      try { Effect.serialize(k1); errs.push('no-error') } catch (e) { errs.push(e.name + ':' + e.message) }
+      try { Fx.serialize(k1); errs.push('no-error') } catch (e) { errs.push(e.name + ':' + e.message) }
       return { r, errs, aborted: k1.abort('late') === undefined };`)
     const message = "TypeError:Cannot serialize consumed one-shot continuation for 'Ask'."
     expect(value).toEqual({ r: 2, errs: [message, message], aborted: true })
@@ -302,12 +302,12 @@ describe("k.abort() unwinding (Rust parity)", () => {
 
   it("defers guard aborts until an await inside finally settles, and hands back a promise", async () => {
     const value = await run(`
-      const Ask = Effect.op('Ask');
+      const Ask = Fx.op('Ask');
       const log = [];
       let saved;
-      Effect.handle(async () => {
-        Effect.guard({ name: 'conn', onAbort(reason) { log.push('onAbort:' + reason) } });
-        try { Effect.perform(Ask, 1); log.push('unreachable') }
+      Fx.handle(async () => {
+        Fx.guard({ name: 'conn', onAbort(reason) { log.push('onAbort:' + reason) } });
+        try { Fx.perform(Ask, 1); log.push('unreachable') }
         catch (e) { log.push('catch:bad') }
         finally { log.push('finally-start'); await null; log.push('finally-end') }
       }, { [Ask](v, k) { saved = k; return 'parked' } });
@@ -320,12 +320,12 @@ describe("k.abort() unwinding (Rust parity)", () => {
 
   it("rejects the abort promise when the async finally throws, after running the guards", async () => {
     const value = await run(`
-      const Ask = Effect.op('Ask');
+      const Ask = Fx.op('Ask');
       const log = [];
       let saved;
-      Effect.handle(async () => {
-        Effect.guard({ name: 'conn', onAbort(reason) { log.push('onAbort:' + reason) } });
-        try { Effect.perform(Ask, 1) } finally { await null; throw new Error('cleanup failed') }
+      Fx.handle(async () => {
+        Fx.guard({ name: 'conn', onAbort(reason) { log.push('onAbort:' + reason) } });
+        try { Fx.perform(Ask, 1) } finally { await null; throw new Error('cleanup failed') }
       }, { [Ask](v, k) { saved = k; return 'parked' } });
       try { await saved.abort('stop'); log.push('resolved') } catch (e) { log.push('rejected:' + e.message) }
       return log;`)
@@ -334,12 +334,12 @@ describe("k.abort() unwinding (Rust parity)", () => {
 
   it("runs Promise.resolve().then chains inside runDelimited, under a Schedule handler too", async () => {
     const value = await run(`
-      const direct = Effect.runDelimited(() => Promise.resolve(1).then(x => x + 1));
-      const chained = Effect.runDelimited(() => Promise.resolve(1).then(x => x + 1).then(x => x * 10));
-      const scheduled = Effect.handle(() => Effect.runDelimited(() => Promise.all([
+      const direct = Fx.runDelimited(() => Promise.resolve(1).then(x => x + 1));
+      const chained = Fx.runDelimited(() => Promise.resolve(1).then(x => x + 1).then(x => x * 10));
+      const scheduled = Fx.handle(() => Fx.runDelimited(() => Promise.all([
         Promise.resolve(1).then(x => x + 1),
         Promise.resolve(2).then(x => x + 1),
-      ])), { [Effect.Schedule](n, k) { return k.resume(n - 1) } });
+      ])), { [Fx.Schedule](n, k) { return k.resume(n - 1) } });
       return { direct, chained, scheduled };`)
     expect(value).toEqual({ direct: 2, chained: 20, scheduled: [2, 3] })
   })

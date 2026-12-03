@@ -1,6 +1,6 @@
 //! Allocation worlds and trails for algebraic effects' multi-shot continuations (see `effects.rs`).
 //!
-//! - Every `Effect.handle` (and every multi-shot resume) runs its body in a fresh world whose parent is the world it was
+//! - Every `Fx.handle` (and every multi-shot resume) runs its body in a fresh world whose parent is the world it was
 //!   entered from; world 0 is the run's root. Objects and closure cells made while a world is active are tagged with
 //!   it, in side tables parallel to the heap and the cells (`Worlds::obj`, `Worlds::cell`): an object made in world 0
 //!   has no entry, so a run that never enters a handler keeps no table at all, and allocation tests one field.

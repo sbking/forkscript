@@ -111,49 +111,106 @@ type HasMethods<T> = [
 
 type Flatten<T> = { [K in keyof T]: T[K] } & {}
 
-// --- Operation Spec Types ---
+// --- Effect Namespaces ---
 
-/**
- * Declares the return type of an effect operation inside `defineEffect`.
- * Returning `T` directly preserves arbitrary generic operation signatures like `<T>(options: T[]) => returns<T>()`!
- */
-export const returns = <T>(): T => undefined as unknown as T
-
-export type EffectReturn<T> = T
-
-export type EffectSpec = Record<string, (...args: any[]) => any>
-
-/** First-class operation token inside `EffectDef.$ops`. */
-export type EffectOp<Name extends string = string> = {
+/** A first-class effect operation: `Fx.op(name)`, `Fx.named(name)`, `Fx.Schedule`, or one a namespace makes. */
+export type FxOp<Name extends string = string> = {
   readonly name: Name
   readonly key: string
   readonly named: boolean
   toString(): string
 }
 
-/** Structural base for any `EffectDef` without triggering `[x: string]` index signature conflicts. */
-export type AnyEffectDef = {
-  readonly $name: string
-  readonly $ops: Record<string, EffectOp>
+/**
+ * Member names an `Fx.define` namespace keeps for itself and never makes an operation for: its own metadata
+ * (`namespace`, `name`, `lexical`), `ops`, `then` (so `await` never takes a namespace for a thenable), the handler
+ * clause keys (`return`, `throw`, `*`), `Object.prototype`'s members and `toJSON`.
+ */
+export type ReservedFxName =
+  | "namespace"
+  | "name"
+  | "lexical"
+  | "ops"
+  | "then"
+  | "return"
+  | "throw"
+  | "*"
+  | "constructor"
+  | "toString"
+  | "toLocaleString"
+  | "valueOf"
+  | "hasOwnProperty"
+  | "isPrototypeOf"
+  | "propertyIsEnumerable"
+  | "__proto__"
+  | "__defineGetter__"
+  | "__defineSetter__"
+  | "__lookupGetter__"
+  | "__lookupSetter__"
+  | "toJSON"
+
+/**
+ * What `Fx.define<Shape>` accepts as `Shape`: an object type (a type literal or an interface) whose members are all
+ * operations, none of them named with a `ReservedFxName`.
+ */
+export type FxShape<Shape> = {
+  readonly [K in keyof Shape]: K extends ReservedFxName ? never : (...args: any[]) => any
 }
 
-/** A typed, callable effect capability namespace created by `defineEffect`. */
-export type EffectDef<Name extends string, Spec extends EffectSpec> = {
-  readonly $name: Name
-  readonly $ops: { readonly [K in keyof Spec & string]: EffectOp<`${Name}.${K}`> }
-} & {
-  readonly [K in keyof Spec]: Spec[K]
+/** Carries an `FxNamespace`'s operations in its type. It exists only in types: no namespace has the property. */
+export declare const FxShapeBrand: unique symbol
+
+/**
+ * A typed effect namespace made by `Fx.define<Shape>(namespace)`, with no runtime spec: `Nav.pick(exits)` performs
+ * `Nav.pick` with its arguments, typed by `Shape`. The VM makes each operation the first time it is read, so any name
+ * `Shape` declares is there.
+ */
+export type FxNamespace<Name extends string, Shape> = {
+  readonly namespace: Name
+  readonly name: Name
+  readonly lexical: boolean
+  readonly [FxShapeBrand]?: Shape
+} & { readonly [K in keyof Shape]: Shape[K] }
+
+/** Structural base for any `FxNamespace`: what a handler can handle. */
+export type AnyFxNamespace = {
+  readonly namespace: string
+  readonly lexical: boolean
 }
 
-/** Extracts the capability interface of an `EffectDef` for capability-injected function parameters (`cap: { llm: Cap<typeof LLM> }`). */
-export type Cap<E> = E extends EffectDef<any, infer Spec> ? { readonly [K in keyof Spec]: Spec[K] } : never
+/** The operations of an `FxNamespace`: what its handlers' clauses are typed by. */
+export type FxOperations<E> = E extends FxNamespace<any, infer Shape> ? Shape : never
+
+/** Options for `Fx.define`. */
+export type FxDefineOptions = {
+  /**
+   * Makes the namespace's operations lexical capabilities: only handlers built from this very namespace match them,
+   * never a string name or another namespace of the same name.
+   */
+  readonly lexical?: boolean
+}
+
+/**
+ * Extracts the capability interface of an `FxNamespace` for capability-injected function parameters
+ * (`cap: { llm: Cap<typeof LLM> }`).
+ */
+export type Cap<E> = E extends FxNamespace<any, infer Shape> ? { readonly [K in keyof Shape]: Shape[K] } : never
+
+/**
+ * The capability a namespace layer adds to a pipeline: none when its name is only `string` (`Fx.define<Shape>(name)`
+ * names it at run time alone), so it can't hide the capabilities already provided. Name it in the type to provide it
+ * by name: `Fx.define<Shape, "Nav">("Nav")`.
+ */
+type NamespaceCaps<Name extends string, Shape> = string extends Name
+  ? {}
+  : Record<Name, Cap<FxNamespace<Name, Shape>>>
 
 /** Explicit shared mutable cell excluded from multi-shot transactional world cloning. */
 export type SharedCell<T> = {
   value: T
 }
 
-/** Linear / affine resource lifecycle guard (`Effect.guard`). */
+/** Linear / affine resource lifecycle guard (`Fx.guard`). */
 export type ResourceGuard = {
   readonly name: string
   readonly released: boolean
@@ -186,20 +243,20 @@ export type Continuation<Arg = any, Out = any> = {
 // --- Level 1 (Intercept) & Level 2 (Control Flow) Handler Types ---
 
 /** Level 1 middleware implementation: receives `(...args, next)` — no `k` needed! */
-export type InterceptImpl<Spec extends EffectSpec> = {
-  readonly [K in keyof Spec]?: Spec[K] extends (...args: infer Args) => infer R
-    ? (...args: [...Args, next: (...nextArgs: Args) => R]) => R
-    : never
+export type InterceptImpl<Spec> = {
+  readonly [K in keyof Spec as OperationKey<K>]?: (
+    ...args: [...OperationArgs<Spec[K]>, next: (...nextArgs: OperationArgs<Spec[K]>) => OperationResult<Spec[K]>]
+  ) => OperationResult<Spec[K]>
 }
 
 /** Level 2 full control-flow implementation: receives `(...args, k)` plus optional `return` / `throw` clauses. */
-export type HandlerImpl<Spec extends EffectSpec, In = any, Out = In> = {
+export type HandlerImpl<Spec, In = any, Out = In> = {
   readonly return?: (value: In) => Out
   readonly throw?: (error: unknown) => Out
 } & {
-  readonly [K in keyof Spec]?: Spec[K] extends (...args: infer Args) => infer R
-    ? (...args: [...Args, k: Continuation<R, Out>]) => Out
-    : never
+  readonly [K in keyof Spec as OperationKey<K>]?: (
+    ...args: [...OperationArgs<Spec[K]>, k: Continuation<OperationResult<Spec[K]>, Out>]
+  ) => Out
 }
 
 /**
@@ -211,14 +268,23 @@ export type HandlerImpl<Spec extends EffectSpec, In = any, Out = In> = {
  * `throw` clause that answers without resuming. So every clause answers with the collector's output type, and `k`
  * resumes to it (`NoInfer`: only the `return` clause decides what `Ret` is).
  */
-export type CollectorImpl<Spec extends EffectSpec, Ret = never> = {
+export type CollectorImpl<Spec, Ret = never> = {
   readonly return?: (value: any) => Ret
   readonly throw?: (error: unknown) => NoInfer<CollectorAnswer<Ret>>
 } & {
-  readonly [K in keyof Spec]?: Spec[K] extends (...args: infer Args) => infer R
-    ? (...args: [...Args, k: Continuation<R, NoInfer<CollectorAnswer<Ret>>>]) => NoInfer<CollectorAnswer<Ret>>
-    : never
+  readonly [K in keyof Spec as OperationKey<K>]?: (
+    ...args: [...OperationArgs<Spec[K]>, k: Continuation<OperationResult<Spec[K]>, NoInfer<CollectorAnswer<Ret>>>]
+  ) => NoInfer<CollectorAnswer<Ret>>
 }
+
+// An operation clause's key, parameters and result. The keys leave out `return` and `throw`, which are clauses of their
+// own, so an unannotated `return: (v) => ...` still has its parameter typed. The parameters and result are read by
+// these helpers rather than by one conditional type over the whole clause: a clause typed by such a conditional is
+// typed before an unannotated `return` clause ahead of it in the same object has given its result type (`Ret`/`Out`)
+// to the clauses after it, and a collector's `k` would resume to the default answer instead.
+type OperationKey<K> = K extends "return" | "throw" ? never : K
+type OperationArgs<Op> = Op extends (...args: infer Args) => any ? Args : never
+type OperationResult<Op> = Op extends (...args: any) => infer R ? R : never
 
 /**
  * What a collector's clauses answer with: its `return` clause's output, or (with the default `return(v) { return [v] }`)
@@ -255,17 +321,17 @@ export type CollectArray = { readonly [CollectArrayBrand]: true }
 
 /**
  * A reusable handler layer carrying:
- * - `E`: the `EffectDef` it handles
+ * - `E`: the `Fx.define` namespace it handles
  * - `Out`: return-type transform (`IdentityReturn`, `CollectArray`, or fixed output type `Out`)
  */
-export type HandlerLayer<E extends AnyEffectDef = AnyEffectDef, Out = IdentityReturn> = {
+export type HandlerLayer<E extends AnyFxNamespace = AnyFxNamespace, Out = IdentityReturn> = {
   readonly $effHandler: true
   readonly effect: E
   apply<A>(body: () => A): ApplyTransform<A, Out>
 }
 
 /**
- * Sentinel for a result no type can describe: a `Handlers.stack(...layers)` over an array whose length (and so whose
+ * Sentinel for a result no type can describe: a `Fx.stack(...layers)` over an array whose length (and so whose
  * transforms) is only known at run time, and which holds a layer that changes the result.
  */
 export declare const UnknownResultBrand: unique symbol
@@ -295,24 +361,24 @@ type Overwrite<Base, Extra> = Omit<Base, keyof Extra> & Extra
  * - `Caps`: exact provided capabilities (last-write-wins, checked at compile time by `runWith`!)
  * - `Transforms`: ordered list of return-type transforms (so two stacked collectors produce `A[][]`, never `CollectArray[]`!)
  */
-export type HandlerPipeline<
+export type FxPipeline<
   Caps extends Record<string, any> = {},
   Transforms extends ReadonlyArray<unknown> = readonly [],
 > = {
   readonly $effPipeline: true
-  use<Name extends string, Spec extends EffectSpec, NextOut>(
-    handler: HandlerLayer<EffectDef<Name, Spec>, NextOut>,
-  ): HandlerPipeline<Overwrite<Caps, Record<Name, Cap<EffectDef<Name, Spec>>>>, readonly [...Transforms, NextOut]>
+  use<Name extends string, Shape, NextOut>(
+    handler: HandlerLayer<FxNamespace<Name, Shape>, NextOut>,
+  ): FxPipeline<Overwrite<Caps, NamespaceCaps<Name, Shape>>, readonly [...Transforms, NextOut]>
   use<OtherCaps extends Record<string, any>, OtherTransforms extends ReadonlyArray<unknown>>(
-    pipeline: HandlerPipeline<OtherCaps, OtherTransforms>,
-  ): HandlerPipeline<Overwrite<Caps, OtherCaps>, readonly [...Transforms, ...OtherTransforms]>
-  provide<Key extends string, E extends AnyEffectDef, NextOut>(
+    pipeline: FxPipeline<OtherCaps, OtherTransforms>,
+  ): FxPipeline<Overwrite<Caps, OtherCaps>, readonly [...Transforms, ...OtherTransforms]>
+  provide<Key extends string, E extends AnyFxNamespace, NextOut>(
     key: Key,
     handler: HandlerLayer<E, NextOut>,
-  ): HandlerPipeline<Overwrite<Caps, Record<Key, Cap<E>>>, readonly [...Transforms, NextOut]>
+  ): FxPipeline<Overwrite<Caps, Record<Key, Cap<E>>>, readonly [...Transforms, NextOut]>
   concat<OtherCaps extends Record<string, any>, OtherTransforms extends ReadonlyArray<unknown>>(
-    other: HandlerPipeline<OtherCaps, OtherTransforms>,
-  ): HandlerPipeline<Overwrite<Caps, OtherCaps>, readonly [...Transforms, ...OtherTransforms]>
+    other: FxPipeline<OtherCaps, OtherTransforms>,
+  ): FxPipeline<Overwrite<Caps, OtherCaps>, readonly [...Transforms, ...OtherTransforms]>
   /** Runs an ambient-effect function `(...args) => A` through this handler stack. */
   run<Args extends any[], A>(fn: (...args: Args) => A, ...args: Args): ApplyTransforms<A, Transforms>
   /**
@@ -325,31 +391,31 @@ export type HandlerPipeline<
   ): ApplyTransforms<A, Transforms>
 }
 
-/** The capabilities one `Handlers.stack` item provides: a pipeline's, or a layer's effect under its name. */
+/** The capabilities one `Fx.stack` item provides: a pipeline's, or a layer's effect under its name. */
 type ItemCaps<Item> =
-  Item extends HandlerPipeline<infer Caps, any>
+  Item extends FxPipeline<infer Caps, any>
     ? Caps
-    : Item extends HandlerLayer<EffectDef<infer Name, infer Spec>, any>
-      ? Record<Name, Cap<EffectDef<Name, Spec>>>
+    : Item extends HandlerLayer<FxNamespace<infer Name, infer Shape>, any>
+      ? NamespaceCaps<Name, Shape>
       : {}
 
-/** The result transforms one `Handlers.stack` item adds: a pipeline's, or a layer's one. */
+/** The result transforms one `Fx.stack` item adds: a pipeline's, or a layer's one. */
 type ItemTransforms<Item> =
-  Item extends HandlerPipeline<any, infer Transforms extends ReadonlyArray<unknown>>
+  Item extends FxPipeline<any, infer Transforms extends ReadonlyArray<unknown>>
     ? Transforms
     : Item extends HandlerLayer<any, infer Out>
       ? readonly [Out]
       : readonly []
 
-/** The capabilities of `Handlers.stack(...items)`, last write wins as at run time. */
+/** The capabilities of `Fx.stack(...items)`, last write wins as at run time. */
 export type StackCaps<Items, Acc = {}> = Items extends readonly [infer Head, ...infer Rest]
   ? StackCaps<Rest, Overwrite<Acc, ItemCaps<Head>>>
   : Acc
 
 /**
- * The result transforms of `Handlers.stack(...items)`, in order (the first item outermost). A spread array of unknown
- * length keeps the body's type only when every layer it may hold keeps it (`Effect.intercept`, or an identity
- * `Effect.handler`); otherwise the result is `unknown`, never the body's type with the transforms dropped.
+ * The result transforms of `Fx.stack(...items)`, in order (the first item outermost). A spread array of unknown
+ * length keeps the body's type only when every layer it may hold keeps it (`Fx.intercept`, or an identity
+ * `Fx.handler`); otherwise the result is `unknown`, never the body's type with the transforms dropped.
  */
 export type StackTransforms<Items> = Items extends readonly [infer Head, ...infer Rest]
   ? readonly [...ItemTransforms<Head>, ...StackTransforms<Rest>]
@@ -375,75 +441,119 @@ export type PromiseExplorationReport<T> = {
   readonly maxBranches: number
 }
 
-// --- Guest Global Declarations (for `.ts` files authoring guest programs) ---
 
-export type EffectGlobal = {
-  readonly wildcard: "*"
-  readonly Schedule: EffectOp<"Effect.Schedule">
-  op<Name extends string>(name: Name, options?: { readonly named?: boolean }): EffectOp<Name>
-  named<Name extends string>(name: Name): EffectOp<Name>
-  perform<R = any>(op: EffectOp | string, arg?: any): R
-  handle<A, Out = A>(
-    fn: () => A,
-    handlers: Record<string, any> | Map<any, any>,
-    options?: HandleOptions,
-  ): Out
-  shallow<A, Out = A>(
-    fn: () => A,
-    handlers: Record<string, any> | Map<any, any>,
-    options?: HandleOptions,
-  ): Out
-  intercept<Name extends string, Spec extends EffectSpec>(
-    effectDef: EffectDef<Name, Spec>,
-    impl: InterceptImpl<Spec> | (() => InterceptImpl<Spec>),
-    options?: HandleOptions,
-  ): HandlerLayer<EffectDef<Name, Spec>, IdentityReturn>
-  handler<Name extends string, Spec extends EffectSpec, Out = IdentityReturn>(
-    effectDef: EffectDef<Name, Spec>,
-    impl: HandlerImpl<Spec, any, Out> | (() => HandlerImpl<Spec, any, Out>),
-    options?: HandleOptions,
-  ): HandlerLayer<EffectDef<Name, Spec>, Out>
+// --- The Guest `Fx` Global (for `.ts` files authoring guest programs) ---
+
+/**
+ * The guest `Fx` global: every algebraic effect tool a program has, in one namespace. Declare typed effects with
+ * `Fx.define`, build handlers with `Fx.intercept` / `Fx.handler` / `Fx.collector`, compose and run them with
+ * `Fx.use` / `Fx.provide` / `Fx.stack` / `Fx.run`, and reach the raw primitives (`Fx.perform`, `Fx.handle`, ...)
+ * underneath.
+ */
+export type FxGlobal = {
+  // Typed effect namespaces.
+
   /**
-   * Typed helper for branching/search handlers that collect branch results into `A[]`.
-   * Automatically installs a default `return(v) { return [v] }` clause if omitted so runtime matches the declared `A[]` type.
+   * Declares a typed effect namespace with no runtime spec: `Fx.define<{ pick(exits: Exit[]): Exit }>("Nav")`.
+   * `Nav.pick(exits)` performs `Nav.pick`, and `Fx.handler(Nav, { pick: (exits, k) => ... })` types each clause from
+   * `Shape`. The VM makes each operation the first time it is read; `{ lexical: true }` makes them capabilities only
+   * this namespace's handlers match. Name the namespace in the type (`Fx.define<Shape, "Nav">("Nav")`) for
+   * `Fx.runWith` and a pipeline's `runWith` to provide it under that name.
    */
-  collector<Name extends string, Spec extends EffectSpec, Ret = never>(
-    effectDef: EffectDef<Name, Spec>,
-    impl: CollectorImpl<Spec, Ret> | (() => CollectorImpl<Spec, Ret>),
+  define<Shape extends FxShape<Shape>, Name extends string = string>(
+    namespace: Name,
+    options?: FxDefineOptions,
+  ): FxNamespace<Name, Shape>
+
+  // Handlers.
+
+  /** Level 1 middleware over a namespace: each clause gets the operation's arguments and `next`. */
+  intercept<E extends AnyFxNamespace>(
+    fx: E,
+    impl: InterceptImpl<FxOperations<E>> | (() => InterceptImpl<FxOperations<E>>),
     options?: HandleOptions,
-  ): HandlerLayer<EffectDef<Name, Spec>, CollectorOut<Ret>>
+  ): HandlerLayer<E, IdentityReturn>
+  /** Level 2 handler over a namespace: each clause gets the operation's arguments and `k`, plus `return`/`throw`. */
+  handler<E extends AnyFxNamespace, Out = IdentityReturn>(
+    fx: E,
+    impl: HandlerImpl<FxOperations<E>, any, Out> | (() => HandlerImpl<FxOperations<E>, any, Out>),
+    options?: HandleOptions,
+  ): HandlerLayer<E, Out>
+  /**
+   * A Level 2 handler for branching/search that collects branch results into `A[]`. Without a `return` clause it
+   * installs `return(v) { return [v] }`, so the run's result matches the declared `A[]`.
+   */
+  collector<E extends AnyFxNamespace, Ret = never>(
+    fx: E,
+    impl: CollectorImpl<FxOperations<E>, Ret> | (() => CollectorImpl<FxOperations<E>, Ret>),
+    options?: HandleOptions,
+  ): HandlerLayer<E, CollectorOut<Ret>>
+
+  // Pipelines.
+
+  /** Starts a pipeline with a handler (the outermost) or another pipeline: `Fx.use(a).use(b).run(fn, ...args)`. */
+  use<Name extends string, Shape, Out>(
+    handler: HandlerLayer<FxNamespace<Name, Shape>, Out>,
+  ): FxPipeline<NamespaceCaps<Name, Shape>, readonly [Out]>
+  use<Caps extends Record<string, any>, Transforms extends ReadonlyArray<unknown>>(
+    pipeline: FxPipeline<Caps, Transforms>,
+  ): FxPipeline<Caps, Transforms>
+  /** Starts a pipeline whose `runWith` hands the handler's namespace to its function under `key`. */
+  provide<Key extends string, E extends AnyFxNamespace, Out>(
+    key: Key,
+    handler: HandlerLayer<E, Out>,
+  ): FxPipeline<Record<Key, Cap<E>>, readonly [Out]>
+  /** `Fx.use(a).use(b)...` in one call: the outermost first, keeping each layer's capability and result transform. */
+  stack<const Items extends ReadonlyArray<HandlerLayer<any, any> | FxPipeline<any, any>>>(
+    ...handlers: Items
+  ): FxPipeline<StackCaps<Items>, StackTransforms<Items>>
+  /** Runs `fn(...args)` under no handlers: the empty pipeline's `run`. */
+  run<Args extends any[], A>(fn: (...args: Args) => A, ...args: Args): A
+  /** Runs `fn({}, ...args)` under no handlers: the empty pipeline's `runWith`. */
+  runWith<Args extends any[], A>(fn: (cap: {}, ...args: Args) => A, ...args: Args): A
+
+  // Raw operations and handlers.
+
+  /** The wildcard clause key, `"*"`: a clause under it handles every operation no other clause does. */
+  readonly wildcard: "*"
+  /** The operation a delimited sub-scheduler (`Fx.runDelimited`) performs at each scheduling point. */
+  readonly Schedule: FxOp<"Fx.Schedule">
+  /** A fresh lexical operation (or a named one, with `{ named: true }`). */
+  op<Name extends string>(name: Name, options?: { readonly named?: boolean }): FxOp<Name>
+  /** A named operation: any handler with a clause of that name matches it. */
+  named<Name extends string>(name: Name): FxOp<Name>
+  /** Performs an operation (an `FxOp` or an operation name) with one argument. */
+  perform<R = any>(op: FxOp | string, arg?: any): R
+  /** Runs `fn` under a deep handler of raw `(arg, k)` clauses, keyed by operation name or `FxOp`. */
+  handle<A, Out = A>(fn: () => A, clauses: Record<string, any> | Map<any, any>, options?: HandleOptions): Out
+  /** `Fx.handle` with a shallow handler: a resumed continuation runs without it. */
+  shallow<A, Out = A>(fn: () => A, clauses: Record<string, any> | Map<any, any>, options?: HandleOptions): Out
+
+  // Worlds, resources and scheduling.
+
+  /** A cell every multi-shot branch shares, outside the transactional world cloning. */
   shared<T>(initialValue: T): SharedCell<T>
+  /** A linear / affine resource guard over the continuations captured while it is held. */
   guard(options?: ResourceGuardOptions): ResourceGuard
+  /** Runs `asyncFn` under a delimited sub-scheduler, performing `Fx.Schedule` at each scheduling point. */
   runDelimited<T>(asyncFn: () => Promise<T>): T
+  /** Every interleaving of `asyncFn`'s promise jobs, up to `maxBranches` results. */
   explorePromises<T>(
     asyncFn: () => Promise<T>,
     options?: { readonly maxBranches?: number },
   ): Array<PromiseInterleaving<T>>
+  /** `Fx.explorePromises`, reporting too whether the search finished or was cut off. */
   explorePromisesReport<T>(
     asyncFn: () => Promise<T>,
     options?: { readonly maxBranches?: number },
   ): PromiseExplorationReport<T>
-  serialize(k: Continuation<any, any>): Uint8Array
-  deserialize<Arg = any, Out = any>(bytes: Uint8Array): Continuation<Arg, Out>
-}
 
-export type HandlersGlobal = {
-  use<Name extends string, Spec extends EffectSpec, Out>(
-    handler: HandlerLayer<EffectDef<Name, Spec>, Out>,
-  ): HandlerPipeline<Record<Name, Cap<EffectDef<Name, Spec>>>, readonly [Out]>
-  use<Caps extends Record<string, any>, Transforms extends ReadonlyArray<unknown>>(
-    pipeline: HandlerPipeline<Caps, Transforms>,
-  ): HandlerPipeline<Caps, Transforms>
-  provide<Key extends string, E extends AnyEffectDef, Out>(
-    key: Key,
-    handler: HandlerLayer<E, Out>,
-  ): HandlerPipeline<Record<Key, Cap<E>>, readonly [Out]>
-  /** `Handlers.use(a).use(b)...` in one call: the outermost first, keeping each layer's capability and result transform. */
-  stack<const Items extends ReadonlyArray<HandlerLayer<any, any> | HandlerPipeline<any, any>>>(
-    ...handlers: Items
-  ): HandlerPipeline<StackCaps<Items>, StackTransforms<Items>>
-  run<Args extends any[], A>(fn: (...args: Args) => A, ...args: Args): A
-  runWith<Args extends any[], A>(fn: (cap: {}, ...args: Args) => A, ...args: Args): A
+  // Portable continuations.
+
+  /** A continuation's sealed bytes: `k.toBytes()`. */
+  serialize(k: Continuation<any, any>): Uint8Array
+  /** A continuation from its sealed bytes: `Continuation.fromBytes(bytes)`. */
+  deserialize<Arg = any, Out = any>(bytes: Uint8Array): Continuation<Arg, Out>
 }
 
 export type ContinuationGlobal = {
@@ -452,27 +562,12 @@ export type ContinuationGlobal = {
 
 /**
  * The guest built-ins `runtime.run(fn, input)` hands `fn` as its first argument, typed as in a guest program. Destructure
- * what the function needs: `runtime.run(({ defineEffect, returns, Effect, Handlers }, input) => ...)`. Each is read
- * lazily inside the VM, so a function that touches none of them never reaches `Effect`.
+ * what the function needs: `runtime.run(({ Fx }, input) => ...)`. Each is read lazily inside the VM, so a function that
+ * touches neither never reaches `Fx`.
  */
 export type GuestContext = {
-  readonly defineEffect: typeof defineEffect
-  readonly returns: typeof returns
-  readonly Effect: EffectGlobal
-  readonly Handlers: HandlersGlobal
+  readonly Fx: FxGlobal
   readonly Continuation: ContinuationGlobal
-}
-
-/**
- * Declares a typed, callable algebraic effect namespace (100% valid TypeScript).
- * Inside the ForkScript VM, `defineEffect` is a built-in global backed by pure VM bytecode.
- */
-export const defineEffect = <Name extends string, Spec extends EffectSpec>(
-  _namespace: Name,
-  _spec: Spec,
-  _options?: { readonly lexical?: boolean },
-): EffectDef<Name, Spec> => {
-  throw new Error("defineEffect() is a guest ForkScript built-in; execute this code inside ForkScript.make().")
 }
 
 // --- Convenience Host Preset (Promise API, zero `effect` peer dependency!) ---

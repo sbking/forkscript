@@ -153,10 +153,7 @@ class VirtualText {
 // guest name the program binds itself isn't declared, so its import is left out too (an unused import would trip
 // `noUnusedLocals`).
 const SDK_TYPES: ReadonlyArray<readonly [string, string, string | undefined, boolean]> = [
-  ["defineEffect", "__fs_defineEffect", "defineEffect", false],
-  ["returns", "__fs_returns", "returns", false],
-  ["EffectGlobal", "__fs_EffectGlobal", "Effect", false],
-  ["HandlersGlobal", "__fs_HandlersGlobal", "Handlers", false],
+  ["FxGlobal", "__fs_FxGlobal", "Fx", false],
   ["ContinuationGlobal", "__fs_ContinuationGlobal", "Continuation", false],
   ["Continuation", "__fs_Continuation", "Continuation", true],
   ["Cap", "__fs_Cap", "Cap", true],
@@ -194,10 +191,7 @@ const preamble = (options: {
   const unlessType = (name: string, line: string) => {
     if (!options.taken.has(name) && !options.ownTypes.has(name)) lines.push(line)
   }
-  unless("defineEffect", "declare const defineEffect: typeof __fs_defineEffect;")
-  unless("returns", "declare const returns: typeof __fs_returns;")
-  unless("Effect", "declare const Effect: __fs_EffectGlobal;")
-  unless("Handlers", "declare const Handlers: __fs_HandlersGlobal;")
+  unless("Fx", "declare const Fx: __fs_FxGlobal;")
   unless("Continuation", "declare const Continuation: __fs_ContinuationGlobal;")
   unlessType("Continuation", "type Continuation<Arg = any, Out = any> = __fs_Continuation<Arg, Out>;")
   unlessType("Cap", "type Cap<E> = __fs_Cap<E>;")
@@ -210,7 +204,7 @@ const preamble = (options: {
   lines.push("declare const __fs_forbidden__: unique symbol;")
   lines.push(
     "type __ForkScriptForbiddenGlobal<Name extends string> = { readonly [__fs_forbidden__]: " +
-      "`'${Name}' isn't available in ForkScript's confined VM; give the program a capability with Host.fn or Host.effect instead` };",
+      "`'${Name}' isn't available in ForkScript's confined VM; give the program a capability with Host.fn or Host.fx instead` };",
   )
   for (const name of options.forbidden) lines.push(`declare const ${name}: __ForkScriptForbiddenGlobal<"${name}">;`)
   if (options.result !== "json") {
@@ -252,7 +246,7 @@ const programDiagnostics = (
     } else if (statement.kind === "valueImport" && statement.specifier !== undefined && isRelative(statement.specifier)) {
       diagnostics.push({
         messageText:
-          "A ForkScript program can't import values from other files; import only types (`import type`), and pass the program capabilities with Host.fn or Host.effect.",
+          "A ForkScript program can't import values from other files; import only types (`import type`), and pass the program capabilities with Host.fn or Host.fx.",
         start: statement.start,
         length,
         code: DiagnosticCode.RelativeValueImport,

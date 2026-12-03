@@ -3,7 +3,7 @@ import type { Json } from "../data.js"
 import { stripTypeScript } from "../typescript.js"
 
 /** The guest built-ins `runtime.run` hands its function, as the guest context's getters, in order. */
-const GUEST_BUILT_INS = ["defineEffect", "returns", "Effect", "Handlers", "Continuation"] as const
+const GUEST_BUILT_INS = ["Fx", "Continuation"] as const
 
 /**
  * Names only `runtime.run`'s own wrapper code uses: the input, and the guest built-ins as the VM made them. They are
@@ -29,7 +29,7 @@ export const privatePrefix = (): string => {
  * is a `ReferenceError` there, like any other undeclared name.
  *
  * The guest context's getters read the VM's own built-ins and the input travels in a private binding (see
- * `PrivateBindings`), so a caller's `bindings` or a host global named `Effect`, `undefined`, or anything else changes
+ * `PrivateBindings`), so a caller's `bindings` or a host global named `Fx`, `undefined`, or anything else changes
  * neither. With no input, the function gets `void 0`.
  *
  * Throws a `TypeError` when `fn` isn't a function, has no source the VM can evaluate on its own (a native or bound
@@ -70,7 +70,7 @@ export const guestSourceProgram = (
   const bound = Object.keys(options.bindings ?? {})
   const prefix = bound.some((key) => key.startsWith(options.prefix)) ? privatePrefix() : options.prefix
   // Each built-in is captured once, as the VM made it, and read through a getter, so a function that destructures
-  // none of them never touches `Effect`.
+  // none of them never touches `Fx`.
   const context = `((${GUEST_BUILT_INS.join(", ")}) => ({ ${GUEST_BUILT_INS.map((builtIn) => `get ${builtIn}() { return ${builtIn} }`).join(", ")} }))(${GUEST_BUILT_INS.map((builtIn) => prefix + builtIn).join(", ")})`
   // The function's source starts on the program's first line, so a location in it keeps its line number.
   const code = `return (${source}\n)(${context}, ${copied === undefined ? "void 0" : `${prefix}input`})`

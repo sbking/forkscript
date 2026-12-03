@@ -110,12 +110,12 @@ export const namespace = <R = never>(options: {
  * Its continuation's shots are Effects: each restored run gets the resuming fiber's services, and interrupting the
  * fiber aborts that run.
  */
-export const effect = <A = any, F extends (arg: A, k: EffectHostContinuation<any>, call: Call) => unknown = (arg: A, k: EffectHostContinuation<any>, call: Call) => unknown>(
+export const fx = <A = any, F extends (arg: A, k: EffectHostContinuation<any>, call: Call) => unknown = (arg: A, k: EffectHostContinuation<any>, call: Call) => unknown>(
   handler: F,
 ): EffectHandler<Requirements<ReturnType<F>>> =>
   new EffectHandler<Requirements<ReturnType<F>>>((arg, k, call) => adapt(handler(arg as A, effectContinuation(k), call)))
 
-// The Effect API over a `Host.effect` continuation's Promise one.
+// The Effect API over a `Host.fx` continuation's Promise one.
 const effectContinuation = (raw: BaseHostContinuation<Promise<unknown>>): EffectHostContinuation<any> => {
   const shot = (action: RestoreAction) =>
     Effect.flatMap(Effect.context<any>(), (services) =>

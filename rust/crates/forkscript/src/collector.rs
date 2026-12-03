@@ -101,7 +101,7 @@ pub struct Heap {
     /// The write barrier's switches in one byte, so a write tests a single flag: `MARKING` while the collector marks,
     /// `TRAILING` while a multi-shot continuation keeps a trail of what writes overwrite (see `worlds.rs`).
     pub(crate) barrier: u8,
-    /// The allocation world of algebraic effects (see `effects.rs`): 0 outside every `Effect.handle`, where allocation
+    /// The allocation world of algebraic effects (see `effects.rs`): 0 outside every `Fx.handle`, where allocation
     /// tags nothing. Kept in the padding beside `barrier` so `Vm::alloc` stays on the same hot cache line.
     pub(crate) world: u32,
     marks: Marks,

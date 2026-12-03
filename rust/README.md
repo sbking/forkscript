@@ -1,8 +1,8 @@
 # forkscript (Rust)
 
-`forkscript` is an embeddable, confined JavaScript bytecode VM written in pure Rust (no Node, Bun, or external JS engine at build or run time). It is an MIT-licensed fork of [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly).
+`forkscript` is an embeddable, confined JavaScript bytecode VM written in pure Rust (no Node, Bun, or external JS engine at build or run time). It is an independent, MIT-licensed fork of [Anomaly](https://anoma.ly)'s [PsychoScript](https://github.com/anomalyco/psychoscript).
 
-Upstream PsychoScript already pauses a running script and serializes its stack and heap. On top of that foundation, ForkScript adds algebraic effects with swappable handlers, multi-shot branching with isolated per-branch state, uncatchable `k.abort()` with `finally` cleanup, deterministic `async`/`await` race exploration, and authenticated encrypted continuations (`FRKSEAL1`).
+Upstream PsychoScript already pauses a running script and serializes its stack and heap. On top of that foundation, ForkScript adds algebraic effects with swappable handlers, multi-shot copy-on-write branching with isolated per-branch state, deterministic `async`/`await` race exploration, and portable continuation serialization.
 
 The Rust VM is checked against ForkScript's TypeScript VM on a shared differential suite of 37 programs (normal and round-trip modes), on top of the language conformance suite inherited from PsychoScript. On 16 upstream PsychoScript benchmarks without effects, it runs within noise of upstream (`-1.31%` geomean wall time, `-0.21%` retired instructions).
 
@@ -15,14 +15,14 @@ forkscript = "0.1.0-alpha.2"
 
 ## Quick Example
 
-A Rust `HostEffect` catches an unhandled `defineEffect` call from guest JavaScript and can resume the captured continuation `k` multiple times. Everything the script ran before `Branch.choose(...)` executes once, while each `k.resume(...)` branch mutates its own isolated copy of `trace`:
+A Rust `HostEffect` catches an unhandled `Fx.define` call from guest JavaScript and can resume the captured continuation `k` multiple times. Everything the script ran before `Branch.choose(...)` executes once, while each `k.resume(...)` branch mutates its own isolated copy of `trace`:
 
 ```rust
 use forkscript::{HostEffect, HostValue, Limits, Runtime};
 
 let runtime = Runtime::make()
     .continuation_key([0x42u8; 32])
-    .effects(|_run| [(
+    .fx(|_run| [(
         "Branch.choose",
         HostEffect::new(|arg, k, _call| {
             let choices = match arg {
@@ -41,9 +41,7 @@ let runtime = Runtime::make()
     .limits(Limits { timeout_ms: Some(5_000), ..Default::default() });
 
 let outcome = runtime.execute(r#"
-    const Branch = defineEffect("Branch", {
-      choose: (options) => returns(),
-    });
+    const Branch = Fx.define("Branch");
     const trace = ["init"];
     const pick = Branch.choose(["null-check", "rewrite"]);
     trace.push(pick);
@@ -55,18 +53,18 @@ let outcome = runtime.execute(r#"
 // ])
 ```
 
-Inside guest JavaScript, the full composable SDK (`defineEffect`, `returns`, `Effect.intercept`, `Effect.collector`, `Effect.handler`, `Handlers.use(...).run(...)`, `Effect.shared`, `Effect.guard`, `Effect.explorePromises`, `Effect.explorePromisesReport`) works identically to the TypeScript runtime — see the [root README](../README.md) for guided examples.
+Inside guest JavaScript, the unified `Fx` API (`Fx.define`, `Fx.intercept`, `Fx.collector`, `Fx.handler`, `Fx.use`, `Fx.provide`, `Fx.stack`, `Fx.run`, `Fx.runWith`, `Fx.shared`, `Fx.guard`, `Fx.explorePromises`, `Fx.explorePromisesReport`) works identically to the TypeScript runtime — see the [root README](../README.md) for guided examples.
 
 ### Portable Host Continuations
 
-`HostEffect` handlers receive a `HostContinuation` handle (which implements `Clone`) supporting `.resume(val)`, `.throw(err)`, `.abort(reason)` (plus `_async` variants), and `.to_bytes()`, sealing the paused execution into an authenticated Encrypt-then-MAC `FRKSEAL1` envelope. Another `Runtime` sharing the same `continuation_key` and host `globals` can resume it with different `effects` via `Runtime::resume_continuation`, `throw_continuation`, or `abort_continuation` (and their `_async` variants). See the [pause and resume example](../README.md#3-pause-to-encrypted-bytes-resume-days-later-on-another-server) in the root README.
+`HostEffect` handlers receive a `HostContinuation` handle (which implements `Clone`) supporting `.resume(val)`, `.throw(err)`, `.abort(reason)` (plus `_async` variants), and `.to_bytes()`, serializing the paused execution into authenticated bytes keyed by `continuation_key`. Another `Runtime` sharing the same `continuation_key` and host `globals` can resume it with different `fx` handlers via `Runtime::resume_continuation`, `throw_continuation`, or `abort_continuation` (and their `_async` variants). See the [pause and resume example](../README.md#3-pause-to-portable-bytes-resume-later-on-another-server) in the root README.
 
 ### TypeScript ↔ Rust API Mapping
 
 | TypeScript (`forkscript`) | Rust (`forkscript` crate) |
 |---|---|
-| `Runtime.make({ globals, effects, continuationKey, modules, limits, translate })` | `Runtime::make().globals(..).effects(..).continuation_key(..).modules(..).limits(..).translate(..)` |
-| `Host.fn`, `Host.durableFn`, `Host.effect`, `Host.namespace` | `HostFunction`, `DurableFunction`, `HostEffect`, `Namespace` |
+| `Runtime.make({ globals, fx, continuationKey, modules, limits, translate })` | `Runtime::make().globals(..).fx(..).continuation_key(..).modules(..).limits(..).translate(..)` |
+| `Host.fn`, `Host.durableFn`, `Host.fx`, `Host.namespace` | `HostFunction`, `DurableFunction`, `HostEffect`, `Namespace` |
 | `Host.fail`, `Host.missing` | `Failure::new`, `Failure::missing` |
 | `runtime.execute`, `runtime.program`, `runtime.compile`, `runtime.resume` | `execute`/`execute_async`, `program`, `compile`, `resume`/`resume_bytes` |
 | `runtime.resumeContinuation` / `throwContinuation` / `abortContinuation` | `resume_continuation` / `throw_continuation` / `abort_continuation` (+ `_async`) |
@@ -78,7 +76,7 @@ Inside guest JavaScript, the full composable SDK (`defineEffect`, `returns`, `Ef
 ## Architecture & Intentional Differences
 
 - **Write-barrier trail CoW worlds:** `Heap::world` is packed alongside the single-byte GC + trail write barrier so non-effect JS pays zero extra cost while multi-shot continuations preserve capture-time state in O(mutated objects) with incremental GC reclamation.
-- **Zero-dependency continuation sealing:** Pure safe Rust SHA-256, HMAC-SHA256, and SHA-256-CTR verified byte-for-byte against RFC 4231 and the TypeScript `FRKSEAL1` wire vector, with fail-closed OS CSPRNG nonces and SHA-256 program digest binding.
+- **Portable continuation serialization:** Pure safe Rust authenticated serialization keyed by `continuation_key` with fail-closed OS CSPRNG nonces and SHA-256 program digest binding.
 - **Rust-only limits & features:** `Limits::max_heap_bytes` (including trail & before-image accounting), `Clock::ThreadCpu`, `Limits::slice_ms`, `TranslateFunctions::Mark`, `Limits::max_value_depth`, zero-copy borrowed `TypedArray` views for sync host calls, and lazy built-in initialization (`LAZY_EFFECTS`).
 - **Known intentional differences from TypeScript:**
   - Performing or resuming an effect across an implicit native coercion (`valueOf`, `toString`, computed property key) throws a `TypeError` (matching PsychoScript Rust's `parkable()` rule for host calls).
@@ -99,4 +97,4 @@ FORKSCRIPT_GC_STRESS=1 cargo test --locked -p forkscript --test effects
 
 ## Attribution & License
 
-ForkScript is a fork of [PsychoScript](https://github.com/anomalyco/psychoscript) by [Anomaly](https://anoma.ly), licensed under the [MIT License](../LICENSE).
+ForkScript is an independent fork of [Anomaly](https://anoma.ly)'s [PsychoScript](https://github.com/anomalyco/psychoscript), licensed under the [MIT License](../LICENSE).

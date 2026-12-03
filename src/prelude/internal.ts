@@ -209,7 +209,7 @@ function $vmSuspendSerialize(hooks, info, k) {
   return $SerializeDirect(k)
 }
 
-// Delimited sub-scheduler driver: owns all microtasks spawned inside asyncFn so Effect.Schedule can
+// Delimited sub-scheduler driver: owns all microtasks spawned inside asyncFn so Fx.Schedule can
 // deterministically control or multi-shot explore every Promise/await interleaving.
 function $vmRunDelimited(asyncFn) {
   const sched = $DelimitedStart()

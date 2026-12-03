@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { Cause, Context, Effect as Fx, Exit } from "effect"
+import { Cause, Context, Effect, Exit } from "effect"
 import { ForkScript as EffectForkScript, Host as EffectHost } from "../src/effect/index.js"
 import { ForkScript, Host, Runtime, type GuestContext, type Json } from "../src/index.js"
 import { guestSourceProgram, privatePrefix } from "../src/runtime/guest-function.js"
@@ -78,10 +78,10 @@ describe("runtime.run", () => {
   })
 
   it("hands a destructurable guest context whose built-ins are lazy getters", async () => {
-    const result = await runtime.run(({ defineEffect, returns, Effect, Handlers }, city) => {
-      const Weather = defineEffect("Weather", { tempC: (_city: string) => returns<number>() })
-      const stub = Effect.intercept(Weather, { tempC: (c) => (c === "Denver" ? 18 : 22) })
-      return Handlers.use(stub).run((c: string) => (Weather.tempC(c) * 9) / 5 + 32, city)
+    const result = await runtime.run(({ Fx }, city) => {
+      const Weather = Fx.define<{ tempC(city: string): number }>("Weather")
+      const stub = Fx.intercept(Weather, { tempC: (c) => (c === "Denver" ? 18 : 22) })
+      return Fx.use(stub).run((c: string) => (Weather.tempC(c) * 9) / 5 + 32, city)
     }, "Denver")
     expect(valueOf(result)).toBe(64.4)
 
@@ -92,29 +92,23 @@ describe("runtime.run", () => {
       }),
     )
     expect(valueOf(shape)).toEqual([
-      ["defineEffect", "function", false],
-      ["returns", "function", false],
-      ["Effect", "function", false],
-      ["Handlers", "function", false],
+      ["Fx", "function", false],
       ["Continuation", "function", false],
     ])
   })
 
   it("forks with a multi-shot collector, isolating each branch's objects", async () => {
-    const result = await runtime.run(({ defineEffect, returns, Effect, Handlers }, coupons) => {
-      const Branch = defineEffect("Branch", {
-        choose: <T>(_options: T[]) => returns<T>(),
-        prune: (_reason: string) => returns<never>(),
-      })
-      const exploreAll = Effect.collector(Branch, {
+    const result = await runtime.run(({ Fx }, coupons) => {
+      const Branch = Fx.define<{ choose<T>(options: T[]): T; prune(reason: string): never }>("Branch")
+      const exploreAll = Fx.collector(Branch, {
         choose: (options, k) => options.flatMap((option) => k.resume(option)),
         prune: (reason, k) => {
           k.abort(reason)
           return []
         },
       })
-      const pruned = Effect.shared(0)
-      const outcomes = Handlers.use(exploreAll).run(() => {
+      const pruned = Fx.shared(0)
+      const outcomes = Fx.use(exploreAll).run(() => {
         const cart = { total: 100 }
         const coupon = Branch.choose(coupons)
         try {
@@ -137,9 +131,9 @@ describe("runtime.run", () => {
     })
   })
 
-  it("explores every Promise interleaving with Effect.explorePromises", async () => {
-    const result = await runtime.run(({ Effect }) => {
-      const runs = Effect.explorePromises(async () => {
+  it("explores every Promise interleaving with Fx.explorePromises", async () => {
+    const result = await runtime.run(({ Fx }) => {
+      const runs = Fx.explorePromises(async () => {
         const account = { balance: 100 }
         const deposit = async (amount: number) => {
           await Promise.resolve()
@@ -155,8 +149,8 @@ describe("runtime.run", () => {
     expect(valueOf(result)).toEqual({ runs: 20, balances: [110, 125, 135] })
   })
 
-  it("reports whether Effect.explorePromisesReport finished within its branch budget", async () => {
-    const result = await runtime.run(({ Effect }) => {
+  it("reports whether Fx.explorePromisesReport finished within its branch budget", async () => {
+    const result = await runtime.run(({ Fx }) => {
       const search = async () => {
         const account = { balance: 100 }
         async function deposit(amount: number) {
@@ -169,7 +163,7 @@ describe("runtime.run", () => {
         return account.balance
       }
       return [20, 19].map((maxBranches) => {
-        const report = Effect.explorePromisesReport(search, { maxBranches })
+        const report = Fx.explorePromisesReport(search, { maxBranches })
         return [report.outcomes.length, report.truncated, report.exploredBranches, report.maxBranches]
       })
     })
@@ -180,33 +174,31 @@ describe("runtime.run", () => {
   })
 
   it("round-trips a guest continuation through Continuation.fromBytes", async () => {
-    const result = await runtime.run(({ defineEffect, returns, Effect, Handlers, Continuation }) => {
-      const Ask = defineEffect("Ask", { number: () => returns<number>() })
-      const saving = Effect.handler(Ask, { return: (v: number) => [v], number: (k) => Array.from(k.toBytes()) })
-      const saved = Handlers.use(saving).run(() => Ask.number() + 1)
+    const result = await runtime.run(({ Fx, Continuation }) => {
+      const Ask = Fx.define<{ number(): number }>("Ask")
+      const saving = Fx.handler(Ask, { return: (v: number) => [v], number: (k) => Array.from(k.toBytes()) })
+      const saved = Fx.use(saving).run(() => Ask.number() + 1)
       const k = Continuation.fromBytes<number, number[]>(new Uint8Array(saved))
       return [k.resume(10), k.resume(41)]
     })
     expect(valueOf(result)).toEqual([[11], [42]])
   })
 
-  it("pauses at a declared Host.effect, saves k.toBytes(), and resumes in another runtime", async () => {
+  it("pauses at a declared Host.fx, saves k.toBytes(), and resumes in another runtime", async () => {
     // Mirrors the README's "Pause to encrypted bytes, resume days later on another server" example.
     const continuationKey = crypto.getRandomValues(new Uint8Array(32))
     let savedBytes: Uint8Array | undefined
     const workerA = ForkScript.make({
       continuationKey,
-      effects: () => ({
-        "Approval.wait": Host.effect((request: { amount: number }, k) => {
+      fx: () => ({
+        "Approval.wait": Host.fx((request: { amount: number }, k) => {
           savedBytes = k.toBytes()
           return { status: "waiting", amount: request.amount }
         }),
       }),
     })
-    const paused = await workerA.run(({ defineEffect, returns }, order) => {
-      const Approval = defineEffect("Approval", {
-        wait: (request: { amount: number }) => returns<boolean>(),
-      })
+    const paused = await workerA.run(({ Fx }, order) => {
+      const Approval = Fx.define<{ wait(request: { amount: number }): boolean }>("Approval")
       const approved = Approval.wait({ amount: order.amount })
       return approved ? `charged ${order.amount} ${order.currency}` : "cancelled"
     }, { amount: 250, currency: "USD" })
@@ -315,24 +307,30 @@ describe("runtime.run", () => {
   })
 
   it("hands the VM's own built-ins in the guest context even when a binding or host global shadows them", async () => {
-    const weather = ({ defineEffect, returns, Effect, Handlers }: GuestContext, city: string) => {
-      const Weather = defineEffect("Weather", { tempC: (_city: string) => returns<number>() })
-      const stub = Effect.intercept(Weather, { tempC: (c) => (c === "Denver" ? 18 : 22) })
-      return Handlers.use(stub).run((c: string) => Weather.tempC(c), city)
+    const weather = ({ Fx }: GuestContext, city: string) => {
+      const Weather = Fx.define<{ tempC(city: string): number }>("Weather")
+      const stub = Fx.intercept(Weather, { tempC: (c) => (c === "Denver" ? 18 : 22) })
+      return Fx.use(stub).run((c: string) => Weather.tempC(c), city)
     }
-    const bindings = { Effect: null, Handlers: null, defineEffect: null, returns: null, Continuation: null }
+    const bindings = { Fx: null, Continuation: null }
     expect(valueOf(await runtime.run(weather, "Denver", { bindings }))).toBe(18)
     // The guest's own global names keep the caller's binding.
-    expect(valueOf(await runtime.run((fx) => [Effect, typeof fx.Effect.intercept], undefined, { bindings }))).toEqual([
+    expect(valueOf(await runtime.run((fx) => [Fx, typeof fx.Fx.intercept], undefined, { bindings }))).toEqual([
       null,
       "function",
     ])
 
     const hosted = ForkScript.make({
-      globals: () => ({ Effect: Host.fn(() => "host Effect"), Handlers: Host.fn(() => "host Handlers") }),
+      globals: () => ({
+        Fx: Host.fn(() => "host Fx"),
+        Continuation: Host.fn(() => "host Continuation"),
+        // `Effect` is no longer a guest built-in, so a host global of that name is an ordinary one.
+        Effect: Host.fn(() => "host Effect"),
+      }),
     })
     expect(valueOf(await hosted.run(weather, "Oslo"))).toBe(22)
-    expect(valueOf(await hosted.run(async () => await (Effect as () => Promise<string>)()))).toBe("host Effect")
+    expect(valueOf(await hosted.run(async () => await (Fx as () => Promise<string>)()))).toBe("host Fx")
+    expect(valueOf(await hosted.run(async () => await (Effect as unknown as () => Promise<string>)()))).toBe("host Effect")
   })
 
   it("copies input only when it is JSON, naming where a value that isn't is", async () => {
@@ -387,39 +385,39 @@ describe("forkscript/effect runtime.run", () => {
   it("runs a function with the caller's services reaching host functions", async () => {
     const runtime = EffectForkScript.make({
       globals: () => ({
-        price: EffectHost.fn(([sku]: ReadonlyArray<string>) => Fx.map(Prices, (prices) => prices.of(sku))),
+        price: EffectHost.fn(([sku]: ReadonlyArray<string>) => Effect.map(Prices, (prices) => prices.of(sku))),
       }),
     })
     const program = runtime.run(
-      async ({ defineEffect, returns, Effect, Handlers }, skus) => {
-        const Discount = defineEffect("Discount", { rate: () => returns<number>() })
-        const tenPercent = Effect.intercept(Discount, { rate: () => 0.9 })
+      async ({ Fx }, skus) => {
+        const Discount = Fx.define<{ rate(): number }>("Discount")
+        const tenPercent = Fx.intercept(Discount, { rate: () => 0.9 })
         const totals: number[] = []
         for (const sku of skus) totals.push(await price(sku))
-        return Handlers.use(tenPercent).run(() => totals.reduce((a, b) => a + b, 0) * Discount.rate())
+        return Fx.use(tenPercent).run(() => totals.reduce((a, b) => a + b, 0) * Discount.rate())
       },
       ["apple", "pear"],
     )
-    const result = await Fx.runPromise(
-      Fx.provideService(program, Prices, { of: (sku) => (sku === "apple" ? 10 : 20) }),
+    const result = await Effect.runPromise(
+      Effect.provideService(program, Prices, { of: (sku) => (sku === "apple" ? 10 : 20) }),
     )
     expect(valueOf(result)).toBe(27)
   })
 
   it("makes running a function with no evaluable source a defect", async () => {
-    const exit = await Fx.runPromiseExit(EffectForkScript.make().run(Math.min as unknown as () => unknown))
+    const exit = await Effect.runPromiseExit(EffectForkScript.make().run(Math.min as unknown as () => unknown))
     expect(Exit.isFailure(exit)).toBe(true)
     if (Exit.isFailure(exit)) expect(String(Cause.squash(exit.cause))).toMatch(/native or bound function/)
   })
 
   it("makes input that isn't JSON a defect, and keeps the guest context and input private", async () => {
     const runtime = EffectForkScript.make()
-    const exit = await Fx.runPromiseExit(runtime.run((_fx, input) => input, { when: new Date(0) } as unknown as Json))
+    const exit = await Effect.runPromiseExit(runtime.run((_fx, input) => input, { when: new Date(0) } as unknown as Json))
     expect(Exit.isFailure(exit)).toBe(true)
     if (Exit.isFailure(exit)) expect(String(Cause.squash(exit.cause))).toMatch(/input\.when is a Date/)
-    const shadowed = await Fx.runPromise(
-      runtime.run(({ Effect }, input) => [input, typeof Effect.intercept], 3, {
-        bindings: { Effect: null, undefined: 7, __forkscript_run_input__: "x" },
+    const shadowed = await Effect.runPromise(
+      runtime.run(({ Fx }, input) => [input, typeof Fx.intercept], 3, {
+        bindings: { Fx: null, undefined: 7, __forkscript_run_input__: "x" },
       }),
     )
     expect(valueOf(shadowed)).toEqual([3, "function"])
@@ -430,13 +428,13 @@ describe("forkscript/effect runtime.run", () => {
 declare const extra: number
 declare const price: (sku: string) => Promise<number>
 declare const __forkscript_run_input__: unknown
-declare const Effect: unknown
+declare const Fx: unknown
 
 describe("runtime.run types", () => {
   it("infers input from the argument and checks the function against it (checked by tsc --noEmit)", () => {
     const _typecheckOnly = () => {
       void runtime.run((_fx, input) => input.n.toFixed(1), { n: 1 })
-      void runtime.run(({ Effect }) => Effect.wildcard)
+      void runtime.run(({ Fx }) => Fx.wildcard)
       void runtime.run(async () => 1)
       // @ts-expect-error input must be JSON, which a function isn't
       void runtime.run((_fx, input) => input, () => 1)
@@ -462,20 +460,20 @@ describe("runtime.run types", () => {
 
   it("finds a host function's services as deep as the cap, and needs GlobalsNestedTooDeep past it", () => {
     class Prices extends Context.Service<Prices, { readonly of: (sku: string) => number }>()("Prices") {}
-    const price = EffectHost.fn(([sku]: ReadonlyArray<string>) => Fx.map(Prices, (prices) => prices.of(sku)))
+    const price = EffectHost.fn(([sku]: ReadonlyArray<string>) => Effect.map(Prices, (prices) => prices.of(sku)))
     const _typecheckOnly = () => {
       // The host function sits under eight objects: the deepest `Services` looks.
       const atCap = EffectForkScript.make({ globals: () => ({ a: { b: { c: { d: { e: { f: { g: { h: price } } } } } } } }) })
       // @ts-expect-error the runtime needs Prices
-      void Fx.runPromise(atCap.execute("1"))
-      void Fx.runPromise(Fx.provideService(atCap.execute("1"), Prices, { of: () => 1 }))
+      void Effect.runPromise(atCap.execute("1"))
+      void Effect.runPromise(Effect.provideService(atCap.execute("1"), Prices, { of: () => 1 }))
 
       // One more level, and the runtime needs what no layer provides, rather than nothing.
       const pastCap = EffectForkScript.make({
         globals: () => ({ a: { b: { c: { d: { e: { f: { g: { h: { i: price } } } } } } } } }),
       })
       // @ts-expect-error the runtime needs GlobalsNestedTooDeep, which nothing provides
-      void Fx.runPromise(Fx.provideService(pastCap.execute("1"), Prices, { of: () => 1 }))
+      void Effect.runPromise(Effect.provideService(pastCap.execute("1"), Prices, { of: () => 1 }))
     }
     expect(typeof _typecheckOnly).toBe("function")
   })
@@ -625,9 +623,9 @@ console.log(JSON.stringify(sources.map((source) => stripTypeScript(source))))
 
   it("strips a type-only import above a top-level return", async () => {
     const source = `import type {} from "forkscript/globals"
-const Weather = defineEffect("Weather", { tempC: (city: string) => returns<number>() })
-const stub = Effect.intercept(Weather, { tempC: () => 20 })
-return Handlers.use(stub).run(() => Weather.tempC("Oslo"))
+const Weather = Fx.define<{ tempC(city: string): number }>("Weather")
+const stub = Fx.intercept(Weather, { tempC: () => 20 })
+return Fx.use(stub).run(() => Weather.tempC("Oslo"))
 `
     expect(valueOf(await runtime.execute(source))).toBe(20)
   })

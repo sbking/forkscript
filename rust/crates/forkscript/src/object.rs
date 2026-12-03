@@ -610,23 +610,25 @@ pub enum Kind {
     Accessor(Box<Accessor>),
     /// The integer of a `Value::Big`, immutable and never reachable as an object; boxed, so `Kind` stays small.
     BigInt(Box<num_bigint::BigInt>),
-    /// An algebraic effect operation (`Effect.op`, `Effect.named`); see `effects.rs`.
+    /// An algebraic effect operation (`Fx.op`, `Fx.named`); see `effects.rs`.
     EffectOp(Box<crate::effects::EffectOp>),
+    /// An `Fx.define` namespace, whose operations are made as they are read; see `effects.rs`.
+    EffectNamespace(Box<crate::effects::EffectNamespace>),
     /// A captured delimited continuation; see `effects.rs`.
     Continuation(Box<crate::effects::Cont>),
-    /// `Effect.shared(initial)`: a cell every multi-shot branch shares.
+    /// `Fx.shared(initial)`: a cell every multi-shot branch shares.
     SharedCell(Value),
-    /// The handler an `Effect.handle` marker frame installs, never reachable as a value; see `effects.rs`.
+    /// The handler an `Fx.handle` marker frame installs, never reachable as a value; see `effects.rs`.
     Handler(Box<crate::effects::HandlerData>),
-    /// Immutable clauses and options of an `Effect.handle` handler, shared across async wakes; see `effects.rs`.
+    /// Immutable clauses and options of an `Fx.handle` handler, shared across async wakes; see `effects.rs`.
     HandlerSpec(Box<crate::effects::HandlerSpec>),
     /// Immutable linked list of active handlers captured across `await` and `.then` reactions; see `effects.rs`.
     HandlerEnv(Box<crate::effects::HandlerEnv>),
-    /// Delimited microtask sub-scheduler (`Effect.runDelimited`, `Effect.explorePromises`); see `effects.rs`.
+    /// Delimited microtask sub-scheduler (`Fx.runDelimited`, `Fx.explorePromises`); see `effects.rs`.
     DelimitedScheduler(Box<crate::effects::DelimitedScheduler>),
     /// Uncatchable unwind sentinel raised by `k.abort(reason?)`; skips `catch` and runs `finally` until `ABORT_BARRIER`.
     Abort(Value),
-    /// Linear / affine resource lifecycle guard (`Effect.guard`); see `effects.rs`.
+    /// Linear / affine resource lifecycle guard (`Fx.guard`); see `effects.rs`.
     ResourceGuard(Box<crate::effects::ResourceGuard>),
 }
 

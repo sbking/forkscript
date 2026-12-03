@@ -43,7 +43,7 @@ const runTS = async (
 }
 
 describe("Continuation deserialization, transactional worlds, guards, and SDK invariants", () => {
-  it("isolates guest Effect.deserialize from live intrinsics, anchors, and code cache on malformed payloads", async () => {
+  it("isolates guest Fx.deserialize from live intrinsics, anchors, and code cache on malformed payloads", async () => {
     // Defense in depth: payloads sealed with the runtime's own key still go through every structural check.
     const forged = {
       // (a) Attempt to overwrite live Array.prototype via '@' record
@@ -97,7 +97,7 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
       `
       const testReject = (bytes: number[]) => {
         try {
-          Effect.deserialize(new Uint8Array(bytes))
+          Fx.deserialize(new Uint8Array(bytes))
           return "UNEXPECTED_OK"
         } catch (e: any) {
           return e.name + ":" + e.message
@@ -132,13 +132,13 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
 
   it("preserves nested handler transactional isolation ([1, 1] after outer + inner multi-shot)", async () => {
     const val = await runTS(`
-      const Outer = Effect.op("Outer")
-      const Inner = Effect.op("Inner")
-      return Effect.handle(() => {
-        return Effect.handle(() => {
+      const Outer = Fx.op("Outer")
+      const Inner = Fx.op("Inner")
+      return Fx.handle(() => {
+        return Fx.handle(() => {
           let count = 0
-          Effect.perform(Outer, null)
-          Effect.perform(Inner, null)
+          Fx.perform(Outer, null)
+          Fx.perform(Inner, null)
           count++
           return count
         }, {
@@ -165,10 +165,10 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
       }),
     })
     const res = await runtime.execute(`
-      const Choose = Effect.op("Choose")
-      const pair = await Effect.handle(async () => {
+      const Choose = Fx.op("Choose")
+      const pair = await Fx.handle(async () => {
         await tick()
-        const x = Effect.perform(Choose, null)
+        const x = Fx.perform(Choose, null)
         return x * 2
       }, {
         async [Choose](_a: unknown, k: any) {
@@ -185,32 +185,32 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
 
   it("propagates handlers across await 0 (already-settled), .then(), .catch(), and .finally()", async () => {
     const val = await runTS(`
-      const Add = Effect.op("Add")
-      const Log = Effect.op("Log")
+      const Add = Fx.op("Add")
+      const Log = Fx.op("Log")
       const logs: string[] = []
 
-      const fromAwaitZero = await Effect.handle(async () => {
+      const fromAwaitZero = await Fx.handle(async () => {
         await 0
-        return Effect.perform(Add, 10)
+        return Fx.perform(Add, 10)
       }, {
         [Add](x: number, k: any) { return k.resume(x + 5) },
       })
 
-      const fromThen = await Effect.handle(() => {
-        return Promise.resolve(20).then((n) => Effect.perform(Add, n))
+      const fromThen = await Fx.handle(() => {
+        return Promise.resolve(20).then((n) => Fx.perform(Add, n))
       }, {
         [Add](x: number, k: any) { return k.resume(x + 7) },
       })
 
-      const fromCatch = await Effect.handle(() => {
-        return Promise.reject(30).catch((n) => Effect.perform(Add, n))
+      const fromCatch = await Fx.handle(() => {
+        return Promise.reject(30).catch((n) => Fx.perform(Add, n))
       }, {
         [Add](x: number, k: any) { return k.resume(x + 3) },
       })
 
-      const fromFinally = await Effect.handle(() => {
+      const fromFinally = await Fx.handle(() => {
         return Promise.resolve(99).finally(() => {
-          Effect.perform(Log, "in-finally")
+          Fx.perform(Log, "in-finally")
         })
       }, {
         [Log](msg: string, k: any) {
@@ -230,13 +230,13 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
     })
   })
 
-  it("restores outer scheduler when abandoning an Effect.runDelimited computation without resuming k", async () => {
+  it("restores outer scheduler when abandoning an Fx.runDelimited computation without resuming k", async () => {
     const val = await runTS(`
-      const Stop = Effect.op("Stop")
-      const inner = Effect.handle(() => {
-        return Effect.runDelimited(async () => {
+      const Stop = Fx.op("Stop")
+      const inner = Fx.handle(() => {
+        return Fx.runDelimited(async () => {
           await Promise.resolve(1)
-          return Effect.perform(Stop, null)
+          return Fx.perform(Stop, null)
         })
       }, {
         [Stop]() {
@@ -252,9 +252,9 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
   it("preserves closures created after cross-program deserialization AND BigInt / special number constants", async () => {
     const runtime = ForkScript.make()
     const progA = await runtime.execute(`
-      const Pause = Effect.op("Pause")
-      const bytes = Effect.handle(() => {
-        const base: number = Effect.perform(Pause, null)
+      const Pause = Fx.op("Pause")
+      const bytes = Fx.handle(() => {
+        const base: number = Fx.perform(Pause, null)
         // New closure created AFTER resume + BigInt literal + special number constants!
         const doubled = [base, base + 1].map((n) => n * 2)
         const big = 23n + BigInt(base)
@@ -291,12 +291,12 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
 
   it("enforces linear guards across k.clone(), sequential linear performs, and second-perform forks", async () => {
     const val = await runTS(`
-      const Step = Effect.op("Step")
+      const Step = Fx.op("Step")
 
       // (a) k.clone() refuses cloning a oneShotOnly guard without onFork
-      const cloneBlocked = Effect.handle(() => {
-        const tx = Effect.guard({ name: "tx", oneShotOnly: true })
-        const r = Effect.perform(Step, 1)
+      const cloneBlocked = Fx.handle(() => {
+        const tx = Fx.guard({ name: "tx", oneShotOnly: true })
+        const r = Fx.perform(Step, 1)
         tx.release()
         return r
       }, {
@@ -313,10 +313,10 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
       })
 
       // (b) Sequential 1-shot performs with a linear guard SUCCEED, and forking on the 2nd perform is STILL blocked!
-      const seqResult = Effect.handle(() => {
-        const tx = Effect.guard({ name: "seq-tx", oneShotOnly: true })
-        const a = Effect.perform(Step, 1)
-        const b = Effect.perform(Step, 2)
+      const seqResult = Fx.handle(() => {
+        const tx = Fx.guard({ name: "seq-tx", oneShotOnly: true })
+        const a = Fx.perform(Step, 1)
+        const b = Fx.perform(Step, 2)
         tx.release()
         return a + ":" + b
       }, {
@@ -335,12 +335,12 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
 
       // (c) k.clone() with onFork shares shot count so k.resume + cloned.resume fires onFork(#2)
       const forkEvents: string[] = []
-      const cloneFork = Effect.handle(() => {
-        const g = Effect.guard({
+      const cloneFork = Fx.handle(() => {
+        const g = Fx.guard({
           name: "forkable",
           onFork(info: any) { forkEvents.push(info.op + "#" + info.shot) },
         })
-        const v = Effect.perform(Step, 0)
+        const v = Fx.perform(Step, 0)
         g.release()
         return v
       }, {
@@ -369,18 +369,18 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
 
   it("runs onAbort hooks even when a finally block throws or returns during k.abort()", async () => {
     const val = await runTS(`
-      const Pause = Effect.op("Pause")
+      const Pause = Fx.op("Pause")
       const log: string[] = []
 
       // (a) finally throws during k.abort(): onAbort MUST still run and error propagates!
       let caughtFromFinally = ""
-      Effect.handle(() => {
-        const g = Effect.guard({
+      Fx.handle(() => {
+        const g = Fx.guard({
           name: "g-throw",
           onAbort(r: unknown) { log.push("onAbort:throw:" + String(r)) },
         })
         try {
-          Effect.perform(Pause, 1)
+          Fx.perform(Pause, 1)
         } finally {
           log.push("finally:throwing")
           throw new Error("cleanup-boom")
@@ -398,13 +398,13 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
 
       // (b) finally executes 'return' during k.abort(): onAbort MUST still run and abort finishes cleanly!
       let abortCompleted = false
-      Effect.handle(() => {
-        const g = Effect.guard({
+      Fx.handle(() => {
+        const g = Fx.guard({
           name: "g-return",
           onAbort(r: unknown) { log.push("onAbort:return:" + String(r)) },
         })
         try {
-          Effect.perform(Pause, 2)
+          Fx.perform(Pause, 2)
         } finally {
           log.push("finally:returning")
           return "override"
@@ -427,8 +427,8 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
     })
   })
 
-  it("enforces suspend eligibility on Host.effect, replays idempotent calls, and cancels hung Host.effect on timeout/signal", async () => {
-    // (a) Non-suspendable in-flight host call blocks Host.effect capture with SuspendError
+  it("enforces suspend eligibility on Host.fx, replays idempotent calls, and cancels hung Host.fx on timeout/signal", async () => {
+    // (a) Non-suspendable in-flight host call blocks Host.fx capture with SuspendError
     const blockingRuntime = ForkScript.make({
       globals: () => ({
         fastTick: Host.fn(async () => "tick", { type: "async", idempotent: true }),
@@ -440,8 +440,8 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
           { type: "async" },
         ),
       }),
-      effects: () => ({
-        "Gate.pause": Host.effect(async (_arg, k) => {
+      fx: () => ({
+        "Gate.pause": Host.fx(async (_arg, k) => {
           return await k.resume("ok")
         }),
       }),
@@ -449,7 +449,7 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
     const blockedRes = await blockingRuntime.execute(`
       const p = nonIdempotent()
       await fastTick() // flush host queue so nonIdempotent is genuinely running in flight!
-      const Gate = defineEffect("Gate", { pause: () => returns<string>() })
+      const Gate = Fx.define<{ pause(): string }>("Gate")
       const v = Gate.pause()
       return v + ":" + (await p)
     `)
@@ -458,7 +458,7 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
       expect(blockedRes.error.message).toContain("non-suspendable host calls")
     }
 
-    // (b) Idempotent in-flight host call replays cleanly across Host.effect capture/resume!
+    // (b) Idempotent in-flight host call replays cleanly across Host.fx capture/resume!
     let idempotentCalls = 0
     const replayRuntime = ForkScript.make({
       globals: () => ({
@@ -472,8 +472,8 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
           { type: "async", idempotent: true },
         ),
       }),
-      effects: () => ({
-        "Gate.pause": Host.effect(async (_arg, k) => {
+      fx: () => ({
+        "Gate.pause": Host.fx(async (_arg, k) => {
           const r = await k.resume("resumed")
           return r.ok ? r.value : "err"
         }),
@@ -482,7 +482,7 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
     const replayRes = await replayRuntime.execute(`
       const p = fetchData()
       await fastTick() // fetchData is now genuinely 'running' in flight when Gate.pause() captures!
-      const Gate = defineEffect("Gate", { pause: () => returns<string>() })
+      const Gate = Fx.define<{ pause(): string }>("Gate")
       const v = Gate.pause()
       return v + ":" + (await p)
     `)
@@ -490,12 +490,12 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
     if (replayRes.ok) expect(replayRes.value).toBe("resumed:data-ok")
     expect(idempotentCalls).toBeGreaterThanOrEqual(2)
 
-    // (c) timeoutMs cancels a hung Host.effect handler promptly and aborts its Call.signal!
+    // (c) timeoutMs cancels a hung Host.fx handler promptly and aborts its Call.signal!
     let signalAborted = false
     const timeoutRuntime = ForkScript.make({
       limits: { timeoutMs: 60 },
-      effects: () => ({
-        "Gate.hang": Host.effect((_arg, _k, call) => {
+      fx: () => ({
+        "Gate.hang": Host.fx((_arg, _k, call) => {
           return new Promise(() => {
             call.signal.addEventListener("abort", () => {
               signalAborted = true
@@ -506,7 +506,7 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
     })
     const started = Date.now()
     const timeoutRes = await timeoutRuntime.execute(`
-      const Gate = defineEffect("Gate", { hang: () => returns<void>() })
+      const Gate = Fx.define<{ hang(): void }>("Gate")
       Gate.hang()
     `)
     const elapsed = Date.now() - started
@@ -516,15 +516,15 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
     expect(elapsed).toBeLessThan(1500)
   })
 
-  it("makes lexical Effect.op genuinely unforgeable by plain strings and hides nonce from .key", async () => {
+  it("makes lexical Fx.op genuinely unforgeable by plain strings and hides nonce from .key", async () => {
     const val = await runTS(`
-      const Secret = Effect.op("Secret")
+      const Secret = Fx.op("Secret")
       const leakedKey = Secret.key
       const leakedStr = String(Secret)
 
-      const forgedKeyErr = Effect.handle(() => {
+      const forgedKeyErr = Fx.handle(() => {
         try {
-          return Effect.perform(leakedKey, "forged")
+          return Fx.perform(leakedKey, "forged")
         } catch (e: any) {
           return e.name + ":" + e.message
         }
@@ -532,9 +532,9 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
         [Secret]() { return "BREACH" },
       })
 
-      const forgedStrErr = Effect.handle(() => {
+      const forgedStrErr = Fx.handle(() => {
         try {
-          return Effect.perform(leakedStr, "forged")
+          return Fx.perform(leakedStr, "forged")
         } catch (e: any) {
           return e.name + ":" + e.message
         }
@@ -542,7 +542,7 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
         [Secret]() { return "BREACH" },
       })
 
-      const legitimate = Effect.handle(() => Effect.perform(Secret, "real"), {
+      const legitimate = Fx.handle(() => Fx.perform(Secret, "real"), {
         [Secret](v: string, k: any) { return k.resume("ok:" + v) },
       })
 
@@ -550,7 +550,7 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
       const printed = [String(Secret), Secret.toString(), \`\${Secret}\`, (Secret as any).valueOf()]
       const reserved = (() => {
         try {
-          Effect.named("\\0eff-cap:00000000-0000-0000-0000-000000000000")
+          Fx.named("\\0eff-cap:00000000-0000-0000-0000-000000000000")
           return "UNEXPECTED_OK"
         } catch (e: any) {
           return e.message
@@ -572,14 +572,14 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
 
   it("clones exotic built-ins (URL, URLSearchParams, Headers, Buffer, TextDecoder) across transactional branches", async () => {
     const val = await runTS(`
-      const Branch = Effect.op("Branch")
-      return Effect.handle(() => {
+      const Branch = Fx.op("Branch")
+      return Fx.handle(() => {
         const u = new URL("https://forkscript.dev/path?a=1")
         const h = new Headers({ "x-tag": "base" })
         const b = Buffer.from("hello")
         const td = new TextDecoder()
 
-        const side = Effect.perform(Branch, null)
+        const side = Fx.perform(Branch, null)
         if (side === "left") {
           u.searchParams.set("a", "LEFT")
           h.set("x-tag", "LEFT")
@@ -610,15 +610,15 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
 
   it("preserves k.throw() semantics when a resource guard onFork hook runs on the 2nd shot", async () => {
     const val = await runTS(`
-      const Pause = Effect.op("Pause")
+      const Pause = Fx.op("Pause")
       const events: string[] = []
-      const res = Effect.handle(() => {
-        const g = Effect.guard({
+      const res = Fx.handle(() => {
+        const g = Fx.guard({
           name: "res",
           onFork(info: any) { events.push("fork#" + info.shot) },
         })
         try {
-          const v = Effect.perform(Pause, null)
+          const v = Fx.perform(Pause, null)
           g.release()
           return "normal:" + v
         } catch (e: any) {
@@ -641,16 +641,16 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
     })
   })
 
-  it("preserves exact arities in defineEffect (0-arg, defaults, rest, array-arg) and Effect.collector default return", async () => {
+  it("preserves exact clause arities in Fx.define namespaces (0-arg, defaults, rest, array-arg) and Fx.collector default return", async () => {
     const val = await runTS(`
-      const Ops = defineEffect("Ops", {
-        zero: () => returns<number>(),
-        withDefaults: (a?: number, b?: number) => returns<number>(),
-        variadic: (...xs: number[]) => returns<number>(),
-        singleArray: (xs: string[]) => returns<string>(),
-      })
+      const Ops = Fx.define<{
+        zero(): number
+        withDefaults(a?: number, b?: number): number
+        variadic(...xs: number[]): number
+        singleArray(xs: string[]): string
+      }>("Ops")
 
-      const h = Effect.handler(Ops, {
+      const h = Fx.handler(Ops, {
         zero(k: any) {
           // 0-arg op: handler receives ONLY (k), not (undefined, k)!
           return k.resume(arguments.length)
@@ -667,27 +667,27 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
         },
       })
 
-      const arities = Handlers.use(h).run(() => ({
+      const arities = Fx.use(h).run(() => ({
         zeroArgsLen: Ops.zero(),
         defaults: Ops.withDefaults(),
         restSum: Ops.variadic(1, 2, 3, 4),
         arrayIntact: Ops.singleArray(["a", "b", "c"]),
       }))
 
-      // Empty Effect.collector defaults return(v) => [v], and two stacked collectors nest to number[][]!
-      const PickA = defineEffect("PickA", { pick: <T>(xs: T[]) => returns<T>() })
-      const PickB = defineEffect("PickB", { pick: <T>(xs: T[]) => returns<T>() })
+      // Empty Fx.collector defaults return(v) => [v], and two stacked collectors nest to number[][]!
+      const PickA = Fx.define<{ pick<T>(xs: T[]): T }>("PickA")
+      const PickB = Fx.define<{ pick<T>(xs: T[]): T }>("PickB")
 
-      const emptyCollector = Effect.collector(PickA, {})
-      const single = Handlers.use(emptyCollector).run(() => 5)
+      const emptyCollector = Fx.collector(PickA, {})
+      const single = Fx.use(emptyCollector).run(() => 5)
 
-      const colA = Effect.collector(PickA, {
+      const colA = Fx.collector(PickA, {
         pick(xs: any[], k: any) { return xs.flatMap((x) => k.resume(x)) },
       })
-      const colB = Effect.collector(PickB, {
+      const colB = Fx.collector(PickB, {
         pick(xs: any[], k: any) { return xs.flatMap((x) => k.resume(x)) },
       })
-      const stacked = Handlers.use(colA).use(colB).run(() => PickA.pick([1, 2]) * 10 + PickB.pick([3, 4]))
+      const stacked = Fx.use(colA).use(colB).run(() => PickA.pick([1, 2]) * 10 + PickB.pick([3, 4]))
 
       return { arities, single, stacked }
     `)
@@ -741,20 +741,20 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
         path.join(consumer, "example.mjs"),
         `
         import { ForkScript } from "forkscript"
-        import { defineEffect } from "forkscript/sdk"
+        import { ForkScript as SdkForkScript } from "forkscript/sdk"
         const rt = ForkScript.make()
-        const res = await rt.execute("const Ask = Effect.op('Ask'); return Effect.handle(() => 1 + Effect.perform(Ask, 2), { [Ask](n, k) { return k.resume(n) } })")
+        const res = await rt.execute("const Ask = Fx.op('Ask'); return Fx.handle(() => 1 + Fx.perform(Ask, 2), { [Ask](n, k) { return k.resume(n) } })")
         let effectResolvable = true
         try {
           await import("effect")
         } catch {
           effectResolvable = false
         }
-        console.log(JSON.stringify({ ok: res.ok, value: res.value, sdk: typeof defineEffect, effectResolvable }))
+        console.log(JSON.stringify({ ok: res.ok, value: res.value, sdk: typeof SdkForkScript, effectResolvable }))
         `,
       )
       const out = JSON.parse(run([process.execPath, "--no-install", "example.mjs"], consumer).trim())
-      expect(out).toEqual({ ok: true, value: 3, sdk: "function", effectResolvable: false })
+      expect(out).toEqual({ ok: true, value: 3, sdk: "object", effectResolvable: false })
     } finally {
       await rm(work, { recursive: true, force: true })
     }
@@ -783,12 +783,12 @@ const runOnVm = (ctx: Interpreter<never>, code: string): unknown => {
 
 /** A program (as plain JS) that captures a continuation inside nested handlers and returns its bytes as numbers. */
 const EXPORT_NESTED = `
-  const Outer = Effect.op("Outer")
-  const Inner = Effect.op("Inner")
-  return Effect.handle(() => {
-    return Effect.handle(() => {
+  const Outer = Fx.op("Outer")
+  const Inner = Fx.op("Inner")
+  return Fx.handle(() => {
+    return Fx.handle(() => {
       const box = { n: 0 }
-      const tag = Effect.perform(Outer, null)
+      const tag = Fx.perform(Outer, null)
       box.n++
       return tag + ":" + box.n
     }, {})
@@ -839,7 +839,7 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
 
     const ctx = new Interpreter<never>({ builtins: createBuiltins(), continuationKey: sharedKeyBytes })
     // Warm the VM up with some worlds and promises of its own.
-    runOnVm(ctx, `return Effect.handle(async () => { await null; return [1, 2].map((x) => x) }, {})`)
+    runOnVm(ctx, `return Fx.handle(async () => { await null; return [1, 2].map((x) => x) }, {})`)
     const vm = ctx.vm
     const state = () => ({
       sources: [...vm.sourceCodes.keys()].sort(),
@@ -964,10 +964,10 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
 
   it("the writer enforces the reader's limits, and k.used survives a round trip", async () => {
     const val = await runTS(`
-      const Pause = Effect.op("Pause")
-      const tooBig = Effect.handle(() => {
+      const Pause = Fx.op("Pause")
+      const tooBig = Fx.handle(() => {
         const many = Array.from({ length: 60000 }, (_, i) => ({ i }))
-        Effect.perform(Pause, null)
+        Fx.perform(Pause, null)
         return many.length
       }, {
         [Pause](_a: unknown, k: any) {
@@ -980,7 +980,7 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
         },
       })
 
-      const used = Effect.handle(() => Effect.perform(Pause, null) + 1, {
+      const used = Fx.handle(() => Fx.perform(Pause, null) + 1, {
         [Pause](_a: unknown, k: any) {
           const first = k.resume(1)
           const restored = Continuation.fromBytes(k.toBytes())
@@ -988,7 +988,7 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
         },
       })
 
-      const oneShot = Effect.handle(() => Effect.perform(Pause, null), {
+      const oneShot = Fx.handle(() => Fx.perform(Pause, null), {
         [Pause](_a: unknown, k: any) {
           k.resume(1)
           // A consumed one-shot continuation has nothing left to restore: its bytes are refused at the writer.
@@ -1016,7 +1016,7 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
     const val = await runTS(
       `
       // Fill this VM's low world ids with unrelated, flat handler worlds the donor's ids collide with.
-      for (let i = 0; i < 24; i++) Effect.handle(() => i, {})
+      for (let i = 0; i < 24; i++) Fx.handle(() => i, {})
       const k = Continuation.fromBytes(new Uint8Array(bytes))
       return [k.resume("a"), k.resume("b"), k.clone().resume("c")]
       `,
@@ -1036,13 +1036,13 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
       }),
     })
     const res = await runtime.execute(`
-      const Choose = Effect.op("Choose")
+      const Choose = Fx.op("Choose")
       const helper = async () => {
         await tick()
-        const v = Effect.perform(Choose, null)
+        const v = Fx.perform(Choose, null)
         return v * 2
       }
-      const result = await Effect.handle(async () => {
+      const result = await Fx.handle(async () => {
         const x = await helper()
         return x + 10
       }, {
@@ -1059,17 +1059,17 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
 
   it("a user-defined thenable's then (method or getter) runs under the active effect handlers", async () => {
     const val = await runTS(`
-      const Ask = Effect.op("Ask")
+      const Ask = Fx.op("Ask")
       const handlers = { [Ask](n: number, k: any) { return k.resume(n + 1) } }
-      const method = await Effect.handle(async () => {
-        const thenable = { then(resolve: (v: number) => void) { resolve(Effect.perform(Ask, 2)) } }
+      const method = await Fx.handle(async () => {
+        const thenable = { then(resolve: (v: number) => void) { resolve(Fx.perform(Ask, 2)) } }
         return (await thenable) * 10
       }, handlers)
-      const getter = await Effect.handle(async () => {
+      const getter = await Fx.handle(async () => {
         const thenable = {
           get then() {
-            const base = Effect.perform(Ask, 3)
-            return (resolve: (v: number) => void) => resolve(base + Effect.perform(Ask, 0))
+            const base = Fx.perform(Ask, 3)
+            return (resolve: (v: number) => void) => resolve(base + Fx.perform(Ask, 0))
           },
         }
         return (await thenable) * 10
@@ -1085,7 +1085,7 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
       const outer = new Promise<number>((r) => { resolveOuter = r })
       const log: string[] = []
       outer.then((v) => log.push("outer-reaction:" + v))
-      const inside = Effect.runDelimited(async () => {
+      const inside = Fx.runDelimited(async () => {
         resolveOuter(1)
         await null
         return log.length
@@ -1102,7 +1102,7 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
     const value = runOnVm(
       ctx,
       `
-      const out = Effect.explorePromises(async () => {
+      const out = Fx.explorePromises(async () => {
         const log = []
         const a = (async () => { await null; log.push("a") })()
         const b = (async () => { await null; log.push("b") })()
@@ -1121,14 +1121,14 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
 
   it("a guard keeps its owning world through outer resume, inner capture, and abort", async () => {
     const val = await runTS(`
-      const Outer = Effect.op("Outer")
-      const Inner = Effect.op("Inner")
+      const Outer = Fx.op("Outer")
+      const Inner = Fx.op("Inner")
       const log: string[] = []
-      const result = Effect.handle(() => {
-        return Effect.handle(() => {
-          const g = Effect.guard({ name: "inner-g", onAbort(r: unknown) { log.push("abort:" + String(r)) } })
-          Effect.perform(Outer, null)
-          Effect.perform(Inner, null)
+      const result = Fx.handle(() => {
+        return Fx.handle(() => {
+          const g = Fx.guard({ name: "inner-g", onAbort(r: unknown) { log.push("abort:" + String(r)) } })
+          Fx.perform(Outer, null)
+          Fx.perform(Inner, null)
           g.release()
           return "done"
         }, {
@@ -1147,14 +1147,14 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
 
   it("k.abort() sees branch-local releases, and every onAbort hook runs even when one throws", async () => {
     const val = await runTS(`
-      const Pause = Effect.op("Pause")
+      const Pause = Fx.op("Pause")
       const log: string[] = []
 
       // (a) A finally block releases its branch's guard: the barrier sees it, so onAbort does not run.
-      Effect.handle(() => {
-        const g = Effect.guard({ name: "rel", onAbort() { log.push("onAbort:rel") } })
+      Fx.handle(() => {
+        const g = Fx.guard({ name: "rel", onAbort() { log.push("onAbort:rel") } })
         try {
-          Effect.perform(Pause, 1)
+          Fx.perform(Pause, 1)
         } finally {
           g.release()
           log.push("finally:released")
@@ -1165,16 +1165,16 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
 
       // (b) The first hook throws: the second still runs, each guard is released as its hook runs, and the error surfaces.
       let caught = ""
-      Effect.handle(() => {
-        const g1: any = Effect.guard({
+      Fx.handle(() => {
+        const g1: any = Fx.guard({
           name: "g1",
           onAbort() {
             log.push("g1:g2released=" + g2.released)
             throw new Error("g1-boom")
           },
         })
-        const g2: any = Effect.guard({ name: "g2", onAbort() { log.push("g2:g1released=" + g1.released) } })
-        Effect.perform(Pause, 2)
+        const g2: any = Fx.guard({ name: "g2", onAbort() { log.push("g2:g1released=" + g1.released) } })
+        Fx.perform(Pause, 2)
       }, {
         [Pause](_a: unknown, k: any) {
           try {
@@ -1192,7 +1192,7 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
     })
   })
 
-  it("a durable call started before a Host.effect capture belongs to the exported continuation", async () => {
+  it("a durable call started before a Host.fx capture belongs to the exported continuation", async () => {
     let cancels = 0
     let starts = 0
     const pending = Promise.withResolvers<number>()
@@ -1210,15 +1210,15 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
           },
         }),
       }),
-      effects: () => ({
+      fx: () => ({
         // Exports the continuation and returns without resuming it.
-        "Gate.pause": Host.effect((_arg, k) => ({ exported: Array.from(k.toBytes()) })),
+        "Gate.pause": Host.fx((_arg, k) => ({ exported: Array.from(k.toBytes()) })),
       }),
     })
     const first = await runtime.execute(`
       const p = job()
       await fastTick()
-      const Gate = defineEffect("Gate", { pause: () => returns<number>() })
+      const Gate = Fx.define<{ pause(): number }>("Gate")
       const v = Gate.pause()
       return v + (await p)
     `)
@@ -1233,13 +1233,13 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
     expect(cancels).toBe(0)
   })
 
-  it("an abort that arrives while Host.effect work starts still stops that work", async () => {
+  it("an abort that arrives while Host.fx work starts still stops that work", async () => {
     const controller = new AbortController()
     let stopped = false
     let handlerCalls = 0
     const runtime = ForkScript.make({
-      effects: () => ({
-        "Gate.hang": Host.effect(() => {
+      fx: () => ({
+        "Gate.hang": Host.fx(() => {
           handlerCalls++
           return new HostWork(() => {
             controller.abort("cancel-during-start")
@@ -1251,7 +1251,7 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
       }),
     })
     const outcome = await runtime
-      .execute(`const Gate = defineEffect("Gate", { hang: () => returns<void>() }); Gate.hang()`, {
+      .execute(`const Gate = Fx.define<{ hang(): void }>("Gate"); Gate.hang()`, {
         signal: controller.signal,
       })
       .then(
@@ -1279,14 +1279,14 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
 
   it("URL and searchParams clone as one pair whichever is reached first", async () => {
     const val = await runTS(`
-      const Branch = Effect.op("Branch")
-      return Effect.handle(() => {
+      const Branch = Fx.op("Branch")
+      return Fx.handle(() => {
         // Only the pair is a local, with searchParams ahead of its URL, so the clone reaches searchParams first.
         const pair = (() => {
           const u = new URL("https://forkscript.dev/p?a=1")
           return [u.searchParams, u] as const
         })()
-        const side = Effect.perform(Branch, null)
+        const side = Fx.perform(Branch, null)
         pair[0].set("a", side)
         return pair[1].toString()
       }, {
@@ -1298,22 +1298,24 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
     expect(val).toEqual(["https://forkscript.dev/p?a=LEFT", "https://forkscript.dev/p?a=RIGHT"])
   })
 
-  it("defineEffect pads defaulted spec parameters so k never shifts into one", async () => {
+  it("an Fx.define clause with defaulted parameters is padded by its own parameter count so k never shifts into one", async () => {
+    // A namespace declares no arity at run time: a clause's parameters before its last (k) say where k goes, defaulted
+    // ones included. (A clause with a rest parameter declares none past it, so its k is the last of the call's args.)
     const val = await runTS(`
-      const Ops = defineEffect("Ops", {
-        sum: (a = 1, b = 2) => returns<number>(),
-        headTail: (head = 0, ...tail: number[]) => returns<number>(),
-      })
-      const h = Effect.handler(Ops, {
+      const Ops = Fx.define<{
+        sum(a?: number, b?: number): number
+        headTail(head: number, ...tail: number[]): number
+      }>("Ops")
+      const h = Fx.handler(Ops, {
         sum(a: number = 10, b: number = 20, k: any) {
           return k.resume(a + b)
         },
-        headTail(head: number = 7, ...rest: any[]) {
+        headTail(head: number, ...rest: any[]) {
           const k = rest.pop()
           return k.resume(head * 100 + rest.length)
         },
       })
-      return Handlers.use(h).run(() => [Ops.sum(), Ops.sum(5), Ops.sum(5, 6), Ops.headTail(), Ops.headTail(1, 2, 3)])
+      return Fx.use(h).run(() => [Ops.sum(), Ops.sum(5), Ops.sum(5, 6), Ops.headTail(7), Ops.headTail(1, 2, 3)])
     `)
     expect(val).toEqual([30, 25, 11, 700, 102])
   })
@@ -1348,7 +1350,7 @@ const durableRuntime = (handler: (arg: unknown, k: any) => unknown) => {
         },
       }),
     }),
-    effects: () => ({ "Gate.pause": Host.effect(handler as any) }),
+    fx: () => ({ "Gate.pause": Host.fx(handler as any) }),
   })
   return { runtime, counts, pending }
 }
@@ -1428,10 +1430,10 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
   it("sealed bytes are encrypted: no lexical capability key or readable handler text, and any tampering fails first", async () => {
     const exporter = ForkScript.make({ continuationKey: SHARED_KEY })
     const exported = await exporter.execute(`
-      const Secret = Effect.op("Secret")
-      return Effect.handle(() => {
+      const Secret = Fx.op("Secret")
+      return Fx.handle(() => {
         const note = "TOP-SECRET-HANDLER-MARKER"
-        const got = Effect.perform(Secret, null)
+        const got = Fx.perform(Secret, null)
         return note + ":" + got
       }, {
         [Secret](_a: unknown, k: any) { return Array.from(k.toBytes()) },
@@ -1478,14 +1480,14 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
       }),
     })
     const res = await runtime.execute(`
-      const Choose = Effect.op("Choose")
+      const Choose = Fx.op("Choose")
       const helper = async (log: number[]) => {
         await tick()
-        const v = Effect.perform(Choose, null)
+        const v = Fx.perform(Choose, null)
         log.push(v)
         return v * 2
       }
-      const outcome = await Effect.handle(async () => {
+      const outcome = await Fx.handle(async () => {
         const log: number[] = []
         const x = await helper(log)
         return [x + 10, log.slice()]
@@ -1505,14 +1507,14 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
 
   it("isolate: false keeps each guard's logical owner through outer resume, inner capture, and abort", async () => {
     const val = await runTS(`
-      const Outer = Effect.op("Outer")
-      const Inner = Effect.op("Inner")
+      const Outer = Fx.op("Outer")
+      const Inner = Fx.op("Inner")
       const log: string[] = []
-      const nested = Effect.handle(() => {
-        return Effect.handle(() => {
-          const g = Effect.guard({ name: "inner-g", onAbort(r: unknown) { log.push("abort:" + String(r)) } })
-          Effect.perform(Outer, null)
-          Effect.perform(Inner, null)
+      const nested = Fx.handle(() => {
+        return Fx.handle(() => {
+          const g = Fx.guard({ name: "inner-g", onAbort(r: unknown) { log.push("abort:" + String(r)) } })
+          Fx.perform(Outer, null)
+          Fx.perform(Inner, null)
           g.release()
           return "done"
         }, {
@@ -1527,10 +1529,10 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
 
       // A guard made in the handled body before the first capture is still found by a second capture of the same
       // handler inside the resumed shot, so its one-shot restriction holds there too.
-      const forked = Effect.handle(() => {
-        const g = Effect.guard({ name: "conn", oneShotOnly: true })
-        const first = Effect.perform(Outer, 1)
-        const second = Effect.perform(Outer, 2)
+      const forked = Fx.handle(() => {
+        const g = Fx.guard({ name: "conn", oneShotOnly: true })
+        const first = Fx.perform(Outer, 1)
+        const second = Fx.perform(Outer, 2)
         return first + second
       }, {
         [Outer](n: number, k: any) {
@@ -1553,12 +1555,12 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
     })
   })
 
-  it("a Host.effect handler that exports k keeps the durable call alive for the restored continuation", async () => {
+  it("a Host.fx handler that exports k keeps the durable call alive for the restored continuation", async () => {
     const { runtime, counts, pending } = durableRuntime((_arg, k) => ({ exported: Array.from(k.toBytes()) }))
     const first = await runtime.execute(`
       const p = job()
       await fastTick()
-      const Gate = defineEffect("Gate", { pause: () => returns<number>() })
+      const Gate = Fx.define<{ pause(): number }>("Gate")
       const v = Gate.pause()
       return v + (await p)
     `)
@@ -1570,11 +1572,11 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
     expect(counts).toEqual({ starts: 1, cancels: 0 })
   })
 
-  it("a Host.effect handler that returns or throws without handing k on leaves the durable call to teardown", async () => {
+  it("a Host.fx handler that returns or throws without handing k on leaves the durable call to teardown", async () => {
     const program = `
       const p = job()
       await fastTick()
-      const Gate = defineEffect("Gate", { pause: () => returns<number>() })
+      const Gate = Fx.define<{ pause(): number }>("Gate")
       let out = ""
       try {
         out = "returned:" + Gate.pause()
@@ -1602,11 +1604,11 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
     const hostMap = () => new Map([["a", 1], ["b", 2], ["c", 3]])
     const exporter = ForkScript.make({ continuationKey: SHARED_KEY, globals: () => ({ hostMap: hostMap() }) })
     const exported = await exporter.execute(`
-      const Pause = Effect.op("Pause")
-      return Effect.handle(() => {
+      const Pause = Fx.op("Pause")
+      return Fx.handle(() => {
         const it = hostMap.keys()
         it.next()
-        Effect.perform(Pause, null)
+        Fx.perform(Pause, null)
         return it.next().value
       }, {
         [Pause](_a: unknown, k: any) { return Array.from(k.toBytes()) },
@@ -1645,7 +1647,7 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
   it("forked async generators and async-from-sync iteration settle each branch's own state", async () => {
     const val = await runTS(`
       // return(value) on an unstarted async generator waits on value (an awaitReturn reaction).
-      const generators = Effect.explorePromises(async () => {
+      const generators = Fx.explorePromises(async () => {
         async function* gen() { yield 1 }
         const it = gen()
         let release: (v: string) => void = () => {}
@@ -1657,7 +1659,7 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
         return [await a, await b, r.value, r.done].join(",")
       })
       // for await over a sync iterable of promises (asyncFromSync reactions).
-      const adapters = Effect.explorePromises(async () => {
+      const adapters = Fx.explorePromises(async () => {
         let release: () => void = () => {}
         const gate = new Promise<number>((r) => { release = () => r(2) })
         const seen: number[] = []
@@ -1683,12 +1685,12 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
   it("a Code's content hash covers finallyOffsets, so a swapped finally table fails import", async () => {
     const exporter = ForkScript.make({ continuationKey: SHARED_KEY })
     const exported = await exporter.execute(`
-      const Pause = Effect.op("Pause")
-      return Effect.handle(() => {
+      const Pause = Fx.op("Pause")
+      return Fx.handle(() => {
         let log = ""
         try {
           try {
-            Effect.perform(Pause, null)
+            Fx.perform(Pause, null)
             log += "a"
           } finally {
             log += "b"
@@ -1731,10 +1733,10 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
       }),
     })
     const res = await runtime.execute(`
-      const Pause = Effect.op("Pause")
-      return Effect.handle(() => {
+      const Pause = Fx.op("Pause")
+      return Fx.handle(() => {
         const made = mk()
-        Effect.perform(Pause, null)
+        Fx.perform(Pause, null)
         return made.greet()
       }, {
         [Pause](_a: unknown, k: any) {
@@ -1794,15 +1796,15 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
 describe("Guard ownership, failed resume cleanup, deep cloning, and wire conformance", () => {
   it("isolate: false keeps a resumed shot's guard owner: inner resume, outer resume, then inner abort runs onAbort", async () => {
     const val = await runTS(`
-      const Outer = Effect.op("Outer")
-      const Inner = Effect.op("Inner")
+      const Outer = Fx.op("Outer")
+      const Inner = Fx.op("Inner")
       const log: string[] = []
-      const result = Effect.handle(() => {
-        return Effect.handle(() => {
-          const g = Effect.guard({ name: "g", onAbort(r: unknown) { log.push("abort:" + String(r)) } })
-          log.push("first:" + Effect.perform(Inner, "first"))
-          log.push("outer:" + Effect.perform(Outer, null))
-          Effect.perform(Inner, "second")
+      const result = Fx.handle(() => {
+        return Fx.handle(() => {
+          const g = Fx.guard({ name: "g", onAbort(r: unknown) { log.push("abort:" + String(r)) } })
+          log.push("first:" + Fx.perform(Inner, "first"))
+          log.push("outer:" + Fx.perform(Outer, null))
+          Fx.perform(Inner, "second")
           g.release()
           return "done"
         }, {
@@ -1823,11 +1825,11 @@ describe("Guard ownership, failed resume cleanup, deep cloning, and wire conform
     })
   })
 
-  it("a Host.effect resume that fails before its restored run starts leaves the durable call to teardown", async () => {
+  it("a Host.fx resume that fails before its restored run starts leaves the durable call to teardown", async () => {
     const program = `
       const p = job()
       await fastTick()
-      const Gate = defineEffect("Gate", { pause: () => returns<number>() })
+      const Gate = Fx.define<{ pause(): number }>("Gate")
       return "returned:" + Gate.pause()
     `
     let refusal = ""
@@ -1870,13 +1872,13 @@ describe("Guard ownership, failed resume cleanup, deep cloning, and wire conform
 
   it("isolate: false forks an async generator's pending return(): each shot settles its own result promise", async () => {
     const val = await runTS(`
-      const Choose = Effect.op("Choose")
-      return await Effect.handle(async () => {
+      const Choose = Fx.op("Choose")
+      return await Fx.handle(async () => {
         async function* gen() { yield 1 }
         const it = gen()
         const { promise: gate, resolve } = Promise.withResolvers<string>()
         const ret = it.return(gate)
-        const tag = Effect.perform(Choose, null)
+        const tag = Fx.perform(Choose, null)
         resolve(tag)
         const r = await ret
         return r.value + ":" + r.done
@@ -1893,8 +1895,8 @@ describe("Guard ownership, failed resume cleanup, deep cloning, and wire conform
 
   it("an isolated fork inside for await over a stateful program sync iterator gives each shot the same remaining sequence", async () => {
     const val = await runTS(`
-      const Choose = Effect.op("Choose")
-      return await Effect.handle(async () => {
+      const Choose = Fx.op("Choose")
+      return await Fx.handle(async () => {
         const iterable = {
           [Symbol.iterator]() {
             let i = 0
@@ -1909,7 +1911,7 @@ describe("Guard ownership, failed resume cleanup, deep cloning, and wire conform
         const seen: Array<string | number> = []
         for await (const x of iterable) {
           seen.push(x)
-          if (x === 2) seen.push(Effect.perform(Choose, null))
+          if (x === 2) seen.push(Fx.perform(Choose, null))
         }
         return seen.join(",")
       }, {
@@ -1926,11 +1928,11 @@ describe("Guard ownership, failed resume cleanup, deep cloning, and wire conform
   it("a deep linked chain within budget round-trips through toBytes() and fromBytes() without exhausting the stack", async () => {
     const roundTrip = async (depth: number) =>
       runTS(`
-        const Pause = Effect.op("Pause")
-        return Effect.handle(() => {
+        const Pause = Fx.op("Pause")
+        return Fx.handle(() => {
           let head: any = null
           for (let i = 0; i < ${depth}; i++) head = { i, next: head }
-          const tag = Effect.perform(Pause, null)
+          const tag = Fx.perform(Pause, null)
           let n = 0
           let sum = 0
           for (let c = head; c !== null; c = c.next) {
@@ -2026,13 +2028,13 @@ describe("Shared generators under isolate: false and stack-bounded container clo
   it("isolate: false keeps one generator however the program reaches it (box.it === it), async and sync", async () => {
     const atRest = (star: string, step: string) =>
       runTS(`
-        const Choose = Effect.op("Choose")
-        return await Effect.handle(async () => {
+        const Choose = Fx.op("Choose")
+        return await Fx.handle(async () => {
           ${star} gen() { yield 1; yield 2; yield 3 }
           const it = gen()
           const box = { it }
           ${step}it.next()
-          const tag = Effect.perform(Choose, null)
+          const tag = Fx.perform(Choose, null)
           const same = box.it === it
           // Advancing the generator through the box advances the one the local names: the shots share it.
           const r = ${step}box.it.next()
@@ -2046,10 +2048,10 @@ describe("Shared generators under isolate: false and stack-bounded container clo
   it("isolate: false forks a generator body captured mid-run: each shot runs its copy and settles its own requests", async () => {
     // An effect performed inside the body, with two requests in flight (the second queued behind the first).
     const inBody = await runTS(`
-      const Choose = Effect.op("Choose")
-      return await Effect.handle(async () => {
+      const Choose = Fx.op("Choose")
+      return await Fx.handle(async () => {
         const { promise: gate, resolve } = Promise.withResolvers<null>()
-        async function* gen() { await gate; const t = Effect.perform(Choose, null); yield t + "1"; yield t + "2"; yield t + "3" }
+        async function* gen() { await gate; const t = Fx.perform(Choose, null); yield t + "1"; yield t + "2"; yield t + "3" }
         const it = gen()
         const box = { it }
         const both = Promise.all([it.next(), it.next()])
@@ -2063,9 +2065,9 @@ describe("Shared generators under isolate: false and stack-bounded container clo
 
     // The second request made after the shot resumes, while its copy of the body runs.
     const afterResume = await runTS(`
-      const Choose = Effect.op("Choose")
-      return await Effect.handle(async () => {
-        async function* gen() { const t = Effect.perform(Choose, null); yield t + "1"; yield t + "2"; yield t + "3" }
+      const Choose = Fx.op("Choose")
+      return await Fx.handle(async () => {
+        async function* gen() { const t = Fx.perform(Choose, null); yield t + "1"; yield t + "2"; yield t + "3" }
         const it = gen()
         const box = { it }
         const [a, b] = await Promise.all([it.next(), it.next()])
@@ -2077,9 +2079,9 @@ describe("Shared generators under isolate: false and stack-bounded container clo
 
     // A synchronous body.
     const sync = await runTS(`
-      const Choose = Effect.op("Choose")
-      return await Effect.handle(async () => {
-        function* gen() { const t = Effect.perform(Choose, null); yield t; yield t + "2" }
+      const Choose = Fx.op("Choose")
+      return await Fx.handle(async () => {
+        function* gen() { const t = Fx.perform(Choose, null); yield t; yield t + "2" }
         const it = gen()
         const box = { it }
         const r = it.next()
@@ -2091,14 +2093,14 @@ describe("Shared generators under isolate: false and stack-bounded container clo
 
     // A body parked at an \`await\` when the shot is captured.
     const parked = await runTS(`
-      const Choose = Effect.op("Choose")
-      return await Effect.handle(async () => {
+      const Choose = Fx.op("Choose")
+      return await Fx.handle(async () => {
         const { promise: gate, resolve } = Promise.withResolvers<string>()
         async function* gen() { const g = await gate; yield g + "x"; yield "y" }
         const it = gen()
         const box = { it }
         const p = it.next()
-        const tag = Effect.perform(Choose, null)
+        const tag = Fx.perform(Choose, null)
         resolve(tag)
         const r = await p
         const r2 = await box.it.next()
@@ -2110,15 +2112,15 @@ describe("Shared generators under isolate: false and stack-bounded container clo
 
   it("isolate: false forks a pending return() and the requests queued behind it, and keeps box.it === it", async () => {
     const val = await runTS(`
-      const Choose = Effect.op("Choose")
-      return await Effect.handle(async () => {
+      const Choose = Fx.op("Choose")
+      return await Fx.handle(async () => {
         async function* gen() { yield 1 }
         const it = gen()
         const box = { it }
         const { promise: gate, resolve } = Promise.withResolvers<string>()
         const ret = it.return(gate)
         const queued = it.next()
-        const tag = Effect.perform(Choose, null)
+        const tag = Fx.perform(Choose, null)
         resolve(tag)
         const r = await ret
         const q = await queued
@@ -2133,10 +2135,10 @@ describe("Shared generators under isolate: false and stack-bounded container clo
     // Captured mid-body with a second request queued: the continuation's body carries its own copies of both.
     const program = (iso: string) =>
       runTS(`
-        const Pause = Effect.op("Pause")
-        return await Effect.handle(async () => {
+        const Pause = Fx.op("Pause")
+        return await Fx.handle(async () => {
           const { promise: gate, resolve } = Promise.withResolvers<null>()
-          async function* gen() { await gate; const t = Effect.perform(Pause, null); yield t + "1"; yield t + "2"; yield t + "3" }
+          async function* gen() { await gate; const t = Fx.perform(Pause, null); yield t + "1"; yield t + "2"; yield t + "3" }
           const it = gen()
           const box = { it }
           const both = Promise.all([it.next(), it.next()])
@@ -2171,10 +2173,10 @@ describe("Shared generators under isolate: false and stack-bounded container clo
       return tag + ":" + n`
     const roundTrip = (depth: number) =>
       runTS(`
-        const Pause = Effect.op("Pause")
-        return Effect.handle(() => {
+        const Pause = Fx.op("Pause")
+        return Fx.handle(() => {
           ${chain(depth)}
-          const tag = Effect.perform(Pause, null)
+          const tag = Fx.perform(Pause, null)
           ${walk}
         }, {
           [Pause](_a: unknown, k: any) {
@@ -2189,8 +2191,8 @@ describe("Shared generators under isolate: false and stack-bounded container clo
 
     // Deeper than any byte budget allows, an isolating handler clones the chain (WeakMaps and WeakSets) per shot.
     const live = await runTS(`
-      const Pause = Effect.op("Pause")
-      return Effect.handle(() => {
+      const Pause = Fx.op("Pause")
+      return Fx.handle(() => {
         ${chain(100000)}
         let set: any = undefined
         for (let i = 0; i < 100000; i++) {
@@ -2198,7 +2200,7 @@ describe("Shared generators under isolate: false and stack-bounded container clo
           if (set !== undefined) next.add(set)
           set = next
         }
-        const tag = Effect.perform(Pause, null)
+        const tag = Fx.perform(Pause, null)
         const sets = set instanceof WeakSet
         ${walk} + ":" + sets
       }, {

@@ -1147,7 +1147,7 @@ impl HostContinuation {
         self.lock_state().aborted
     }
 
-    /// The underlying snapshot captured at the `Effect.perform` boundary. Exporting the snapshot transfers ownership
+    /// The underlying snapshot captured at the `Fx.perform` boundary. Exporting the snapshot transfers ownership
     /// of any captured durable calls so the parent run does not cancel them on exit.
     pub fn snapshot(&self) -> &crate::Snapshot {
         self.detach_durable();

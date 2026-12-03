@@ -1,6 +1,6 @@
 // Allocation world tracking for transactional / multi-shot algebraic effect continuations.
 //
-// Each `Effect.handle` invocation allocates a fresh monotonic world id whose parent is the enclosing world.
+// Each `Fx.handle` invocation allocates a fresh monotonic world id whose parent is the enclosing world.
 // Every `Obj` and `Cell` stamps its own `world` at allocation time using `getActiveWorld()`.
 // When a delimited continuation captured at handler world `W` is resumed, objects whose world is `W` or a
 // descendant of `W` are cloned into a fresh branch world, while objects from outer worlds remain shared.

@@ -3,7 +3,7 @@
  *
  * Demonstrates:
  *  - Straight-line imperative wizard/checkout code with ordinary mutable local variables (`cart`, `total`, `prefs` Map)
- *  - Host `UI.render` (`Host.effect`) captures live execution frames as URL-safe continuation tokens (`?k=...`)
+ *  - Host `UI.render` (`Host.fx`) captures live execution frames as URL-safe continuation tokens (`?k=...`)
  *  - Cloning/forking a live wizard into Tab B mid-flow without leaking Tab A's subsequent mutations
  *  - Clicking the browser Back button (resuming an earlier step's sealed continuation token)
  *  - Tampered URL token rejection before deserialization
@@ -19,9 +19,7 @@ interface StepPrompt {
   readonly totalUsd: number
 }
 
-const UI = defineEffect("UI", {
-  render: (prompt: StepPrompt) => returns<string>(),
-})
+const UI = Fx.define<{ render(prompt: StepPrompt): string }>("UI")
 
 const cart: string[] = []
 const prefs = new Map<string, string>()
@@ -104,8 +102,8 @@ export async function runSeasideMultiTabFlow(): Promise<SeasideDemoOutput> {
 
   const runtime = ForkScript.make({
     continuationKey,
-    effects: () => ({
-      "UI.render": Host.effect((prompt: Record<string, unknown>, k) => ({
+    fx: () => ({
+      "UI.render": Host.fx((prompt: Record<string, unknown>, k) => ({
         done: false,
         view: prompt,
         urlToken: encodeToken(k.toBytes()),

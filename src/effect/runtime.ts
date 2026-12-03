@@ -41,7 +41,7 @@ export type Runtime<R = never> = {
   /**
    * Runs a function written in the host's own source file inside the VM: its source (`fn.toString()`) becomes the
    * program, so the editor highlights and typechecks guest code as ordinary TypeScript. It gets the guest built-ins
-   * (`defineEffect`, `returns`, `Effect`, `Handlers`, `Continuation`, the VM's own even when a binding or host global
+   * (`Fx` and `Continuation`, the VM's own even when a binding or host global
    * shadows one) as its first argument and `input`, a JSON value copied into the VM, as its second; what it returns
    * (or its promise settles with) is the result, typed as the JSON it becomes (`Jsonify`).
    *
@@ -69,7 +69,7 @@ export type Runtime<R = never> = {
   readonly resume: (state: Suspended["state"] | Uint8Array) => Program<R, SnapshotError>
   /** Resumes a serialized host continuation (`k.toBytes()`) with `value`, running against this runtime's services `R`. */
   readonly resumeContinuation: (bytes: Uint8Array, value?: Json) => Effect.Effect<Result, SnapshotError, R>
-  /** Resumes a serialized host continuation by throwing `error` at the paused `Effect.perform(...)` call site. */
+  /** Resumes a serialized host continuation by throwing `error` at the paused `Fx.perform(...)` call site. */
   readonly throwContinuation: (bytes: Uint8Array, error: Json | Error) => Effect.Effect<Result, SnapshotError, R>
   /** Aborts a serialized host continuation, unwinding its pending `finally` blocks and resource `onAbort` hooks. */
   readonly abortContinuation: (bytes: Uint8Array, reason?: Json) => Effect.Effect<void, SnapshotError, R>

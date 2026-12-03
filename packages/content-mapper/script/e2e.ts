@@ -31,16 +31,14 @@ const files: Record<string, string> = {
 
 declare const ticket: Ticket // bound by the host
 
-const Triage = defineEffect("Triage", {
-  label: (_title: string) => returns<"bug" | "feature">(),
-})
+const Triage = Fx.define<{ label(title: string): "bug" | "feature" }>("Triage")
 
 // Try both labels: each branch comes back in one array
-const both = Effect.collector(Triage, {
+const both = Fx.collector(Triage, {
   label: (_title, k) => [...k.resume("bug"), ...k.resume("feature")],
 })
 
-const labels = Handlers.use(both).run(() => Triage.label(ticket.title))
+const labels = Fx.use(both).run(() => Triage.label(ticket.title))
 const process = labels.length // a local name may shadow a host global
 const checked = await Promise.resolve(process === 2)
 return { id: ticket.id, labels, checked }
@@ -72,8 +70,8 @@ const summary = await Effect.runPromise(Effect.succeed(\`\${res.value.id}: \${la
 const fell = await runtime.execute(fallback, { bindings: { flag: false } })
 console.log(JSON.stringify({ exact, untyped, summary, value: res.value, fallback: fell.ok ? fell.value : null }))
 `,
-  // A host file in the same program naming the guest \`Effect\` without importing it.
-  "leak.ts": `export const leaked = Effect.perform("x")
+  // A host file in the same program naming the guest \`Fx\` without importing it.
+  "leak.ts": `export const leaked = Fx.perform("x")
 `,
   "bad-fetch.fork": `const url = "https://x"
 const page = await fetch(url)
@@ -95,13 +93,13 @@ return x
 const page = await fetch("https://example.com")
 return { ids: rows.map((row) => row.id), size: page.length }
 `,
-  // Binds its own Cap and Handlers, which the preamble then leaves to it (under noUnusedLocals).
-  "own.fork": `import { type Cap } from "forkscript"
-declare const Handlers: { run<A>(fn: () => A): A }
+  // Binds its own Cap and Fx, which the preamble then leaves to it (under noUnusedLocals).
+  "own.fork": `import { type Cap, type FxGlobal } from "forkscript"
+declare const Fx: FxGlobal
 
-const Log = defineEffect("Log", { line: (_text: string) => returns<void>() })
+const Log = Fx.define<{ line(text: string): void }>("Log")
 const line = (cap: Cap<typeof Log>) => cap.line
-return Handlers.run(() => typeof line)
+return Fx.run(() => typeof line)
 `,
   // Returns on one path only: the other gives undefined, which arrives as null.
   "partial.fork": `declare const flag: boolean
@@ -123,7 +121,7 @@ declare const text: string
 let hits = 0
 if (text.length > 0) /[{(]/.test(text) && hits++
 declare const more: number
-const Triage = defineEffect("Triage", { label: (_title: string) => returns<"bug" | "feature">() })
+const Triage = Fx.define<{ label(title: string): "bug" | "feature" }>("Triage")
 type Label = ReturnType<typeof Triage.label>
 const label: Label = "bug"
 return { id: ticket.id, n: ticket.n + more, hits, label }
@@ -132,7 +130,7 @@ return { id: ticket.id, n: ticket.n + more, hits, label }
   "migrated.fork": `/// <reference types="forkscript/globals" />
 import type {} from "forkscript/globals"
 
-const Log = defineEffect("Log", { line: (_text: string) => returns<void>() })
+const Log = Fx.define<{ line(text: string): void }>("Log")
 return typeof Log
 `,
   "declare-global.fork": `declare global {
@@ -309,8 +307,8 @@ try {
 
   const leak = await typecheck("leak")
   check(
-    "a host .ts file beside a .fork file can't see the guest Effect",
-    leak.exitCode !== 0 && /leak\.ts\(1,\d+\): error TS2304: Cannot find name 'Effect'/.test(leak.output) && !leak.output.includes("flow.fork"),
+    "a host .ts file beside a .fork file can't see the guest Fx",
+    leak.exitCode !== 0 && /leak\.ts\(1,\d+\): error TS2304: Cannot find name 'Fx'/.test(leak.output) && !leak.output.includes("flow.fork"),
     leak.output,
   )
 
@@ -340,9 +338,9 @@ try {
 
   const migratedLeak = await typecheck("migratedLeak")
   check(
-    "a .fork file referencing forkscript/globals leaks no guest Effect into a host .ts file",
+    "a .fork file referencing forkscript/globals leaks no guest Fx into a host .ts file",
     migratedLeak.exitCode !== 0 &&
-      /leak\.ts\(1,\d+\): error TS2304: Cannot find name 'Effect'/.test(migratedLeak.output) &&
+      /leak\.ts\(1,\d+\): error TS2304: Cannot find name 'Fx'/.test(migratedLeak.output) &&
       !migratedLeak.output.includes("migrated.fork"),
     migratedLeak.output,
   )

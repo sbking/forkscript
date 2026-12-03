@@ -16,14 +16,14 @@ const effect = ((await Bun.file(path.resolve(import.meta.dir, "../package.json")
 // installed, and the Effect one with it.
 const promise = `
 import { Host, Runtime } from "forkscript"
-import { defineEffect } from "forkscript/sdk"
-if (typeof defineEffect !== "function") throw new Error("missing sdk export")
+import { ForkScript } from "forkscript/sdk"
+if (typeof ForkScript.make !== "function") throw new Error("missing sdk export")
 const runtime = Runtime.make({ globals: () => ({ double: Host.fn(([n]) => Number(n) * 2) }) })
 const result = await runtime.execute("return [await double(21), [1, 2, 3].map((x) => x + 1)]")
 if (JSON.stringify(result) !== '{"ok":true,"value":[42,[2,3,4]],"metadata":null}') throw new Error(JSON.stringify(result))
 const eff = await runtime.execute(\`
-  const Choice = Effect.op("Choice")
-  return Effect.handle(() => Effect.perform(Choice, [10, 20]) + 1, {
+  const Choice = Fx.op("Choice")
+  return Fx.handle(() => Fx.perform(Choice, [10, 20]) + 1, {
     return(v) { return [v] },
     [Choice](xs, k) { return xs.flatMap((x) => k.resume(x)) },
   })
@@ -46,12 +46,12 @@ const typed = {
 
 declare const coupons: string[]
 
-const Branch = defineEffect("Branch", {
-  choose: <T>(options: T[]) => returns<T>(),
-  prune: (reason: string) => returns<never>(),
-})
+const Branch = Fx.define<{
+  choose<T>(options: T[]): T
+  prune(reason: string): never
+}>("Branch")
 
-const exploreAll = Effect.collector(Branch, {
+const exploreAll = Fx.collector(Branch, {
   choose: (options, k) => options.flatMap((option) => k.resume(option)),
   prune: (reason, k) => {
     k.abort(reason)
@@ -59,7 +59,7 @@ const exploreAll = Effect.collector(Branch, {
   },
 })
 
-const outcomes = Handlers.use(exploreAll).run(() => {
+const outcomes = Fx.use(exploreAll).run(() => {
   const coupon = Branch.choose(coupons)
   if (coupon === "EXPIRED") Branch.prune("expired")
   const total: number = coupon === "SAVE20" ? 80 : 50
@@ -74,10 +74,10 @@ return outcomes
 
 declare const city: string
 
-const Weather = defineEffect("Weather", { tempC: (city: string) => returns<number>() })
-const stub = Effect.intercept(Weather, { tempC: (c) => (c === "Denver" ? 18 : 22) })
+const Weather = Fx.define<{ tempC(city: string): number }>("Weather")
+const stub = Fx.intercept(Weather, { tempC: (c) => (c === "Denver" ? 18 : 22) })
 const k: Continuation<number> | undefined = undefined
-const fahrenheit: number = Handlers.use(stub).run((c: string) => (Weather.tempC(c) * 9) / 5 + 32, city)
+const fahrenheit: number = Fx.use(stub).run((c: string) => (Weather.tempC(c) * 9) / 5 + 32, city)
 
 // The program's result is its last expression.
 k === undefined ? fahrenheit : 0
@@ -123,10 +123,10 @@ const sum = await runtime.run((_fx, input: { readonly items: number[] }) => inpu
 })
 check("run with input", sum, { ok: true, value: 6, metadata: null })
 
-const intercepted = await runtime.run(({ defineEffect, returns, Effect, Handlers }: GuestContext, city: string) => {
-  const Weather = defineEffect("Weather", { tempC: (c: string) => returns<number>() })
-  const stub = Effect.intercept(Weather, { tempC: (c) => (c === "Denver" ? 18 : 22) })
-  return Handlers.use(stub).run((c: string) => (Weather.tempC(c) * 9) / 5 + 32, city)
+const intercepted = await runtime.run(({ Fx }: GuestContext, city: string) => {
+  const Weather = Fx.define<{ tempC(city: string): number }>("Weather")
+  const stub = Fx.intercept(Weather, { tempC: (c) => (c === "Denver" ? 18 : 22) })
+  return Fx.use(stub).run((c: string) => (Weather.tempC(c) * 9) / 5 + 32, city)
 }, "Denver")
 check("run with intercept", intercepted, { ok: true, value: 64.4, metadata: null })
 
@@ -178,7 +178,7 @@ declare const triple: (n: number) => Promise<number>
   // A host file naming a guest global without importing it: an error, since only guest files opt into them.
   "leak.ts": `import { ForkScript } from "forkscript"
 ForkScript.make()
-export const leaked = Effect.perform("Nope")
+export const leaked = Fx.perform("Nope")
 `,
 }
 
@@ -217,8 +217,8 @@ const typecheck = async (consumer: string) => {
   await $`${tsc} -p tsconfig.guests.json`.cwd(consumer)
   await $`${tsc} -p tsconfig.host.json`.cwd(consumer)
   const leak = await $`${tsc} -p tsconfig.leak.json`.cwd(consumer).nothrow().quiet()
-  if (leak.exitCode === 0 || !leak.stdout.toString().includes("Cannot find name 'Effect'")) {
-    throw new Error(`A host file reached the guest Effect global without opting in:\n${leak.stdout}${leak.stderr}`)
+  if (leak.exitCode === 0 || !leak.stdout.toString().includes("Cannot find name 'Fx'")) {
+    throw new Error(`A host file reached the guest Fx global without opting in:\n${leak.stdout}${leak.stderr}`)
   }
   const shared = await $`${tsc} -p tsconfig.shared.json`.cwd(consumer).nothrow().quiet()
   if (shared.exitCode !== 0) {

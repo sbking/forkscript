@@ -39,7 +39,7 @@ export type Combination = {
  */
 export type Reaction = ReactionBody & {
   /**
-   * The delimited sub-scheduler (`Effect.runDelimited`) that was running when the reaction was registered: its job
+   * The delimited sub-scheduler (`Fx.runDelimited`) that was running when the reaction was registered: its job
    * runs in that scheduler's queue, whichever one is running when the promise settles. Unset outside one.
    */
   owner?: DelimitedSchedulerObj | undefined

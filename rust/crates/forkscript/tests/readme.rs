@@ -11,7 +11,7 @@ fn readme_pause_and_resume_in_another_runtime() {
     let key = [7u8; 32]; // every worker shares this secret key
     let saved = Arc::new(Mutex::new(None::<Vec<u8>>));
     let slot = saved.clone();
-    let worker_a = Runtime::make().continuation_key(key).effects(move |_| {
+    let worker_a = Runtime::make().continuation_key(key).fx(move |_| {
         let slot = slot.clone();
         [(
             "Approval.wait",
@@ -23,7 +23,7 @@ fn readme_pause_and_resume_in_another_runtime() {
     });
     let paused = worker_a.execute(
         r#"
-    const Approval = defineEffect("Approval", { wait: (amount) => returns() });
+    const Approval = Fx.define("Approval");
     return Approval.wait(250) ? "charged 250" : "cancelled";
 "#,
     );
@@ -42,7 +42,7 @@ fn readme_pause_and_resume_in_another_runtime() {
 fn readme_host_effect_branches_isolated_state() {
     let runtime = Runtime::make()
         .continuation_key([0x42u8; 32])
-        .effects(|_run| {
+        .fx(|_run| {
             [(
                 "Branch.choose",
                 HostEffect::new(|arg, k, _call| {
@@ -70,9 +70,7 @@ fn readme_host_effect_branches_isolated_state() {
 
     let outcome = runtime.execute(
         r#"
-    const Branch = defineEffect("Branch", {
-      choose: (options) => returns(),
-    });
+    const Branch = Fx.define("Branch");
     const trace = ["init"];
     const pick = Branch.choose(["null-check", "rewrite"]);
     trace.push(pick);

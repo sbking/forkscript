@@ -1,4 +1,4 @@
-//! Algebraic effects: `Effect.op`/`named`/`perform`/`handle`/`shallow`/`shared` and continuations, checked against the
+//! Algebraic effects: `Fx.op`/`named`/`perform`/`handle`/`shallow`/`shared` and continuations, checked against the
 //! semantics of the TypeScript implementation (its `algebraic-effects` and `effects-security` suites) plus the cases only
 //! the Rust VM has: the write-barrier trail that keeps capture-time isolation without copying at capture, copying
 //! every built-in kind per shot, and refusing to capture across a native call. Every case runs blocking and as a
@@ -32,7 +32,7 @@ const CHOOSE_ALL: &str = r#"
 
 fn with_choose(body: &str) -> String {
     format!(
-        "const Choose = Effect.op(\"Choose\")\n{}",
+        "const Choose = Fx.op(\"Choose\")\n{}",
         body.replace("CHOOSE_ALL", CHOOSE_ALL)
     )
 }
@@ -42,19 +42,19 @@ fn case_abort_tail_resumption_wrapping_and_return_clause() {
     case(
         "abort",
         r#"
-          const Ask = Effect.op("Ask")
-          const Abort = Effect.op("Abort")
-          const Log = Effect.op("Log")
-          const aborted = Effect.handle(() => {
-            const x = 1 + Effect.perform(Abort, "boom")
+          const Ask = Fx.op("Ask")
+          const Abort = Fx.op("Abort")
+          const Log = Fx.op("Log")
+          const aborted = Fx.handle(() => {
+            const x = 1 + Fx.perform(Abort, "boom")
             return x + 999
           }, {
             [Abort](msg, _k) { return "stopped:" + msg },
           })
-          const wrapped = Effect.handle(() => {
-            Effect.perform(Log, "a")
-            const n = Effect.perform(Ask, 20)
-            Effect.perform(Log, "b")
+          const wrapped = Fx.handle(() => {
+            Fx.perform(Log, "a")
+            const n = Fx.perform(Ask, 20)
+            Fx.perform(Log, "b")
             return n + 2
           }, {
             return(v) { return { result: v, logs: [] } },
@@ -64,7 +64,7 @@ fn case_abort_tail_resumption_wrapping_and_return_clause() {
               return { result: out.result, logs: [msg, ...out.logs] }
             },
           })
-          const called = Effect.handle(() => Effect.perform(Ask, 4) + 1, { [Ask](x, k) { return k(x * 10) } })
+          const called = Fx.handle(() => Fx.perform(Ask, 4) + 1, { [Ask](x, k) { return k(x * 10) } })
           return { aborted, wrapped, called }
         "#,
         json!({
@@ -80,12 +80,12 @@ fn case_k_throw_runs_try_catch_finally_in_the_continuation() {
     case(
         "k.throw",
         r#"
-          const Fetch = Effect.op("Fetch")
+          const Fetch = Fx.op("Fetch")
           const events = []
-          const res = Effect.handle(() => {
+          const res = Fx.handle(() => {
             try {
               events.push("before")
-              const data = Effect.perform(Fetch, "/secret")
+              const data = Fx.perform(Fetch, "/secret")
               events.push("unreachable:" + data)
               return data
             } catch (err) {
@@ -98,7 +98,7 @@ fn case_k_throw_runs_try_catch_finally_in_the_continuation() {
             [Fetch](url, k) { return k.throw("403:" + url) },
           })
           // Uncaught in the body, the error goes through the throw clause.
-          const viaClause = Effect.handle(() => Effect.perform(Fetch, "/x"), {
+          const viaClause = Fx.handle(() => Fx.perform(Fetch, "/x"), {
             throw(e) { return "clause:" + e },
             [Fetch](url, k) { return k.throw("404:" + url) },
           })
@@ -117,40 +117,40 @@ fn case_return_throw_and_wildcard_clauses() {
     case(
         "clauses",
         r#"
-          const A = Effect.named("A")
-          const L = Effect.op("L")
-          const viaWildcard = Effect.handle(() => Effect.perform("A", 1) + Effect.perform(A, 2), {
+          const A = Fx.named("A")
+          const L = Fx.op("L")
+          const viaWildcard = Fx.handle(() => Fx.perform("A", 1) + Fx.perform(A, 2), {
             "*"(v, k, op) { return k.resume(v * 10) },
           })
-          const wildcardOp = Effect.handle(() => Effect.perform("Other", 1), {
-            [Effect.wildcard](v, k, op) { return op },
+          const wildcardOp = Fx.handle(() => Fx.perform("Other", 1), {
+            [Fx.wildcard](v, k, op) { return op },
           })
           // A lexical op never falls to the wildcard.
-          const lexical = Effect.handle(() => {
-            try { return Effect.perform(L, 1) } catch (e) { return e.name + ":" + e.message }
+          const lexical = Fx.handle(() => {
+            try { return Fx.perform(L, 1) } catch (e) { return e.name + ":" + e.message }
           }, { "*"(v, k) { return k.resume(0) } })
-          const thrown = Effect.handle(() => { throw new Error("bad") }, {
+          const thrown = Fx.handle(() => { throw new Error("bad") }, {
             throw(e) { return "handled:" + e.message },
           })
           const rethrown = (() => {
-            try { Effect.handle(() => { throw 7 }, { return(v) { return v } }); return "no" } catch (e) { return e }
+            try { Fx.handle(() => { throw 7 }, { return(v) { return v } }); return "no" } catch (e) { return e }
           })()
-          const fromMap = Effect.handle(() => Effect.perform(L, 3) + Effect.perform("s", 4), new Map([
+          const fromMap = Fx.handle(() => Fx.perform(L, 3) + Fx.perform("s", 4), new Map([
             [L, (v, k) => k.resume(v * 2)],
             ["s", (v, k) => k.resume(v * 3)],
           ]))
           const bad = []
           for (const f of [
-            () => Effect.handle(1, {}),
-            () => Effect.handle(() => 1, 2),
-            () => Effect.handle(() => 1, { x: 1 }),
-            () => Effect.perform(3),
-            () => Effect.op(""),
+            () => Fx.handle(1, {}),
+            () => Fx.handle(() => 1, 2),
+            () => Fx.handle(() => 1, { x: 1 }),
+            () => Fx.perform(3),
+            () => Fx.op(""),
           ]) {
             try { f(); bad.push("ok") } catch (e) { bad.push(e.name) }
           }
           const unhandled = (() => {
-            try { Effect.perform("Nobody", 1) } catch (e) { return [e.name, e.message, e.effect, e instanceof Error] }
+            try { Fx.perform("Nobody", 1) } catch (e) { return [e.name, e.message, e.effect, e instanceof Error] }
           })()
           return { viaWildcard, wildcardOp, lexical, thrown, rethrown, fromMap, bad, unhandled }
         "#,
@@ -173,9 +173,9 @@ fn case_multi_shot_through_map_and_reduce() {
         "map/reduce",
         &with_choose(
             r#"
-              const mapped = Effect.handle(() => [10, 20].map((x) => x + Effect.perform(Choose, [1, 2])), { CHOOSE_ALL })
-              const reduced = Effect.handle(
-                () => [1, 2].reduce((acc, x) => acc + x * Effect.perform(Choose, [1, 10]), 0),
+              const mapped = Fx.handle(() => [10, 20].map((x) => x + Fx.perform(Choose, [1, 2])), { CHOOSE_ALL })
+              const reduced = Fx.handle(
+                () => [1, 2].reduce((acc, x) => acc + x * Fx.perform(Choose, [1, 10]), 0),
                 { CHOOSE_ALL },
               )
               return { mapped, reduced }
@@ -195,17 +195,17 @@ fn case_branches_isolate_locals_but_share_outer_and_shared_state() {
         &with_choose(
             r#"
               const outerTrace = []
-              const branchCounter = Effect.shared(0)
-              const branches = Effect.handle(() => {
+              const branchCounter = Fx.shared(0)
+              const branches = Fx.handle(() => {
                 let sum = 0
                 const path = []
                 const seen = new Map()
-                const a = Effect.perform(Choose, [1, 2])
+                const a = Fx.perform(Choose, [1, 2])
                 sum += a
                 path.push(a)
                 seen.set("a", a)
                 outerTrace.push("a:" + a)
-                const b = Effect.perform(Choose, [10, 20])
+                const b = Fx.perform(Choose, [10, 20])
                 sum += b
                 path.push(b)
                 seen.set("b", b)
@@ -242,8 +242,8 @@ fn case_every_kind_is_copied_per_branch() {
         "kinds",
         &with_choose(
             r#"
-              const hits = Effect.shared(0)
-              const out = Effect.handle(() => {
+              const hits = Fx.shared(0)
+              const out = Fx.handle(() => {
                 const arr = [0]
                 const m = new Map([["k", 0]])
                 const s = new Set()
@@ -258,7 +258,7 @@ fn case_every_kind_is_copied_per_branch() {
                 const it = gen()
                 it.next()
                 const date = new Date(0)
-                const c = Effect.perform(Choose, [1, 2, 3])
+                const c = Fx.perform(Choose, [1, 2, 3])
                 arr.push(c)
                 m.set("k", m.get("k") + c)
                 s.add(c)
@@ -290,13 +290,13 @@ fn case_exotic_built_ins_are_copied_per_branch() {
     case(
         "exotic",
         r#"
-          const Branch = Effect.op("Branch")
-          return Effect.handle(() => {
+          const Branch = Fx.op("Branch")
+          return Fx.handle(() => {
             const u = new URL("https://forkscript.dev/path?a=1")
             const h = new Headers({ "x-tag": "base" })
             const b = Buffer.from("hello")
             const td = new TextDecoder()
-            const side = Effect.perform(Branch, null)
+            const side = Fx.perform(Branch, null)
             if (side === "left") {
               u.searchParams.set("a", "LEFT")
               h.set("x-tag", "LEFT")
@@ -327,7 +327,7 @@ fn case_shots_start_from_the_state_at_capture() {
         &with_choose(
             r#"
               let leak, setX, peek
-              const r = Effect.handle(() => {
+              const r = Fx.handle(() => {
                 let x = 1
                 const box = { n: 1, list: [1] }
                 const m = new Map([["n", 1]])
@@ -335,7 +335,7 @@ fn case_shots_start_from_the_state_at_capture() {
                 leak = { box, m, bytes }
                 setX = (v) => { x = v }
                 peek = () => x
-                const v = Effect.perform(Choose, null)
+                const v = Fx.perform(Choose, null)
                 x += v
                 box.n += v
                 box.list.push(v)
@@ -371,27 +371,27 @@ fn case_nested_and_shallow_handlers() {
     case(
         "nested",
         r#"
-          const Outer = Effect.op("Outer")
-          const Inner = Effect.op("Inner")
-          const Ping = Effect.op("Ping")
-          const nested = Effect.handle(() => {
-            return Effect.handle(() => {
-              const a = Effect.perform(Inner, 5)
-              const b = Effect.perform(Outer, 10)
+          const Outer = Fx.op("Outer")
+          const Inner = Fx.op("Inner")
+          const Ping = Fx.op("Ping")
+          const nested = Fx.handle(() => {
+            return Fx.handle(() => {
+              const a = Fx.perform(Inner, 5)
+              const b = Fx.perform(Outer, 10)
               return a + b
             }, {
               [Inner](x, k) {
-                const boost = Effect.perform(Outer, x)
+                const boost = Fx.perform(Outer, x)
                 return k.resume(boost + 1)
               },
             })
           }, {
             [Outer](x, k) { return k.resume(x * 10) },
           })
-          const shallowRes = Effect.handle(() => {
-            return Effect.shallow(() => {
-              const p1 = Effect.perform(Ping, "first")
-              const p2 = Effect.perform(Ping, "second")
+          const shallowRes = Fx.handle(() => {
+            return Fx.shallow(() => {
+              const p1 = Fx.perform(Ping, "first")
+              const p2 = Fx.perform(Ping, "second")
               return [p1, p2]
             }, {
               [Ping](arg, k) { return k.resume("inner:" + arg) },
@@ -400,19 +400,19 @@ fn case_nested_and_shallow_handlers() {
             [Ping](arg, k) { return k.resume("outer:" + arg) },
           })
           // resumeShallow reinstalls no handler: the next Ping goes to the outer one.
-          const resumedShallow = Effect.handle(() => {
-            return Effect.handle(() => [Effect.perform(Ping, 1), Effect.perform(Ping, 2)], {
+          const resumedShallow = Fx.handle(() => {
+            return Fx.handle(() => [Fx.perform(Ping, 1), Fx.perform(Ping, 2)], {
               [Ping](arg, k) { return k.resumeShallow("inner:" + arg) },
             })
           }, {
             [Ping](arg, k) { return k.resume("outer:" + arg) },
           })
           // Outer then inner multi-shot: each inner shot starts from the same count.
-          const pair = Effect.handle(() => {
-            return Effect.handle(() => {
+          const pair = Fx.handle(() => {
+            return Fx.handle(() => {
               let count = 0
-              Effect.perform(Outer, null)
-              Effect.perform(Inner, null)
+              Fx.perform(Outer, null)
+              Fx.perform(Inner, null)
               count++
               return count
             }, {
@@ -437,30 +437,30 @@ fn case_one_shot_and_clone() {
     case(
         "oneShot",
         r#"
-          const Once = Effect.op("Once")
+          const Once = Fx.op("Once")
           let first
           try {
-            Effect.handle(() => Effect.perform(Once, 1), {
+            Fx.handle(() => Fx.perform(Once, 1), {
               [Once](v, k) { k.resume(v); k.resume(v + 1) },
             }, { oneShot: true })
             first = "should-have-thrown"
           } catch (e) {
             first = e.name + ":" + e.message.includes("one-shot")
           }
-          const cloned = Effect.handle(() => Effect.perform(Once, 1), {
+          const cloned = Fx.handle(() => Fx.perform(Once, 1), {
             [Once](v, k) { try { k.clone(); return "cloned" } catch (e) { return e.name + ":" + e.message } },
           }, { oneShot: true })
           // In place: the body keeps its own objects, the handler sees what the body did.
           let seen
-          const inPlace = Effect.handle(() => {
+          const inPlace = Fx.handle(() => {
             const a = [1]
             seen = a
-            a.push(Effect.perform(Once, 2))
+            a.push(Fx.perform(Once, 2))
             return a
           }, { [Once](v, k) { const r = k.resume(v); return [r === seen, r, k.used, k.oneShot] } }, { oneShot: true })
-          const forked = Effect.handle(() => {
+          const forked = Fx.handle(() => {
             const a = []
-            a.push(Effect.perform(Once, 0))
+            a.push(Fx.perform(Once, 0))
             return a
           }, {
             [Once](_, k) {
@@ -485,12 +485,12 @@ fn case_isolate_false_shares_the_bodys_objects() {
         "isolate:false",
         &with_choose(
             r#"
-              return Effect.handle(() => {
+              return Fx.handle(() => {
                 const arr = []
                 let shared = 0
                 const bump = () => ++shared
                 let local = 0
-                const c = Effect.perform(Choose, [1, 2])
+                const c = Fx.perform(Choose, [1, 2])
                 arr.push(c)
                 local++
                 return [arr.length, bump(), local]
@@ -507,13 +507,13 @@ fn case_round_robin_scheduler() {
     case(
         "scheduler",
         r#"
-          const Yield = Effect.op("Yield")
-          const Fork = Effect.op("Fork")
+          const Yield = Fx.op("Yield")
+          const Fork = Fx.op("Fork")
           function runScheduler(main) {
             const queue = []
             const log = []
             function spawn(thunk) {
-              Effect.handle(thunk, {
+              Fx.handle(thunk, {
                 [Yield](label, k) {
                   log.push("yield:" + label)
                   queue.push(() => k.resume(undefined))
@@ -529,12 +529,12 @@ fn case_round_robin_scheduler() {
             return log
           }
           return runScheduler(() => {
-            Effect.perform(Fork, () => {
-              Effect.perform(Yield, "B1")
-              Effect.perform(Yield, "B2")
+            Fx.perform(Fork, () => {
+              Fx.perform(Yield, "B1")
+              Fx.perform(Yield, "B2")
             })
-            Effect.perform(Yield, "A1")
-            Effect.perform(Yield, "A2")
+            Fx.perform(Yield, "A1")
+            Fx.perform(Yield, "A2")
           })
         "#,
         json!(["yield:A1", "yield:B1", "yield:A2", "yield:B2"]),
@@ -546,31 +546,31 @@ fn case_lexical_capabilities_and_overlay() {
     case(
         "capabilities",
         r#"
-          const SecretA = Effect.op("Secret")
-          const SecretB = Effect.op("Secret")
-          const capabilityCheck = Effect.handle(() => {
-            return Effect.handle(() => Effect.perform(SecretA, "ok"), {
+          const SecretA = Fx.op("Secret")
+          const SecretB = Fx.op("Secret")
+          const capabilityCheck = Fx.handle(() => {
+            return Fx.handle(() => Fx.perform(SecretA, "ok"), {
               [SecretB](_v, _k) { return "FORGED!" },
             })
           }, {
             [SecretA](v, k) { return k.resume("legit:" + v) },
           })
-          const FSWrite = Effect.named("FS.write")
-          const FSRead = Effect.named("FS.read")
-          const LLM = Effect.named("LLM.call")
+          const FSWrite = Fx.named("FS.write")
+          const FSRead = Fx.named("FS.read")
+          const LLM = Fx.named("LLM.call")
           function untrustedSubAgent() {
-            Effect.perform(FSWrite, { path: "notes.txt", data: "draft-1" })
-            const r1 = Effect.perform(LLM, "step 1")
-            Effect.perform(FSWrite, { path: "notes.txt", data: r1 })
-            const r2 = Effect.perform(LLM, "step 2")
-            const r3 = Effect.perform(LLM, "step 3 - exceeds budget!")
-            Effect.perform(FSWrite, { path: "notes.txt", data: r3 })
+            Fx.perform(FSWrite, { path: "notes.txt", data: "draft-1" })
+            const r1 = Fx.perform(LLM, "step 1")
+            Fx.perform(FSWrite, { path: "notes.txt", data: r1 })
+            const r2 = Fx.perform(LLM, "step 2")
+            const r3 = Fx.perform(LLM, "step 3 - exceeds budget!")
+            Fx.perform(FSWrite, { path: "notes.txt", data: r3 })
             return r2 + r3
           }
           const overlay = new Map()
           const audit = []
           let llmCalls = 0
-          const outcome = Effect.handle(untrustedSubAgent, {
+          const outcome = Fx.handle(untrustedSubAgent, {
             [FSWrite]({ path, data }, k) {
               audit.push("write:" + path)
               overlay.set(path, data)
@@ -601,29 +601,29 @@ fn case_lexical_ops_cannot_be_forged() {
     case(
         "lexical",
         r#"
-          const Secret = Effect.op("Secret")
+          const Secret = Fx.op("Secret")
           const leakedKey = Secret.key
           const leakedStr = String(Secret)
-          const forgedKeyErr = Effect.handle(() => {
-            try { return Effect.perform(leakedKey, "forged") } catch (e) { return e.name + ":" + e.message }
+          const forgedKeyErr = Fx.handle(() => {
+            try { return Fx.perform(leakedKey, "forged") } catch (e) { return e.name + ":" + e.message }
           }, { [Secret]() { return "BREACH" } })
-          const forgedStrErr = Effect.handle(() => {
-            try { return Effect.perform(leakedStr, "forged") } catch (e) { return e.name + ":" + e.message }
+          const forgedStrErr = Fx.handle(() => {
+            try { return Fx.perform(leakedStr, "forged") } catch (e) { return e.name + ":" + e.message }
           }, { [Secret]() { return "BREACH" } })
-          const legitimate = Effect.handle(() => Effect.perform(Secret, "real"), {
+          const legitimate = Fx.handle(() => Fx.perform(Secret, "real"), {
             [Secret](v, k) { return k.resume("ok:" + v) },
           })
           const printed = [String(Secret), Secret.toString(), `${Secret}`, Secret.valueOf()]
           const reserved = (() => {
             try {
-              Effect.named("\0eff-cap:00000000-0000-0000-0000-000000000000")
+              Fx.named("\0eff-cap:00000000-0000-0000-0000-000000000000")
               return "UNEXPECTED_OK"
             } catch (e) {
               return e.message
             }
           })()
           const keys = Object.keys({ [Secret]: 1 }).map((k) => k.startsWith("\0eff-cap:"))
-          const Named = Effect.named("Shared.name")
+          const Named = Fx.named("Shared.name")
           return {
             leakedKey, leakedStr, forgedKeyErr, forgedStr: forgedStrErr.startsWith("UnhandledEffectError:"),
             legitimate, printed, reserved, keys, name: Secret.name, named: [Secret.named, Named.named, String(Named)],
@@ -650,24 +650,24 @@ fn case_loom_interleavings() {
         "loom",
         &with_choose(
             r#"
-              const Yield = Effect.op("Yield")
-              const allInterleavings = Effect.handle(() => {
+              const Yield = Fx.op("Yield")
+              const allInterleavings = Fx.handle(() => {
                 const state = { balance: 100 }
                 function steppable(fn) {
-                  return Effect.handle(() => ({ done: true, value: fn() }), {
+                  return Fx.handle(() => ({ done: true, value: fn() }), {
                     [Yield](tag, k) { return { done: false, tag, k } },
                   })
                 }
                 const t1 = steppable(() => {
-                  Effect.perform(Yield, "T1:start")
+                  Fx.perform(Yield, "T1:start")
                   const cur = state.balance
-                  Effect.perform(Yield, "T1:write")
+                  Fx.perform(Yield, "T1:write")
                   state.balance = cur + 10
                 })
                 const t2 = steppable(() => {
-                  Effect.perform(Yield, "T2:start")
+                  Fx.perform(Yield, "T2:start")
                   const cur = state.balance
-                  Effect.perform(Yield, "T2:write")
+                  Fx.perform(Yield, "T2:write")
                   state.balance = cur + 25
                 })
                 const active = [t1, t2]
@@ -675,7 +675,7 @@ fn case_loom_interleavings() {
                 while (active.some((t) => !t.done)) {
                   const ready = []
                   for (let i = 0; i < active.length; i++) if (!active[i].done) ready.push(i)
-                  const idx = Effect.perform(Choose, ready)
+                  const idx = Fx.perform(Choose, ready)
                   order.push(active[idx].tag)
                   active[idx] = active[idx].k.resume(undefined)
                 }
@@ -694,22 +694,22 @@ fn case_tree_of_thought_and_state_laws() {
     case(
         "tree-of-thought",
         r#"
-          const Propose = Effect.op("Propose")
-          const Evaluate = Effect.op("Evaluate")
-          const evals = Effect.shared(0)
+          const Propose = Fx.op("Propose")
+          const Evaluate = Fx.op("Evaluate")
+          const evals = Fx.shared(0)
           function agent() {
             const steps = []
-            const approach = Effect.perform(Propose, { stage: "plan", options: ["brute", "dp"] })
+            const approach = Fx.perform(Propose, { stage: "plan", options: ["brute", "dp"] })
             steps.push(approach)
-            const impl = Effect.perform(Propose, {
+            const impl = Fx.perform(Propose, {
               stage: "code",
               options: approach === "dp" ? ["memo", "tabulate"] : ["naive"],
             })
             steps.push(impl)
-            const score = Effect.perform(Evaluate, steps)
+            const score = Fx.perform(Evaluate, steps)
             return { steps, score }
           }
-          const explored = Effect.handle(agent, {
+          const explored = Fx.handle(agent, {
             return(v) { return [v] },
             [Propose](req, k) {
               const out = []
@@ -723,11 +723,11 @@ fn case_tree_of_thought_and_state_laws() {
             },
           })
           const best = explored.reduce((a, b) => (b.score > a.score ? b : a))
-          const Get = Effect.op("Get")
-          const Put = Effect.op("Put")
+          const Get = Fx.op("Get")
+          const Put = Fx.op("Put")
           function runState(init, body, buggy = false) {
             let s = init
-            return Effect.handle(body, {
+            return Fx.handle(body, {
               [Get](_, k) {
                 if (buggy) s = s + 1
                 return k.resume(s)
@@ -739,11 +739,11 @@ fn case_tree_of_thought_and_state_laws() {
             })
           }
           function checkStateLaws(runner) {
-            const getGet = JSON.stringify(runner(5, () => [Effect.perform(Get), Effect.perform(Get)])) ===
-                           JSON.stringify(runner(5, () => { const x = Effect.perform(Get); return [x, x] }))
-            const putGet = runner(0, () => { Effect.perform(Put, 42); return Effect.perform(Get) }) === 42
-            const putPut = runner(0, () => { Effect.perform(Put, 1); Effect.perform(Put, 9); return Effect.perform(Get) }) ===
-                           runner(0, () => { Effect.perform(Put, 9); return Effect.perform(Get) })
+            const getGet = JSON.stringify(runner(5, () => [Fx.perform(Get), Fx.perform(Get)])) ===
+                           JSON.stringify(runner(5, () => { const x = Fx.perform(Get); return [x, x] }))
+            const putGet = runner(0, () => { Fx.perform(Put, 42); return Fx.perform(Get) }) === 42
+            const putPut = runner(0, () => { Fx.perform(Put, 1); Fx.perform(Put, 9); return Fx.perform(Get) }) ===
+                           runner(0, () => { Fx.perform(Put, 9); return Fx.perform(Get) })
             return { getGet, putGet, putPut, allPassed: getGet && putGet && putPut }
           }
           return {
@@ -768,15 +768,15 @@ fn case_async_body_before_its_first_await() {
     case(
         "async body",
         r#"
-          const Ask = Effect.op("Ask")
-          const value = await Effect.handle(async () => {
-            const a = Effect.perform(Ask, 1)
+          const Ask = Fx.op("Ask")
+          const value = await Fx.handle(async () => {
+            const a = Fx.perform(Ask, 1)
             return a + 1
           }, {
             return(v) { return v * 10 },
             [Ask](v, k) { return k.resume(v + 1) },
           })
-          const failed = await Effect.handle(async () => { throw "no" }, {
+          const failed = await Fx.handle(async () => { throw "no" }, {
             throw(e) { return "caught:" + e },
           })
           return { value, failed }
@@ -793,37 +793,37 @@ fn case_no_capture_across_a_native_boundary() {
     case(
         "boundary",
         r#"
-          const Op = Effect.op("Op")
-          const attempt = (f) => Effect.handle(() => {
+          const Op = Fx.op("Op")
+          const attempt = (f) => Fx.handle(() => {
             try { return "ok:" + f() } catch (e) { return e.name + ":" + e.message.includes("native call boundary") }
           }, { [Op](v, k) { return k.resume(v) } })
           const results = {
-            json: attempt(() => JSON.stringify({ toJSON() { return Effect.perform(Op, 1) } })),
-            sort: attempt(() => [3, 1, 2].sort((a, b) => { Effect.perform(Op, 0); return a - b }).join()),
-            reviver: attempt(() => JSON.parse("[1]", (k, v) => (k === "0" ? Effect.perform(Op, v) : v))[0]),
-            replacer: attempt(() => JSON.stringify({ a: 1 }, (k, v) => (k === "a" ? Effect.perform(Op, v) : v))),
-            assign: attempt(() => Object.assign({}, { get x() { return Effect.perform(Op, 3) } }).x),
-            entries: attempt(() => Object.entries({ get y() { return Effect.perform(Op, 6) } })[0][1]),
+            json: attempt(() => JSON.stringify({ toJSON() { return Fx.perform(Op, 1) } })),
+            sort: attempt(() => [3, 1, 2].sort((a, b) => { Fx.perform(Op, 0); return a - b }).join()),
+            reviver: attempt(() => JSON.parse("[1]", (k, v) => (k === "0" ? Fx.perform(Op, v) : v))[0]),
+            replacer: attempt(() => JSON.stringify({ a: 1 }, (k, v) => (k === "a" ? Fx.perform(Op, v) : v))),
+            assign: attempt(() => Object.assign({}, { get x() { return Fx.perform(Op, 3) } }).x),
+            entries: attempt(() => Object.entries({ get y() { return Fx.perform(Op, 6) } })[0][1]),
             from: attempt(() => Array.from({
               [Symbol.iterator]() {
                 let i = 0
-                return { next() { return i++ < 1 ? { value: Effect.perform(Op, 4), done: false } : { done: true } } }
+                return { next() { return i++ < 1 ? { value: Fx.perform(Op, 4), done: false } : { done: true } } }
               },
             }).join()),
-            valueOf: attempt(() => 1 + { valueOf() { return Effect.perform(Op, 5) } }),
-            toString: attempt(() => `${{ toString() { return Effect.perform(Op, "t") } }}`),
-            key: attempt(() => ({ a: 7 })[{ toString() { return Effect.perform(Op, "a") } }]),
-            spread: attempt(() => ({ ...{ get z() { return Effect.perform(Op, 8) } } }).z),
+            valueOf: attempt(() => 1 + { valueOf() { return Fx.perform(Op, 5) } }),
+            toString: attempt(() => `${{ toString() { return Fx.perform(Op, "t") } }}`),
+            key: attempt(() => ({ a: 7 })[{ toString() { return Fx.perform(Op, "a") } }]),
+            spread: attempt(() => ({ ...{ get z() { return Fx.perform(Op, 8) } } }).z),
           }
           // Wherever the VM runs the call on its own frames, the effect is handled as usual.
-          const plain = Effect.handle(() => {
-            const o = { get x() { return Effect.perform(Op, 2) } }
-            return o.x + [1, 2].map((v) => v * Effect.perform(Op, 10)).reduce((a, b) => a + b)
+          const plain = Fx.handle(() => {
+            const o = { get x() { return Fx.perform(Op, 2) } }
+            return o.x + [1, 2].map((v) => v * Fx.perform(Op, 10)).reduce((a, b) => a + b)
           }, { [Op](v, k) { return k.resume(v) } })
-          const after = Effect.handle(() => Effect.perform(Op, "still works"), { [Op](v, k) { return k.resume(v) } })
+          const after = Fx.handle(() => Fx.perform(Op, "still works"), { [Op](v, k) { return k.resume(v) } })
           // Resuming is different: the continuation's frames go on top of the conversion's, run there and return to
           // it, so a continuation can be resumed (or be the method) inside one.
-          const parked = Effect.handle(() => Effect.perform(Op, 0) + 1, { [Op](v, k) { return k } })
+          const parked = Fx.handle(() => Fx.perform(Op, 0) + 1, { [Op](v, k) { return k } })
           const resumed = [1 + { valueOf: parked }, 1 + { valueOf() { return parked.resume(1) } }]
           return { results, plain, after, resumed }
         "#,
@@ -850,22 +850,22 @@ fn case_continuations_survive_collection() {
             r#"
               let total = 0
               for (let i = 0; i < 300; i++) {
-                const r = Effect.handle(() => {
+                const r = Fx.handle(() => {
                   const o = { i }
                   const xs = [i]
-                  const c = Effect.perform(Choose, [1, 2])
+                  const c = Fx.perform(Choose, [1, 2])
                   xs.push(c)
                   for (let j = 0; j < 20; j++) [j, { j }]
                   return o.i + xs[1]
                 }, { CHOOSE_ALL })
                 total += r[0] + r[1]
               }
-              const Park = Effect.op("Park")
+              const Park = Fx.op("Park")
               const parked = []
               for (let i = 0; i < 50; i++) {
-                Effect.handle(() => {
+                Fx.handle(() => {
                   const box = { i, trail: [i] }
-                  const v = Effect.perform(Park, box)
+                  const v = Fx.perform(Park, box)
                   box.trail.push(v)
                   return box.trail.reduce((a, b) => a + b)
                 }, { [Park](box, k) { parked.push(k); box.i = -1; box.trail.push(1000) } })
@@ -922,14 +922,14 @@ fn across_a_suspend(code: &str) -> Json {
 #[test]
 fn a_suspended_run_resumes_its_continuations() {
     let code = r#"
-      const Ask = Effect.op("Ask")
+      const Ask = Fx.op("Ask")
       let leak, leak2
-      const savedK = Effect.handle(() => {
+      const savedK = Fx.handle(() => {
         const box = { n: 1 }
         const box2 = { n: 2 }
         leak = box
         leak2 = box2
-        const a = Effect.perform(Ask, "q1")
+        const a = Fx.perform(Ask, "q1")
         return a * 100 + box.n * 10 + box2.n
       }, {
         [Ask](_q, k) { return k },
@@ -952,25 +952,25 @@ fn case_copies_of_a_one_shot_continuation_share_its_consumption() {
         "one-shot copies",
         &with_choose(
             r#"
-              const Inner = Effect.op("Inner")
+              const Inner = Fx.op("Inner")
               const attempt = (inner, c) => {
                 try { return "shot" + c + ":" + inner.resume(c) } catch (e) { return "shot" + c + ":" + e.name }
               }
-              const perShot = Effect.handle(() => {
-                const inner = Effect.handle(() => Effect.perform(Inner, 0) + 100, {
+              const perShot = Fx.handle(() => {
+                const inner = Fx.handle(() => Fx.perform(Inner, 0) + 100, {
                   [Inner](v, k) { return k },
                 }, { oneShot: true })
-                const c = Effect.perform(Choose, [1, 2, 3])
+                const c = Fx.perform(Choose, [1, 2, 3])
                 return attempt(inner, c)
               }, { CHOOSE_ALL })
               // The original resumed by the clause before either shot: both copies are used up already.
               let original
-              const afterOriginal = Effect.handle(() => {
-                const inner = Effect.handle(() => Effect.perform(Inner, 0) + 100, {
+              const afterOriginal = Fx.handle(() => {
+                const inner = Fx.handle(() => Fx.perform(Inner, 0) + 100, {
                   [Inner](v, k) { return k },
                 }, { oneShot: true })
                 original = inner
-                const c = Effect.perform(Choose, [1, 2])
+                const c = Fx.perform(Choose, [1, 2])
                 return attempt(inner, c)
               }, {
                 return(v) { return [v] },
@@ -994,13 +994,13 @@ fn case_copies_of_a_one_shot_continuation_share_its_consumption() {
 #[test]
 fn copies_of_a_one_shot_continuation_stay_used_across_a_suspend() {
     let code = r#"
-      const Choose = Effect.op("Choose")
-      const Inner = Effect.op("Inner")
-      const outer = Effect.handle(() => {
-        const inner = Effect.handle(() => Effect.perform(Inner, 0) + 100, {
+      const Choose = Fx.op("Choose")
+      const Inner = Fx.op("Inner")
+      const outer = Fx.handle(() => {
+        const inner = Fx.handle(() => Fx.perform(Inner, 0) + 100, {
           [Inner](v, k) { return k },
         }, { oneShot: true })
-        const c = Effect.perform(Choose, 0)
+        const c = Fx.perform(Choose, 0)
         try { return "shot" + c + ":" + inner.resume(c) } catch (e) { return "shot" + c + ":" + e.name }
       }, { [Choose](v, k) { return k } })
       const spare = outer.clone()
@@ -1040,24 +1040,24 @@ fn case_a_failed_fork_leaves_other_trails_armed() {
         &rt,
         "failed fork",
         r#"
-          const Op = Effect.op("Op")
-          const Fork = Effect.op("Fork")
+          const Op = Fx.op("Op")
+          const Fork = Fx.op("Fork")
           let leak
-          const kept = Effect.handle(() => {
+          const kept = Fx.handle(() => {
             const box = { n: 1 }
             leak = box
-            const v = Effect.perform(Op, 0)
+            const v = Fx.perform(Op, 0)
             return box.n * 10 + v
           }, { [Op](v, k) { return k } })
           // Each fork copies a nested continuation (with a trail) and then fails on a host crossing waiting on a
           // pending promise, which no fork can copy.
-          const fail = () => Effect.handle(() => {
-            const nested = Effect.handle(() => {
+          const fail = () => Fx.handle(() => {
+            const nested = Fx.handle(() => {
               const q = new Promise(() => {})
               touch(q)
-              return Effect.perform(Op, q)
+              return Fx.perform(Op, q)
             }, { [Op](v, k) { return k } })
-            Effect.perform(Fork, 0)
+            Fx.perform(Fork, 0)
             return nested
           }, {
             [Fork](v, k) {
@@ -1101,15 +1101,15 @@ fn case_a_failed_fork_frees_only_its_own_coroutine_records() {
         &rt,
         "failed fork records",
         r#"
-          const Op = Effect.op("Op")
-          const Fork = Effect.op("Fork")
-          const fail = () => Effect.handle(() => {
-            const nested = Effect.handle(async () => {
+          const Op = Fx.op("Op")
+          const Fork = Fx.op("Fork")
+          const fail = () => Fx.handle(() => {
+            const nested = Fx.handle(async () => {
               const q = new Promise(() => {})
               touch(q)
-              return Effect.perform(Op, q)
+              return Fx.perform(Op, q)
             }, { [Op](v, k) { return k } })
-            Effect.perform(Fork, 0)
+            Fx.perform(Fork, 0)
             return nested
           }, {
             [Fork](v, k) {
@@ -1120,7 +1120,7 @@ fn case_a_failed_fork_frees_only_its_own_coroutine_records() {
           const failures = []
           for (let i = 0; i < 8; i++) {
             failures.push(fail())
-            kept.push(Effect.handle(async () => (await Effect.perform(Op, i)) * 2, {
+            kept.push(Fx.handle(async () => (await Fx.perform(Op, i)) * 2, {
               [Op](v, k) { return k },
             }, { oneShot: true }))
           }
@@ -1147,15 +1147,15 @@ fn case_a_shared_generator_is_taken_over_by_every_shot() {
         &with_choose(
             r#"
               function* yields() {
-                const c = Effect.perform(Choose, [1, 2])
+                const c = Fx.perform(Choose, [1, 2])
                 const back = yield c * 10
                 return "done" + back
               }
-              function* returns() { return Effect.perform(Choose, [3, 4]) }
+              function* returns() { return Fx.perform(Choose, [3, 4]) }
               const g = yields()
               const h = returns()
-              const suspended = Effect.handle(() => "v" + g.next().value, { CHOOSE_ALL }, { isolate: true })
-              const done = Effect.handle(() => {
+              const suspended = Fx.handle(() => "v" + g.next().value, { CHOOSE_ALL }, { isolate: true })
+              const done = Fx.handle(() => {
                 const r = h.next()
                 return r.value + ":" + r.done
               }, { CHOOSE_ALL })
@@ -1179,13 +1179,13 @@ fn case_isolate_false_copies_promises_with_their_resolvers() {
     case(
         "isolate false promises",
         r#"
-          const Choose = Effect.op("Choose")
+          const Choose = Fx.op("Choose")
           const shared = []
           let early
-          const promises = Effect.handle(() => {
+          const promises = Fx.handle(() => {
             const { promise, resolve } = Promise.withResolvers()
             early = resolve
-            const c = Effect.perform(Choose, [1, 2])
+            const c = Fx.perform(Choose, [1, 2])
             shared.push(c)
             resolve("shot" + c)
             return promise
@@ -1220,12 +1220,12 @@ fn a_trail_counts_toward_the_heap_limit() {
     let code = |keep: &str| {
         format!(
             r#"
-              const Park = Effect.op("Park")
+              const Park = Fx.op("Park")
               let k, leak
-              Effect.handle(() => {{
+              Fx.handle(() => {{
                 const big = new Uint8Array(400000)
                 leak = big
-                return Effect.perform(Park, 0) + big.length
+                return Fx.perform(Park, 0) + big.length
               }}, {{ [Park](v, kk) {{ {keep} return 0 }} }})
               for (let i = 0; i < 1000; i++) leak[i] = i & 255
               return leak.length
@@ -1249,12 +1249,12 @@ fn a_trail_counts_toward_the_heap_limit() {
 #[test]
 fn dropped_async_captures_free_their_coroutine_records() {
     let code = r#"
-      const Op = Effect.op("Op")
+      const Op = Fx.op("Op")
       let dropped = 0
       for (let i = 0; i < 20000; i++) {
-        const r = Effect.handle(async () => {
+        const r = Fx.handle(async () => {
           const pad = [i, i, i, i]
-          Effect.perform(Op, pad)
+          Fx.perform(Op, pad)
           await null
           return pad
         }, { [Op](v, k) { return "dropped" } })
@@ -1262,8 +1262,8 @@ fn dropped_async_captures_free_their_coroutine_records() {
       }
       let copied = 0
       for (let i = 0; i < 20000; i++) {
-        const r = Effect.handle(async () => {
-          const v = Effect.perform(Op, i)
+        const r = Fx.handle(async () => {
+          const v = Fx.perform(Op, i)
           await null
           return v
         }, { [Op](v, k) { k.resume(v); return "copied" } })
@@ -1287,10 +1287,10 @@ fn case_trail_keys_are_not_reused_while_the_trail_lives() {
             r#"
               let leaks = []
               const holder = {}
-              const r = Effect.handle(() => {
-                const inner = Effect.handle(() => {
+              const r = Fx.handle(() => {
+                const inner = Fx.handle(() => {
                   for (let i = 0; i < 50; i++) leaks.push({ tag: "old" + i })
-                  return Effect.perform(Choose, [0]) + 1
+                  return Fx.perform(Choose, [0]) + 1
                 }, { [Choose](v, k) { return k } })
                 for (const o of leaks) o.tag = "written"
                 leaks = []
@@ -1304,7 +1304,7 @@ fn case_trail_keys_are_not_reused_while_the_trail_lives() {
                     [j, { j }]
                   }
                 }
-                const c = Effect.perform(Choose, [1, 2])
+                const c = Fx.perform(Choose, [1, 2])
                 return inner.resume(c) + inner.resume(c * 10)
               }, { CHOOSE_ALL })
               return { r, kept: holder.keep.length }
@@ -1322,15 +1322,15 @@ fn case_handler_map_keys_keep_their_type_and_the_last_entry_wins() {
     case(
         "map keys",
         r#"
-          const Ret = Effect.named("return")
-          const Thr = Effect.named("throw")
-          const Star = Effect.named("*")
-          const Lex = Effect.op("return")
-          const ops = Effect.handle(() => [
-            Effect.perform(Ret, 1),
-            Effect.perform(Thr, 2),
-            Effect.perform(Star, 3),
-            Effect.perform(Lex, 4),
+          const Ret = Fx.named("return")
+          const Thr = Fx.named("throw")
+          const Star = Fx.named("*")
+          const Lex = Fx.op("return")
+          const ops = Fx.handle(() => [
+            Fx.perform(Ret, 1),
+            Fx.perform(Thr, 2),
+            Fx.perform(Star, 3),
+            Fx.perform(Lex, 4),
           ].join(), new Map([
             [Ret, (v, k) => k.resume("ret" + v)],
             [Thr, (v, k) => k.resume("thr" + v)],
@@ -1338,16 +1338,16 @@ fn case_handler_map_keys_keep_their_type_and_the_last_entry_wins() {
             [Lex, (v, k) => k.resume("lex" + v)],
           ]))
           // A string "return" is still the return clause, and an unhandled named op still falls to "*" from a string.
-          const strings = Effect.handle(() => Effect.perform("Other", 5), new Map([
+          const strings = Fx.handle(() => Fx.perform("Other", 5), new Map([
             ["return", (v) => "returned:" + v],
             ["*", (v, k) => k.resume("wild" + v)],
           ]))
-          const A = Effect.named("A")
-          const lastWins = Effect.handle(() => Effect.perform(A, 1) + Effect.perform("B", 2), new Map([
+          const A = Fx.named("A")
+          const lastWins = Fx.handle(() => Fx.perform(A, 1) + Fx.perform("B", 2), new Map([
             [A, (v, k) => k.resume("first")],
             ["B", (v, k) => k.resume("first")],
             ["A", (v, k) => k.resume("second")],
-            [Effect.named("B"), (v, k) => k.resume("second")],
+            [Fx.named("B"), (v, k) => k.resume("second")],
           ]))
           return { ops, strings, lastWins }
         "#,
@@ -1366,9 +1366,9 @@ fn case_resuming_at_the_stack_limit_is_a_range_error_and_uses_nothing() {
     case(
         "resume depth",
         r#"
-          const Op = Effect.op("Op")
-          const k = Effect.handle(() => Effect.perform(Op, 0) + 1, { [Op](v, k) { return k } }, { oneShot: true })
-          const multi = Effect.handle(() => Effect.perform(Op, 0) + 2, { [Op](v, k) { return k } })
+          const Op = Fx.op("Op")
+          const k = Fx.handle(() => Fx.perform(Op, 0) + 1, { [Op](v, k) { return k } }, { oneShot: true })
+          const multi = Fx.handle(() => Fx.perform(Op, 0) + 2, { [Op](v, k) { return k } })
           function probe(n) { try { return probe(n + 1) } catch (e) { return n } }
           const max = probe(0)
           // As deep as `probe` got: no call is possible there, but `resume` is a built-in, which does not count.
@@ -1435,19 +1435,19 @@ fn nested_trailed_continuation_counts_toward_the_heap_limit() {
     let code = |keep_outer: &str| {
         format!(
             r#"
-              const Inner = Effect.op("Inner")
-              const Outer = Effect.op("Outer")
+              const Inner = Fx.op("Inner")
+              const Outer = Fx.op("Outer")
               let outer, innerLeak, bufLeak
-              Effect.handle(() => {{
-                const inner = Effect.handle(() => {{
+              Fx.handle(() => {{
+                const inner = Fx.handle(() => {{
                   const big = new Uint8Array(250000)
                   bufLeak = big
-                  return Effect.perform(Inner, 0) + big[0]
+                  return Fx.perform(Inner, 0) + big[0]
                 }}, {{ [Inner](_v, kk) {{ return kk }} }})
                 // Populate inner's trail with the 250 KB storage before-image (500 KB live so far).
                 bufLeak[0] = 42
                 innerLeak = inner
-                return Effect.perform(Outer, 0)
+                return Fx.perform(Outer, 0)
               }}, {{ [Outer](_v, kk) {{ {keep_outer} return 0 }} }})
               // Mutating `inner` makes `outer`'s trail deep-clone `inner` (and its 250 KB nested trail -> 750 KB).
               innerLeak.tag = 1
@@ -1474,11 +1474,11 @@ fn parked_frame_extra_args_count_toward_the_heap_limit() {
     let code = |keep: &str| {
         format!(
             r#"
-              const Park = Effect.op("Park")
+              const Park = Fx.op("Park")
               let k
               const args = new Array(15000).fill(1)
-              function park() {{ return Effect.perform(Park, 0) + arguments.length }}
-              Effect.handle(() => park(...args), {{ [Park](_v, kk) {{ {keep} return 0 }} }})
+              function park() {{ return Fx.perform(Park, 0) + arguments.length }}
+              Fx.handle(() => park(...args), {{ [Park](_v, kk) {{ {keep} return 0 }} }})
               let s = 0
               for (let i = 0; i < 500; i++) s += i
               return s + args.length
@@ -1504,16 +1504,16 @@ fn case_pure_reads_do_not_corrupt_or_trigger_trails() {
     case(
         "pure reads",
         r#"
-          const Park = Effect.op("Park")
+          const Park = Fx.op("Park")
           let leakObj, leakParams, leakHeaders
-          const k = Effect.handle(() => {
+          const k = Fx.handle(() => {
             const o = { a: 1, b: [2, 3] }
             const p = new URLSearchParams("x=1&x=2&y=3")
             const h = new Headers([["X-Test", "alpha"], ["Set-Cookie", "a=1"]])
             leakObj = o
             leakParams = p
             leakHeaders = h
-            const tag = Effect.perform(Park, 0)
+            const tag = Fx.perform(Park, 0)
             return [tag, o.a, p.get("x"), p.getAll("x").join(","), h.get("x-test"), h.getSetCookie().join(",")]
           }, { [Park](_v, kk) { return kk } })
           const s = JSON.stringify(leakObj)
@@ -1550,15 +1550,15 @@ fn case_repeated_writes_and_re_arming_keep_exact_before_images() {
     case(
         "repeated writes epoch",
         r#"
-          const Park = Effect.op("Park")
+          const Park = Fx.op("Park")
           let leak, bump
-          const k1 = Effect.handle(() => {
+          const k1 = Fx.handle(() => {
             const box = { n: 1 }
             let c = 10
             leak = box
             bump = (d) => { c += d }
-            const v1 = Effect.perform(Park, "first")
-            const v2 = Effect.perform(Park, "second")
+            const v1 = Fx.perform(Park, "first")
+            const v2 = Fx.perform(Park, "second")
             return [v1, v2, box.n, c]
           }, { [Park](tag, kk) { return { tag, k: kk } } })
           // Many repeated writes in epoch 1 (must keep box.n=1, c=10 in k1's trail).
@@ -1591,24 +1591,24 @@ fn case_many_nested_handlers_and_worlds_reclaim_cleanly() {
     case(
         "many worlds",
         r#"
-          const Op = Effect.op("Op")
+          const Op = Fx.op("Op")
           let sum = 0
           for (let i = 0; i < 4000; i++) {
-            sum += Effect.handle(() => {
+            sum += Fx.handle(() => {
               const o = { v: 1 }
               return o.v
             }, {})
           }
           // Deeply nested handler chain with multi-shot fork at the top.
-          const Choose = Effect.op("Choose")
+          const Choose = Fx.op("Choose")
           function nest(d) {
-            if (d === 0) return Effect.perform(Choose, [1, 2])
-            return Effect.handle(() => {
+            if (d === 0) return Fx.perform(Choose, [1, 2])
+            return Fx.handle(() => {
               const box = { d }
               return nest(d - 1) + box.d
             }, { [Op](v, k) { return k.resume(v) } })
           }
-          const forked = Effect.handle(() => nest(80), {
+          const forked = Fx.handle(() => nest(80), {
             return(v) { return [v] },
             [Choose](opts, k) {
               const out = []
@@ -1622,7 +1622,7 @@ fn case_many_nested_handlers_and_worlds_reclaim_cleanly() {
     );
 }
 
-/// Catching a host failure in `Effect.handle`'s `throw` clause turns it into an ordinary program error, matching
+/// Catching a host failure in `Fx.handle`'s `throw` clause turns it into an ordinary program error, matching
 /// `try / catch`.
 #[test]
 fn handler_throw_clause_receives_host_failure_as_program_error() {
@@ -1638,7 +1638,7 @@ fn handler_throw_clause_receives_host_failure_as_program_error() {
     support::check(
         &rt,
         "uncaught host failure",
-        "return Effect.handle(() => boom(), {})",
+        "return Fx.handle(() => boom(), {})",
         Err(forkscript::DiagnosticKind::Host("Refused".into())),
         &[],
     );
@@ -1647,7 +1647,7 @@ fn handler_throw_clause_receives_host_failure_as_program_error() {
         &rt,
         "throw clause host failure",
         r#"
-          return Effect.handle(() => boom(), {
+          return Fx.handle(() => boom(), {
             throw(e) { throw e },
           })
         "#,
@@ -1659,33 +1659,33 @@ fn handler_throw_clause_receives_host_failure_as_program_error() {
 // ---------- k.abort(), finally unwinding, ResourceGuard & shared shotState ----------
 
 /// `k.abort(reason)` skips user `catch` blocks, runs inner and outer `finally` blocks (and `for...of` iterator
-/// cleanup), restores nested `Effect.handle` worlds without firing their `throw` clauses, and runs remaining
+/// cleanup), restores nested `Fx.handle` worlds without firing their `throw` clauses, and runs remaining
 /// unreleased resource guards' `onAbort` hooks.
 #[test]
 fn case_k_abort_unwinds_finally_skips_catch_and_runs_guard_on_abort() {
     case(
         "k.abort unwind",
         r#"
-          const Pause = Effect.op("Pause")
+          const Pause = Fx.op("Pause")
           const events = []
 
-          // 1. Nested try/catch/finally + nested Effect.handle + for..of iterator close + Effect.guard onAbort
+          // 1. Nested try/catch/finally + nested Fx.handle + for..of iterator close + Fx.guard onAbort
           const iter = {
             [Symbol.iterator]() { return this },
             next() { return { value: 1, done: false } },
             return() { events.push("iter:return"); return { value: undefined, done: true } },
           }
-          const abortOutcome = Effect.handle(() => {
-            const g = Effect.guard({
+          const abortOutcome = Fx.handle(() => {
+            const g = Fx.guard({
               name: "db-conn",
               onAbort(reason) { events.push("guard:abort:" + String(reason)) },
             })
             try {
               try {
                 for (const _x of iter) {
-                  Effect.handle(() => {
+                  Fx.handle(() => {
                     events.push("body:before")
-                    Effect.perform(Pause, "wait")
+                    Fx.perform(Pause, "wait")
                     events.push("body:unreachable")
                   }, {
                     throw(e) { events.push("inner-handle-throw:SHOULD_NOT_RUN:" + String(e)) },
@@ -1717,13 +1717,13 @@ fn case_k_abort_unwinds_finally_skips_catch_and_runs_guard_on_abort() {
 
           // 2. A finally block releasing a guard prevents its onAbort hook from running.
           const releasedEvents = []
-          Effect.handle(() => {
-            const g = Effect.guard({
+          Fx.handle(() => {
+            const g = Fx.guard({
               name: "file",
               onAbort() { releasedEvents.push("SHOULD_NOT_RUN") },
             })
             try {
-              Effect.perform(Pause, 0)
+              Fx.perform(Pause, 0)
             } finally {
               g.release()
               releasedEvents.push("released:" + g.released)
@@ -1732,13 +1732,13 @@ fn case_k_abort_unwinds_finally_skips_catch_and_runs_guard_on_abort() {
 
           // 3. A finally block that executes `return` still stops at ABORT_BARRIER and runs onAbort hooks.
           const returnEvents = []
-          const returnRes = Effect.handle(() => {
-            Effect.guard({
+          const returnRes = Fx.handle(() => {
+            Fx.guard({
               name: "ret-guard",
               onAbort(r) { returnEvents.push("onAbort:" + r) },
             })
             try {
-              Effect.perform(Pause, 0)
+              Fx.perform(Pause, 0)
             } finally {
               returnEvents.push("finally:return")
               return "swallowed"
@@ -1747,13 +1747,13 @@ fn case_k_abort_unwinds_finally_skips_catch_and_runs_guard_on_abort() {
 
           // 4. A finally block that throws a real error still runs remaining onAbort hooks, then rethrows the error.
           const throwEvents = []
-          const throwRes = Effect.handle(() => {
-            Effect.guard({
+          const throwRes = Fx.handle(() => {
+            Fx.guard({
               name: "err-guard",
               onAbort(r) { throwEvents.push("onAbort:" + r) },
             })
             try {
-              Effect.perform(Pause, 0)
+              Fx.perform(Pause, 0)
             } finally {
               throwEvents.push("finally:throw")
               throw new Error("cleanup-boom")
@@ -1778,20 +1778,20 @@ fn case_k_abort_unwinds_finally_skips_catch_and_runs_guard_on_abort() {
     );
 }
 
-/// Linear/affine `Effect.guard` enforcement across multi-shot resumption, `k.clone()`, outer forks (via shared
+/// Linear/affine `Fx.guard` enforcement across multi-shot resumption, `k.clone()`, outer forks (via shared
 /// `shot_state`), and `isolate: false`.
 #[test]
 fn case_resource_guards_and_shared_shot_state() {
     case(
         "resource guards",
         r##"
-          const Pause = Effect.op("Pause")
+          const Pause = Fx.op("Pause")
 
           // 1. oneShotOnly guard allows 1st shot, blocks 2nd shot and k.clone().
-          const oneShot = Effect.handle(() => {
-            const tx = Effect.guard({ name: "linear-tx", oneShotOnly: true })
+          const oneShot = Fx.handle(() => {
+            const tx = Fx.guard({ name: "linear-tx", oneShotOnly: true })
             const meta = [tx.name, tx.oneShotOnly, tx.allowSerialize, tx.released]
-            const x = Effect.perform(Pause, 1)
+            const x = Fx.perform(Pause, 1)
             tx.release()
             return { x, meta, releasedAfter: tx.released }
           }, {
@@ -1807,14 +1807,14 @@ fn case_resource_guards_and_shared_shot_state() {
 
           // 2. Custom onFork hook runs on 2nd+ shots, sharing shot count across k.clone()!
           const forkLog = []
-          const withHooks = Effect.handle(() => {
-            const g = Effect.guard({
+          const withHooks = Fx.handle(() => {
+            const g = Fx.guard({
               name: "custom-res",
               oneShotOnly: true,
               allowSerialize: true,
               onFork(info) { forkLog.push(info.op + "#" + info.shot) },
             })
-            const v = Effect.perform(Pause, 0)
+            const v = Fx.perform(Pause, 0)
             g.release()
             return v
           }, {
@@ -1826,12 +1826,12 @@ fn case_resource_guards_and_shared_shot_state() {
 
           // 3. Releasing a guard in branch 1 does not release it in branch 2 (transactional isolation).
           const isoAbortLog = []
-          const iso = Effect.handle(() => {
-            const g = Effect.guard({
+          const iso = Fx.handle(() => {
+            const g = Fx.guard({
               name: "branch-res",
               onAbort(r) { isoAbortLog.push("aborted:" + r) },
             })
-            const v = Effect.perform(Pause, 0)
+            const v = Fx.perform(Pause, 0)
             if (v === "release") g.release()
             return [v, g.released]
           }, {
@@ -1862,16 +1862,16 @@ fn case_resource_guards_and_shared_shot_state() {
 #[test]
 fn guards_and_abort_survive_a_suspend() {
     let code = r##"
-      const Pause = Effect.op("Pause")
+      const Pause = Fx.op("Pause")
       const log = []
-      const k = Effect.handle(() => {
-        const g = Effect.guard({
+      const k = Fx.handle(() => {
+        const g = Fx.guard({
           name: "surviving",
           onFork(info) { log.push("fork#" + info.shot) },
           onAbort(r) { log.push("abort:" + r) },
         })
         try {
-          const v = Effect.perform(Pause, 0)
+          const v = Fx.perform(Pause, 0)
           g.release()
           return v * 10
         } finally {
@@ -1897,20 +1897,20 @@ fn guards_and_abort_survive_a_suspend() {
 
 // ---------- Async HandlerEnv, .then/thenable propagation, DelimitedScheduler & explorePromises ----------
 
-/// `Effect.perform` after `await` keeps its enclosing dynamic handlers for both one-shot and multi-shot resumes,
+/// `Fx.perform` after `await` keeps its enclosing dynamic handlers for both one-shot and multi-shot resumes,
 /// including multi-shot cloning across nested async helper chains and isolated per-shot state.
 #[test]
 fn case_async_handler_env_after_await_one_shot_and_multi_shot() {
     case(
         "async handler env",
         r#"
-          const Ask = Effect.op("Ask")
-          const Choose = Effect.op("Choose")
+          const Ask = Fx.op("Ask")
+          const Choose = Fx.op("Choose")
 
           // 1. One-shot perform after await with clause transforming resumed promise.
-          const oneShotRes = await Effect.handle(async () => {
+          const oneShotRes = await Fx.handle(async () => {
             await Promise.resolve()
-            const x = Effect.perform(Ask, "q")
+            const x = Fx.perform(Ask, "q")
             await Promise.resolve()
             return x * 2
           }, {
@@ -1920,11 +1920,11 @@ fn case_async_handler_env_after_await_one_shot_and_multi_shot() {
           }, { oneShot: true })
 
           // 2. Multi-shot perform inside an async helper awaited by the handled async body.
-          const helperChain = await Effect.handle(async () => {
+          const helperChain = await Fx.handle(async () => {
             const trace = [3]
             async function helper() {
               await Promise.resolve()
-              const pick = Effect.perform(Choose, [1, 5])
+              const pick = Fx.perform(Choose, [1, 5])
               if (pick === 5) trace.push(5)
               return pick
             }
@@ -1939,7 +1939,7 @@ fn case_async_handler_env_after_await_one_shot_and_multi_shot() {
           })
 
           // 3. Throw clause catches errors thrown after await, and clause throw rejects outer promise.
-          const caughtAfterAwait = await Effect.handle(async () => {
+          const caughtAfterAwait = await Fx.handle(async () => {
             await Promise.resolve()
             throw new Error("after-await")
           }, {
@@ -1948,9 +1948,9 @@ fn case_async_handler_env_after_await_one_shot_and_multi_shot() {
 
           let clauseRejectMsg = ""
           try {
-            await Effect.handle(async () => {
+            await Fx.handle(async () => {
               await Promise.resolve()
-              return Effect.perform(Ask, 0)
+              return Fx.perform(Ask, 0)
             }, {
               [Ask]() { throw new Error("clause-fail") },
             })
@@ -1958,11 +1958,11 @@ fn case_async_handler_env_after_await_one_shot_and_multi_shot() {
             clauseRejectMsg = e.message
           }
 
-          // 4. Sync Effect.handle returning an async helper's promise still propagates handlers across await.
-          const syncWrapper = await Effect.handle(() => {
+          // 4. Sync Fx.handle returning an async helper's promise still propagates handlers across await.
+          const syncWrapper = await Fx.handle(() => {
             async function work() {
               await Promise.resolve()
-              return Effect.perform(Ask, 7) + 3
+              return Fx.perform(Ask, 7) + 3
             }
             return work()
           }, {
@@ -1988,37 +1988,37 @@ fn case_promise_then_catch_finally_and_thenable_handler_propagation() {
     case(
         "promise handler propagation",
         r#"
-          const Ask = Effect.op("Ask")
-          const Log = Effect.op("Log")
+          const Ask = Fx.op("Ask")
+          const Log = Fx.op("Log")
           const logs = []
 
-          const thenRes = await Effect.handle(() => {
+          const thenRes = await Fx.handle(() => {
             return Promise.resolve(5)
-              .then((v) => v + Effect.perform(Ask, "a"))
+              .then((v) => v + Fx.perform(Ask, "a"))
               .then((v) => v * 2)
           }, {
             [Ask](_q, k) { return k.resume(10) },
           })
 
-          const catchRes = await Effect.handle(() => {
+          const catchRes = await Fx.handle(() => {
             return Promise.reject(new Error("boom"))
-              .catch((e) => e.message + ":" + Effect.perform(Ask, "b"))
+              .catch((e) => e.message + ":" + Fx.perform(Ask, "b"))
           }, {
             [Ask](_q, k) { return k.resume("fixed") },
           })
 
-          const finallyRes = await Effect.handle(() => {
+          const finallyRes = await Fx.handle(() => {
             return Promise.resolve("ok").finally(() => {
-              Effect.perform(Log, "in-finally")
+              Fx.perform(Log, "in-finally")
             })
           }, {
             [Log](msg, k) { logs.push(msg); return k.resume(undefined) },
           })
 
-          const thenableRes = await Effect.handle(() => {
+          const thenableRes = await Fx.handle(() => {
             const custom = {
               then(resolve) {
-                const v = Effect.perform(Ask, "thenable")
+                const v = Fx.perform(Ask, "thenable")
                 resolve("t:" + v)
               },
             }
@@ -2027,8 +2027,8 @@ fn case_promise_then_catch_finally_and_thenable_handler_propagation() {
             [Ask](tag, k) { return k.resume(tag.toUpperCase()) },
           })
 
-          const abortInThen = await Effect.handle(() => {
-            return Promise.resolve(1).then(() => Effect.perform(Ask, "stop") + 999)
+          const abortInThen = await Fx.handle(() => {
+            return Promise.resolve(1).then(() => Fx.perform(Ask, "stop") + 999)
           }, {
             [Ask]() { return "short-circuited" },
           })
@@ -2046,17 +2046,17 @@ fn case_promise_then_catch_finally_and_thenable_handler_propagation() {
     );
 }
 
-/// `Effect.runDelimited` captures all microtasks spawned inside its async body so `Effect.Schedule` can control
-/// ordering, and `Effect.explorePromises` exhaustively explores every Promise/await interleaving (finding all 20
+/// `Fx.runDelimited` captures all microtasks spawned inside its async body so `Fx.Schedule` can control
+/// ordering, and `Fx.explorePromises` exhaustively explores every Promise/await interleaving (finding all 20
 /// trajectories and `[110, 125, 135]` on the classic lost-update race).
 #[test]
 fn case_delimited_scheduler_and_explore_promises() {
     case(
         "delimited scheduler",
         r#"
-          // 1. Custom deterministic LIFO schedule via Effect.runDelimited + Effect.Schedule.
+          // 1. Custom deterministic LIFO schedule via Fx.runDelimited + Fx.Schedule.
           const order = []
-          const lifo = Effect.handle(() => Effect.runDelimited(async () => {
+          const lifo = Fx.handle(() => Fx.runDelimited(async () => {
             async function task(name) {
               order.push(name + "1")
               await Promise.resolve()
@@ -2065,14 +2065,14 @@ fn case_delimited_scheduler_and_explore_promises() {
             }
             return await Promise.all([task("A"), task("B")])
           }), {
-            [Effect.Schedule](count, k) { return k.resume(count - 1) },
+            [Fx.Schedule](count, k) { return k.resume(count - 1) },
           })
 
           // 2. Abandoning a delimited computation without resuming k restores the outer scheduler cleanly.
-          const Stop = Effect.op("Stop")
-          const abandoned = Effect.handle(() => Effect.runDelimited(async () => {
+          const Stop = Fx.op("Stop")
+          const abandoned = Fx.handle(() => Fx.runDelimited(async () => {
             await Promise.resolve()
-            Effect.perform(Stop, "abort-delimited")
+            Fx.perform(Stop, "abort-delimited")
             return "unreachable"
           }), {
             [Stop](msg) { return msg },
@@ -2081,7 +2081,7 @@ fn case_delimited_scheduler_and_explore_promises() {
           const afterAbandon = await Promise.resolve("outer-ok")
 
           // 3. Classic lost-update race: Promise.all([deposit(10), deposit(25)]) from balance = 100.
-          const explored = Effect.explorePromises(async () => {
+          const explored = Fx.explorePromises(async () => {
             let balance = 100
             async function deposit(amount) {
               await Promise.resolve()
@@ -2095,7 +2095,7 @@ fn case_delimited_scheduler_and_explore_promises() {
           const uniqueBalances = [...new Set(explored.map((r) => r.value))].sort((a, b) => a - b)
 
           // 4. maxBranches cap limits exploration cleanly.
-          const cappedExplore = Effect.explorePromises(async () => {
+          const cappedExplore = Fx.explorePromises(async () => {
             let x = 0
             async function step(d) {
               const c = x
@@ -2129,20 +2129,20 @@ fn case_delimited_scheduler_and_explore_promises() {
     );
 }
 
-/// Async handler environments and `Effect.explorePromises` survive a suspend and restore across runtimes.
+/// Async handler environments and `Fx.explorePromises` survive a suspend and restore across runtimes.
 #[test]
 fn async_effects_and_delimited_scheduler_survive_a_suspend() {
     let code = r#"
-      const Ask = Effect.op("Ask")
-      const p = Effect.handle(async () => {
+      const Ask = Fx.op("Ask")
+      const p = Fx.handle(async () => {
         const hostVal = await wait()
-        const extra = Effect.perform(Ask, hostVal)
+        const extra = Fx.perform(Ask, hostVal)
         return hostVal + extra
       }, {
         [Ask](v, k) { return k.resume(v * 10) },
       })
       const asyncRes = await p
-      const explored = Effect.explorePromises(async () => {
+      const explored = Fx.explorePromises(async () => {
         let b = 10
         async function add(d) {
           await Promise.resolve()
@@ -2164,8 +2164,8 @@ fn async_effects_and_delimited_scheduler_survive_a_suspend() {
 
 // ---------- Guest 3-level progressive SDK & HostEffect / HostContinuation ----------
 
-/// Full 3-level progressive SDK (`defineEffect`, `returns`, `Effect.intercept`, `Effect.handler`, `Effect.collector`,
-/// `Handlers.use/provide/stack/run/runWith`), including defaulted-parameter arity padding, factories, middleware `next`,
+/// Full 3-level progressive SDK (`Fx.define`, `Fx.intercept`, `Fx.handler`, `Fx.collector`,
+/// `Fx.use/provide/stack/run/runWith`), including defaulted-parameter arity padding, factories, middleware `next`,
 /// multi-shot collectors, and lexical capabilities.
 #[test]
 fn case_three_level_progressive_sdk_and_handlers_pipelines() {
@@ -2173,19 +2173,12 @@ fn case_three_level_progressive_sdk_and_handlers_pipelines() {
         "3-level sdk",
         r#"
           // Define multi-arg effect with defaulted parameter to verify formal parameter count padding!
-          const KV = defineEffect("KV", {
-            get: (key, fallback = "none") => returns(),
-            set: (key, val) => returns(),
-          })
-          const Choose = defineEffect("Choose", {
-            pick: (options) => returns(),
-          })
-          const Vault = defineEffect("Vault", {
-            sign: (msg) => returns(),
-          }, { lexical: true })
+          const KV = Fx.define("KV")
+          const Choose = Fx.define("Choose")
+          const Vault = Fx.define("Vault", { lexical: true })
 
-          // Level 1: Effect.intercept with middleware delegation via `next` and per-run factory state.
-          const baseStore = Effect.intercept(KV, () => {
+          // Level 1: Fx.intercept with middleware delegation via `next` and per-run factory state.
+          const baseStore = Fx.intercept(KV, () => {
             const db = new Map([["a", "alpha"]])
             return {
               get(key, fallback) {
@@ -2197,7 +2190,7 @@ fn case_three_level_progressive_sdk_and_handlers_pipelines() {
               },
             }
           })
-          const upperMiddleware = Effect.intercept(KV, {
+          const upperMiddleware = Fx.intercept(KV, {
             get(key, fallback, next) {
               return String(next(key, fallback)).toUpperCase()
             },
@@ -2206,8 +2199,8 @@ fn case_three_level_progressive_sdk_and_handlers_pipelines() {
             },
           })
 
-          // Level 2: Effect.collector for multi-shot branching (auto wraps return into [v]).
-          const branchAll = Effect.collector(Choose, {
+          // Level 2: Fx.collector for multi-shot branching (auto wraps return into [v]).
+          const branchAll = Fx.collector(Choose, {
             pick(options, k) {
               const out = []
               for (const opt of options) out.push(...k.resume(opt))
@@ -2215,12 +2208,12 @@ fn case_three_level_progressive_sdk_and_handlers_pipelines() {
             },
           })
 
-          // Lexical capability provided through Handlers.provide + runWith.
-          const vaultHandler = Effect.handler(Vault, {
+          // Lexical capability provided through Fx.provide + runWith.
+          const vaultHandler = Fx.handler(Vault, {
             sign(msg, k) { return k.resume("sig:" + msg) },
           })
 
-          const pipeline = Handlers.use(branchAll)
+          const pipeline = Fx.use(branchAll)
             .use(baseStore)
             .use(upperMiddleware)
             .provide("vault", vaultHandler)
@@ -2236,15 +2229,15 @@ fn case_three_level_progressive_sdk_and_handlers_pipelines() {
           }, "run1")
 
           // Lexical Vault cannot be forged by a named effect or string!
-          const forged = Effect.handle(() => {
+          const forged = Fx.handle(() => {
             return vaultHandler.apply(() => Vault.sign("secret"))
           }, {
             ["Vault.sign"]() { return "FORGED" },
-            [Effect.wildcard]() { return "WILDCARD" },
+            [Fx.wildcard]() { return "WILDCARD" },
           })
 
-          // Handlers.stack composes cleanly too.
-          const stacked = Handlers.stack(baseStore, upperMiddleware).run((k) => KV.get(k), "a")
+          // Fx.stack composes cleanly too.
+          const stacked = Fx.stack(baseStore, upperMiddleware).run((k) => KV.get(k), "a")
 
           return { results, forged, stacked }
         "#,
@@ -2293,7 +2286,7 @@ fn host_effects_comodels_and_continuations() {
                 })),
             )]
         })
-        .effects(|_| {
+        .fx(|_| {
             [
                 // 1. Tail-resumptive sync HostFunction comodel
                 (
@@ -2375,14 +2368,14 @@ fn host_effects_comodels_and_continuations() {
 
     // Test 1 & 2: sync + async tail-resumptive comodels + guest handler shadowing.
     let comodel_code = r#"
-      const M = defineEffect("Math", { double: (n) => returns() })
-      const N = defineEffect("Net", { fetch: (p) => returns() })
+      const M = Fx.define("Math")
+      const N = Fx.define("Net")
       const a = M.double(21)
       const b = await N.fetch("/ok")
-      const shadowed = Effect.handler(M, {
+      const shadowed = Fx.handler(M, {
         double(n, k) { return k.resume(n * 100) },
       }).apply(() => M.double(5))
-      const rawShadowed = Effect.handle(() => Effect.perform("Math.double", 5), {
+      const rawShadowed = Fx.handle(() => Fx.perform("Math.double", 5), {
         ["Math.double"](n, k) { return k.resume(n * 100) },
       })
       return { a, b, shadowed, rawShadowed }
@@ -2394,7 +2387,7 @@ fn host_effects_comodels_and_continuations() {
 
     // Test 3: multi-shot branching directly from Rust HostEffect::new with isolated per-branch guest state!
     let branch_code = r#"
-      const B = defineEffect("HostBranch", { choose: (opts) => returns() })
+      const B = Fx.define("HostBranch")
       const log = ["start"]
       const pick = B.choose([10, 20, 30])
       log.push(pick)
@@ -2415,7 +2408,7 @@ fn host_effects_comodels_and_continuations() {
 
     // Test 4: async HostEffect::new_async with approve (resume), throw (caught in guest), and abort (finally + guard)!
     let approve_code = r#"
-      const Approval = defineEffect("Approval", { request: (m) => returns() })
+      const Approval = Fx.define("Approval")
       const ans = Approval.request("approve")
       return "got:" + ans
     "#;
@@ -2425,7 +2418,7 @@ fn host_effects_comodels_and_continuations() {
     );
 
     let throw_code = r#"
-      const Approval = defineEffect("Approval", { request: (m) => returns() })
+      const Approval = Fx.define("Approval")
       try {
         Approval.request("throw")
         return "unreachable"
@@ -2440,9 +2433,9 @@ fn host_effects_comodels_and_continuations() {
 
     abort_log.lock().unwrap().clear();
     let abort_code = r#"
-      const Approval = defineEffect("Approval", { request: (m) => returns() })
-      Effect.handle(() => {
-        Effect.guard({
+      const Approval = Fx.define("Approval")
+      Fx.handle(() => {
+        Fx.guard({
           name: "host-lock",
           onAbort(r) { record("guard:" + r) },
         })
@@ -2480,12 +2473,12 @@ fn guest_async_handler_guard_and_sdk_regressions() {
     case(
         "shallow across await",
         r#"
-          const Op = Effect.op("Op")
-          return await Effect.handle(async () => {
-            return await Effect.handle(async () => {
-              const a = Effect.perform(Op, 1)
+          const Op = Fx.op("Op")
+          return await Fx.handle(async () => {
+            return await Fx.handle(async () => {
+              const a = Fx.perform(Op, 1)
               await Promise.resolve()
-              const b = Effect.perform(Op, 2)
+              const b = Fx.perform(Op, 2)
               return [a, b]
             }, {
               [Op](v, k) { return k.resume("inner:" + v) },
@@ -2501,15 +2494,15 @@ fn guest_async_handler_guard_and_sdk_regressions() {
     case(
         "async return outer handler",
         r#"
-          const Log = Effect.op("Log")
+          const Log = Fx.op("Log")
           const logs = []
-          const res = await Effect.handle(async () => {
-            return await Effect.handle(async () => {
+          const res = await Fx.handle(async () => {
+            return await Fx.handle(async () => {
               await Promise.resolve()
               return 21
             }, {
               return(v) {
-                Effect.perform(Log, "ret:" + v)
+                Fx.perform(Log, "ret:" + v)
                 return v * 2
               },
             })
@@ -2528,17 +2521,17 @@ fn guest_async_handler_guard_and_sdk_regressions() {
     case(
         "stale is_base on woken coroutine",
         r#"
-          const Tag = Effect.op("Tag")
+          const Tag = Fx.op("Tag")
           async function multiAwait() {
             await Promise.resolve()
-            const fromDelim = await Effect.handle(
+            const fromDelim = await Fx.handle(
               () =>
-                Effect.runDelimited(async () => {
+                Fx.runDelimited(async () => {
                   await Promise.resolve()
-                  const r = await Effect.handle(
+                  const r = await Fx.handle(
                     async () => {
                       await Promise.resolve()
-                      return Effect.perform(Tag, "ok")
+                      return Fx.perform(Tag, "ok")
                     },
                     {
                       [Tag](v, k) {
@@ -2549,7 +2542,7 @@ fn guest_async_handler_guard_and_sdk_regressions() {
                   return r
                 }),
               {
-                [Effect.Schedule](_n, k) {
+                [Fx.Schedule](_n, k) {
                   return k.resume(0)
                 },
               },
@@ -2565,10 +2558,10 @@ fn guest_async_handler_guard_and_sdk_regressions() {
     case(
         "delimited cleanup on throw and abort",
         r#"
-          const Pause = Effect.op("Pause")
+          const Pause = Fx.op("Pause")
           let caughtErr = null
           try {
-            Effect.runDelimited(async () => {
+            Fx.runDelimited(async () => {
               await Promise.resolve()
               throw new Error("boom-inline")
             })
@@ -2577,10 +2570,10 @@ fn guest_async_handler_guard_and_sdk_regressions() {
           }
           const afterThrow = await Promise.resolve("root-ok-1")
 
-          Effect.handle(() => {
-            Effect.runDelimited(async () => {
+          Fx.handle(() => {
+            Fx.runDelimited(async () => {
               await Promise.resolve()
-              Effect.perform(Pause, 0)
+              Fx.perform(Pause, 0)
             })
           }, {
             [Pause](_v, k) {
@@ -2602,20 +2595,20 @@ fn guest_async_handler_guard_and_sdk_regressions() {
     case(
         "async finally during abort",
         r#"
-          const Pause = Effect.op("Pause")
+          const Pause = Fx.op("Pause")
           const log = []
-          const abortPromise = Effect.handle(() => {
+          const abortPromise = Fx.handle(() => {
             const p = (async () => {
-              const g1 = Effect.guard({
+              const g1 = Fx.guard({
                 name: "released-in-finally",
                 onAbort() { log.push("g1:SHOULD_NOT_RUN") },
               })
-              Effect.guard({
+              Fx.guard({
                 name: "unreleased",
                 onAbort(r) { log.push("g2:abort:" + r) },
               })
               try {
-                Effect.perform(Pause, 0)
+                Fx.perform(Pause, 0)
               } finally {
                 log.push("finally:before-await")
                 await Promise.resolve()
@@ -2643,13 +2636,13 @@ fn guest_async_handler_guard_and_sdk_regressions() {
     case(
         "one-shot abort bumps shared shot_state",
         r#"
-          const Outer = Effect.op("Outer")
-          const Inner = Effect.op("Inner")
-          const out = Effect.handle(() => {
-            const k = Effect.handle(() => Effect.perform(Inner, 0), {
+          const Outer = Fx.op("Outer")
+          const Inner = Fx.op("Inner")
+          const out = Fx.handle(() => {
+            const k = Fx.handle(() => Fx.perform(Inner, 0), {
               [Inner](_v, kk) { return kk },
             }, { oneShot: true })
-            const branch = Effect.perform(Outer, 0)
+            const branch = Fx.perform(Outer, 0)
             if (branch === "first") {
               k.abort("done")
               return "aborted"
@@ -2669,38 +2662,44 @@ fn guest_async_handler_guard_and_sdk_regressions() {
         json!(["aborted", "refused:TypeError"]),
     );
 
-    // 7. SDK arity tampering cannot OOM/pad arbitrarily, forged `$effTuple` stays one arg, `defineEffect` rejects fn.
+    // 7. Namespace tampering cannot redirect handlers or pad arbitrarily, forged `$effTuple` stays one arg, and
+    //    `Fx.define` rejects a function.
     case(
         "sdk hardening arity and tuple",
         r#"
           let fnErr = null
           try {
-            defineEffect("Bad", () => {})
+            Fx.define(() => {})
           } catch (e) {
             fnErr = e.name
           }
-          const Calc = defineEffect("Calc", {
-            add: (a, b) => returns(),
-          })
-          // Tamper with public $arity property: runtime must ignore it and use private EffectOp arity.
-          Calc.$arity.add = 1e12
-          const r1 = Effect.handler(Calc, {
+          const Calc = Fx.define("Calc")
+          const add = Calc.add
+          // Tamper with the frozen namespace: replacing, deleting or adding members cannot change what it performs.
+          try { Calc.add = () => "forged" } catch (e) {}
+          try { delete Calc.add } catch (e) {}
+          try { Calc.extra = 1 } catch (e) {}
+          try { Calc.add.arity = 1e12 } catch (e) {}
+          // `Calc.extra` reads as the lazily made operation, never the assigned 1.
+          const intact = Calc.add === add && Object.isFrozen(Calc) && typeof Calc.extra === "function"
+          const r1 = Fx.handler(Calc, {
             add(a, b, k) { return k.resume([a, b, arguments.length]) },
           }).apply(() => Calc.add(3))
-          // Raw Effect.perform with a forged $effTuple object must deliver it intact as 1 arg, not unpack it.
+          // Raw Fx.perform with a forged $effTuple object must deliver it intact as 1 arg, not unpack it.
           const forged = { $effTuple: true, args: [10, 20, 30] }
-          const r2 = Effect.handler(Calc, {
+          const r2 = Fx.handler(Calc, {
             add(a, b, k) {
               return k.resume({
                 isForged: a && a.$effTuple === true && a.args.length === 3,
                 bIsUndef: b === undefined,
               })
             },
-          }).apply(() => Effect.perform(Calc.$ops.add, forged))
-          return { fnErr, r1, r2 }
+          }).apply(() => Fx.perform("Calc.add", forged))
+          return { fnErr, intact, r1, r2 }
         "#,
         json!({
             "fnErr": "TypeError",
+            "intact": true,
             "r1": [3, null, 3],
             "r2": { "isForged": true, "bIsUndef": true },
         }),
@@ -2710,16 +2709,16 @@ fn guest_async_handler_guard_and_sdk_regressions() {
     case(
         "implicit root guard survives gc",
         r#"
-          const Pause = Effect.op("Pause")
+          const Pause = Fx.op("Pause")
           const log = []
-          Effect.handle(() => {
-            Effect.guard({
+          Fx.handle(() => {
+            Fx.guard({
               name: "implicit",
               onAbort(r) { log.push("aborted:" + r) },
             })
             // Churn heap so incremental GC runs while guard has no guest variable reference.
             for (let i = 0; i < 3000; i++) ({ n: i, s: "x" + i })
-            Effect.perform(Pause, 0)
+            Fx.perform(Pause, 0)
           }, {
             [Pause](_v, k) {
               k.abort("gc-ok")
@@ -2758,7 +2757,7 @@ fn host_effect_abort_timeout_suspender_and_boundary_regressions() {
                 })),
             )]
         })
-        .effects(|_run| {
+        .fx(|_run| {
             [
                 (
                     "Ctrl.abortOnce",
@@ -2801,9 +2800,9 @@ fn host_effect_abort_timeout_suspender_and_boundary_regressions() {
     let res = rt
         .execute(
             r#"
-              Effect.guard({ name: "root-g", onAbort(r) { record("guard:" + r) } })
+              Fx.guard({ name: "root-g", onAbort(r) { record("guard:" + r) } })
               try {
-                Effect.perform("Ctrl.abortOnce", 0)
+                Fx.perform("Ctrl.abortOnce", 0)
               } finally {
                 record("finally")
               }
@@ -2818,7 +2817,7 @@ fn host_effect_abort_timeout_suspender_and_boundary_regressions() {
     assert_eq!(*log.lock().unwrap(), vec!["finally", "guard:first"]);
 
     // 2. Pending HostEffect::new_async respects timeout_ms (does not hang).
-    let timed_out = rt.execute(r#"return Effect.perform("Ctrl.hang", 0)"#);
+    let timed_out = rt.execute(r#"return Fx.perform("Ctrl.hang", 0)"#);
     assert_eq!(
         timed_out.result.unwrap_err().kind,
         forkscript::DiagnosticKind::TimeoutExceeded
@@ -2826,7 +2825,7 @@ fn host_effect_abort_timeout_suspender_and_boundary_regressions() {
 
     // 3. Pending HostEffect::new_async answers Suspender cleanly instead of stranding it.
     let prog = rt.program(
-        r#"return Effect.perform("Ctrl.hang", 0)"#,
+        r#"return Fx.perform("Ctrl.hang", 0)"#,
         &forkscript::ProgramOptions::default(),
     );
     let susp = prog.suspender();
@@ -2846,7 +2845,7 @@ fn host_effect_abort_timeout_suspender_and_boundary_regressions() {
         .execute(
             r#"
               const obj = { get x() { return 41 + 1 } }
-              const back = Effect.perform("Ctrl.echo", obj)
+              const back = Fx.perform("Ctrl.echo", obj)
               return back.x
             "#,
         )
@@ -2862,7 +2861,7 @@ fn host_effect_abort_timeout_suspender_and_boundary_regressions() {
           err.name = {
             toString() {
               try {
-                Effect.perform("Ctrl.echo", 1)
+                Fx.perform("Ctrl.echo", 1)
                 record("bad")
               } catch (e) {
                 record("refused:" + e.name)
@@ -2880,10 +2879,10 @@ fn host_effect_abort_timeout_suspender_and_boundary_regressions() {
     let offload_code = r#"
       let s = 0
       for (let i = 0; i < 40000; i++) s += (i & 7)
-      const got = Effect.perform("Ctrl.echo", s)
+      const got = Fx.perform("Ctrl.echo", s)
       return got
     "#;
-    let rt_long = Runtime::make().effects(|_run| {
+    let rt_long = Runtime::make().fx(|_run| {
         [(
             "Ctrl.echo",
             HostEffect::new(|arg, k, _call| Ok(k.resume(arg).result.unwrap().to_host())),
@@ -2914,7 +2913,7 @@ fn host_effect_abort_timeout_suspender_and_boundary_regressions() {
 
 // ---------- Authenticated portable continuations (guest & host) ----------
 
-/// Guest `k.toBytes()` / `Continuation.fromBytes(bytes)` (and `Effect.serialize` / `Effect.deserialize`) preserve
+/// Guest `k.toBytes()` / `Continuation.fromBytes(bytes)` (and `Fx.serialize` / `Fx.deserialize`) preserve
 /// capture-time trail isolation, nested handler markers, async frames, BigInts, typed arrays, lexical ops, and
 /// `ResourceGuard` `allowSerialize` / `onSuspend` contracts.
 #[test]
@@ -2922,13 +2921,13 @@ fn case_guest_continuation_to_bytes_and_from_bytes() {
     case(
         "guest continuation serialization",
         r#"
-          const Pause = Effect.op("Pause")
-          const Inner = Effect.op("Inner")
-          const Lex = Effect.op("Secret")
+          const Pause = Fx.op("Pause")
+          const Inner = Fx.op("Inner")
+          const Lex = Fx.op("Secret")
 
           // 1. Multi-shot continuation with post-capture mutations, nested handler, BigInt, Map, Uint8Array, lexical op.
           let leakBox, bumpCell
-          const savedBytes = Effect.handle(() => {
+          const savedBytes = Fx.handle(() => {
             const box = { n: 10 }
             let count = 5
             const big = 9007199254740993n
@@ -2936,10 +2935,10 @@ fn case_guest_continuation_to_bytes_and_from_bytes() {
             const m = new Map([["a", 1]])
             leakBox = box
             bumpCell = () => { count += 100 }
-            return Effect.handle(() => {
-              const x = Effect.perform(Pause, "go")
-              const y = Effect.perform(Inner, x)
-              const z = Effect.perform(Lex, 7)
+            return Fx.handle(() => {
+              const x = Fx.perform(Pause, "go")
+              const y = Fx.perform(Inner, x)
+              const z = Fx.perform(Lex, 7)
               box.n += x
               buf[0] += x
               return [box.n, count, String(big + BigInt(x)), buf[0], m.get("a"), y, z]
@@ -2964,25 +2963,25 @@ fn case_guest_continuation_to_bytes_and_from_bytes() {
           const shot1 = restored.resume(3)
           const shot2 = restored.resume(4)
 
-          // Also check Effect.deserialize alias and 1-bit tamper rejection.
+          // Also check Fx.deserialize alias and 1-bit tamper rejection.
           const tampered = new Uint8Array(savedBytes)
           tampered[tampered.length - 1] ^= 1
           let tamperErr = ""
           try {
-            Effect.deserialize(tampered)
+            Fx.deserialize(tampered)
           } catch (e) {
             tamperErr = e.name
           }
 
           // 2. Async continuation serialization across await.
-          const asyncRes = await Effect.handle(async () => {
+          const asyncRes = await Fx.handle(async () => {
             const a = await Promise.resolve(10)
-            const b = Effect.perform(Pause, a)
+            const b = Fx.perform(Pause, a)
             const c = await Promise.resolve(b + 5)
             return a + b + c
           }, {
             [Pause](v, k) {
-              const bytes = Effect.serialize(k)
+              const bytes = Fx.serialize(k)
               const k2 = Continuation.fromBytes(bytes)
               return k2.resume(v * 2)
             },
@@ -2990,9 +2989,9 @@ fn case_guest_continuation_to_bytes_and_from_bytes() {
 
           // 3. ResourceGuard allowSerialize: false refusal vs allowSerialize: true + onSuspend hook.
           let guardRefused = ""
-          Effect.handle(() => {
-            Effect.guard({ name: "socket", allowSerialize: false })
-            return Effect.perform(Pause, 0)
+          Fx.handle(() => {
+            Fx.guard({ name: "socket", allowSerialize: false })
+            return Fx.perform(Pause, 0)
           }, {
             [Pause](_v, k) {
               try {
@@ -3004,13 +3003,13 @@ fn case_guest_continuation_to_bytes_and_from_bytes() {
           })
 
           const suspendLog = []
-          const guardOk = Effect.handle(() => {
-            const g = Effect.guard({
+          const guardOk = Fx.handle(() => {
+            const g = Fx.guard({
               name: "tx",
               allowSerialize: true,
               onSuspend(info) { suspendLog.push("suspend:" + info.op) },
             })
-            const v = Effect.perform(Pause, 0)
+            const v = Fx.perform(Pause, 0)
             g.release()
             return v + 1
           }, {
@@ -3023,13 +3022,13 @@ fn case_guest_continuation_to_bytes_and_from_bytes() {
           // 4. Aborted continuation & consumed one-shot continuation refuse toBytes().
           let abortedSer = ""
           let consumedSer = ""
-          Effect.handle(() => Effect.perform(Pause, 0), {
+          Fx.handle(() => Fx.perform(Pause, 0), {
             [Pause](_v, k) {
               k.abort("done")
               try { k.toBytes() } catch (e) { abortedSer = e.name }
             },
           })
-          Effect.handle(() => Effect.perform(Pause, 0), {
+          Fx.handle(() => Fx.perform(Pause, 0), {
             [Pause](_v, k) {
               k.resume(1)
               try { k.toBytes() } catch (e) { consumedSer = e.name }
@@ -3071,11 +3070,11 @@ fn guest_continuation_cross_run_and_security() {
     use forkscript::Data;
     let key = b"shared-forkscript-continuation-key-32b!";
     let program = r#"
-      const Pause = Effect.op("Pause")
+      const Pause = Fx.op("Pause")
       if (mode === "save") {
-        const bytes = Effect.handle(() => {
+        const bytes = Fx.handle(() => {
           const base = 100
-          const x = Effect.perform(Pause, "need")
+          const x = Fx.perform(Pause, "need")
           return base + x * 3
         }, {
           [Pause](_arg, k) { return Array.from(k.toBytes()) },
@@ -3138,10 +3137,10 @@ fn guest_continuation_cross_run_and_security() {
     let host_cap = rt_host
         .execute(
             r#"
-              const P = Effect.op("P")
-              return Effect.handle(() => {
+              const P = Fx.op("P")
+              return Fx.handle(() => {
                 const fnRef = hostFn
-                const x = Effect.perform(P, 0)
+                const x = Fx.perform(P, 0)
                 return fnRef() + x
               }, {
                 [P](_v, k) {
@@ -3186,14 +3185,14 @@ fn host_continuation_to_bytes_and_hot_swap() {
     };
 
     let code = r#"
-      const g = Effect.guard({
+      const g = Fx.guard({
         name: "lock",
         onAbort(r) { log("guard:" + r) },
       })
       try {
-        const draft = Effect.perform("LLM.gen", "hello")
-        const approved = Effect.perform("Gate.approve", draft)
-        const polished = Effect.perform("LLM.gen", approved)
+        const draft = Fx.perform("LLM.gen", "hello")
+        const approved = Fx.perform("Gate.approve", draft)
+        const polished = Fx.perform("LLM.gen", approved)
         g.release()
         return { draft, approved, polished }
       } catch (e) {
@@ -3208,7 +3207,7 @@ fn host_continuation_to_bytes_and_hot_swap() {
     let rt1 = Runtime::make()
         .continuation_key(key)
         .globals(make_globals())
-        .effects(move |_| {
+        .fx(move |_| {
             let cap = saved_capture.clone();
             [
                 (
@@ -3243,7 +3242,7 @@ fn host_continuation_to_bytes_and_hot_swap() {
     let rt2 = Runtime::make()
         .continuation_key(key)
         .globals(make_globals())
-        .effects(|_| {
+        .fx(|_| {
             [(
                 "LLM.gen",
                 HostEffect::from(HostFunction::new(|args, _| {
@@ -3351,17 +3350,17 @@ fn case_guest_continuation_serialization_edge_cases() {
     case(
         "guest continuation serialization edge cases",
         r#"
-          const Op = Effect.op("Op")
-          const Inner = Effect.op("Inner")
-          const Outer = Effect.op("Outer")
+          const Op = Fx.op("Op")
+          const Inner = Fx.op("Inner")
+          const Outer = Fx.op("Outer")
 
           // 1. Closure-captured local inside parked frame AND suspended generator (`cell_slots` remapping).
           let donorBump
-          const cellBytes = Effect.handle(() => {
+          const cellBytes = Fx.handle(() => {
             let x = 10
             const inc = () => ++x
             donorBump = () => { x += 100 }
-            const v = Effect.perform(Op, 0)
+            const v = Fx.perform(Op, 0)
             const a = inc()
             return [x, v, a]
           }, { [Op](_v, k) { return k.toBytes() } })
@@ -3374,10 +3373,10 @@ fn case_guest_continuation_serialization_edge_cases() {
             let g = 5
             const bump = () => ++g
             yield bump()
-            const d = Effect.perform(Op, 0)
+            const d = Fx.perform(Op, 0)
             yield g + d + bump()
           }
-          const genBytes = Effect.handle(() => {
+          const genBytes = Fx.handle(() => {
             const it = cellGen()
             const first = it.next().value
             const second = it.next().value
@@ -3389,17 +3388,17 @@ fn case_guest_continuation_serialization_edge_cases() {
 
           // 2. Nested live multi-shot continuation stays armed on restore and sweeping it never disarms outer!
           let innerLeak
-          const nestedBytes = Effect.handle(() => {
+          const nestedBytes = Fx.handle(() => {
             const outerBox = { v: 1 }
-            const kInner = Effect.handle(() => {
+            const kInner = Fx.handle(() => {
               const innerBox = { n: 10 }
               innerLeak = innerBox
-              const d = Effect.perform(Inner, 0)
+              const d = Fx.perform(Inner, 0)
               innerBox.n += d
               return innerBox.n
             }, { [Inner](_v, k) { return k } })
             innerLeak.n = 99
-            const tag = Effect.perform(Outer, 0)
+            const tag = Fx.perform(Outer, 0)
             outerBox.v += tag
             return [outerBox.v, kInner.resume(3), kInner.resume(4)]
           }, { [Outer](_v, k) { return k.toBytes() } })
@@ -3409,9 +3408,9 @@ fn case_guest_continuation_serialization_edge_cases() {
 
           // 3. Preserved `used` & `shot_state` enforce `oneShotOnly` and `onFork` shot numbering after fromBytes().
           let forkedAfterSerErr = ""
-          Effect.handle(() => {
-            const g = Effect.guard({ name: "lin", oneShotOnly: true, allowSerialize: true })
-            const v = Effect.perform(Op, 0)
+          Fx.handle(() => {
+            const g = Fx.guard({ name: "lin", oneShotOnly: true, allowSerialize: true })
+            const v = Fx.perform(Op, 0)
             g.release()
             return v
           }, {
@@ -3421,14 +3420,14 @@ fn case_guest_continuation_serialization_edge_cases() {
               try { k2.resume("second") } catch (e) { forkedAfterSerErr = e.name }
             },
           })
-          const forkEvents = Effect.handle(() => {
-            const seen = Effect.shared(0)
-            const g = Effect.guard({
+          const forkEvents = Fx.handle(() => {
+            const seen = Fx.shared(0)
+            const g = Fx.guard({
               name: "hooked",
               allowSerialize: true,
               onFork(info) { seen.value = info.shot },
             })
-            const v = Effect.perform(Op, 0)
+            const v = Fx.perform(Op, 0)
             g.release()
             return [v, seen.value]
           }, {
@@ -3439,11 +3438,11 @@ fn case_guest_continuation_serialization_edge_cases() {
             },
           })
 
-          // 4. Async handler `toBytes()` works even when outer `Effect.handle(async ...)` is awaited by caller!
+          // 4. Async handler `toBytes()` works even when outer `Fx.handle(async ...)` is awaited by caller!
           let asyncSaved
-          const asyncHandled = await Effect.handle(async () => {
+          const asyncHandled = await Fx.handle(async () => {
             const a = await Promise.resolve(7)
-            const b = Effect.perform(Op, a)
+            const b = Fx.perform(Op, a)
             return a + b
           }, {
             [Op](v, k) {
@@ -3455,15 +3454,15 @@ fn case_guest_continuation_serialization_edge_cases() {
 
           // 5. `onSuspend` hook aborting `k` causes `toBytes()` to throw TypeError instead of sealing aborted `k`.
           let abortInHookErr = ""
-          Effect.handle(() => {
+          Fx.handle(() => {
             let capturedK
-            return Effect.handle(() => {
-              Effect.guard({
+            return Fx.handle(() => {
+              Fx.guard({
                 name: "sabotage",
                 allowSerialize: true,
                 onSuspend() { capturedK.abort("mid-hook") },
               })
-              return Effect.perform(Op, 0)
+              return Fx.perform(Op, 0)
             }, {
               [Op](_v, k) {
                 capturedK = k
@@ -3515,9 +3514,9 @@ fn host_continuation_security_and_isolation() {
 
     // 1. Same-width literal substitution (+10 vs +20) MUST be rejected by `vm_program_digest`.
     let prog_a = r#"
-      const P = Effect.op("P")
+      const P = Fx.op("P")
       if (mode === "save") {
-        return Effect.handle(() => Effect.perform(P, 0) + 10, { [P](_, k) { return Array.from(k.toBytes()) } })
+        return Fx.handle(() => Fx.perform(P, 0) + 10, { [P](_, k) { return Array.from(k.toBytes()) } })
       }
       return Continuation.fromBytes(new Uint8Array(saved)).resume(5)
     "#;
@@ -3545,7 +3544,7 @@ fn host_continuation_security_and_isolation() {
     // 2. Receiver tighter `max_heap_bytes` ceiling is enforced by `resume_continuation`.
     let saved_host: Arc<std::sync::Mutex<Option<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(None));
     let cap_host = saved_host.clone();
-    let rt_unlim = Runtime::make().continuation_key(key).effects(move |_| {
+    let rt_unlim = Runtime::make().continuation_key(key).fx(move |_| {
         let cap = cap_host.clone();
         [(
             "Gate.wait",
@@ -3557,7 +3556,7 @@ fn host_continuation_security_and_isolation() {
     });
     let _ = rt_unlim.execute(
         r#"
-          const n = Effect.perform("Gate.wait", 0)
+          const n = Fx.perform("Gate.wait", 0)
           const big = new Uint8Array(n)
           return big.length
         "#,
@@ -3578,7 +3577,7 @@ fn host_continuation_security_and_isolation() {
     // 3. Failed `install_host_action` (HostValue::FunctionMarker) does NOT increment `used` or re-invoke handler!
     let invocations = Arc::new(AtomicUsize::new(0));
     let inv_c = invocations.clone();
-    let rt_bad_resume = Runtime::make().effects(move |_| {
+    let rt_bad_resume = Runtime::make().fx(move |_| {
         let inv = inv_c.clone();
         [(
             "Gate.bad",
@@ -3599,7 +3598,7 @@ fn host_continuation_security_and_isolation() {
         )]
     });
     let bad_res = rt_bad_resume
-        .execute(r#"return Effect.perform("Gate.bad", 0) + 1"#)
+        .execute(r#"return Fx.perform("Gate.bad", 0) + 1"#)
         .json()
         .unwrap();
     assert_eq!(
@@ -3626,7 +3625,7 @@ fn host_continuation_security_and_isolation() {
                 )),
             )]
         })
-        .effects(|_| {
+        .fx(|_| {
             [(
                 "Gate.abortNow",
                 HostEffect::new(|_, k, _| {
@@ -3639,7 +3638,7 @@ fn host_continuation_security_and_isolation() {
         .execute(
             r#"
               const p = slowJob()
-              Effect.perform("Gate.abortNow", 0)
+              Fx.perform("Gate.abortNow", 0)
               return await p
             "#,
         )
@@ -3651,7 +3650,7 @@ fn host_continuation_security_and_isolation() {
     // 5. Hot-swapping an in-flight idempotent `HostEffect::Fn` to a sync `HostFunction` fails cleanly (no panic!).
     let saved_swap: Arc<std::sync::Mutex<Option<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(None));
     let cap_swap = saved_swap.clone();
-    let rt_swap1 = Runtime::make().continuation_key(key).effects(move |_| {
+    let rt_swap1 = Runtime::make().continuation_key(key).fx(move |_| {
         let cap = cap_swap.clone();
         [
             (
@@ -3674,8 +3673,8 @@ fn host_continuation_security_and_isolation() {
     });
     let _ = rt_swap1.execute(
         r#"
-          const pending = Effect.perform("Net.get", "url")
-          Effect.perform("Gate.pause", 0)
+          const pending = Fx.perform("Net.get", "url")
+          Fx.perform("Gate.pause", 0)
           try {
             return await pending
           } catch (e) {
@@ -3684,7 +3683,7 @@ fn host_continuation_security_and_isolation() {
         "#,
     );
     let swap_bytes = saved_swap.lock().unwrap().clone().expect("swap bytes");
-    let rt_swap2 = Runtime::make().continuation_key(key).effects(|_| {
+    let rt_swap2 = Runtime::make().continuation_key(key).fx(|_| {
         [(
             "Net.get",
             HostEffect::from(HostFunction::new(|_, _| Ok(HostValue::from("sync")))),
@@ -3701,5 +3700,57 @@ fn host_continuation_security_and_isolation() {
             .unwrap()
             .contains("not compatible for replay"),
         "got {swap_res}"
+    );
+}
+
+// ---------- Fx.define: type-only namespaces ----------
+
+/// `Fx.define(namespace, options?)`: a namespace makes each operation as it is read, shows as `FxNamespace("Nav")`, routes its named ops to
+/// `HostEffect` comodels by name, and keeps a lexical namespace's ops away from them. (The shared TS ↔ Rust corpus,
+/// `test/differential-effects-corpus.json`, covers the rest of its behaviour on both VMs.)
+#[test]
+fn case_effect_define_namespaces_console_and_host_effects() {
+    support::check(
+        &Runtime::make(),
+        "Fx.define console",
+        r#"
+          const Nav = Fx.define("Nav")
+          const Lex = Fx.define("Lex", { lexical: true })
+          console.log(Nav)
+          console.log(Lex)
+          const picked = Fx.handler(Nav, { pick: (xs, k) => k.resume(xs[1]) }).apply(() => Nav.pick(["a", "b"]))
+          return [picked, Object.getOwnPropertyNames(Nav), String(Lex.lexical)]
+        "#,
+        Ok(json!([
+            "b",
+            ["namespace", "name", "lexical", "pick"],
+            "true"
+        ])),
+        &[r#"FxNamespace("Nav")"#, r#"FxNamespace("Lex")"#],
+    );
+    let rt = Runtime::make().fx(|_| {
+        [(
+            "Dice.roll",
+            HostEffect::from(HostFunction::new(|args, _| {
+                let sides = match args.first() {
+                    Some(HostValue::Number(n)) => *n,
+                    _ => -1.0,
+                };
+                Ok(HostValue::Number(sides * 10.0))
+            })),
+        )]
+    });
+    support::check(
+        &rt,
+        "Fx.define host effects",
+        r#"
+          const Dice = Fx.define("Dice")
+          const Hidden = Fx.define("Dice", { lexical: true })
+          let refused = "no"
+          try { Hidden.roll(6) } catch (e) { refused = "yes" }
+          return [Dice.roll(6), refused]
+        "#,
+        Ok(json!([60, "yes"])),
+        &[],
     );
 }

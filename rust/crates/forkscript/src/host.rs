@@ -77,11 +77,8 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "EvalError",
     "URIError",
     "AggregateError",
-    "Effect",
+    "Fx",
     "Continuation",
-    "defineEffect",
-    "returns",
-    "Handlers",
 ];
 
 /// The hidden global the compiler loads modules through. Not an identifier, so programs cannot name it.

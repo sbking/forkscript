@@ -1,7 +1,7 @@
 // The globals a `.fork` program sees at compile time, matched to what ForkScript's confined VM gives it at run time.
 
 /** ForkScript's guest built-ins, declared in every `.fork` file's scope. */
-export const GUEST_BUILTINS: ReadonlyArray<string> = ["defineEffect", "returns", "Effect", "Handlers", "Continuation"]
+export const GUEST_BUILTINS: ReadonlyArray<string> = ["Fx", "Continuation"]
 
 /**
  * Host globals the VM doesn't have (or, for `Function` and `require`, has only in a form a program shouldn't reach

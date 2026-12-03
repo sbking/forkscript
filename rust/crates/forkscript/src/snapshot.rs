@@ -752,7 +752,8 @@ impl Enc<'_> {
             }
             Kind::AsyncFromSync { sync, next } => json!(["afs", sync, val(next)]),
             Kind::Accessor(a) => json!(["acc", val(&a.get), val(&a.set)]),
-            Kind::EffectOp(op) => json!(["eo", op.name, op.key, op.named, op.arity]),
+            Kind::EffectOp(op) => json!(["eo", op.name, op.key, op.named]),
+            Kind::EffectNamespace(ns) => json!(["en", ns.name, ns.prefix, ns.lexical]),
             Kind::SharedCell(v) => json!(["sc", val(v)]),
             Kind::HandlerSpec(s) => json!([
                 "hs",
@@ -2274,7 +2275,11 @@ impl Dec<'_> {
                 name: u32_(f(1)?)?,
                 key: u32_(f(2)?)?,
                 named: boolean(f(3)?)?,
-                arity: f(4).ok().and_then(|v| u32_(v).ok()).unwrap_or(0) as u16,
+            })),
+            "en" => Kind::EffectNamespace(Box::new(crate::effects::EffectNamespace {
+                name: u32_(f(1)?)?,
+                prefix: u32_(f(2)?)?,
+                lexical: boolean(f(3)?)?,
             })),
             "sc" => Kind::SharedCell(self.val(f(1)?)?),
             "hs" => {
@@ -4364,8 +4369,13 @@ impl<'v> ContEnc<'v> {
                 "eo",
                 self.atom_ref(op.name)?,
                 self.atom_ref(op.key)?,
-                op.named,
-                op.arity
+                op.named
+            ]),
+            Kind::EffectNamespace(ns) => json!([
+                "en",
+                self.atom_ref(ns.name)?,
+                self.atom_ref(ns.prefix)?,
+                ns.lexical
             ]),
             Kind::SharedCell(v) => json!(["sc", self.val_ref(v)?]),
             Kind::HandlerSpec(s) => {
@@ -4561,7 +4571,7 @@ pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, Con
         }
         _ => {
             return Err(ContSerErr::Type(
-                "Effect.serialize expects a Continuation.".into(),
+                "Fx.serialize expects a Continuation.".into(),
             ));
         }
     };
@@ -5518,7 +5528,11 @@ impl ContDec<'_> {
                 name: self.atom(f(1)?)?,
                 key: self.atom(f(2)?)?,
                 named: boolean(f(3)?)?,
-                arity: u32_(f(4)?)? as u16,
+            })),
+            "en" => Kind::EffectNamespace(Box::new(crate::effects::EffectNamespace {
+                name: self.atom(f(1)?)?,
+                prefix: self.atom(f(2)?)?,
+                lexical: boolean(f(3)?)?,
             })),
             "sc" => Kind::SharedCell(self.val(f(1)?)?),
             "hs" => {
@@ -5703,6 +5717,9 @@ impl ContDec<'_> {
 }
 
 fn validate_effect_op_obj(o: &Obj, atoms_text: &[String]) -> Result<(), &'static str> {
+    if let Kind::EffectNamespace(ns) = &o.kind {
+        return validate_effect_namespace(ns, atoms_text);
+    }
     let Kind::EffectOp(op) = &o.kind else {
         return Ok(());
     };
@@ -5726,6 +5743,35 @@ fn validate_effect_op_obj(o: &Obj, atoms_text: &[String]) -> Result<(), &'static
         }
     } else if !key_txt.starts_with(crate::effects::LEXICAL_PREFIX) {
         return Err("lexical effect op is missing capability prefix.");
+    }
+    Ok(())
+}
+
+/// A decoded `Fx.define` namespace: a named one's prefix is its name; a lexical one's is a capability.
+fn validate_effect_namespace(
+    ns: &crate::effects::EffectNamespace,
+    atoms_text: &[String],
+) -> Result<(), &'static str> {
+    if ns.name <= SYM_LAST || ns.prefix <= SYM_LAST {
+        return Err("effect namespace atom is not a string key.");
+    }
+    let text = |a: Atom| {
+        atoms_text
+            .get((a - SYM_LAST - 1) as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    };
+    let (name, prefix) = (text(ns.name), text(ns.prefix));
+    if name.is_empty() {
+        return Err("effect namespace is malformed.");
+    }
+    let consistent = if ns.lexical {
+        prefix.starts_with(crate::effects::LEXICAL_PREFIX)
+    } else {
+        prefix == name
+    };
+    if !consistent {
+        return Err("effect namespace is inconsistent.");
     }
     Ok(())
 }
@@ -6306,16 +6352,16 @@ mod tests {
     fn effect_state() -> (crate::Runtime, Snapshot) {
         use crate::{HostFunction, HostValue, ProgramOptions, RunOutcome, Runtime};
         let code = r#"
-          const Ask = Effect.op("Ask")
+          const Ask = Fx.op("Ask")
           let leak, bump
-          const multi = Effect.handle(() => {
+          const multi = Fx.handle(() => {
             const box = { n: 1 }
             leak = box
             let c = 10
             bump = () => { c += 1 }
-            return Effect.perform(Ask, 0) + box.n + c
+            return Fx.perform(Ask, 0) + box.n + c
           }, { [Ask](_q, k) { return k } })
-          const once = Effect.handle(async () => Effect.perform(Ask, 0) + 1, { [Ask](_q, k) { return k } }, { oneShot: true })
+          const once = Fx.handle(async () => Fx.perform(Ask, 0) + 1, { [Ask](_q, k) { return k } }, { oneShot: true })
           leak.n = 5
           bump()
           await wait()

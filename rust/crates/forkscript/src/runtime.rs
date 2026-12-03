@@ -181,7 +181,7 @@ type EffectsFn = dyn Fn(&Run) -> Vec<(String, crate::HostEffect)> + Send + Sync;
 #[derive(Clone)]
 pub(crate) struct Setup {
     pub globals: Option<Arc<GlobalsFn>>,
-    pub effects: Option<Arc<EffectsFn>>,
+    pub fx: Option<Arc<EffectsFn>>,
     pub modules: Arc<[(String, String)]>,
     pub limits: Limits,
     pub translate: Translate,
@@ -193,7 +193,7 @@ impl Default for Setup {
     fn default() -> Self {
         Self {
             globals: None,
-            effects: None,
+            fx: None,
             modules: Arc::from([]),
             limits: Limits::default(),
             translate: Translate::default(),
@@ -213,7 +213,7 @@ impl Setup {
 
     /// The host effect handlers for a run, made when it starts or resumes.
     pub(crate) fn effects_for(&self, run: &Run) -> crate::host::HostEffects {
-        match &self.effects {
+        match &self.fx {
             Some(effects) => effects(run).into(),
             None => std::sync::Arc::from([]),
         }
@@ -256,17 +256,18 @@ impl Runtime {
         self
     }
 
-    /// Host handlers for unhandled named algebraic effects (`Effect.perform("Op.name", arg)` or `defineEffect`),
-    /// made for each run when it starts and again when it resumes: tail-resumptive [`HostFunction`](crate::HostFunction)
-    /// comodels or full [`HostEffect`](crate::HostEffect) continuation handlers.
-    pub fn effects<F, I, K, V>(mut self, effects: F) -> Self
+    /// Host handlers for the program's unhandled named effects, by operation name (`"Nav.pick"` for an
+    /// `Fx.define("Nav")` namespace's `pick`, or the name given to `Fx.perform`), made for each run when it starts and
+    /// again when it resumes: tail-resumptive [`HostFunction`](crate::HostFunction) comodels or full
+    /// [`HostEffect`](crate::HostEffect) continuation handlers. The reference's `Runtime.make({ fx })`.
+    pub fn fx<F, I, K, V>(mut self, effects: F) -> Self
     where
         F: Fn(&Run) -> I + Send + Sync + 'static,
         I: IntoIterator<Item = (K, V)>,
         K: Into<String>,
         V: Into<crate::HostEffect>,
     {
-        self.setup.effects = Some(Arc::new(move |run| {
+        self.setup.fx = Some(Arc::new(move |run| {
             effects(run)
                 .into_iter()
                 .map(|(k, v)| (k.into(), v.into()))

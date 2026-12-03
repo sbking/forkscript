@@ -100,7 +100,7 @@ export const namespace = (options: {
 }): Namespace => new Namespace(options.keys, options.resolve)
 
 /** A full host algebraic effect handler receiving `(arg, k, call)` with durable/multi-shot continuation `k`. */
-export const effect = <A = any>(
+export const fx = <A = any>(
   handler: (arg: A, k: HostContinuation, call: Call) => unknown,
 ): EffectHandler<never> => new EffectHandler(handler as (arg: unknown, k: BaseHostContinuation<any>, call: RunCall) => unknown)
 

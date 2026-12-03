@@ -49,14 +49,14 @@ export type Runtime = {
   /**
    * Runs a function written in the host's own source file inside the VM, like a browser automation `evaluate`: its
    * source (`fn.toString()`) becomes the program, so the editor highlights and typechecks guest code as ordinary
-   * TypeScript. It gets the guest built-ins (`defineEffect`, `returns`, `Effect`, `Handlers`, `Continuation`, the VM's
+   * TypeScript. It gets the guest built-ins (`Fx` and `Continuation`, the VM's
    * own even when a binding or host global shadows one) as its first argument and `input`, a JSON value copied into the
    * VM, as its second; what it returns (or its promise settles with) is the result, typed as the JSON it becomes
    * (`Jsonify`): `{ count: number }` stays `{ count: number }`, and `undefined` becomes `null`.
    *
    * Only the source crosses: the function runs confined, so a host variable it closes over is a `ReferenceError` in
    * the VM (though Bun's transpiler may already have inlined a `const` string or number from an enclosing scope into
-   * the source as a literal). Pass host data as `input` and host capabilities as `globals` or `effects`. Rejects with
+   * the source as a literal). Pass host data as `input` and host capabilities as `globals` or `fx`. Rejects with
    * a `TypeError` for a native or bound function, a class, or an object method, which have no source the VM can run
    * on its own, and for an `input` that isn't JSON (a `Date`, a `Map`, a class instance, a function, a cycle, ...).
    */
@@ -77,13 +77,13 @@ export type Runtime = {
    */
   readonly resume: (state: Suspended["state"] | Uint8Array) => Program
   /**
-   * Resumes a serialized host continuation (`k.toBytes()` from `Host.effect`), delivering `value` as the result of
-   * the paused `Effect.perform(...)`. This runtime's host `effects` may differ from the one that made the bytes (they
+   * Resumes a serialized host continuation (`k.toBytes()` from `Host.fx`), delivering `value` as the result of
+   * the paused `Fx.perform(...)`. This runtime's host `fx` may differ from the one that made the bytes (they
    * are looked up again by op name); its host `globals` must be the same, since the saved run holds values bound to
    * them, and bytes from a runtime with other globals are refused.
    */
   readonly resumeContinuation: (bytes: Uint8Array, value?: Json, options?: RunOptions) => Promise<Result>
-  /** Resumes a serialized host continuation by throwing `error` at the paused `Effect.perform(...)` call site. */
+  /** Resumes a serialized host continuation by throwing `error` at the paused `Fx.perform(...)` call site. */
   readonly throwContinuation: (bytes: Uint8Array, error: Json | Error, options?: RunOptions) => Promise<Result>
   /** Aborts a serialized host continuation, unwinding its pending `finally` blocks and resource `onAbort` hooks. */
   readonly abortContinuation: (bytes: Uint8Array, reason?: Json, options?: RunOptions) => Promise<void>

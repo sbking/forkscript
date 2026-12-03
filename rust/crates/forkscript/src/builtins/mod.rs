@@ -52,7 +52,7 @@ pub struct StdProtos {
     /// The prototypes of the typed arrays other than Uint8Array, in `Elem::TYPED` order.
     pub typed: [Id; 5],
     /// The prototypes of effect ops, continuations, shared cells, resource guards and delimited schedulers,
-    /// plus the built-in `Effect.Schedule` op (`LAZY_EFFECTS`).
+    /// plus the built-in `Fx.Schedule` op (`LAZY_EFFECTS`).
     pub effect_op: Id,
     pub continuation: Id,
     pub shared_cell: Id,
@@ -130,17 +130,7 @@ const LAZY: &[LazyGroup] = &[
     (256, &["console"], object::setup_console),
     (LAZY_SYMBOLS, &["Symbol", "Object"], object::setup_symbols),
     (LAZY_FROM_ASYNC, &["Array"], array::setup_from_async),
-    (
-        LAZY_EFFECTS,
-        &[
-            "Effect",
-            "Continuation",
-            "defineEffect",
-            "returns",
-            "Handlers",
-        ],
-        crate::effects::setup,
-    ),
+    (LAZY_EFFECTS, &["Fx", "Continuation"], crate::effects::setup),
 ];
 
 pub const LAZY_REGEXP: u16 = 1;
@@ -265,11 +255,8 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "NaN",
     "Infinity",
     "globalThis",
-    "Effect",
+    "Fx",
     "Continuation",
-    "defineEffect",
-    "returns",
-    "Handlers",
 ];
 
 #[inline]

@@ -536,6 +536,10 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                 self.atom(op.name);
                 self.atom(op.key);
             }
+            Kind::EffectNamespace(ns) => {
+                self.atom(ns.name);
+                self.atom(ns.prefix);
+            }
             Kind::SharedCell(v) => self.val(v),
             Kind::HandlerSpec(s) => {
                 for (k, f) in &s.clauses {
