@@ -28,7 +28,7 @@
 
 ## 0.1.0-alpha.1
 
-Initial alpha release of **ForkScript**, an independent fork of [Anomaly](https://anoma.ly)'s [PsychoScript](https://github.com/anomalyco/psychoscript).
+Initial alpha release of **ForkScript**, an independent fork of [PsychoScript](https://github.com/anomalyco/psychoscript).
 
 ### Highlights
 

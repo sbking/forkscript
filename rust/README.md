@@ -1,6 +1,6 @@
 # forkscript (Rust)
 
-`forkscript` is an embeddable, confined JavaScript bytecode VM written in pure Rust (no Node, Bun, or external JS engine at build or run time). It is an independent, MIT-licensed fork of [Anomaly](https://anoma.ly)'s [PsychoScript](https://github.com/anomalyco/psychoscript).
+`forkscript` is an embeddable, confined JavaScript bytecode VM written in pure Rust (no Node, Bun, or external JS engine at build or run time). It is an independent, MIT-licensed fork of [PsychoScript](https://github.com/anomalyco/psychoscript).
 
 Upstream PsychoScript already pauses a running script and serializes its stack and heap. On top of that foundation, ForkScript adds algebraic effects with swappable handlers, multi-shot copy-on-write branching with isolated per-branch state, deterministic `async`/`await` race exploration, and portable continuation serialization.
 
@@ -97,4 +97,4 @@ FORKSCRIPT_GC_STRESS=1 cargo test --locked -p forkscript --test effects
 
 ## Attribution & License
 
-ForkScript is an independent fork of [Anomaly](https://anoma.ly)'s [PsychoScript](https://github.com/anomalyco/psychoscript), licensed under the [MIT License](../LICENSE).
+ForkScript is an independent fork of [PsychoScript](https://github.com/anomalyco/psychoscript), licensed under the [MIT License](../LICENSE).

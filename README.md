@@ -1,6 +1,6 @@
 # ForkScript
 
-ForkScript is an independent, MIT-licensed fork of [Anomaly](https://anoma.ly)'s [PsychoScript](https://github.com/anomalyco/psychoscript) that adds algebraic effects and multi-shot branching to its confined JavaScript bytecode VM, across both the **TypeScript** and **pure Rust** implementations.
+ForkScript is an independent, MIT-licensed fork of [PsychoScript](https://github.com/anomalyco/psychoscript) that adds algebraic effects and multi-shot branching to its confined JavaScript bytecode VM, across both the **TypeScript** and **pure Rust** implementations.
 
 Upstream PsychoScript already pauses a running program and serializes its stack and heap. On top of that foundation, ForkScript lets ordinary JavaScript pause mid-function, swap capabilities through algebraic effect handlers, and branch down multiple isolated paths:
 
@@ -469,4 +469,4 @@ Run all four TypeScript examples against the real VM with `bun run examples/veri
 
 ## Attribution & License
 
-ForkScript is an independent fork of [Anomaly](https://anoma.ly)'s [PsychoScript](https://github.com/anomalyco/psychoscript), licensed under the [MIT License](LICENSE).
+ForkScript is an independent fork of [PsychoScript](https://github.com/anomalyco/psychoscript), licensed under the [MIT License](LICENSE).
