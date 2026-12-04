@@ -3,4 +3,3 @@ dist
 *.tgz
 test/test262/*/
 .pack
-website/.preview
