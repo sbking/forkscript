@@ -10,14 +10,14 @@ The Rust VM is checked against ForkScript's TypeScript VM on a shared differenti
 
 ```toml
 [dependencies]
-forkscript = "0.1.0-alpha.2"
+forkscript = "0.2.0-alpha.1"
 ```
 
 For lean embedded or `wasm32-unknown-unknown` builds, disable the default `locale` feature to drop ICU4X's compiled CLDR tables (~5 MB) — or supply your own [`LocaleProvider`](crates/forkscript/src/locale.rs) through `Runtime::locale`:
 
 ```toml
 [dependencies]
-forkscript = { version = "0.1.0-alpha.2", default-features = false }
+forkscript = { version = "0.2.0-alpha.1", default-features = false }
 ```
 
 ## Quick Example

@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.0-alpha.1] - 2026-12-04
 
 ### Re-anchored on PsychoScript `0.2.1` (`cd8bc92`)
 
@@ -16,8 +16,8 @@
   - Added full always-on TypedArrays and `DataView` with zero-copy sync host borrowing (`HostValue::TypedArray`), async error stacks, ephemeron `WeakMap`/`WeakSet` GC, `Limits::max_source_bytes` (256 KiB default), `Limits::max_value_depth`, `Run::heap_bytes` / `Runtime::measure_heap`, and `Runtime::offload(false)`.
 - **ForkScript effects, CoW hardening & portability:**
   - Hardened copy-on-write transactional world fast paths and write barriers on top of the `0.2.1` heap and object representations.
-  - Upgraded guest and host authenticated continuation envelopes to v2 domain separation (`forkscript-continuation-v2` and `forkscript-host-continuation-v2`), rejecting legacy v1 and cross-domain envelopes across both TypeScript and Rust, and added fallible `HostContinuation::try_to_bytes()` in Rust.
-  - Added `Outcome.value_truncated` in Rust to match TypeScript's `Result.valueTruncated` when `maxOutputBytes` / `max_output_bytes` truncates a return value.
+  - **Breaking:** Upgraded guest and host authenticated continuation envelopes to v2 domain separation (`forkscript-continuation-v2` and `forkscript-host-continuation-v2`), rejecting legacy v1 and cross-domain envelopes across both TypeScript and Rust, and added fallible `HostContinuation::try_to_bytes()` in Rust.
+  - **Breaking (Rust):** Added the public `Outcome.value_truncated` field in Rust to match TypeScript's `Result.valueTruncated` when `maxOutputBytes` / `max_output_bytes` truncates a return value.
   - Standardized package, crate, environment-variable, and wire-format naming to `forkscript` across the repository and dropped unused upstream `website/`, `gpu/`, and `mobile/` trees.
 
 ### Added

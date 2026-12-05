@@ -2,6 +2,8 @@
 
 ForkScript is an independent, MIT-licensed fork of [PsychoScript](https://github.com/anomalyco/psychoscript) that adds algebraic effects and multi-shot branching to its confined JavaScript bytecode VM, across both the **TypeScript** and **pure Rust** implementations.
 
+**Interactive showcase:** [forkscript.dev](https://forkscript.dev) — a live 3D Eurorack effect patchbay and 10 browser apps ([source](https://github.com/sbking/forkscript-website)).
+
 Upstream PsychoScript already pauses a running program and serializes its stack and heap. On top of that foundation, ForkScript lets ordinary JavaScript pause mid-function, swap capabilities through algebraic effect handlers, and branch down multiple isolated paths:
 
 - **Swappable algebraic effect handlers:** declare typed operations with `Fx.define` and layer middleware (`Fx.intercept`), branch collectors (`Fx.collector`), custom handlers (`Fx.handler`), or server-side host handlers (`Host.fx`) without changing guest code.
@@ -35,7 +37,7 @@ npm install --save-dev @forkscript/content-mapper@alpha
 ```toml
 # Pure Rust embeddable VM (no Node, Bun, or external JS engine; supports wasm32)
 [dependencies]
-forkscript = "0.1.0-alpha.2"
+forkscript = "0.2.0-alpha.1"
 ```
 
 ---
