@@ -67,7 +67,7 @@
  * Copyright (C) 2023 Kevin Gibbons, Anthony Frehner. All rights reserved.
  * Test262 portions are governed by the BSD license in LICENSE.test262.
  * Set-like `keys` methods return arrays instead of iterator objects because
- * psychoscript materializes supported iterators and does not support generators.
+ * forkscript materializes supported iterators and does not support generators.
  */
 import { describe, expect, test } from "bun:test"
 import { execute } from "./run.js"
@@ -447,7 +447,7 @@ describe("Set-like validation Test262 parity", () => {
     ).toEqual(["TypeError", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError"])
   })
 
-  test("requires Set-like keys to return psychoscript's materialized iterator representation", async () => {
+  test("requires Set-like keys to return forkscript's materialized iterator representation", async () => {
     expect(
       await value(`
         const set = new Set([1])

@@ -1,4 +1,4 @@
-import { setRoundTrip } from "../src/runtime/execute.js"
+import { reuseRule, setRoundTrip } from "../src/runtime/execute.js"
 import { accessorRule, nativeRule } from "../src/runtime/objects.js"
 
 // Every test run checks that natives are made only with the intrinsics, and that no built-in reaches a program
@@ -6,6 +6,10 @@ import { accessorRule, nativeRule } from "../src/runtime/objects.js"
 nativeRule.check = true
 accessorRule.check = true
 
-if (process.env.FORKSCRIPT_ROUNDTRIP === "1" || process.env.PSYCHOSCRIPT_ROUNDTRIP === "1") {
+// Every runtime shares one list of idle runtimes, so a test runs on built-ins earlier tests left clean: a run that
+// could see anything of an earlier one fails the suite somewhere.
+reuseRule.shared = []
+
+if (process.env.FORKSCRIPT_ROUNDTRIP === "1") {
   setRoundTrip(true)
 }

@@ -12,6 +12,7 @@ import {
   Arguments,
   Arr,
   ArrayBufferObj,
+  DataViewObj,
   BoundFn,
   Bytes,
   Callable,
@@ -65,8 +66,8 @@ import {
   type Record as CodecRecord,
   SnapshotError,
 } from "./snapshot/codec.js"
-import { CustomIter, Frame, Mode, VmInternalFn, type Vm } from "./vm.js"
-import { frameClassSpecs } from "./snapshot.js"
+import { CustomIter, eachLoopState, Frame, Mode, VmInternalFn, type Vm } from "./vm.js"
+import { buildId, frameClassSpecs } from "./snapshot.js"
 import { AsyncFromSyncIterator } from "./generators.js"
 import { BufferObj } from "./stdlib/buffer.js"
 import { TextDecoderObj } from "./stdlib/bytes.js"
@@ -644,6 +645,8 @@ export const cloneWorldGraph = (
   const cursors: Array<readonly [MapObj | SetObj, Position]> = []
   // Generators the shots share whose body the clone holds running (see `running` in the result).
   const runningShared = new Set<GeneratorObj>()
+  // The working state of the native loops the cloned frames are paused in (see `eachLoopState`).
+  const loopState = new Set<Obj>()
 
   // Lazily allocates a fresh mirrored world preserving parent-child ancestry inside `rootWorld`'s subtree. Worlds are
   // remapped whether or not objects are isolated: handler targets, guards and a shot's new objects live in its worlds.
@@ -818,7 +821,9 @@ export const cloneWorldGraph = (
         // is still the one generator in each shot. What is a shot's own about it are the requests pending when it was
         // captured: a running body's frame and a pending `return`'s reaction carry copies of them (`clonePending`).
         const control = val instanceof PromiseObj || val instanceof Resolver || val instanceof DelimitedSchedulerObj
-        if (!(control ? inControl(val.world) : inWorld(val.world))) return val
+        // A native loop's own working state is the shot's own too, like its frame (see `eachLoopState`).
+        const own = control || loopState.has(val)
+        if (!(own ? inControl(val.world) : inWorld(val.world))) return val
         return cloneObj(val) as unknown as T
       }
       if (Array.isArray(val)) {
@@ -835,6 +840,18 @@ export const cloneWorldGraph = (
     }
 
     const copyObjProps = (src: Obj, dst: Obj): void => fill(() => fillObjProps(src, dst))
+
+    // A view's buffer, cloned with its fills queued: the view's copy goes into the memo before anything the buffer holds
+    // is cloned, so a property of the buffer that refers back to the view (`view.buffer.owner = view`) reaches it.
+    const cloneBuffer = (buffer: ArrayBufferObj): ArrayBufferObj => {
+      const outer = nesting
+      nesting = CLONE_NESTING
+      try {
+        return cloneValue(buffer)
+      } finally {
+        nesting = outer
+      }
+    }
 
     const fillObjProps = (src: Obj, dst: Obj): void => {
       dst.extensible = src.extensible
@@ -1010,7 +1027,7 @@ export const cloneWorldGraph = (
       if (obj instanceof BufferObj) {
         let copy: BufferObj
         if (obj.buffer !== undefined) {
-          const clonedBuf = cloneValue(obj.buffer)
+          const clonedBuf = cloneBuffer(obj.buffer)
           copy = new BufferObj(
             baseProto,
             new Uint8Array(clonedBuf.data, obj.bytes.byteOffset, obj.bytes.byteLength),
@@ -1026,7 +1043,7 @@ export const cloneWorldGraph = (
       if (obj instanceof Bytes) {
         let copy: Bytes
         if (obj.buffer !== undefined) {
-          const clonedBuf = cloneValue(obj.buffer)
+          const clonedBuf = cloneBuffer(obj.buffer)
           copy = new Bytes(
             baseProto,
             new Uint8Array(clonedBuf.data, obj.bytes.byteOffset, obj.bytes.byteLength),
@@ -1035,6 +1052,19 @@ export const cloneWorldGraph = (
         } else {
           copy = new Bytes(baseProto, obj.bytes.slice())
         }
+        memo.set(obj, copy)
+        copyObjProps(obj, copy)
+        return copy
+      }
+      if (obj instanceof DataViewObj) {
+        // A view clones with its buffer (through the memo, so every view and array over one buffer in a branch shares
+        // that branch's copy): a write through it in one branch never reaches another.
+        const clonedBuf = cloneBuffer(obj.buffer)
+        const copy = new DataViewObj(
+          baseProto,
+          new DataView(clonedBuf.data, obj.view.byteOffset, obj.view.byteLength),
+          clonedBuf,
+        )
         memo.set(obj, copy)
         copyObjProps(obj, copy)
         return copy
@@ -1388,6 +1418,7 @@ export const cloneWorldGraph = (
             : frame.cells.map((c) => cloneValue(c))
       copy.pc = frame.pc
       copy.sp = frame.sp
+      for (const state of eachLoopState(frame)) loopState.add(state)
       for (let i = 0; i < frame.sp; i++) regs[i] = cloneValue(frame.regs[i])
       copy.thisValue = cloneValue(frame.thisValue)
       copy.args = frame.args === undefined ? undefined : frame.args.map((a) => cloneValue(a))
@@ -1407,6 +1438,9 @@ export const cloneWorldGraph = (
       return copy
     }
 
+    // Every loop's working state is known before any frame is cloned: a frame below the loop's may hold the same object
+    // (a constructor's caller holds the collection a prelude loop fills), and must reach the loop's copy.
+    for (const frame of frames) for (const state of eachLoopState(frame)) loopState.add(state)
     const clonedFrames = frames.map((f) => cloneFrame(f))
     const clonedExtra = extraRoots === undefined ? [] : extraRoots.map((x) => cloneValue(x))
     drainQueued()
@@ -1748,7 +1782,15 @@ export const handleEffectPush = (
       if (!(input instanceof Bytes)) {
         throw typeError("Fx.deserialize expects a Uint8Array produced by Fx.serialize.", site)
       }
-      const k = deserializeContinuation(vm, input.bytes)
+      let k: ContinuationObj
+      try {
+        k = deserializeContinuation(vm, input.bytes)
+      } catch (error) {
+        // The VM ends a run on a `SnapshotError` (state a forged snapshot left), but these bytes are the program's own
+        // input: refusing them is an `Error` it can catch.
+        if (error instanceof SnapshotError) throw new PendingThrow("Error", error.message, site)
+        throw error
+      }
       callerFrame.regs[callerFrame.sp++] = k
       return 0
     }
@@ -2501,12 +2543,19 @@ export const handleEffectUnwind = (vm: Vm, frame: Frame, error: unknown, interru
 
 // --- Authenticated, Validated, Transitive-Unit Delimited Continuation Serialization ---
 
-const CONTINUATION_FORMAT = "forkscript-continuation-v1"
+// v2: bound to the build (`build`), and re-anchored on upstream cd8bc92's codec and bytecode. The format is also the
+// seal's domain, so v1 bytes are refused before anything in them is decoded.
+const CONTINUATION_FORMAT = "forkscript-continuation-v2"
 const MAX_CONTINUATION_BYTES = 2 * 1024 * 1024
 const MAX_CONTINUATION_RECORDS = 50_000
 
 type SerializedContinuation = {
   readonly format: typeof CONTINUATION_FORMAT
+  /**
+   * The writer's `buildId()`: its opcodes, compiler, prelude and codec. Bytes from another build are refused, even
+   * under the same key, since their bytecode and records would be read against other tables.
+   */
+  readonly build: string
   /** Full transitive compilation units (`unitHash -> CodeJson[]`) so `Op.CLOSURE` always resolves child functions. */
   readonly units: Readonly<Record<string, ReadonlyArray<CodeJson>>>
   readonly roots: ReadonlyArray<Encoded>
@@ -2581,6 +2630,7 @@ export const serializeContinuation = (vm: Vm, k: ContinuationObj): Uint8Array =>
   }
   const payload: SerializedContinuation = {
     format: CONTINUATION_FORMAT,
+    build: buildId(),
     units: bundledUnits,
     roots: encoded.roots,
     records: encoded.records,
@@ -2669,6 +2719,7 @@ export const deserializeContinuation = (vm: Vm, sealed: Uint8Array): Continuatio
     fail("unsupported or malformed continuation format.")
   }
   const payload = parsed as SerializedContinuation
+  if (payload.build !== buildId()) fail("sealed by another build of forkscript (its bytecode or record layout differ).")
   if (!Array.isArray(payload.roots) || payload.roots.length !== 1 || !Array.isArray(payload.records)) {
     fail("malformed roots or records.")
   }

@@ -21,7 +21,7 @@ Guest code is ordinary JavaScript (or TypeScript in the TypeScript runtime, stri
 ## Install
 
 ```sh
-# TypeScript / JavaScript (Node >= 24 or Bun >= 1.4; one dependency, acorn)
+# TypeScript / JavaScript (Node >= 24, Bun >= 1.4, or modern browsers; one dependency, acorn)
 npm install forkscript@alpha
 bun add forkscript@alpha
 
@@ -33,7 +33,7 @@ npm install --save-dev @forkscript/content-mapper@alpha
 ```
 
 ```toml
-# Pure Rust embeddable VM (no Node, Bun, or external JS engine)
+# Pure Rust embeddable VM (no Node, Bun, or external JS engine; supports wasm32)
 [dependencies]
 forkscript = "0.1.0-alpha.2"
 ```
@@ -402,11 +402,23 @@ const result = await Effect.runPromise(
 
 ---
 
+## Host API, compilation, and runtime reuse
+
+Beyond `Host.fx`, ForkScript exposes the host surface across both the Promise (`forkscript`) and Effect (`forkscript/effect`) APIs:
+
+- **`Host.fn(f, options)` and `Host.durableFn({ start, wait, cancel, properties })`:** expose sync, async, sync-thenable, or suspend-surviving durable functions. For async `Host.fn`, `idempotent` can be `true` or a per-call predicate `idempotent: (args) => boolean` evaluated once when the call is queued (a throwing or non-`true` return marks that call non-idempotent). Pass `source` to preserve a wrapper's `name` and `length`, `properties` to attach own members, `constructible: true` for `new`, and `takesFunctions: true` / `snapshot: { encode, decode }` for host-returned callbacks.
+- **`Host.observe(value, { before, after })`:** wraps a `Host.fn`, `Host.durableFn`, `Host.namespace`, or plain host function with `before` and `after` hooks (in both the Promise and Effect APIs). `before` runs before each call (failing stops the call); `after` fires once when the call finishes with `success`, `failure`, or `interrupted` — never on suspend. For durable functions, `before` runs once before `start` and `after` runs when `wait` finishes or `cancel` completes an abort. A sync host function with sync hooks stays synchronous in the Promise API.
+- **`translate` boundary options:** pass `translate: { functions, promises }` to `Runtime.make` / `ForkScript.make` to control how guest functions and promises cross into host calls (including `Host.fx` arguments) and out in run results. By default both reject; `{ functions: "drop", promises: "await" }` omits functions and awaits promises, while `{ functions: "mark" }` substitutes `Host.functionMarker` wherever a guest function appeared so the host can detect it without calling it (markers cannot be passed back into the VM).
+- **`runtime.compile(code)` and `Script`:** compiles a program once and returns `{ ok: true, value: script }` (or `{ ok: false, error }`). `script.code` is the source and `script.ast` is its shared ESTree syntax tree (matching `parseProgram`, read-only), so hosts that inspect a program before executing it parse only once. `runtime.execute()` and `runtime.program()` accept either `string` or `Script`.
+- **Built-in reuse and process compile cache:** `Runtime.make` reuses untouched built-in object sets across runs (up to 8 idle sets per runtime, discarded if a run mutates a built-in, fails, suspends, resumes, or leaves host work pending; pass `reuse: false` to disable). Identical source texts up to 100,000 characters share a process-wide 64-entry parse/bytecode cache. `Runtime.make({ engine })` (`"jsc" | "v8" | "spidermonkey"`) optionally hints VM warm-up tuning (auto-detected by default).
+
+---
+
 ## Runtime guarantees and sharp edges
 
-- **What each branch gets its own copy of.** When a handler resumes `k` more than once, every object created inside the handled function is isolated per branch: plain objects, arrays, `Map`, `Set`, `Date`, `ArrayBuffer` and typed arrays, class instances, and the variables closures capture. Two kinds of state are shared on purpose: `Fx.shared` cells, and objects created outside the handled function (like `calls` in example 2). Nothing outside the VM is rolled back either: a host function's side effects happen once per call, in whichever branch made it.
-- **Results, not exceptions.** A run resolves with `{ ok: true, value, metadata }` or `{ ok: false, error: { kind, message } }`. An uncaught guest exception is a failed result, not a rejected promise. `metadata` is whatever the run's host functions recorded on it (`null` if none did).
-- **Where it runs.** The TypeScript VM is plain JavaScript and runs on Node, Bun, and in browsers. TypeScript guest code is stripped with the host runtime's own transpiler (Bun's, or Node's built-in `module.stripTypeScriptTypes`), which is why the package asks for Node 24 or Bun 1.4. In a browser, use `Runtime.make()` and pass JavaScript. Each guest program is a single file: guest code can't import other guest files.
+- **What each branch gets its own copy of.** When a handler resumes `k` more than once, every object created inside the handled function is isolated per branch: plain objects, arrays, `Map`, `Set`, `Date`, `ArrayBuffer`, `DataView`, typed arrays, class instances, and the variables closures capture. Two kinds of state are shared on purpose: `Fx.shared` cells, and objects created outside the handled function (like `calls` in example 2). Nothing outside the VM is rolled back either: a host function's side effects happen once per call, in whichever branch made it.
+- **Results, not exceptions.** A run resolves with `{ ok: true, value, metadata }` or `{ ok: false, error: { kind, message, location?, suggestions? } }`. An uncaught guest exception is a failed result, not a rejected promise. Failure messages format like Node uncaught errors (`name: message` followed by the guest stack, including `at async` frames), with `location` on the innermost frame. `metadata` is whatever the run's host functions recorded on it (`null` if none did).
+- **Where it runs.** The TypeScript VM is plain JavaScript and runs on Node >= 24, Bun >= 1.4, and modern browsers (Chrome/Edge >= 140, Firefox >= 134, Safari >= 18.2; `Math.sumPrecise` requires Chrome 147, Firefox 137, or Safari 26.2). Browser execution requires a secure context (HTTPS or `localhost`, for `crypto.randomUUID`), provides no `Buffer`, and does not bundle host TypeScript stripping — use `ForkScript.make({ typescript: false })` or `Runtime.make()` and pass JavaScript. On Node and Bun, `ForkScript.make()` strips TypeScript guest code with the host runtime's own transpiler (`Bun.Transpiler` or Node's `module.stripTypeScriptTypes`). Each guest program is a single file: guest code can't import other guest files.
 - **Saved continuations can be replayed.** Continuation bytes are authenticated against `continuationKey`, not single-use: anyone holding a copy can resume it again. Track which continuations you've already resumed (see example 3).
 
 ---
@@ -418,11 +430,12 @@ ForkScript inherits PsychoScript's strict confinement model:
 - **No ambient I/O:** No `fetch`, `fs`, `process`, timers, or host globals — guest code only sees capabilities passed explicitly in `globals` or `fx`.
 - **No dynamic code or prototype mutation:** Strict mode only; no `eval`, `Function`, `with`, `Object.setPrototypeOf`, `__proto__`, `Proxy`, or `Reflect`.
 - **Unforgeable lexical capabilities:** `Fx.define(..., { lexical: true })` (or the low-level `Fx.op("Name")` primitive) creates lexical capabilities that cannot be intercepted by string name or wildcard handlers (`Fx.wildcard`).
-- **Resource bounds:** `limits.timeoutMs`, `limits.maxOutputBytes`, plus Rust-specific `Limits::max_heap_bytes`, `Clock::ThreadCpu`, `Limits::slice_ms`, and `Limits::max_value_depth`. See [`rust/README.md`](rust/README.md) and [`interpreter-support.md`](interpreter-support.md).
+- **Configurable limits:** `limits.timeoutMs`, `limits.maxOutputBytes` (setting `valueTruncated: true` when a result value is truncated), and `limits.maxValueDepth` (default `32`, range `1` to `256`, enforced across host boundaries and `JSON.stringify` and preserved across snapshots), plus Rust-specific `Limits::max_heap_bytes`, `Limits::max_source_bytes`, `Clock::ThreadCpu`, and `Limits::slice_ms`.
+- **Fixed caps and binary built-ins:** strings up to 2^24 characters, arrays up to 10,000,000 elements, `Uint8Array` and `Buffer` up to 10,000,000 bytes, `BigInt` up to 2^20 − 64 bits, and at most 10,000 pending promises. Both VMs support `ArrayBuffer`, `DataView`, and `Uint8Array` (plus `Buffer` on Node/Bun, and the full TypedArray suite in Rust). See [`rust/README.md`](rust/README.md) and [`interpreter-support.md`](interpreter-support.md).
 
 ### Resource guards and continuation serialization
 - **Resource guards:** `Fx.guard({ allowSerialize, oneShotOnly, onFork, onSuspend, onAbort })` lets guest code enforce one-shot or non-serializable invariants and run lifecycle hooks before a continuation forks, serializes, or aborts.
-- **Authenticated bytes:** Guest (`k.toBytes()` / `Continuation.fromBytes(bytes)`) and host (`k.toBytes()` / `runtime.resumeContinuation(bytes, value)`) continuations are authenticated and encrypted under `continuationKey` (ephemeral CSPRNG key per runtime by default; pass a shared 32-byte key for cross-process migration) and decoded atomically before committing to live VM state.
+- **Authenticated bytes:** Guest (`k.toBytes()` / `Continuation.fromBytes(bytes)`) and host (`k.toBytes()` / `runtime.resumeContinuation(bytes, value)`) continuations are authenticated and encrypted under `continuationKey` (ephemeral CSPRNG key per runtime by default; pass a shared 32-byte key for cross-process migration) with distinct v2 domain separation between guest and host envelopes, and decoded atomically before committing to live VM state.
 
 ---
 

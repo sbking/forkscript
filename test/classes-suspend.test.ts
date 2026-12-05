@@ -219,7 +219,7 @@ describe("suspended inside a class", () => {
   test("a host call parked in a custom error's constructor, resumed in another process", async () => {
     const [, code, expected] = cases.find((row) => row[0] === "custom error's constructor after super()")!
     const { suspended } = await suspendParked(code)
-    const file = path.join(tmpdir(), `psychoscript-classes-${crypto.randomUUID()}.state`)
+    const file = path.join(tmpdir(), `forkscript-classes-${crypto.randomUUID()}.state`)
     await Bun.write(file, toBytes(suspended.state))
     try {
       const child = Bun.spawn(["bun", path.join(import.meta.dir, "fixtures/resume-getters-process.ts"), file], {

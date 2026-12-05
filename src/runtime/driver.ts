@@ -6,7 +6,10 @@ import {
   HostDefect,
   HostWork,
   Interrupted,
+  type ObservedCall,
+  type ObservedSlot,
   promiseControllers,
+  type Reported,
   type Settled,
 } from "./contract.js"
 import type { HostCall } from "../scheduler.js"
@@ -20,6 +23,39 @@ export const SUSPENDED: unique symbol = Symbol("forkscript.suspended")
 
 /** What `Driver.run` returns once `cancel` stopped it (a timeout, or the caller interrupting the run). */
 export const CANCELLED: unique symbol = Symbol("forkscript.cancelled")
+
+/**
+ * What a `Host.fx` runner (`Driver.onHostEffect`) returns once it gave the VM the run's result to copy out
+ * (`Vm.finishFromHostEffect`): the driver runs the VM on until it has.
+ */
+export const FINISHING: unique symbol = Symbol("forkscript.finishing")
+
+/**
+ * Lets the host's event loop run before the next slice: `setImmediate` where there is one (Node, Bun), else a
+ * `MessageChannel` message (browsers, where `setTimeout(0)` waits at least 4 ms once nested), else `setTimeout`, else a
+ * microtask on timerless hosts.
+ */
+const yieldToHost = (): Promise<void> =>
+  new Promise((resolve) => {
+    if (typeof setImmediate === "function") return void setImmediate(resolve)
+    if (typeof MessageChannel === "function") {
+      // A port listening keeps some runtimes alive, so each yield closes its own channel.
+      const channel = new MessageChannel()
+      channel.port1.onmessage = () => {
+        channel.port1.close()
+        resolve()
+      }
+      channel.port2.postMessage(undefined)
+      return
+    }
+    if (typeof setTimeout === "function") {
+      try {
+        setTimeout(resolve, 0)
+        return
+      } catch {}
+    }
+    void Promise.resolve().then(resolve)
+  })
 
 /** For tests: `onPark` is called each time a run has nothing to do but wait on host calls in flight. */
 export const parking: { onPark?: () => void } = {}
@@ -37,6 +73,12 @@ export const parking: { onPark?: () => void } = {}
  */
 export class Driver {
   private readonly pending = new Map<number, Pending>()
+  // Durable calls whose `wait` reported its end to an observer's `after`, by call id; `cancel` reports nothing
+  // then. Kept here, not in a wrapper, so a rebuilt function sees it too (see `Host.observe` and `Reported`).
+  private readonly reported = new Set<number>()
+  // The object each durable call's observer saw in `start`, by call id, so its `wait` or `cancel` gives `after` the
+  // same one; kept here for the same reason (see `Host.observe` and `ObservedSlot`).
+  private readonly observed = new Map<number, ObservedCall>()
   // Calls stopped to suspend or end the run: their outcomes are not reported.
   private readonly detached = new Set<number>()
   private wake: (() => void) | undefined
@@ -57,11 +99,15 @@ export class Driver {
           readonly handler: EffectHandler<unknown>
         },
         signal: AbortSignal,
-      ) => Promise<Completion | typeof CANCELLED>)
+        key: string,
+      ) => Promise<Completion | typeof CANCELLED | typeof FINISHING>)
     | undefined
   private activeHostEffectController: AbortController | undefined
-  /** The `Host.fx` handler running now, by op name: its continuation is live host work, so it blocks a suspend. */
-  private activeHostEffect: string | undefined
+  /**
+   * The `Host.fx` handler running now, by op name, and its call's key: its continuation is live host work, so it blocks
+   * a suspend.
+   */
+  private activeHostEffect: { readonly op: string; readonly key: string } | undefined
   /**
    * Durable calls a `Host.fx` continuation took over: it was captured while they were `started`, and its handler
    * then exported it (`k.toBytes()`) or ran it (`k.resume`, `k.throw`, `k.abort`), so their work belongs to it
@@ -74,7 +120,8 @@ export class Driver {
     public vm: Vm,
     /** The run's opaque context, given to every host call. */
     private readonly context: unknown,
-  ) {}
+  ) {
+  }
 
   /**
    * Runs the VM until the program's body completes, then returns how it ended, `SUSPENDED` once the run was suspended
@@ -90,7 +137,7 @@ export class Driver {
       const stop = this.vm.run()
       if (stop.kind === "slice") {
         this.checkpoint?.()
-        await new Promise<void>((resolve) => setImmediate(resolve))
+        await yieldToHost()
         continue
       }
       if (stop.kind === "host") {
@@ -111,13 +158,18 @@ export class Driver {
         }
         // A suspend asked for after the VM stopped here: the run was saved before the perform, so it is not started.
         if (this.suspending) return SUSPENDED
+        // The handler's call takes the run's next call id before its continuation is captured, so the continuation's
+        // runs count on from it: each call of a `Host.fx` op has a key of its own, and a run resumed from a save made
+        // before this perform gives the same call the same key again.
+        const key = `${this.vm.hosts.runId}:${this.vm.hosts.nextID++}`
         const controller = new AbortController()
         this.activeHostEffectController = controller
-        this.activeHostEffect = stop.opName
+        this.activeHostEffect = { op: stop.opName, key }
         try {
-          const outcome = await this.onHostEffect(stop, controller.signal)
+          const outcome = await this.onHostEffect(stop, controller.signal, key)
           if (this.cancelled) return CANCELLED
           if (this.interrupted) throw new Interrupted()
+          if (outcome === FINISHING) continue
           return outcome
         } finally {
           if (this.activeHostEffectController === controller) {
@@ -157,7 +209,7 @@ export class Driver {
       )
       .map((call) => ({ key: call.key, path: call.label }))
     if (withHostEffect && this.activeHostEffect !== undefined) {
-      calls.push({ key: `${this.vm.hosts.runId}:effect:${this.activeHostEffect}`, path: `Host.fx ${this.activeHostEffect}` })
+      calls.push({ key: this.activeHostEffect.key, path: `Host.fx ${this.activeHostEffect.op}` })
     }
     return calls
   }
@@ -168,6 +220,11 @@ export class Driver {
    */
   get holdsHostValues(): boolean {
     return this.vm.calls().some((call) => call.work !== undefined || call.path === undefined || call.holdsFunctions)
+  }
+
+  /** Whether no host call is in flight or waiting to start. */
+  get idle(): boolean {
+    return this.pending.size === 0 && this.vm.calls().length === 0
   }
 
   /**
@@ -214,7 +271,8 @@ export class Driver {
     }
     // A suspended run's durable work keeps running, to be waited on at resume.
     if (this.suspending) return
-    for (const call of this.vm.calls()) {
+    const calls = this.vm.calls()
+    for (const call of calls) {
       if (call.status !== "started") continue
       // A continuation captured from this run owns this work now (see `transferred`).
       if (this.transferred.has(call.id)) continue
@@ -230,6 +288,8 @@ export class Driver {
         }
       })
     }
+    // `wait` or `cancel` has run by now, and its `after` with it.
+    for (const call of calls) this.ended(call.id)
   }
 
   /** Starts calls that were queued (including idempotent ones) and waits on durable calls in `started`. */
@@ -259,7 +319,7 @@ export class Driver {
         (context) => fn.start(call.args, context),
         (data) => {
           const current = this.vm.call(call.id)
-          if (current === undefined) return
+          if (current === undefined) return this.ended(call.id)
           current.status = "started"
           current.data = data as Json
           if (this.stopping || this.detached.has(call.id)) return
@@ -284,7 +344,21 @@ export class Driver {
   }
 
   private call(call: HostCall, entry: Pending): CallContext {
-    return new CallContext(call.key, call.args, () => this.suspending, entry, this.context)
+    const reported: Reported = {
+      get: () => this.reported.has(call.id),
+      set: () => void this.reported.add(call.id),
+    }
+    const observed: ObservedSlot = {
+      get: () => this.observed.get(call.id),
+      set: (value) => void this.observed.set(call.id, value),
+    }
+    return new CallContext(call.key, call.args, () => this.suspending, entry, this.context, reported, observed)
+  }
+
+  // A call is over: its observer state is not needed again, and `after` has run by now.
+  private ended(id: number): void {
+    this.observed.delete(id)
+    this.reported.delete(id)
   }
 
   // Runs `make` now, so host functions run before the VM runs another job, and settles what it gives. A success goes
@@ -312,10 +386,11 @@ export class Driver {
 
   private report(id: number, settled: Settled, next: ((value: unknown) => void) | undefined): void {
     if (next !== undefined && settled.ok) return next(settled.value)
-    // Stopped to end or suspend the run: nothing is left to settle.
+    // Stopped to end or suspend the run: nothing is left to settle. `stop` drops the observer state once `cancel`
+    // has run; a suspend keeps it, because the call was detached, not ended.
     if (this.stopping || this.detached.has(id)) return
     const call = this.vm.call(id)
-    if (call === undefined) return
+    if (call === undefined) return this.ended(id)
     const interrupted = !settled.ok && settled.error instanceof Interrupted
     if (call.blocking && interrupted) {
       // Blocking work interrupted on its own interrupts the execution.
@@ -336,6 +411,7 @@ export class Driver {
           ),
     )
     this.wake?.()
+    this.ended(id)
   }
 
   private settled(): Promise<void> {
@@ -357,6 +433,8 @@ class CallContext {
     readonly suspending: () => boolean,
     private readonly entry: Pending,
     readonly context: unknown,
+    readonly reported: Reported,
+    readonly observed: ObservedSlot,
   ) {}
   get signal(): AbortSignal {
     return this.entry.signal

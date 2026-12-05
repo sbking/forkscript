@@ -279,13 +279,75 @@ pub(crate) type TrailedCoroutine = (Option<Box<SavedFrame>>, Option<Id>, Option<
 /// (handlers, promises and their resolving functions) is kept, since the shots share everything else.
 #[derive(Clone, Default)]
 pub struct Trail {
-    pub objs: FxHashMap<Id, Obj>,
-    pub cells: FxHashMap<u32, Slot>,
+    /// Each before-image is shared, never written once kept: the collector's marking holds on to the one it is in
+    /// across steps (`Marker::trace_trail`), and a copy of the trail copies none.
+    pub objs: Ordered<Id, std::sync::Arc<Obj>>,
+    pub cells: Ordered<u32, Slot>,
     /// Coroutines in covered worlds whose saved frames / handler_env were mutated after capture.
-    pub coroutines: FxHashMap<u32, TrailedCoroutine>,
+    pub coroutines: Ordered<u32, TrailedCoroutine>,
     /// Whether the write barrier knows of it (`Heap::arm`): a copy's trail is armed only once the copy is complete,
     /// and disarming one that never was changes nothing.
     pub armed: bool,
+}
+
+/// One of a trail's tables (its before-images, cells or coroutines), which also lists its keys in the order they were
+/// first kept. Entries are only ever added (a relocation replaces the whole table), so a position in that list stays
+/// valid while the table grows, and the collector's marking walks a trail by position a part per step
+/// (`Marker::trace_trail`) without first collecting its keys. Reads go to the map, whose iteration order is unchanged.
+#[derive(Clone)]
+pub struct Ordered<K, V> {
+    map: FxHashMap<K, V>,
+    order: Vec<K>,
+}
+
+impl<K, V> Default for Ordered<K, V> {
+    fn default() -> Self {
+        Ordered {
+            map: FxHashMap::default(),
+            order: Vec::new(),
+        }
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash, V> Ordered<K, V> {
+    /// Keeps `value` for `key`, replacing an earlier one.
+    pub fn insert(&mut self, key: K, value: V) {
+        if self.map.insert(key, value).is_none() {
+            self.order.push(key);
+        }
+    }
+
+    /// The `i`-th key kept, with its value.
+    pub(crate) fn entry_at(&self, i: usize) -> Option<(K, &V)> {
+        let key = *self.order.get(i)?;
+        self.map.get(&key).map(|v| (key, v))
+    }
+}
+
+impl<K, V> std::ops::Deref for Ordered<K, V> {
+    type Target = FxHashMap<K, V>;
+
+    fn deref(&self) -> &FxHashMap<K, V> {
+        &self.map
+    }
+}
+
+impl<'a, K, V> IntoIterator for &'a Ordered<K, V> {
+    type Item = (&'a K, &'a V);
+    type IntoIter = std::collections::hash_map::Iter<'a, K, V>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.iter()
+    }
+}
+
+impl<K, V> IntoIterator for Ordered<K, V> {
+    type Item = (K, V);
+    type IntoIter = std::collections::hash_map::IntoIter<K, V>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.into_iter()
+    }
 }
 
 /// A captured delimited continuation.
@@ -474,28 +536,58 @@ pub fn setup(vm: &mut Vm) {
 
 /// Internal native functions created at run time by `Fx.explorePromises`, `Fx.runDelimited`, `k.abort()`,
 /// `HostEffect`, and the 3-level progressive SDK (`Fx.intercept`/`handler`/`collector`, `Fx.use` pipelines).
-pub(crate) fn snapshot_natives() -> [crate::vm::NativeFn; 18] {
+pub(crate) fn snapshot_natives() -> [(&'static str, crate::vm::NativeFn); 18] {
     [
-        explore_body,
-        explore_return,
-        explore_schedule,
-        effect_perform,
-        sdk_perform_op_method,
-        sdk_handler_apply,
-        sdk_clause_handler,
-        sdk_clause_intercept,
-        sdk_collector_return,
-        sdk_pipeline_use,
-        sdk_pipeline_provide,
-        sdk_pipeline_concat,
-        sdk_pipeline_run,
-        sdk_pipeline_run_with,
-        sdk_pipeline_step_thunk,
-        host_effect_fn_retry,
-        abort_deferred_fulfill,
-        abort_deferred_reject,
+        ("fx.explore_body", explore_body),
+        ("fx.explore_return", explore_return),
+        ("fx.explore_schedule", explore_schedule),
+        ("fx.effect_perform", effect_perform),
+        ("fx.sdk_perform_op_method", sdk_perform_op_method),
+        ("fx.sdk_handler_apply", sdk_handler_apply),
+        ("fx.sdk_clause_handler", sdk_clause_handler),
+        ("fx.sdk_clause_intercept", sdk_clause_intercept),
+        ("fx.sdk_collector_return", sdk_collector_return),
+        ("fx.sdk_pipeline_use", sdk_pipeline_use),
+        ("fx.sdk_pipeline_provide", sdk_pipeline_provide),
+        ("fx.sdk_pipeline_concat", sdk_pipeline_concat),
+        ("fx.sdk_pipeline_run", sdk_pipeline_run),
+        ("fx.sdk_pipeline_run_with", sdk_pipeline_run_with),
+        ("fx.sdk_pipeline_step_thunk", sdk_pipeline_step_thunk),
+        ("fx.host_effect_fn_retry", host_effect_fn_retry),
+        ("fx.abort_deferred_fulfill", abort_deferred_fulfill),
+        ("fx.abort_deferred_reject", abort_deferred_reject),
     ]
 }
+
+/// What a saved continuation or state names by position in effects' own layout, for the build id (`snapshot::shape`):
+/// the native frame steps and frame slots, the flag bits and the wire version of a continuation's payload. A build
+/// that renumbers any of them can never read another's bytes.
+pub(crate) const SHAPE: &[(&str, u64)] = &[
+    ("contVersion", crate::snapshot::CONTINUATION_VERSION),
+    ("HANDLE", HANDLE as u64),
+    ("CLAUSE", CLAUSE as u64),
+    ("DELIVER", DELIVER as u64),
+    ("ABORT_BARRIER", ABORT_BARRIER as u64),
+    ("FORK_RESUME", FORK_RESUME as u64),
+    ("DELIMITED_RUN", DELIMITED_RUN as u64),
+    ("EXPLORE_SCHEDULE", EXPLORE_SCHEDULE as u64),
+    ("SDK_APPLY", SDK_APPLY as u64),
+    ("SDK_CALL", SDK_CALL as u64),
+    ("SDK_INTERCEPT", SDK_INTERCEPT as u64),
+    ("SDK_PIPELINE", SDK_PIPELINE as u64),
+    ("HOST_EFFECT_WAIT", HOST_EFFECT_WAIT as u64),
+    ("SUSPEND_SERIALIZE", SUSPEND_SERIALIZE as u64),
+    ("EXPLORE_REPORT", EXPLORE_REPORT as u64),
+    ("AB_PENDING_ASYNC", AB_PENDING_ASYNC as u64),
+    ("SHALLOW", SHALLOW as u64),
+    ("ISOLATE", ISOLATE as u64),
+    ("ONE_SHOT", ONE_SHOT as u64),
+    ("OPS_OFF", OPS_OFF as u64),
+    ("ASYNC", ASYNC as u64),
+    ("ABORTED", ABORTED as u64),
+    ("ASYNC_CHAINED", ASYNC_CHAINED as u64),
+    ("PERFORMED_TUPLE", PERFORMED_TUPLE as u64),
+];
 
 // ---------- effect ops ----------
 
@@ -646,6 +738,7 @@ pub(crate) fn namespace_member(vm: &mut Vm, id: Id, key: Atom) -> Option<Value> 
             name: key,
             length: 0,
             ctor: false,
+            fast: crate::object::FastMath::None,
         },
     ));
     vm.heap.world = world;
@@ -662,7 +755,7 @@ fn namespace_op(vm: &mut Vm, id: Id, key: Atom) -> Option<Value> {
         .props
         .prop(key)
         .filter(|p| p.flags & ACCESSOR == 0)
-        .map(|p| p.value);
+        .map(|p| p.value());
     let perform = match own {
         Some(v) => v,
         None => namespace_member(vm, id, key)?,
@@ -2153,14 +2246,19 @@ fn fork_resume_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value>
 
 // ---------- perform ----------
 
-/// Whether a continuation can't be captured or reinstated now: a Rust frame waits on the call, or a conversion's
-/// replay or a native `JSON.stringify` walk holds state outside the frames.
+/// Whether a continuation can't be captured or reinstated now: a Rust frame waits on the call, a conversion's
+/// replay or a native `JSON.stringify` walk holds state outside the frames, or a host call holds the run's state
+/// outside its frames: a cooperative `Returned::Block` waiting on the driving thread (`Vm::pending_block`, whose
+/// answer goes to whatever frames are on top) or a typed array's bytes lent to a synchronous host call (`Vm::lends`,
+/// moved out of the heap until the call returns).
 fn at_boundary(vm: &Vm) -> bool {
     vm.rust_native
         || vm.json_walk != 0
         || vm.convert_req.is_some()
         || !vm.replay.is_empty()
         || vm.replay_meter.is_some()
+        || vm.pending_block.is_some()
+        || !vm.lends.is_empty()
 }
 
 fn boundary_error(vm: &mut Vm, what: &str) -> Value {
@@ -2300,10 +2398,16 @@ fn effect_perform_impl(vm: &mut Vm, opv: Value, raw_payload: Value, is_tuple: bo
         }
         return Err(unhandled(vm, name));
     };
+    // A captured range never holds a conversion's frame or an `EntryPause` (upstream's suspend-at-entry and
+    // cooperative-block frame, #183/#219): both stand for state outside the frames.
     if at_boundary(vm)
-        || vm.frames[fi + 1..]
-            .iter()
-            .any(|f| f.is_base || matches!(f.kind, FrameKind::Native(NativeOp::Convert, _)))
+        || vm.frames[fi + 1..].iter().any(|f| {
+            f.is_base
+                || matches!(
+                    f.kind,
+                    FrameKind::Native(NativeOp::Convert | NativeOp::EntryPause, _)
+                )
+        })
     {
         return Err(boundary_error(vm, "Fx.perform"));
     }
@@ -2347,10 +2451,14 @@ fn capture(
     } else {
         empty_saved()
     };
+    // A continuation's frames may run again from more than one place (a shot, a clone): none grows a string in place.
+    vm.unbuild_slots(&saved.stack);
     let is_base = vm.drop_top_frame();
     vm.heap.world = h.parent;
     vm.delimited = h.saved_delimited;
     let worlds = vm.worlds_mut().subtree(h.world);
+    // A reclamation in progress may have judged these worlds before the continuation named them: it keeps them.
+    vm.note_live_worlds(&worlds);
     let one_shot = spec.flags & ONE_SHOT != 0;
     let asyncs = vm.parked_coroutines(&saved);
     vm.charge_heap(crate::heap::saved_bytes(&saved));
@@ -2393,7 +2501,7 @@ fn capture(
     };
     let k = vm.alloc(Obj::new(Some(proto), Kind::Continuation(Box::new(cont))));
     vm.own_coroutines(k);
-    vm.heap.arm(k);
+    vm.arm_trail(k);
     let settling_val = clause_settling.map_or(Value::Undef, Value::Obj);
     let _ = vm.enter_native_with(
         NativeOp::Effects,
@@ -2445,6 +2553,9 @@ pub(crate) fn resume_value(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
 
 fn k_clone(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     let k = this_cont(vm, &this, "clone")?;
+    if at_boundary(vm) {
+        return Err(boundary_error(vm, "Cloning a continuation"));
+    }
     let (one_shot, aborted, op, guards) = match &vm.heap[k as usize].kind {
         Kind::Continuation(c) => (c.flags & ONE_SHOT != 0, c.aborted(), c.op, c.guards.clone()),
         _ => (false, false, 0, Vec::new()),
@@ -2513,7 +2624,7 @@ fn serialize_cont_with_hooks(vm: &mut Vm, k: Id, skip_hooks: bool) -> Res {
                     Kind::Continuation(c) => c
                         .trail
                         .as_deref()
-                        .and_then(|t| t.objs.get(&gid))
+                        .and_then(|t| t.objs.get(&gid).map(|o| &**o))
                         .or_else(|| vm.heap.get(gid as usize)),
                     _ => vm.heap.get(gid as usize),
                 }
@@ -2582,6 +2693,9 @@ fn suspend_serialize_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, 
 
 fn k_to_bytes(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     let k = this_cont(vm, &this, "toBytes")?;
+    if vm.pending_block.is_some() || !vm.lends.is_empty() {
+        return Err(boundary_error(vm, "Serializing a continuation"));
+    }
     serialize_cont_with_hooks(vm, k, false)
 }
 
@@ -2839,7 +2953,7 @@ fn resume_with_hooks(
                     Kind::Continuation(c) => c
                         .trail
                         .as_deref()
-                        .and_then(|t| t.objs.get(&gid))
+                        .and_then(|t| t.objs.get(&gid).map(|o| &**o))
                         .or_else(|| vm.heap.get(gid as usize)),
                     _ => vm.heap.get(gid as usize),
                 }

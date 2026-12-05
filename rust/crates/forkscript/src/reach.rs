@@ -1,6 +1,7 @@
 //! Which heap objects a run can still reach. [`roots`] lists every reference the VM holds outside its heap, and
 //! [`children`] every reference one object holds: a walk over the two (the collector's marking) sees everything a run
-//! can reach.
+//! can reach. `WeakMap` and `WeakSet` entries are ephemerons, so [`bulk`] omits them and the collector and heap meter
+//! trace them separately.
 
 use crate::object::*;
 use crate::strings::{Atom, StrId};
@@ -32,6 +33,15 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
         t.frame(f);
     }
     t.vals(vm.globals.iter());
+    if let Some(s) = &vm.session {
+        t.vals(s.exports.iter());
+    }
+    if let Some(live) = &vm.live {
+        t.vals(live.values());
+    }
+    for &(store, _) in &vm.lends {
+        t.id(store);
+    }
     for (k, v) in &vm.global_map {
         t.atom(*k);
         t.val(v);
@@ -39,15 +49,29 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
     for a in &vm.global_names {
         t.atom(*a);
     }
-    // Built-in code compiled during the run (`Array.fromAsync`'s, which has no positions): its atoms were made after
-    // the permanent ones, so they live by its code.
-    for p in vm.protos.iter().filter(|p| p.pos.is_empty()) {
-        for a in p.atoms() {
-            t.atom(a);
+    if let Some(resolved) = &vm.resolved_globals {
+        for a in resolved.iter() {
+            t.atom(*a);
         }
     }
     if !measuring {
+        // Built-in code (`Array.fromAsync`, no positions) and dynamically loaded named modules
+        // (`p.source != 0`): their atoms were made after the permanent ones, so they live by their
+        // code, without billing the run's heap limit.
+        for p in vm
+            .protos
+            .iter()
+            .filter(|p| p.pos.is_empty() || p.source() != 0)
+        {
+            for a in p.atoms() {
+                t.atom(a);
+            }
+        }
         t.vals(vm.consts.iter());
+        for site in vm.templates_ref() {
+            t.vals(site.cooked.iter().flatten());
+            t.vals(site.raw.iter());
+        }
     }
     let std = &vm.realm.std;
     for id in [
@@ -65,6 +89,9 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
         std.params,
         std.headers,
         std.array_buffer,
+        std.data_view,
+        std.bigint,
+        std.crypto,
         std.effect_op,
         std.continuation,
         std.shared_cell,
@@ -227,14 +254,128 @@ pub fn head(o: &Obj, visit: &mut impl FnMut(Ref)) {
     Tracer(visit).head(o);
 }
 
-/// The slots of `o` from `from` to `to`, of the [`bulk_len`] there are: its properties (key and value), then its
+/// [`head`] without anything a continuation's trail keeps, which the collector traces an entry at a time
+/// ([`trail_entry`], [`image_at`]).
+pub fn head_shallow(o: &Obj, visit: &mut impl FnMut(Ref)) {
+    let mut nested = Vec::new();
+    Tracer(visit).head_one(o, &mut nested, false);
+}
+
+/// Where a trail's entries are, for [`trail_entry`]: its before-images, then its cells, then its coroutines.
+pub const TRAIL_PARTS: u8 = 3;
+
+/// What [`trail_entry`] left for the caller to trace of an entry.
+pub enum Entry<'t> {
+    /// Nothing: the entry is traced.
+    Done,
+    /// The before-image of the object whose id it visited.
+    Image(&'t std::sync::Arc<Obj>),
+    /// A coroutine's saved frames, which may be long ([`saved_at`]).
+    Saved(&'t SavedFrame),
+}
+
+/// Visits the `i`-th entry of `part` of trail `t` (see [`TRAIL_PARTS`]) as [`head`] would, but for what may be long:
+/// a before-image, of which it visits the id, and a coroutine's saved frames, which it returns for the caller to
+/// trace. `None` past the end of that part.
+pub fn trail_entry<'t>(
+    t: &'t crate::effects::Trail,
+    part: u8,
+    i: usize,
+    visit: &mut impl FnMut(Ref),
+) -> Option<Entry<'t>> {
+    let mut tr = Tracer(visit);
+    match part {
+        0 => {
+            let (id, image) = t.objs.entry_at(i)?;
+            tr.id(id);
+            Some(Entry::Image(image))
+        }
+        1 => {
+            let (cell, s) = t.cells.entry_at(i)?;
+            (tr.0)(Ref::Cell(cell));
+            tr.val(&s.get());
+            Some(Entry::Done)
+        }
+        _ => {
+            let (_, (s, p, e)) = t.coroutines.entry_at(i)?;
+            if let Some(p) = p {
+                tr.id(*p);
+            }
+            if let Some(e) = e {
+                tr.id(*e);
+            }
+            Some(s.as_deref().map_or(Entry::Done, Entry::Saved))
+        }
+    }
+}
+
+/// How many parts [`saved_at`] traces saved frames `s` in: each of its frames, then each slot of its stack.
+pub fn saved_len(s: &SavedFrame) -> usize {
+    usize::from(s.frame.is_some()) + s.above.len() + s.stack.len()
+}
+
+/// The frame that is the `i`-th part of saved frames `s`, if that part is a frame rather than a stack slot.
+fn saved_frame(s: &SavedFrame, i: usize) -> Option<&Frame> {
+    let first = usize::from(s.frame.is_some());
+    if i < first {
+        s.frame.as_deref()
+    } else {
+        s.above.get(i - first).map(|f| &**f)
+    }
+}
+
+/// How many fields the `i`-th part of saved frames `s` has (see [`saved_at`]): a frame's arguments beyond its
+/// parameters, its upvalues and what its kind keeps, which may be many; a stack slot is one.
+pub fn saved_part_len(s: &SavedFrame, i: usize) -> usize {
+    saved_frame(s, i).map_or(1, frame_len)
+}
+
+/// Visits fields `from` to `to` of the `i`-th part of saved frames `s` (see [`saved_len`] and [`saved_part_len`]) as
+/// [`head`] would, so one wide frame is traced a range of its fields at a time.
+pub fn saved_at(s: &SavedFrame, i: usize, from: usize, to: usize, visit: &mut impl FnMut(Ref)) {
+    let mut t = Tracer(visit);
+    if let Some(f) = saved_frame(s, i) {
+        t.frame_fields(f, from, to);
+    } else if from == 0
+        && to > 0
+        && let Some(slot) = s
+            .stack
+            .get(i - usize::from(s.frame.is_some()) - s.above.len())
+    {
+        t.slots(std::slice::from_ref(slot));
+    }
+}
+
+/// How many fields [`Tracer::frame_fields`] has for frame `f`: its extra arguments, then its upvalues, then what its
+/// kind keeps.
+fn frame_len(f: &Frame) -> usize {
+    f.extra.len() + f.upvals.len() + 1
+}
+
+/// Visits every reference saved frames `s` hold, as [`head`] would.
+pub fn saved(s: &SavedFrame, visit: &mut impl FnMut(Ref)) {
+    Tracer(visit).saved(s);
+}
+
+/// The slots of `o` from `from` to `to`, of the [`bulk_len_of::<true>`] there are: its properties (key and value), then its
 /// elements or entries. These are what may be long, which the collector traces a range at a time.
 pub fn bulk(o: &Obj, from: usize, to: usize, visit: &mut impl FnMut(Ref)) {
+    bulk_of::<true>(o, from, to, visit)
+}
+
+/// [`bulk`], with `WeakMap` and `WeakSet` entries traced as a Map's unless `EPHEMERONS`: the collector's marking
+/// traces so in a run that has made no weak table, where it is the same thing, at what tracing cost before weak tables.
+pub fn bulk_of<const EPHEMERONS: bool>(
+    o: &Obj,
+    from: usize,
+    to: usize,
+    visit: &mut impl FnMut(Ref),
+) {
     let mut t = Tracer(visit);
     let props = &o.props.items;
     for p in range(props, from, to) {
         t.atom(p.key);
-        t.val(&p.value);
+        t.val(&p.value());
     }
     let (from, to) = (
         from.saturating_sub(props.len()),
@@ -243,23 +384,31 @@ pub fn bulk(o: &Obj, from: usize, to: usize, visit: &mut impl FnMut(Ref)) {
     match &o.kind {
         Kind::Array(items) | Kind::Arguments(items) => t.vals(range(items, from, to)),
         Kind::ListIter { items, .. } => t.vals(range(items, from, to)),
-        Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => {
+        Kind::Map(m) | Kind::Set(m) => {
             for (k, v) in range(m.slots(), from, to).iter().flatten() {
                 t.val(k);
                 t.val(v);
             }
         }
+        Kind::WeakMap(m) | Kind::WeakSet(m) if !EPHEMERONS => {
+            for (k, v) in range(m.slots(), from, to).iter().flatten() {
+                t.val(k);
+                t.val(v);
+            }
+        }
+        // WeakMap and WeakSet entries are ephemerons, traced by the collector and heap meter.
         _ => {}
     }
 }
 
-/// How many slots [`bulk`] has for `o`.
-pub fn bulk_len(o: &Obj) -> usize {
+/// How many slots [`bulk_of`] has for `o`.
+pub fn bulk_len_of<const EPHEMERONS: bool>(o: &Obj) -> usize {
     o.props.items.len()
         + match &o.kind {
             Kind::Array(items) | Kind::Arguments(items) => items.len(),
             Kind::ListIter { items, .. } => items.len(),
-            Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => m.slots().len(),
+            Kind::Map(m) | Kind::Set(m) => m.slots().len(),
+            Kind::WeakMap(m) | Kind::WeakSet(m) if !EPHEMERONS => m.slots().len(),
             _ => 0,
         }
 }
@@ -282,6 +431,7 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
 
     fn val(&mut self, v: &Value) {
         match v {
+            Value::Big(id) if !crate::builtins::bigint::on_heap(*id) => {}
             Value::Obj(id) | Value::Big(id) => (self.0)(Ref::Obj(*id)),
             Value::Str(s) => (self.0)(Ref::Str(*s)),
             _ => {}
@@ -304,9 +454,22 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
     }
 
     fn frame(&mut self, f: &Frame) {
-        self.vals(f.extra.iter());
-        for c in f.upvals.iter() {
+        self.frame_fields(f, 0, usize::MAX);
+    }
+
+    /// Fields `from` to `to` of frame `f`, of the [`frame_len`] there are.
+    fn frame_fields(&mut self, f: &Frame, from: usize, to: usize) {
+        let (extra, upvals) = (f.extra.len(), f.upvals.len());
+        self.vals(range(&f.extra, from, to));
+        for c in range(
+            &f.upvals,
+            from.saturating_sub(extra),
+            to.saturating_sub(extra),
+        ) {
             (self.0)(Ref::Cell(*c));
+        }
+        if !(from..to).contains(&(extra + upvals)) {
+            return;
         }
         match f.kind {
             FrameKind::Generator(g, resume) => {
@@ -350,7 +513,7 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
 
     fn job(&mut self, j: &Job) {
         match j {
-            Job::Reaction(r, o) => {
+            Job::Reaction(r, o, _) => {
                 self.reaction(r);
                 self.outcome(o);
             }
@@ -416,14 +579,18 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
 
     fn head(&mut self, o: &Obj) {
         let mut nested = Vec::new();
-        self.head_one(o, &mut nested);
+        self.head_one(o, &mut nested, true);
         while let Some(img) = nested.pop() {
-            self.head_one(img, &mut nested);
-            bulk(img, 0, usize::MAX, &mut *self.0);
+            self.head_one(img, &mut nested, true);
+            // A before-image is not a heap object, so neither the collector's ephemeron scan nor the meter's ever
+            // reaches it as a weak table: a `WeakMap` or `WeakSet` image's entries are traced strongly here, or a
+            // value only it keeps would be freed and its id reused under the trail.
+            bulk_of::<false>(img, 0, usize::MAX, &mut *self.0);
         }
     }
 
-    fn head_one<'a>(&mut self, o: &'a Obj, nested: &mut Vec<&'a Obj>) {
+    /// [`head`] of `o` alone, its trail's before-images going to `nested`; without its trail at all unless `trail`.
+    fn head_one<'a>(&mut self, o: &'a Obj, nested: &mut Vec<&'a Obj>, trail: bool) {
         if let Some(p) = o.proto {
             self.id(p);
         }
@@ -614,7 +781,7 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                 // What the trail keeps of the continuation's worlds as captured: each before-image's references,
                 // and the cells it overwrote. The objects it keeps images of live as long as it does, so their ids
                 // are never another object's while the trail names them.
-                if let Some(t) = &c.trail {
+                if trail && let Some(t) = &c.trail {
                     for (id, o) in &t.objs {
                         self.id(*id);
                         nested.push(o);

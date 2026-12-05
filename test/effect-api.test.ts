@@ -102,9 +102,15 @@ describe("Effect API", () => {
     const exec = (code: string) => run(runtime.execute(code))
     expect(await exec("try { missing() } catch (e) { return e.message }")).toMatchObject({ value: "no such thing" })
     const missing = await exec("\nmissing()")
-    expect(missing).toMatchObject({ ok: false, error: { kind: "NotFound", message: "no such thing", suggestions: ["try another"] } })
-    // As on origin/dev: a host failure's diagnostic has no location, and a typed failure is an ExecutionFailure.
-    expect(await exec("tagged()")).toMatchObject({ ok: false, error: { kind: "ExecutionFailure", message: "Error: tagged" } })
+    expect(missing).toMatchObject({
+      ok: false,
+      error: { kind: "NotFound", message: "Error: no such thing\n    at <program>:2:1", suggestions: ["try another"] },
+    })
+    // A typed failure is an ExecutionFailure.
+    expect(await exec("tagged()")).toMatchObject({
+      ok: false,
+      error: { kind: "ExecutionFailure", message: "Error: tagged\n    at <program>:1:1" },
+    })
     for (const name of ["die", "thrown"]) {
       const result = await exec(`\n${name}()`)
       expect(result).toMatchObject({ ok: false, error: { kind: "ExecutionFailure", location: { line: 2, column: 1 } } })
@@ -243,5 +249,24 @@ describe("Effect API", () => {
     const code = "return [f.name, f.length, g.name, g.length]"
     expect(await run(effect.execute(code))).toMatchObject({ value: ["original", 2, "named", 1] })
     expect(await promise.execute(code)).toMatchObject({ value: ["original", 2, "named", 1] })
+  })
+
+  test("source gives the program another function's name and length", async () => {
+    function given(_a: unknown, _b: unknown, _c: unknown) {
+      return 0
+    }
+    const effect = Runtime.make({
+      globals: () => ({
+        f: Host.fn((args: ReadonlyArray<unknown>) => Effect.succeed(args.length), { source: given }),
+      }),
+    })
+    const promise = PromiseRuntime.make({
+      globals: () => ({
+        f: PromiseHost.fn((args: ReadonlyArray<unknown>) => args.length, { source: given }),
+      }),
+    })
+    const code = "return [f.name, f.length]"
+    expect(await run(effect.execute(code))).toMatchObject({ value: ["given", 3] })
+    expect(await promise.execute(code)).toMatchObject({ value: ["given", 3] })
   })
 })

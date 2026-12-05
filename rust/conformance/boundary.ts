@@ -5,7 +5,7 @@
 // host globals and module names (`configuration`): constructible globals, `import`/`require` by module name, and why
 // an import can't be resolved. The Rust tests replay this recording.
 // Usage: bun conformance/boundary.ts [reference] — the reference package directory, from the argument,
-// PSYCHOSCRIPT_REF, or by default the repository root.
+// FORKSCRIPT_REF, or by default the repository root.
 //
 // `boundary` programs run in `Runtime.make({ globals, translate: { functions: "drop", promises: "await" } })`, no
 // `modules`, no `limits`, whose `globals()` gives:
@@ -54,7 +54,7 @@ import { describe, reference, toolsGlobal } from "./reference.js"
 
 type Json = null | boolean | number | string | Array<Json> | { [key: string]: Json }
 
-const ref = await reference(process.argv[2] ?? process.env.PSYCHOSCRIPT_REF)
+const ref = await reference(process.argv[2] ?? process.env.FORKSCRIPT_REF)
 const Effect = ref.Effect
 const Host = ref.Language.Host
 const Runtime = ref.Language.Runtime

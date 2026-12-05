@@ -1,6 +1,24 @@
 # Changelog
 
-## Unreleased
+## [Unreleased]
+
+### Re-anchored on PsychoScript `0.2.1` (`cd8bc92`)
+
+- **TypeScript VM & host API:**
+  - **Breaking:** `runtime.compile(code)` now returns `{ ok: true, value: Script }` (or `{ ok: false, error }`), replacing `Compiled` / `result.compiled`. `Script` exposes `script.code` and its shared read-only ESTree AST as `script.ast`; `execute` and `program` accept `string | Script`.
+  - Added native browser execution (Node >= 24, Bun >= 1.4, or Chrome/Edge >= 140, Firefox >= 134, Safari >= 18.2; use `ForkScript.make({ typescript: false })` or `Runtime.make()` in browsers where host TypeScript stripping is unavailable).
+  - Added built-in set reuse across runs (`Runtime.make({ reuse: false })` to opt out, up to 8 idle sets per runtime), a process-wide 64-entry source compile cache (up to 100,000 characters), and optional `Runtime.make({ engine })` warm-up hints.
+  - Added `Host.observe(value, { before, after })` across both Promise and Effect APIs, per-call `idempotent(args)` predicates on async `Host.fn`, `Host.fn(..., { source, properties })`, and `translate: { functions: "mark" }` (`Host.functionMarker`) across host calls (including `Host.fx`) and run results.
+  - Added `limits.maxValueDepth` (default 32, max 256, preserved across snapshots), `DataView`, `Buffer` 10,000,000-byte allocation caps, Node-style failure messages with `at async` stack frames and `error.location`, and `Function.prototype.toString`.
+- **Rust VM (`forkscript` crate):**
+  - Added `wasm32-unknown-unknown` build support, an optional `locale` Cargo feature (`default = ["locale"]`; disable with `default-features = false` to omit ICU4X CLDR tables), and a pluggable `Runtime::locale` / `LocaleProvider` interface.
+  - Added single-thread `LiveSession` (`Runtime::live_session`, `LiveSession::enter`, GC-tracked `Root` handles, `HostCtx::local_fn`, and typed thread-local data), zero-copy `HostFunction::direct` / `HostCtx`, and precompiled named modules (`Runtime::compile_module` / `CompiledModule`, surviving `Session::save` and snapshots).
+  - Added full always-on TypedArrays and `DataView` with zero-copy sync host borrowing (`HostValue::TypedArray`), async error stacks, ephemeron `WeakMap`/`WeakSet` GC, `Limits::max_source_bytes` (256 KiB default), `Limits::max_value_depth`, `Run::heap_bytes` / `Runtime::measure_heap`, and `Runtime::offload(false)`.
+- **ForkScript effects, CoW hardening & portability:**
+  - Hardened copy-on-write transactional world fast paths and write barriers on top of the `0.2.1` heap and object representations.
+  - Upgraded guest and host authenticated continuation envelopes to v2 domain separation (`forkscript-continuation-v2` and `forkscript-host-continuation-v2`), rejecting legacy v1 and cross-domain envelopes across both TypeScript and Rust, and added fallible `HostContinuation::try_to_bytes()` in Rust.
+  - Added `Outcome.value_truncated` in Rust to match TypeScript's `Result.valueTruncated` when `maxOutputBytes` / `max_output_bytes` truncates a return value.
+  - Standardized package, crate, environment-variable, and wire-format naming to `forkscript` across the repository and dropped unused upstream `website/`, `gpu/`, and `mobile/` trees.
 
 ### Added
 
@@ -8,7 +26,7 @@
 - **`forkscript/globals`**: opt-in ambient types for standalone guest `.ts` files (`/// <reference types="forkscript/globals" />`). They are `declare global` types, which TypeScript applies to every file in the same program, so guest files belong in their own `tsconfig.json`, apart from host files.
 - `GuestContext` type exported from `forkscript`, `forkscript/sdk`, and `forkscript/effect`.
 - **Typed results:** `Result<T = Json>` and `Outcome<T = Json>` take the value's type, defaulting to `Json` as before. `runtime.run` (Promise and Effect) types its result from the function's return value, as the JSON it becomes (`Jsonify<T>`: `undefined` or a function becomes `null` or makes its property optional, a symbol `{}`, a `Date` a string or `null`, a `Buffer` its `{ type, data }`, a `URLSearchParams` its query string, and so on, matching what a run hands back; an object with methods, which may be a class instance whose getters don't cross, has every property optional). A value `limits.maxOutputBytes` cuts short is a string, marked `valueTruncated: true`, so `Result<T>` never claims it is a `T`.
-- **`ForkProgram<T>`**: a program's source string branded with its result type. `runtime.execute(program)` (Promise and Effect) resolves with a `Result<T>`; a plain string or `Compiled` still gives `Result`. Its brand, `ForkProgramBrand`, exists only in types.
+- **`ForkProgram<T>`**: a program's source string branded with its result type. `runtime.execute(program)` (Promise and Effect) resolves with a `Result<T>`; a plain string or `Script` still gives `Result`. Its brand, `ForkProgramBrand`, exists only in types.
 - **`@forkscript/content-mapper`** (`packages/content-mapper`): a TypeScript 7.1 content mapper for `.fork` guest files. Inside one, the guest built-ins (`Fx`, `Continuation`) are in scope without leaking into host files, a top-level `return` and `await` typecheck, host globals the VM lacks are compile errors at their exact position (a local of the same name still works), and the file's default export is a `ForkProgram<T>` typed by its top-level `return`. Options add typed host globals from a `globalsFile`, allow or forbid globals, and pick a target. Runtime loaders for Bun (`/bun`), Node 24+ (`/node`), and Vite (`/vite`) load a `.fork` import as its source string.
 - `*.fork` files are marked `linguist-language=TypeScript` in `.gitattributes`.
 

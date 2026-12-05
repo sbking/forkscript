@@ -3,6 +3,11 @@ import { Host, Runtime } from "../src/index.js"
 import { checkBigIntSize, fitsBigIntSize, MAX_BIGINT_BITS } from "../src/runtime/limits.js"
 import { failure, value } from "./run.js"
 
+// Firefox and Safari refuse BigInts past 2^20 bits; the limit stays under that.
+const max = MAX_BIGINT_BITS
+// 2^max - 1, the largest BigInt, without making 2^max on the way.
+const top = `((2n ** ${max - 1}n - 1n) * 2n + 1n)`
+
 // BigInts live inside the program. They cross no boundary: results, host arguments and JSON need text.
 
 describe("BigInt", () => {
@@ -20,14 +25,16 @@ describe("BigInt", () => {
     expect(run.stdout.toString().trim()).toBe("loaded")
   })
 
-  test("checks the exact magnitude limit for either sign", () => {
-    const firstOversize = 1n << BigInt(MAX_BIGINT_BITS)
-    for (const sign of [1n, -1n]) {
-      const limit = sign * (firstOversize - 1n)
-      expect(fitsBigIntSize(limit)).toBe(true)
-      expect(checkBigIntSize(limit) === limit).toBe(true)
-      expect(fitsBigIntSize(sign * firstOversize)).toBe(false)
-      expect(() => checkBigIntSize(sign * firstOversize)).toThrow("Maximum BigInt size exceeded")
+  test("checks the exact limit for either sign: [-2^MAX_BIGINT_BITS, 2^MAX_BIGINT_BITS)", () => {
+    const bound = 1n << BigInt(MAX_BIGINT_BITS)
+    for (const [inside, outside] of [
+      [bound - 1n, bound],
+      [-bound, -bound - 1n],
+    ] as const) {
+      expect(fitsBigIntSize(inside)).toBe(true)
+      expect(checkBigIntSize(inside) === inside).toBe(true)
+      expect(fitsBigIntSize(outside)).toBe(false)
+      expect(() => checkBigIntSize(outside)).toThrow("Maximum BigInt size exceeded")
     }
   })
 
@@ -172,13 +179,20 @@ describe("BigInt", () => {
     expect(performance.now() - started).toBeLessThan(1000)
   })
 
-  test("a BigInt literal past the size limit is a RangeError, and so is ~ or - stepping past it", async () => {
-    const huge = `0x${"f".repeat(300_000)}n`
-    expect((await failure(`return String(${huge}).length`)).message).toContain("Maximum BigInt size exceeded")
-    expect((await failure("const max = (2n ** 1048575n - 1n) * 2n + 1n; return String(~max)")).message).toContain(
-      "Maximum BigInt size exceeded",
-    )
-    expect(await value("const max = (2n ** 1048575n - 1n) * 2n + 1n; return String(-max === -max)")).toBe("true")
+  test("a BigInt literal past the size limit fails to parse, even where it never runs", async () => {
+    for (const huge of [`0x${"f".repeat(300_000)}n`, `1${"0".repeat(330_000)}n`]) {
+      const error = await failure(`function never() { return ${huge} }\nreturn 1`)
+      expect(error.kind).toBe("ParseError")
+      expect(error.message).toBe("RangeError: Maximum BigInt size exceeded\n    at <program>:1:27")
+    }
+    expect(await value(`return 0x${"f".repeat(max / 4)}n === ${top}`)).toBe(true)
+  })
+
+  test("a BigInt lies in [-2^max, 2^max): stepping past either end is a RangeError", async () => {
+    expect(await value(`const top = ${top}; return ~top === -top - 1n`)).toBe(true)
+    for (const code of ["let n = top; n++", "-top - 2n", "-(-top - 1n)", "top * 2n", `1n << ${max}n`]) {
+      expect((await failure(`const top = ${top}; ${code}; return 0`)).message).toContain("Maximum BigInt size exceeded")
+    }
   })
 
   test("refuses to cross to the host or serialize to JSON without toJSON", async () => {
@@ -208,20 +222,34 @@ describe("BigInt", () => {
 
   test("join refuses a too-long result before converting", async () => {
     const started = performance.now()
-    const error = await failure("const x = 2n ** 1048575n; return new Array(100).fill(x).join('').length")
+    const error = await failure("const x = 2n ** 1048000n; return new Array(100).fill(x).join('').length")
     expect(error.message).toContain("Invalid string length")
     expect(performance.now() - started).toBeLessThan(500)
   })
 
-  test("the default sort converts equal huge BigInts once", async () => {
+  test("the default sort compares huge BigInts without converting them", async () => {
     const started = performance.now()
     expect(
-      await value(`const base = 2n ** 1048575n
+      await value(`const base = 2n ** 1048000n
         const sorted = Array.from({ length: 200 }, (_, i) => base + BigInt((i * 3) % 5)).sort()
         return [sorted.length, String(sorted[0] - base), String(sorted[39] - base), String(sorted[40] - base),
           String(sorted[199] - base)]`),
     ).toEqual([200, "0", "0", "1", "4"])
     expect(performance.now() - started).toBeLessThan(1000)
+  })
+
+  test("a text-order default sort converts equal huge BigInts once", async () => {
+    const started = performance.now()
+    expect(
+      await value(`const base = 2n ** ${max - 1}n
+        const sorted = [...Array.from({ length: 200 }, () => base), "x"].sort()
+        return [sorted.length, sorted[0] === base, sorted[200]]`),
+    ).toEqual([201, true, "x"])
+    expect(performance.now() - started).toBeLessThan(1000)
+  })
+
+  test("URLSearchParams takes a BigInt as its query string", async () => {
+    expect(await value(`return [new URLSearchParams(1n).toString(), new URLSearchParams(-2n).get("-2")]`)).toEqual(["1=", ""])
   })
 
   test("shows a BigInt with its suffix in the console", async () => {

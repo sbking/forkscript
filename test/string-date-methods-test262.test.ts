@@ -20,7 +20,7 @@
  * Test262 portions are governed by the BSD license in LICENSE.test262.
  *
  * The `typeof String.prototype.method` checks are replaced with `typeof "".method` because
- * psychoscript has no prototype objects.
+ * forkscript has no prototype objects.
  */
 import { describe, expect, test } from "bun:test"
 import { execute } from "./run.js"

@@ -38,8 +38,10 @@ pub struct Worlds {
     pub(crate) cell: Vec<u32>,
     /// Each world's parent, by id; `FREE_WORLD` for a reclaimed id. World 0 is its own parent.
     pub(crate) parent: Vec<u32>,
-    /// Each world's children.
+    /// Each world's children, in no particular order.
     pub(crate) kids: Vec<Vec<u32>>,
+    /// Where each world is in its parent's `kids`, so it leaves them in O(1) however many siblings it has.
+    pub(crate) slot: Vec<u32>,
     /// Reclaimed ids, reused first.
     pub(crate) free: Vec<u32>,
     /// The continuations whose armed trails cover each world.
@@ -57,6 +59,8 @@ pub struct Worlds {
     pub(crate) guards: FxHashMap<u32, Vec<Id>>,
     /// The size of the before-images trails took since the heap meter last looked (see `heap.rs`).
     pub(crate) debt: u64,
+    /// The worlds made while a collection reclaims worlds (`Vm::reclaim_worlds`), which it keeps whatever it saw.
+    pub(crate) born: Option<Vec<u32>>,
 }
 
 impl Worlds {
@@ -64,6 +68,7 @@ impl Worlds {
         Worlds {
             parent: vec![0],
             kids: vec![Vec::new()],
+            slot: vec![0],
             epoch: 1,
             ..Worlds::default()
         }
@@ -76,15 +81,51 @@ impl Worlds {
             None => {
                 self.parent.push(FREE_WORLD);
                 self.kids.push(Vec::new());
+                self.slot.push(0);
                 (self.parent.len() - 1) as u32
             }
         };
-        self.parent[w as usize] = parent;
         self.kids[w as usize].clear();
+        self.link(w, parent);
+        self.note_live(w);
+        w
+    }
+
+    /// While worlds are reclaimed (`Vm::reclaim_worlds`), keeps `w` and its ancestors whatever marking found: a world
+    /// made, named by a continuation or given a child since marking ended.
+    pub(crate) fn note_live(&mut self, w: u32) {
+        if let Some(born) = &mut self.born {
+            born.push(w);
+        }
+    }
+
+    /// Makes `w` a child of `parent`.
+    pub(crate) fn link(&mut self, w: u32, parent: u32) {
+        self.parent[w as usize] = parent;
         if let Some(k) = self.kids.get_mut(parent as usize) {
+            self.slot[w as usize] = k.len() as u32;
             k.push(w);
         }
-        w
+    }
+
+    /// Takes `w` out of its parent's children, in O(1): the last of them takes its place.
+    fn unlink(&mut self, w: u32) {
+        let parent = self.parent_of(w);
+        let Some(k) = self.kids.get_mut(parent as usize) else {
+            return;
+        };
+        let mut at = self.slot[w as usize] as usize;
+        debug_assert_eq!(k.get(at), Some(&w), "world {w} is not where its slot says");
+        if k.get(at) != Some(&w) {
+            match k.iter().position(|&c| c == w) {
+                Some(i) => at = i,
+                None => return,
+            }
+        }
+        k.swap_remove(at);
+        if let Some(&moved) = k.get(at) {
+            self.slot[moved as usize] = at as u32;
+        }
     }
 
     pub(crate) fn parent_of(&self, w: u32) -> u32 {
@@ -122,19 +163,15 @@ impl Worlds {
         out.into_boxed_slice()
     }
 
-    /// Moves `w` (with its subtree) under `parent`, unless that would make it its own ancestor.
+    /// Moves `w` (with its subtree) under `parent`, unless that would make it its own ancestor. While worlds are
+    /// reclaimed, `parent` and its ancestors are kept: they may be worlds marking found nothing in.
     pub(crate) fn reparent(&mut self, w: u32, parent: u32) {
         if w == 0 || self.parent_of(w) == parent || self.within(parent, w) {
             return;
         }
-        let old = self.parent_of(w);
-        if let Some(k) = self.kids.get_mut(old as usize) {
-            k.retain(|c| *c != w);
-        }
-        self.parent[w as usize] = parent;
-        if let Some(k) = self.kids.get_mut(parent as usize) {
-            k.push(w);
-        }
+        self.unlink(w);
+        self.link(w, parent);
+        self.note_live(parent);
     }
 
     pub(crate) fn obj_world(&self, id: Id) -> u32 {
@@ -194,7 +231,7 @@ impl Worlds {
 
 /// Whether object `o` is control state, which every shot copies even under `isolate: false`: a handler, a handler
 /// spec or environment, a delimited scheduler, a promise, its resolving functions and their state, a combinator's.
-pub(crate) fn is_control(objs: &[crate::object::Obj], o: &crate::object::Obj) -> bool {
+pub(crate) fn is_control(heap: &Heap, o: &crate::object::Obj) -> bool {
     match &o.kind {
         Kind::Handler(_)
         | Kind::HandlerSpec(_)
@@ -207,7 +244,7 @@ pub(crate) fn is_control(objs: &[crate::object::Obj], o: &crate::object::Obj) ->
             data: Value::Obj(d),
             ..
         } => matches!(
-            objs.get(*d as usize).map(|o| &o.kind),
+            heap.get(*d as usize).map(|o| &o.kind),
             Some(Kind::Resolvers { .. } | Kind::Combinator(_))
         ),
         _ => false,
@@ -217,15 +254,24 @@ pub(crate) fn is_control(objs: &[crate::object::Obj], o: &crate::object::Obj) ->
 impl Heap {
     /// The trail's half of the write barrier: before object `i` is first written, each armed continuation whose worlds
     /// include its world keeps its before-image (only control state's, for one that shares its worlds' objects).
+    ///
+    /// The world tables are moved out of the heap for the duration (a `Box` move), so the objects can be read and the
+    /// covering continuations written through the heap's own accessors: chunked storage can't be split safely.
     #[cold]
     #[inline(never)]
     pub(crate) fn trail_obj(&mut self, i: usize) {
-        let (objs, worlds) = self.split_worlds_mut();
-        let Some(w) = worlds else {
+        let Some(mut w) = self.worlds.take() else {
             return;
         };
+        self.trail_obj_in(&mut w, i);
+        self.worlds = Some(w);
+    }
+
+    fn trail_obj_in(&mut self, w: &mut Worlds, i: usize) {
         let world = w.obj_world(i as Id);
-        if world == 0 {
+        // The fresh runtime's objects (read in place from the shared image) are world 0 and never imaged, so a
+        // trail never makes the run copy them (`own_base`).
+        if world == 0 || i >= self.len() || self.is_base(i) {
             return;
         }
         let epoch = w.epoch;
@@ -236,10 +282,10 @@ impl Heap {
         if let Some(ks) = w.cover.get(&world) {
             let mut control = None;
             for &k in ks {
-                if k as usize == i || k as usize >= objs.len() {
+                if k as usize == i || k as usize >= self.len() {
                     continue;
                 }
-                let (wants, isolate) = match &objs[k as usize].kind {
+                let (wants, isolate) = match &self[k as usize].kind {
                     Kind::Continuation(c) => (
                         c.trail
                             .as_ref()
@@ -249,16 +295,16 @@ impl Heap {
                     _ => (false, false),
                 };
                 if !wants
-                    || (!isolate && !*control.get_or_insert_with(|| is_control(objs, &objs[i])))
+                    || (!isolate && !*control.get_or_insert_with(|| is_control(self, &self[i])))
                 {
                     continue;
                 }
-                let image = objs[i].clone();
+                let image = self[i].clone();
                 let bytes = crate::heap::image_bytes(&image);
-                if let Kind::Continuation(c) = &mut objs[k as usize].kind
+                if let Kind::Continuation(c) = &mut self.raw_mut(k as usize).kind
                     && let Some(t) = &mut c.trail
                 {
-                    t.objs.insert(i as Id, image);
+                    t.objs.insert(i as Id, std::sync::Arc::new(image));
                 }
                 added = added.saturating_add(bytes);
             }
@@ -277,10 +323,14 @@ impl Heap {
     #[cold]
     #[inline(never)]
     pub(crate) fn trail_cell(&mut self, c: usize, old: Slot) {
-        let (objs, worlds) = self.split_worlds_mut();
-        let Some(w) = worlds else {
+        let Some(mut w) = self.worlds.take() else {
             return;
         };
+        self.trail_cell_in(&mut w, c, old);
+        self.worlds = Some(w);
+    }
+
+    fn trail_cell_in(&mut self, w: &mut Worlds, c: usize, old: Slot) {
         let world = w.cell_world(c as u32);
         if world == 0 {
             return;
@@ -292,10 +342,10 @@ impl Heap {
         let mut kept = 0u64;
         if let Some(ks) = w.cover.get(&world) {
             for &k in ks {
-                if k as usize >= objs.len() {
+                if k as usize >= self.len() {
                     continue;
                 }
-                if let Kind::Continuation(cont) = &mut objs[k as usize].kind
+                if let Kind::Continuation(cont) = &mut self.raw_mut(k as usize).kind
                     && cont.flags & ISOLATE != 0
                     && let Some(t) = &mut cont.trail
                     && t.armed
@@ -447,9 +497,48 @@ impl Vm {
 
     /// The world tables, made on first use.
     pub(crate) fn worlds_mut(&mut self) -> &mut Worlds {
+        if self.heap.worlds.is_none() {
+            self.unbuild_all();
+        }
         self.heap
             .worlds
             .get_or_insert_with(|| Box::new(Worlds::new()))
+    }
+
+    /// Arms continuation `k`'s trail (`Heap::arm`) and ends every string builder there is.
+    ///
+    /// A string flagged `builder` grows in place on `s += x` (`Op::AddLocal`), which is sound only while the one local
+    /// holding it is its only holder. A trail's before-image, a relocated shot's frames or a copied generator would be
+    /// another holder no barrier sees (strings are outside the heap), so a branch's append would show in its
+    /// siblings. Clearing the flags as a trail arms makes the next append in any branch copy first; builders made
+    /// after it are fresh strings one local holds (`builder_strs` lists them while worlds exist).
+    pub(crate) fn arm_trail(&mut self, k: Id) {
+        self.heap.arm(k);
+        for id in std::mem::take(&mut self.builder_strs) {
+            if let Some(b) = self.atoms.bufs.get_mut(id as usize) {
+                b.builder = false;
+            }
+        }
+    }
+
+    /// Ends every string builder (see `arm_trail`): once, as the world tables are made or restored, after which
+    /// `builder_strs` lists the new ones.
+    pub(crate) fn unbuild_all(&mut self) {
+        for b in self.atoms.bufs.iter_mut() {
+            b.builder = false;
+        }
+        self.builder_strs.clear();
+    }
+
+    /// Ends the string builders a saved frame's slots hold, which a copy or a capture is about to share.
+    pub(crate) fn unbuild_slots(&mut self, slots: &[Slot]) {
+        for s in slots {
+            if s.is_str()
+                && let Some(b) = self.atoms.bufs.get_mut(s.payload() as usize)
+            {
+                b.builder = false;
+            }
+        }
     }
 
     /// Tags object `id` with world `w`.
@@ -478,6 +567,16 @@ impl Vm {
     /// A fresh world under `parent`.
     pub(crate) fn alloc_world(&mut self, parent: u32) -> u32 {
         self.worlds_mut().alloc(parent)
+    }
+
+    /// A continuation made now names `worlds`: kept, with their ancestors, by a reclamation in progress
+    /// (`Worlds::note_live`), which may have judged them before the continuation existed.
+    pub(crate) fn note_live_worlds(&mut self, worlds: &[u32]) {
+        if let Some(w) = self.heap.worlds.as_deref_mut()
+            && let Some(born) = &mut w.born
+        {
+            born.extend_from_slice(worlds);
+        }
     }
 
     /// Registers `gid` as a resource guard owned by `world`.
@@ -620,98 +719,343 @@ impl Vm {
         }
     }
 
-    /// As marking ends: disarms unreachable continuations' trails and frees the worlds nothing live names. A world
-    /// lives while a live object or cell is tagged with it, a live handler or continuation names it, the run is in it,
-    /// or a live world descends from it.
-    pub(crate) fn reclaim_worlds(&mut self) {
-        let Some(w) = self.heap.worlds.as_deref() else {
-            return;
+    /// As marking ends: starts reclaiming worlds (`reclaim_worlds`) when there may be some to reclaim. False when
+    /// there are none.
+    pub(crate) fn start_reclaim(&mut self) -> bool {
+        let Some(w) = self.heap.worlds.as_deref_mut() else {
+            return false;
         };
         let n = w.parent.len();
         if n <= 1 || w.free.len() + 1 >= n {
-            return;
+            return false;
         }
-        let mut live = vec![false; n];
-        let mark = |live: &mut Vec<bool>, x: u32| {
-            if let Some(l) = live.get_mut(x as usize) {
-                *l = true;
-            }
+        w.born = Some(Vec::new());
+        self.gc.reclaim = Some(Box::new(Reclaim {
+            stage: Stage::Objects,
+            at: 0,
+            n,
+            live: vec![false; n],
+            walk: FREE_WORLD,
+            dead: Vec::new(),
+            climb: FREE_WORLD,
+            climb_from: FREE_WORLD,
+            climb_hops: 0,
+            unlinked: Vec::new(),
+        }));
+        true
+    }
+
+    /// Reclaims worlds as marking ends, a part per step, up to `budget` work units: disarms unreachable continuations'
+    /// trails and frees the worlds nothing live names. A world lives while a live object or cell is tagged with it, a
+    /// live handler or continuation names it, the run is in it, it was made since marking ended, or a live world
+    /// descends from it. Colours are final meanwhile, and what the program makes is black, so the program reaches no
+    /// world this finds dead. Returns whether it is done, and the work it did.
+    pub(crate) fn reclaim_worlds(&mut self, budget: usize) -> (bool, usize) {
+        let Some(mut r) = self.gc.reclaim.take() else {
+            return (true, 0);
         };
-        mark(&mut live, 0);
-        mark(&mut live, self.heap.world);
-        for (id, &tag) in w.obj.iter().enumerate() {
-            if tag != 0 && self.heap.marked(id) {
-                mark(&mut live, tag);
+        let mut work = 0;
+        let done = self.reclaim_part(&mut r, budget, &mut work);
+        if done {
+            if let Some(w) = self.heap.worlds.as_deref_mut() {
+                w.born = None;
             }
+        } else {
+            self.gc.reclaim = Some(r);
         }
-        for (c, &tag) in w.cell.iter().enumerate() {
-            if tag != 0 && self.gc.cell_marked(c) {
-                mark(&mut live, tag);
-            }
-        }
-        let mut dead_trails = Vec::new();
-        for (id, o) in self.heap.iter().enumerate() {
-            match &o.kind {
-                Kind::Handler(h) if self.heap.marked(id) => {
-                    mark(&mut live, h.world);
-                    mark(&mut live, h.parent);
-                }
-                Kind::HandlerEnv(e) if self.heap.marked(id) => {
-                    mark(&mut live, e.world);
-                }
-                Kind::Continuation(c) => {
-                    if self.heap.marked(id) {
-                        mark(&mut live, c.world);
-                        mark(&mut live, c.active);
-                        for x in c.worlds.iter() {
-                            mark(&mut live, *x);
+        (done, work)
+    }
+
+    fn reclaim_part(&mut self, r: &mut Reclaim, budget: usize, work: &mut usize) -> bool {
+        let n = r.n;
+        while *work < budget {
+            let room = budget - *work;
+            match r.stage {
+                Stage::Objects => {
+                    let Some(w) = self.heap.worlds.as_deref() else {
+                        return true;
+                    };
+                    let end = w.obj.len().min(r.at + room);
+                    for id in r.at..end {
+                        let tag = w.obj[id];
+                        if tag != 0 && self.heap.marked(id) {
+                            r.see(tag);
                         }
-                    } else if c.trail.as_ref().is_some_and(|t| t.armed) {
-                        dead_trails.push(id as Id);
+                    }
+                    *work += end - r.at + 1;
+                    r.at = end;
+                    if end >= w.obj.len() {
+                        r.next(Stage::Cells);
                     }
                 }
-                _ => {}
-            }
-        }
-        // A live world's ancestors live.
-        for x in 0..n {
-            if !live[x] {
-                continue;
-            }
-            let mut p = w.parent[x];
-            let mut steps = 0;
-            while p != FREE_WORLD && (p as usize) < n && !live[p as usize] && steps < n {
-                live[p as usize] = true;
-                p = w.parent[p as usize];
-                steps += 1;
-            }
-        }
-        // Disarm unreachable continuations before their worlds are recycled so a mid-sweep snapshot or reuse of those
-        // world ids never sees a stale armed trail.
-        for k in dead_trails {
-            self.heap.disarm(k);
-        }
-        let Some(w) = self.heap.worlds.as_deref_mut() else {
-            return;
-        };
-        let mut freed_any = false;
-        for (x, alive) in live.iter().enumerate().skip(1) {
-            if *alive || w.parent[x] == FREE_WORLD {
-                continue;
-            }
-            w.parent[x] = FREE_WORLD;
-            w.kids[x].clear();
-            w.cover.remove(&(x as u32));
-            w.guards.remove(&(x as u32));
-            w.free.push(x as u32);
-            freed_any = true;
-        }
-        if freed_any {
-            for (p, alive) in live.iter().enumerate() {
-                if *alive {
-                    w.kids[p].retain(|&c| w.parent[c as usize] != FREE_WORLD);
+                Stage::Cells => {
+                    let Some(w) = self.heap.worlds.as_deref() else {
+                        return true;
+                    };
+                    let end = w.cell.len().min(r.at + room);
+                    for c in r.at..end {
+                        let tag = w.cell[c];
+                        if tag != 0 && self.gc.cell_marked(c) {
+                            r.see(tag);
+                        }
+                    }
+                    *work += end - r.at + 1;
+                    r.at = end;
+                    if end >= w.cell.len() {
+                        r.next(Stage::Heap);
+                    }
+                }
+                Stage::Heap => {
+                    let end = self.heap.len().min(r.at + room);
+                    for id in r.at..end {
+                        match self.heap.get(id).map(|o| &o.kind) {
+                            Some(Kind::Handler(h)) if self.heap.marked(id) => {
+                                r.see(h.world);
+                                r.see(h.parent);
+                            }
+                            Some(Kind::HandlerEnv(e)) if self.heap.marked(id) => r.see(e.world),
+                            Some(Kind::Continuation(c)) => {
+                                if self.heap.marked(id) {
+                                    r.see(c.world);
+                                    r.see(c.active);
+                                    for x in c.worlds.iter() {
+                                        r.see(*x);
+                                    }
+                                } else if c.trail.as_ref().is_some_and(|t| t.armed) {
+                                    r.dead.push(id as Id);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    *work += end - r.at + 1;
+                    r.at = end;
+                    if end >= self.heap.len() {
+                        r.next(Stage::Ancestors);
+                    }
+                }
+                // A live world's ancestors live: each walk goes up to the first live one, so each world is marked once.
+                Stage::Ancestors => {
+                    let Some(w) = self.heap.worlds.as_deref() else {
+                        return true;
+                    };
+                    while *work < budget {
+                        *work += 1;
+                        if r.walk != FREE_WORLD {
+                            let p = w.parent.get(r.walk as usize).copied().unwrap_or(FREE_WORLD);
+                            r.walk = match p {
+                                FREE_WORLD => FREE_WORLD,
+                                p if (p as usize) < n && !r.live[p as usize] => {
+                                    r.live[p as usize] = true;
+                                    p
+                                }
+                                _ => FREE_WORLD,
+                            };
+                            continue;
+                        }
+                        if r.at >= n {
+                            break;
+                        }
+                        if r.live[r.at] {
+                            r.walk = r.at as u32;
+                        }
+                        r.at += 1;
+                    }
+                    if r.walk == FREE_WORLD && r.at >= n {
+                        r.next(Stage::Disarm);
+                    }
+                }
+                // Unreachable continuations' trails go before their worlds are recycled, so a mid-sweep snapshot or
+                // a reuse of those world ids never sees a stale armed trail.
+                Stage::Disarm => {
+                    *work += 1;
+                    if !self.keep_born(r, budget, work) {
+                        return false;
+                    }
+                    while *work < budget
+                        && let Some(k) = r.dead.pop()
+                    {
+                        self.heap.disarm(k);
+                        *work += 1;
+                    }
+                    if r.dead.is_empty() {
+                        r.next(Stage::Unlink);
+                        r.at = 1;
+                    }
+                }
+                // The top of each dead subtree (a dead world whose parent lives) leaves its parent's children, in
+                // O(1) (`Worlds::unlink`); the worlds below it are all dead, since a live world's ancestors live, and
+                // go with it in `Free`. Each keeps its parent until then, so the tables stay a tree a snapshot
+                // restores at every step. Every world made so far, and its ancestors, are kept first, in every step.
+                Stage::Unlink => {
+                    *work += 1;
+                    if !self.keep_born(r, budget, work) {
+                        return false;
+                    }
+                    let Some(w) = self.heap.worlds.as_deref_mut() else {
+                        return true;
+                    };
+                    while *work < budget && r.at < n {
+                        let x = r.at;
+                        r.at += 1;
+                        *work += 1;
+                        if r.live[x] || w.parent[x] == FREE_WORLD {
+                            continue;
+                        }
+                        let p = w.parent[x];
+                        if p != 0 && r.live.get(p as usize) == Some(&false) {
+                            continue;
+                        }
+                        w.unlink(x as u32);
+                        r.unlinked.push(x as u32);
+                    }
+                    if r.at >= n {
+                        if r.unlinked.is_empty() {
+                            return true;
+                        }
+                        r.next(Stage::Free);
+                    }
+                }
+                // No live world names an unlinked one or any below it: each is freed after its children, so no world
+                // is ever under a free one, and with its guards in the same step. Its id may be reused once free.
+                Stage::Free => {
+                    *work += 1;
+                    let Some(w) = self.heap.worlds.as_deref_mut() else {
+                        return true;
+                    };
+                    while *work < budget
+                        && let Some(&x) = r.unlinked.last()
+                    {
+                        *work += 1;
+                        if let Some(c) = w.kids[x as usize].pop() {
+                            debug_assert!(
+                                r.live.get(c as usize) != Some(&true),
+                                "live world {c} is under dead world {x}"
+                            );
+                            r.unlinked.push(c);
+                            continue;
+                        }
+                        r.unlinked.pop();
+                        w.parent[x as usize] = FREE_WORLD;
+                        w.cover.remove(&x);
+                        w.guards.remove(&x);
+                        w.free.push(x);
+                    }
+                    if r.unlinked.is_empty() {
+                        return true;
+                    }
                 }
             }
+        }
+        false
+    }
+
+    /// Marks live the worlds made since marking ended, the world the run is in, and their ancestors, a hop per work
+    /// unit up to `budget`: a reclaimed world's id is reused by the next one made. Each walk ends at the first
+    /// ancestor already live, whose own are, or after as many hops as there are worlds. A walk the budget stops
+    /// resumes in the next step, and the worlds not walked yet stay listed. Returns whether all are kept.
+    fn keep_born(&mut self, r: &mut Reclaim, budget: usize, work: &mut usize) -> bool {
+        let Some(w) = self.heap.worlds.as_deref_mut() else {
+            return true;
+        };
+        // The world the run is in, unless it is live already or was made since marking ended, when it is listed.
+        let here = self.heap.world;
+        if r.live.get(here as usize).is_some_and(|l| !*l)
+            && let Some(born) = &mut w.born
+        {
+            born.push(here);
+        }
+        loop {
+            if r.climb == FREE_WORLD {
+                let Some(b) = w.born.as_mut().and_then(Vec::pop) else {
+                    return true;
+                };
+                r.climb = b;
+                r.climb_from = b;
+                r.climb_hops = 0;
+            }
+            if *work >= budget {
+                return false;
+            }
+            *work += 1;
+            let x = r.climb;
+            // A world made since marking ended may have an id past the table marking saw: the table grows to every
+            // world there is, so the next walk through it stops there too.
+            if x as usize >= r.live.len() && (x as usize) < w.parent.len() {
+                r.live.resize(w.parent.len(), false);
+            }
+            let seen = match r.live.get_mut(x as usize) {
+                Some(l) if *l && x != r.climb_from => true,
+                Some(l) => {
+                    *l = true;
+                    false
+                }
+                None => false,
+            };
+            r.climb_hops += 1;
+            let p = w.parent_of(x);
+            r.climb = if seen || p == x || p == FREE_WORLD || r.climb_hops > w.parent.len() {
+                FREE_WORLD
+            } else {
+                p
+            };
+        }
+    }
+}
+
+/// Where world reclamation is (`Vm::reclaim_worlds`): the stage, the position in it, how many worlds there were as
+/// marking ended (the only ones it may free), the worlds seen live so far (growing to the worlds made since as
+/// `keep_born` walks them), the live world whose ancestors are being marked, the unreachable continuations whose
+/// trails go, the world made since whose ancestors `keep_born` is marking (where its walk is, the world it started
+/// from and its hops so far), and the dead worlds being freed: the top of each dead subtree, unlinked from its live
+/// parent, and in `Free` the worlds below the last one, each freed after its children.
+pub(crate) struct Reclaim {
+    stage: Stage,
+    at: usize,
+    n: usize,
+    live: Vec<bool>,
+    walk: u32,
+    dead: Vec<Id>,
+    climb: u32,
+    climb_from: u32,
+    climb_hops: usize,
+    unlinked: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    Objects,
+    Cells,
+    Heap,
+    Ancestors,
+    Disarm,
+    Unlink,
+    Free,
+}
+
+impl Reclaim {
+    fn see(&mut self, w: u32) {
+        if let Some(l) = self.live.get_mut(w as usize) {
+            *l = true;
+        }
+    }
+
+    fn next(&mut self, stage: Stage) {
+        self.stage = stage;
+        self.at = 0;
+    }
+
+    /// The stage reclamation is in, by name.
+    #[cfg(test)]
+    pub(crate) fn stage_for_test(&self) -> &'static str {
+        match self.stage {
+            Stage::Objects => "Objects",
+            Stage::Cells => "Cells",
+            Stage::Heap => "Heap",
+            Stage::Ancestors => "Ancestors",
+            Stage::Disarm => "Disarm",
+            Stage::Unlink => "Unlink",
+            Stage::Free => "Free",
         }
     }
 }

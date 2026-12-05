@@ -171,8 +171,8 @@ impl SharedBytes {
 
 /// An `ArrayBuffer` or typed array on the host's side.
 ///
-/// A host function gets one for each `ArrayBuffer`, Uint16Array, Uint32Array, Int32Array, Float32Array and
-/// Float64Array among its arguments (a Uint8Array still arrives as [`HostValue::Bytes`], a copy). A synchronous host
+/// A host function gets one for each `ArrayBuffer`, `DataView` and typed array other than Uint8Array among its
+/// arguments (a Uint8Array still arrives as [`HostValue::Bytes`], a copy). A synchronous host
 /// function borrows the program's own bytes for the duration of the call, with no copy: read them with
 /// [`TypedArray::with_bytes`], for instance to upload them to a GPU, or write them with [`TypedArray::with_bytes_mut`].
 /// After the call returns the handle is empty: the bytes are the program's again. An async or durable host function
@@ -319,6 +319,81 @@ pub enum HostValue {
     Interrupt,
 }
 
+/// How deep `HostValue::discard` recurses at a time, as `Data::discard`.
+const LEVELS: usize = 64;
+
+impl HostValue {
+    /// Drops the value recursing at most `LEVELS` deep at a time: a value the host makes may nest deeper than a
+    /// recursive drop gets on any stack, so what the run drops of the host's, it drops with this.
+    #[inline(never)]
+    pub(crate) fn discard(self) {
+        let mut deeper = Vec::new();
+        self.drop_within(LEVELS, &mut deeper);
+        while let Some(v) = deeper.pop() {
+            v.drop_within(LEVELS, &mut deeper);
+        }
+    }
+
+    /// Drops `levels` levels of the value, leaving what is deeper in `deeper`.
+    fn drop_within(self, levels: usize, deeper: &mut Vec<HostValue>) {
+        match self {
+            v if levels == 0 && v.holds_values() => deeper.push(v),
+            HostValue::Array(items) => items
+                .into_iter()
+                .flatten()
+                .for_each(|i| i.drop_within(levels - 1, deeper)),
+            HostValue::Object(fields) => fields
+                .into_iter()
+                .for_each(|(_, v)| v.drop_within(levels - 1, deeper)),
+            HostValue::Map(entries) => entries.into_iter().for_each(|(k, v)| {
+                k.drop_within(levels - 1, deeper);
+                v.drop_within(levels - 1, deeper);
+            }),
+            HostValue::Set(items) => items
+                .into_iter()
+                .for_each(|i| i.drop_within(levels - 1, deeper)),
+            HostValue::Error(e) | HostValue::Located(e) => {
+                let HostError { cause, fields, .. } = *e;
+                if let Some(c) = cause {
+                    (*c).drop_within(levels - 1, deeper);
+                }
+                fields
+                    .into_iter()
+                    .for_each(|(_, v)| v.drop_within(levels - 1, deeper));
+            }
+            HostValue::Function(mut f) => drop_properties(&mut f.properties, levels, deeper),
+            HostValue::Durable(mut f) => drop_properties(&mut f.properties, levels, deeper),
+            _ => {}
+        }
+    }
+
+    /// Whether it holds other values.
+    #[inline]
+    fn holds_values(&self) -> bool {
+        matches!(
+            self,
+            HostValue::Array(_)
+                | HostValue::Object(_)
+                | HostValue::Map(_)
+                | HostValue::Set(_)
+                | HostValue::Error(_)
+                | HostValue::Located(_)
+                | HostValue::Function(_)
+                | HostValue::Durable(_)
+        )
+    }
+}
+
+/// Drops `levels` levels of a function's own properties, leaving what is deeper in `deeper`, when it is their only
+/// holder; others drop them when they're done.
+fn drop_properties(properties: &mut Properties, levels: usize, deeper: &mut Vec<HostValue>) {
+    if let Some(items) = Arc::get_mut(properties) {
+        items
+            .iter_mut()
+            .for_each(|(_, v)| std::mem::take(v).drop_within(levels - 1, deeper));
+    }
+}
+
 impl HostValue {
     pub fn object<K: Into<HostString>>(fields: impl IntoIterator<Item = (K, HostValue)>) -> Self {
         HostValue::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
@@ -448,7 +523,7 @@ impl HostValue {
             ),
             HostValue::Buffer(data) => serde_json::json!({ "type": "Buffer", "data": data }),
             HostValue::TypedArray(t) => match t.kind() {
-                TypedKind::ArrayBuffer => Json::Object(Default::default()),
+                TypedKind::ArrayBuffer | TypedKind::DataView => Json::Object(Default::default()),
                 _ => Json::Object(
                     t.values()
                         .into_iter()
@@ -671,15 +746,43 @@ pub struct Call {
     run_id: RunId,
     call: u64,
     suspending: Arc<AtomicBool>,
+    /// The call's site, and the source it is in.
+    site: Option<(u32, Arc<str>)>,
+    raw: Option<Vec<HostString>>,
 }
 
 impl Call {
-    pub(crate) fn new(run_id: RunId, call: u64, suspending: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(
+        run_id: RunId,
+        call: u64,
+        suspending: Arc<AtomicBool>,
+        site: Option<(u32, Arc<str>)>,
+    ) -> Self {
         Self {
             run_id,
             call,
             suspending,
+            site,
+            raw: None,
         }
+    }
+
+    pub(crate) fn with_raw(mut self, raw: Option<Vec<HostString>>) -> Self {
+        self.raw = raw;
+        self
+    }
+
+    /// For a tagged template's tag, the source text of its strings (`strings.raw`), where its first argument has the
+    /// cooked ones: `None` when the first argument is no template strings array. Not kept across a resume.
+    pub fn raw_strings(&self) -> Option<Vec<HostString>> {
+        self.raw.clone()
+    }
+
+    /// The 1-based line and column of the call in the program, or with
+    /// [`Runtime::program_lines`](crate::Runtime::program_lines) of the nearest frame of the program when it was made.
+    pub fn location(&self) -> Option<(u32, u32)> {
+        let (offset, code) = self.site.as_ref()?;
+        Some(crate::run::line_col(code, *offset))
     }
 
     /// The call's key, `<runId>:<callId>`: the same across a suspended run's resumes.
@@ -720,6 +823,8 @@ type AsyncFn = dyn Fn(Vec<HostValue>, Call) -> BoxFuture<'static, HostResult> + 
 pub(crate) enum Body {
     Sync(Arc<SyncFn>),
     Async(Arc<AsyncFn>),
+    /// A synchronous function working on the program's values in place (`session.rs`).
+    Direct(Arc<crate::session::DirectFn>),
     /// A function a resumed run lost: calling it throws this message at the call.
     Lost(Arc<str>),
     /// A live response's state, read with no call of the host (the reference's `hostGetter`).
@@ -761,6 +866,14 @@ pub struct HostFunction {
     pub(crate) snapshot: Option<SnapshotHooks>,
     /// Whether its name is its own, even when empty; otherwise an unnamed function is named by where it is.
     pub(crate) own_name: bool,
+    pub(crate) properties: Properties,
+}
+
+/// A host function's own properties in the program (see [`HostFunction::properties`]).
+pub(crate) type Properties = Arc<[(HostString, HostValue)]>;
+
+fn properties<K: Into<HostString>>(items: impl IntoIterator<Item = (K, HostValue)>) -> Properties {
+    items.into_iter().map(|(k, v)| (k.into(), v)).collect()
 }
 
 impl HostFunction {
@@ -770,6 +883,23 @@ impl HostFunction {
         f: impl Fn(Vec<HostValue>, &Call) -> R + Send + Sync + 'static,
     ) -> Self {
         Self::with_body(Body::Sync(Arc::new(move |args, call| f(args, call).into())))
+    }
+
+    /// A synchronous function that works on the program's own values, with no copy: it reads its receiver and
+    /// arguments ([`Args`](crate::Args)) and makes its value through the [`HostCtx`](crate::HostCtx) of the call, and
+    /// its `Err` is what the call throws. The values are the call's only (nothing collects them meanwhile). It runs
+    /// where the run computes, which for a run driven as a future may be the run's worker thread.
+    pub fn direct<F>(f: F) -> Self
+    where
+        F: for<'a> Fn(
+                &mut crate::HostCtx<'a>,
+                crate::Args<'a>,
+            ) -> Result<crate::Val<'a>, crate::Val<'a>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self::with_body(Body::Direct(Arc::new(f)))
     }
 
     /// An asynchronous function: the program gets a promise at once.
@@ -823,6 +953,7 @@ impl HostFunction {
             takes_functions: false,
             snapshot: None,
             own_name: false,
+            properties: Arc::new([]),
         }
     }
 
@@ -913,6 +1044,17 @@ impl HostFunction {
         self
     }
 
+    /// Own properties the function has in the program (methods, nested objects, constants), so one global or returned
+    /// value is both callable and has members: `agent(prompt)` and `agent.start(options)`. They cross into the program
+    /// as a result's values do.
+    pub fn properties<K: Into<HostString>>(
+        mut self,
+        properties: impl IntoIterator<Item = (K, HostValue)>,
+    ) -> Self {
+        self.properties = self::properties(properties);
+        self
+    }
+
     /// Lets a saved run keep the functions inside values this function returned: `encode` gets such a value and gives
     /// plain data (JSON values and bytes); `decode` gets that data back on resume and gives a value of the same shape,
     /// whose functions the program's copies call from then on. Without it, those functions are lost on resume.
@@ -994,6 +1136,7 @@ pub struct DurableFunction {
     pub(crate) start: Arc<StartFn>,
     pub(crate) wait: Arc<WaitFn>,
     pub(crate) cancel: Arc<CancelFn>,
+    pub(crate) properties: Properties,
 }
 
 impl DurableFunction {
@@ -1011,7 +1154,17 @@ impl DurableFunction {
             start: Arc::new(move |args, call| Box::pin(start(args, call))),
             wait: Arc::new(move |data, call| Box::pin(wait(data, call))),
             cancel: Arc::new(move |data, call| Box::pin(cancel(data, call))),
+            properties: Arc::new([]),
         }
+    }
+
+    /// Own properties the function has in the program, as [`HostFunction::properties`].
+    pub fn properties<K: Into<HostString>>(
+        mut self,
+        properties: impl IntoIterator<Item = (K, HostValue)>,
+    ) -> Self {
+        self.properties = self::properties(properties);
+        self
     }
 }
 
@@ -1160,14 +1313,30 @@ impl HostContinuation {
     /// [`Runtime::resume_continuation`](crate::Runtime::resume_continuation),
     /// [`Runtime::throw_continuation`](crate::Runtime::throw_continuation), or
     /// [`Runtime::abort_continuation`](crate::Runtime::abort_continuation).
+    ///
+    /// # Panics
+    ///
+    /// When it cannot seal: every seal takes a fresh random 16-byte nonce from the OS CSPRNG, which the runtime reads
+    /// only on Unix targets (`/dev/urandom`), so on any other target (`wasm32-unknown-unknown`, Windows) sealing fails
+    /// even when the host set a key with `Runtime::continuation_key`. Without such a key the runtime's default key comes
+    /// from the same CSPRNG, so a runtime that could not make one fails too. Call [`HostContinuation::try_to_bytes`]
+    /// where sealing may be unavailable: it returns the failure as an error.
     pub fn to_bytes(&self) -> Vec<u8> {
+        self.try_to_bytes()
+            .unwrap_or_else(|e| panic!("HostContinuation::to_bytes: {e}"))
+    }
+
+    /// [`HostContinuation::to_bytes`], with a failure to seal as an error rather than a panic: no OS CSPRNG for the
+    /// nonce every seal takes (any target but Unix, whatever the key), or no continuation key. Transfers ownership of
+    /// any captured durable calls only once sealed.
+    pub fn try_to_bytes(&self) -> Result<Vec<u8>, String> {
         let bytes = crate::program::encode_host_continuation(
             &self.setup.continuation_key,
             &self.op,
             &self.snapshot,
-        );
+        )?;
         self.detach_durable();
-        bytes
+        Ok(bytes)
     }
 
     /// Resumes the continuation synchronously with `value`, running a fresh isolated branch to completion.

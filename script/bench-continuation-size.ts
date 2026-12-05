@@ -3,7 +3,7 @@ import { Runtime } from "../src/index.js"
 import { openSealed, seal } from "../src/runtime/seal.js"
 
 const key = crypto.getRandomValues(new Uint8Array(32))
-const domain = "forkscript-continuation-v1"
+const domain = "forkscript-continuation-v2"
 const runtime = Runtime.make({ continuationKey: key })
 const rules = Array.from({ length: 32 }, (_, tile) => `case ${tile}: return (position + ${tile}) % 64`).join("\n")
 const guest = `const pause = Fx.op("pause")

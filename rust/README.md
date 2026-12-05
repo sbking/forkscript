@@ -1,16 +1,23 @@
 # forkscript (Rust)
 
-`forkscript` is an embeddable, confined JavaScript bytecode VM written in pure Rust (no Node, Bun, or external JS engine at build or run time). It is an independent, MIT-licensed fork of [PsychoScript](https://github.com/anomalyco/psychoscript).
+`forkscript` is an embeddable, confined JavaScript bytecode VM written in pure Rust (no Node, Bun, or external JS engine at build or run time, with `wasm32-unknown-unknown` support). It is an independent, MIT-licensed fork of [PsychoScript](https://github.com/anomalyco/psychoscript).
 
-Upstream PsychoScript already pauses a running script and serializes its stack and heap. On top of that foundation, ForkScript adds algebraic effects with swappable handlers, multi-shot copy-on-write branching with isolated per-branch state, deterministic `async`/`await` race exploration, and portable continuation serialization.
+Upstream PsychoScript already pauses a running script and serializes its stack and heap. On top of that foundation, ForkScript adds algebraic effects with swappable handlers, multi-shot copy-on-write transactional worlds, deterministic `async`/`await` race exploration, and authenticated portable continuations.
 
-The Rust VM is checked against ForkScript's TypeScript VM on a shared differential suite of 37 programs (normal and round-trip modes), on top of the language conformance suite inherited from PsychoScript. On 16 upstream PsychoScript benchmarks without effects, it runs within noise of upstream (`-1.31%` geomean wall time, `-0.21%` retired instructions).
+The Rust VM is checked against ForkScript's TypeScript VM on a shared differential suite of 37 programs (normal and round-trip modes), on top of the language conformance recordings and test262 suite inherited from PsychoScript. On 16 upstream PsychoScript benchmarks without effects, it runs within noise of upstream (`-1.31%` geomean wall time, `-0.21%` retired instructions).
 
 ## Install
 
 ```toml
 [dependencies]
 forkscript = "0.1.0-alpha.2"
+```
+
+For lean embedded or `wasm32-unknown-unknown` builds, disable the default `locale` feature to drop ICU4X's compiled CLDR tables (~5 MB) — or supply your own [`LocaleProvider`](crates/forkscript/src/locale.rs) through `Runtime::locale`:
+
+```toml
+[dependencies]
+forkscript = { version = "0.1.0-alpha.2", default-features = false }
 ```
 
 ## Quick Example
@@ -55,9 +62,11 @@ let outcome = runtime.execute(r#"
 
 Inside guest JavaScript, the unified `Fx` API (`Fx.define`, `Fx.intercept`, `Fx.collector`, `Fx.handler`, `Fx.use`, `Fx.provide`, `Fx.stack`, `Fx.run`, `Fx.runWith`, `Fx.shared`, `Fx.guard`, `Fx.explorePromises`, `Fx.explorePromisesReport`) works identically to the TypeScript runtime — see the [root README](../README.md) for guided examples.
 
+When `Limits::max_output_bytes` cuts a return value short, `Outcome.value_truncated` is set to `true` (matching TypeScript's `Result.valueTruncated`) and `Outcome.result` holds the truncated JSON prefix plus a size note instead of the full value.
+
 ### Portable Host Continuations
 
-`HostEffect` handlers receive a `HostContinuation` handle (which implements `Clone`) supporting `.resume(val)`, `.throw(err)`, `.abort(reason)` (plus `_async` variants), and `.to_bytes()`, serializing the paused execution into authenticated bytes keyed by `continuation_key`. Another `Runtime` sharing the same `continuation_key` and host `globals` can resume it with different `fx` handlers via `Runtime::resume_continuation`, `throw_continuation`, or `abort_continuation` (and their `_async` variants). See the [pause and resume example](../README.md#3-pause-to-portable-bytes-resume-later-on-another-server) in the root README.
+`HostEffect` handlers receive a `HostContinuation` handle (which implements `Clone`) supporting `.resume(val)`, `.throw(err)`, `.abort(reason)` (plus `_async` variants), and fallible `.try_to_bytes()` (or panicking `.to_bytes()`). Serialization seals the paused execution into authenticated, encrypted bytes keyed by `continuation_key` under the `v2` domain tags (`forkscript-host-continuation-v2` for host envelopes, `forkscript-continuation-v2` for guest envelopes, rejecting legacy v1 envelopes and cross-domain replay). Another `Runtime` sharing the same `continuation_key` and host `globals` can resume it with different `fx` handlers via `Runtime::resume_continuation`, `throw_continuation`, or `abort_continuation` (and their `_async` variants). See the [pause and resume example](../README.md#3-pause-to-portable-bytes-resume-later-on-another-server) in the root README.
 
 ### TypeScript ↔ Rust API Mapping
 
@@ -66,22 +75,56 @@ Inside guest JavaScript, the unified `Fx` API (`Fx.define`, `Fx.intercept`, `Fx.
 | `Runtime.make({ globals, fx, continuationKey, modules, limits, translate })` | `Runtime::make().globals(..).fx(..).continuation_key(..).modules(..).limits(..).translate(..)` |
 | `Host.fn`, `Host.durableFn`, `Host.fx`, `Host.namespace` | `HostFunction`, `DurableFunction`, `HostEffect`, `Namespace` |
 | `Host.fail`, `Host.missing` | `Failure::new`, `Failure::missing` |
+| `properties` on `Host.fn` / `Host.durableFn` | `HostFunction::properties`, `DurableFunction::properties` |
 | `runtime.execute`, `runtime.program`, `runtime.compile`, `runtime.resume` | `execute`/`execute_async`, `program`, `compile`, `resume`/`resume_bytes` |
 | `runtime.resumeContinuation` / `throwContinuation` / `abortContinuation` | `resume_continuation` / `throw_continuation` / `abort_continuation` (+ `_async`) |
 | `toBytes`, `fromBytes` | `to_bytes`, `from_bytes` |
-| `limits.timeoutMs`, `limits.maxOutputBytes` | `Limits::timeout_ms`, `Limits::max_output_bytes` |
+| `limits.timeoutMs`, `limits.maxOutputBytes`, `limits.maxValueDepth` | `Limits::timeout_ms`, `Limits::max_output_bytes`, `Limits::max_value_depth` |
+| `Result.valueTruncated` | `Outcome.value_truncated` |
+| a host tag's `strings.raw` | `Call::raw_strings` |
 | `translate: { functions, promises }` | `Translate { functions, promises }` |
-| `AbortSignal` | dropping the future or the `Program` |
+| `Host.functionMarker` (`functions: "mark"`) | `HostValue::FunctionMarker`, `Data::FunctionMarker` |
+| an `AbortSignal` | dropping the future or the `Program` |
+
+## Rust Capabilities & Embedder APIs
+
+In addition to matching the TypeScript reference's language semantics (including V8-style error stacks with `at async` frames, `Function.prototype.toString`, and ephemeron `WeakMap`/`WeakSet` collection), the Rust crate provides native embedder capabilities:
+
+- **Typed arrays and `DataView` with zero-copy sync borrow:** `ArrayBuffer`, `DataView`, and every standard typed array (`Int8Array`, `Uint8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`, `Float16Array`, `Float32Array`, `Float64Array`, `BigInt64Array`, `BigUint64Array`) are always available and initialized lazily on first use. An `ArrayBuffer`, `DataView`, or non-`Uint8Array` typed array crosses as `HostValue::TypedArray(TypedArray)`: synchronous host functions borrow the VM's bytes in place without copying via `with_bytes` / `with_bytes_mut` (empty once the call returns), while async and durable host functions receive a copy. Return `TypedArray::new(TypedKind::F32, bytes)` to hand ownership of a `Vec<u8>` to the VM without copying. Elements are little-endian.
+- **Zero-copy `HostCtx` (`HostFunction::direct`):** direct synchronous host functions receive a `HostCtx` and `Val` handles into the VM heap without copying — reading/writing properties (running getters/setters and respecting frozen objects), invoking JS functions, and accessing typed array bytes directly (`bytes` / `bytes_mut`). `Val` handles are lifetime-bound to the call; nothing collects the heap while a direct call runs.
+- **Durable `Session` and single-thread `LiveSession`:**
+  - `Runtime::session` runs a program returning an object of functions and keeps its heap alive across `Session::call(name, args)` invocations, with full `Session::save` / `Runtime::restore_session` durability across processes of the same build.
+  - `Runtime::live_session` creates a `!Send`, non-durable `LiveSession` entered directly from Rust closures via `LiveSession::enter(|ctx| ...)` with zero JS trampoline overhead, GC-tracked pinned `Root` handles (`root`/`get_root`/`unroot`), GC-reclaimed single-thread closures (`HostCtx::local_fn`), and typed thread-local host state (`set_data`/`with_data`/`with_data_mut`).
+- **Precompiled named modules:** `Runtime::compile_module(source, name)` compiles a synchronous named module once into an immutable, `Send + Sync` `CompiledModule`, runnable in any `Session` or `LiveSession` (`eval_compiled` / `eval_module`) or inside a `HostCtx`. Functions report per-module `file:line:col` stack frames (and `Call::location`), `Function.prototype.toString` slices each module's source, and loaded modules survive `Session::save` / `Runtime::restore_session` and suspend/resume snapshots.
+- **Resource limits & metering:**
+  - `Limits::max_heap_bytes` (including CoW trail and before-image accounting; fails with `MemoryLimitExceeded`) and live `Run::heap_bytes` (available with `max_heap_bytes` or `Runtime::measure_heap(true)`, without `gc-stats`).
+  - `Limits::clock: Clock::ThreadCpu` for CPU-time `timeout_ms` budgets (plus public `thread_clock` utilities) and `Limits::slice_ms` to cap each stretch between host awaits (`SliceExceeded`).
+  - `Limits::max_source_bytes` (default `DEFAULT_MAX_SOURCE_BYTES` = 256 KiB) and `Limits::max_value_depth` (default 32, max `MAX_VALUE_DEPTH_LIMIT` = 256).
+- **Optional `locale` feature & pluggable `LocaleProvider`:** `default = ["locale"]` uses ICU4X compiled CLDR tables. Disabling `locale` (`default-features = false`) drops ~5 MB of CLDR data and falls back to UTC ISO-8601 dates, decimal `toString` for numbers/BigInts, and NFC UTF-16 `localeCompare` while still validating locale tags and options. `Runtime::locale(...)` plugs in any `Send + Sync` `LocaleProvider` (for example, delegating to browser `Intl` via `wasm-bindgen` on `wasm32`); it is host configuration and not hashed into `build_id()` or saved in snapshots.
+- **Additional Rust host helpers:** `HostError::located` (`HostValue::Located`) for host errors caught with custom fields at the guest call site; `Runtime::program_lines` to map prelude-wrapped errors back to user lines; cheaply cloneable `Runtime`, `'static` `Program`, and `Runtime::offload(false)` to keep async runs on the polling thread.
 
 ## Architecture & Intentional Differences
 
 - **Write-barrier trail CoW worlds:** `Heap::world` is packed alongside the single-byte GC + trail write barrier so non-effect JS pays zero extra cost while multi-shot continuations preserve capture-time state in O(mutated objects) with incremental GC reclamation.
-- **Portable continuation serialization:** Pure safe Rust authenticated serialization keyed by `continuation_key` with fail-closed OS CSPRNG nonces and SHA-256 program digest binding.
-- **Rust-only limits & features:** `Limits::max_heap_bytes` (including trail & before-image accounting), `Clock::ThreadCpu`, `Limits::slice_ms`, `TranslateFunctions::Mark`, `Limits::max_value_depth`, zero-copy borrowed `TypedArray` views for sync host calls, and lazy built-in initialization (`LAZY_EFFECTS`).
+- **Ephemeron GC & lazy built-ins:** `collector.rs` runs an incremental, non-moving mark-sweep collector at safe points with true ephemeron tracing for `WeakMap`/`WeakSet` (zero-cost when no weak collections are live). Built-in groups (`RegExp`, `Date`, typed arrays, `Fx` via `LAZY_EFFECTS`) initialize lazily on first use.
+- **Threading & `wasm32`:** synchronous runs stay on the calling thread; async runs (`execute_async`/`run_async`) offload compute past 1 ms to a worker unless `Runtime::offload(false)` is set, while host calls always run on the executor in order. On `wasm32-unknown-unknown` (no threads), runs yield cooperatively to the executor, clocks use `performance.now()` / `Date.now()` via `web-time`, `ThreadCpu` falls back to wall-clock time, and a synchronous run that blocks on pending host work fails cleanly with `ExecutionFailure`.
+- **Safe parsing & regex limits:** nesting depth is bounded up front in O(input) (`MAX_COMPILE_LEVELS` = 65,536) before spawning a sized parser stack, and regex literals validate syntax at compile time while compiling lazily at evaluation time inside the run's limits.
 - **Known intentional differences from TypeScript:**
-  - Performing or resuming an effect across an implicit native coercion (`valueOf`, `toString`, computed property key) throws a `TypeError` (matching PsychoScript Rust's `parkable()` rule for host calls).
-  - Guest `k.toBytes()` follows Rust's `"code is never saved"` + SHA-256 program digest invariant (portable across processes running the same script/bundle), whereas TypeScript bundles compiled bytecode units inside the envelope.
-  - `Date` and `Number`/`BigInt` locale formatting use ICU4X (recorded in `conformance/date-locale.differences.json` and `conformance/number-locale.differences.json`).
+  - Performing or resuming an effect across an implicit native coercion (`valueOf`, `toString`, computed property key) throws a `TypeError` (matching the VM's `parkable()` rule for host calls).
+  - Guest `k.toBytes()` follows Rust's `"code is never saved"` + SHA-256 program digest invariant (portable across processes running the same program), whereas TypeScript bundles compiled bytecode units inside the envelope. Snapshots likewise resume only within the implementation and build that created them.
+  - `DataView` crosses to a sync host function as a zero-copy `HostValue::TypedArray` (`TypedKind::DataView`), whereas TypeScript passes a `Uint8Array` copy.
+  - `Date` and decimal `Number`/`BigInt` locale formatting use ICU4X (recorded in `conformance/date-locale.differences.json` and `conformance/number-locale.differences.json`); non-decimal `NumberFormat` styles/notations (`percent`, `currency`, `unit`, `scientific`, `engineering`, `compact`) validate and throw a `RangeError` in Rust.
+  - TypeScript-only exports `parseProgram`, `formatLocation`, and `moduleName` do not exist in Rust (`Runtime::compile` validates and compiles without exposing an ESTree AST).
+
+## Parity & Known Issues
+
+Apart from the intentional differences above, Rust is held to parity with `src/` via conformance recordings (`conformance/cases/*.js`, `host.json`, `boundary.json`, `streaming.json`), the 37-program effects differential suite (`tests/differential_effects.rs`), Rust-only feature suites (`heap.rs`, `clock.rs`, `typed.rs`, `value_depth.rs`, `session.rs`, `live_session.rs`, `modules.rs`, `readme.rs`), and `test262`.
+
+Known limitations:
+- Backtracking inside a single `regress` regex match cannot be interrupted mid-match; bound untrusted patterns or inputs.
+- Snapshots check header integrity, but resuming a maliciously forged snapshot is not fully hardened against safe-Rust panics: treat saved snapshots as trusted state (whereas `k.toBytes()` continuation envelopes are authenticated and encrypted under `continuation_key`).
+- The VM discards host-supplied deep `HostValue`/`Data` trees iteratively without stack overflow, but dropping a deeply nested (~10,000+ levels) `HostValue` created by host code itself uses Rust's recursive drop.
+- On `wasm32`, a future-driven run waiting on a host call checks its timeout on the next poll.
 
 ## Commands
 
@@ -90,10 +133,19 @@ Run from `rust/`:
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace                                   # includes TS <-> Rust differential suite & conformance recordings
+cargo clippy --locked -p forkscript --no-default-features --all-targets -- -D warnings
+cargo clippy --locked --target wasm32-unknown-unknown -p forkscript --all-targets -- -D warnings
+cargo test --locked --workspace                                         # includes differential & conformance suites
+cargo test --locked -p forkscript --no-default-features --test locale_fallback
+FORKSCRIPT_ROUNDTRIP=1 cargo test --locked -p forkscript-bench --test conformance
 FORKSCRIPT_ROUNDTRIP=1 cargo test --locked -p forkscript --test effects
 FORKSCRIPT_GC_STRESS=1 cargo test --locked -p forkscript --test effects
+bash test262/run.sh                                                     # test262 parity
 ```
+
+Layout: `crates/forkscript` (compiler on `oxc_parser`, VM, standard library, effects/worlds, host functions, snapshots, `thread_clock`), `conformance/`, `bench/`, `test262/`.
+
+Rules: pure Rust and few dependencies, `#![deny(unsafe_code)]` (except `thread_clock`, each block one documented OS call), never panic on user input, and unsupported syntax throws `UnsupportedSyntax` with a source location.
 
 ## Attribution & License
 

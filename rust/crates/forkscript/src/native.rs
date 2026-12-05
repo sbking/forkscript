@@ -21,8 +21,10 @@ pub const START: usize = 2;
 /// With the completion value of a generator it resumed (`Vm::native_resume`).
 pub const FINISHED: usize = 3;
 use crate::accessors::Got;
-use crate::value::{Slot, Value};
+use crate::object::Kind;
+use crate::value::{Id, Slot, Value};
 use crate::vm::{Res, Vm};
+use rustc_hash::FxHashSet;
 
 /// The step function a native frame runs, saved by its number in snapshots.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -75,8 +77,12 @@ pub enum NativeOp {
     /// A conversion that calls the program, by sub-op (see `conversion.rs`).
     Convert,
     /// Algebraic effects' frames, by sub-op: a handler's marker, an op clause's call, a resumed continuation's delivery
-    /// (see `effects.rs`).
+    /// (see `effects.rs`). Its code is its position in `OPS`.
     Effects,
+    /// Stops the frame below at its entry for a suspend (`sub == 0`, see `Vm::push_closure_frame_out`), or parks a
+    /// cooperative `Returned::Block` host call on the driving thread (`sub != 0`, see `host::block_step`). Never
+    /// appears in a snapshot, so it has no code in `OPS`: it stays last.
+    EntryPause,
 }
 
 const OPS: [NativeOp; 23] = [
@@ -104,6 +110,16 @@ const OPS: [NativeOp; 23] = [
     NativeOp::Convert,
     NativeOp::Effects,
 ];
+
+// Every op but `EntryPause` is in `OPS` at its own discriminant, which is the code a snapshot saves.
+const _: () = {
+    let mut i = 0;
+    while i < OPS.len() {
+        assert!(OPS[i] as usize == i);
+        i += 1;
+    }
+    assert!(NativeOp::EntryPause as usize == OPS.len());
+};
 
 impl NativeOp {
     pub fn code(self) -> u16 {
@@ -133,6 +149,8 @@ pub enum Step {
     Call(usize),
     /// The frame of the call was pushed already.
     Pushed,
+    /// Pop the frame, and stop a resumable run there (`NativeOp::EntryPause`).
+    Pause,
     /// Finished without a result for the caller, whose frame the step has updated (see `iteration.rs`).
     DoneEmpty,
     /// `Call`, as native code calls: a native costs no fifty.
@@ -149,6 +167,7 @@ pub enum Step {
 /// The code of every native frame, which never runs: one instruction for each place it continues from.
 pub fn proto() -> FuncProto {
     FuncProto {
+        ic: crate::bytecode::Ic::new(4),
         name: 0,
         code: vec![Op::Nop; 4],
         pos: Vec::new(),
@@ -160,12 +179,101 @@ pub fn proto() -> FuncProto {
         is_generator: false,
         is_arrow: false,
         is_program: false,
+        is_module_entry: false,
         class: 0,
         home: false,
         needs_extra: false,
+        implicit: false,
         callees: Vec::new(),
         sites: Vec::new(),
+        text: None,
+        source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
         cell_slots: Box::default(),
+    }
+}
+
+/// The objects a native frame keeps as its own working state, which no program code reaches until the frame finishes:
+/// the result so far of `map`, `filter`, `flatMap` (an array's or a typed array's), `Array.from`, `Iterator.prototype
+/// .toArray`, `Object.fromEntries` and the `groupBy`s, the collection `new Map`, `Set`, `WeakMap` or `WeakSet` fills,
+/// the values `Math.sumPrecise`, a typed array's `from`, `AggregateError` and `Headers` or `URLSearchParams` collect,
+/// and the position of a built-in iterator a `for...of` record steps (see `is_cursor`). A continuation's shot copies
+/// them even when it shares the program's objects (`isolate: false`), so each shot's loop goes on from the state it
+/// was captured in, as the reference's `eachLoopState` has it. `slots` are the frame's slots, from its base. A
+/// comparator's sort keeps its working state on the stack (see `builtins::array::sort_with`), which every shot copies
+/// already.
+pub(crate) fn loop_state(vm: &Vm, op: NativeOp, sub: u16, slots: &[Slot], own: &mut FxHashSet<Id>) {
+    use crate::builtins::{array, bytes, iterator, object, sets};
+    let (made, for_of): (&[usize], bool) = match op {
+        NativeOp::ArrayEach => (&[array::EACH_OUT], false),
+        NativeOp::FlatMap => (&[array::FLAT_MAP_OUT], false),
+        NativeOp::ArrayFromLike => (&[array::FROM_LIKE_OUT], false),
+        NativeOp::ArrayFromIterable => (&[array::FROM_OUT], true),
+        NativeOp::FillCollection => (&[FOR_OF_SLOTS], true),
+        NativeOp::GroupBy => (&[sets::GROUP_PAIRS], true),
+        // `reduce`'s accumulator is the callback's own value; only `toArray`'s is the frame's.
+        NativeOp::IterConsume
+            if slots.get(iterator::USE_MODE).map(|s| s.f() as usize)
+                == Some(iterator::TO_ARRAY) =>
+        {
+            (&[iterator::USE_ACC], true)
+        }
+        NativeOp::IterConsume => (&[], true),
+        NativeOp::Arrays if sub == bytes::WALK => (&[bytes::WALK_OUT], false),
+        NativeOp::Arrays if sub == bytes::COLLECT => (&[bytes::COL_VALUES], true),
+        NativeOp::Collections if sub == sets::WEAK_FILL => (&[FOR_OF_SLOTS], true),
+        NativeOp::Collections if sub == sets::COLLECT => (&[], true),
+        NativeOp::Callbacks
+            if matches!(
+                sub,
+                object::SUB_FROM_ENTRIES
+                    | object::SUB_SUM_PRECISE
+                    | object::SUB_PAIRS
+                    | object::SUB_PAIR
+            ) =>
+        {
+            (&[FOR_OF_SLOTS], true)
+        }
+        NativeOp::Callbacks if sub == object::SUB_AGGREGATE => (&[FOR_OF_SLOTS + 1], true),
+        _ => (&[], false),
+    };
+    own.extend(
+        made.iter()
+            .filter_map(|&k| slots.get(k).and_then(|s| s.obj())),
+    );
+    if for_of && let Some(it) = slots.get(LOOP_IT).and_then(|s| s.obj()) {
+        own_cursor(vm, it, own);
+    }
+}
+
+/// Adds `it`, the iterator a loop steps, to `own` when it is a built-in one: a position in an array, a string, a
+/// collection or a list, or an iterator helper with the iterators it steps in turn. A loop that steps one (`for...of`
+/// in a function's code, or a native `for...of` record) keeps the position as its own: the reference steps the same
+/// iterators with a cursor in the loop's frame, and its helpers are generators running frames of their own, which
+/// every shot copies.
+pub(crate) fn own_cursor(vm: &Vm, it: Id, own: &mut FxHashSet<Id>) {
+    let mut todo = vec![it];
+    while let Some(it) = todo.pop() {
+        match vm.heap.get(it as usize).map(|o| &o.kind) {
+            Some(
+                Kind::ArrayIter { .. }
+                | Kind::MapIter { .. }
+                | Kind::StrIter { .. }
+                | Kind::ListIter { .. }
+                | Kind::ExoticIter { .. },
+            ) => {
+                own.insert(it);
+            }
+            Some(Kind::IterHelper(h)) => {
+                if !own.insert(it) {
+                    continue;
+                }
+                todo.extend(h.iter.as_obj());
+                if let crate::builtins::iterator::HelperOp::FlatMap(_, Some((inner, _))) = &h.op {
+                    todo.extend(inner.as_obj());
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -200,6 +308,8 @@ pub fn step(vm: &mut Vm, op: NativeOp, sub: u16, base: usize, input: Input) -> R
         NativeOp::Callbacks => crate::builtins::object::family_step(vm, sub, frame, input),
         NativeOp::Iteration => crate::iteration::step(vm, sub, frame, input),
         NativeOp::Convert => crate::conversion::step(vm, sub, frame, input),
+        NativeOp::EntryPause if sub == 0 => Ok(Step::Pause),
+        NativeOp::EntryPause => crate::host::block_step(vm, sub),
         NativeOp::Effects => crate::effects::step(vm, sub, frame, input),
     }
 }

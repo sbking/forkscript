@@ -88,10 +88,10 @@ export const stripTypeScript = (code: string): string => {
     return stripWithBun(bunTranspiler, code)
   }
   // Node 24+ native type stripping fallback (absent in a browser, which has no `process`).
-  const process = (globalThis as unknown as {
+  const node = (globalThis as unknown as {
     readonly process?: { getBuiltinModule?: (id: string) => { stripTypeScriptTypes?: (s: string) => string } }
   }).process
-  const mod = process?.getBuiltinModule?.("node:module")
+  const mod = node?.getBuiltinModule?.("node:module")
   const strip = mod?.stripTypeScriptTypes
   if (strip !== undefined) return stripWithNode(strip, code)
   throw new Error("TypeScript guest stripping requires Bun >= 1.4 or Node >= 24.")

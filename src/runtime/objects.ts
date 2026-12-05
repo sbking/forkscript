@@ -1,5 +1,5 @@
 import type { Builtins } from "./intrinsics.js"
-import { checkArrayLength } from "./limits.js"
+import { checkArrayLength, checkStringLength } from "./limits.js"
 import {
   type AstNode,
   IteratorSymbol,
@@ -244,8 +244,25 @@ export class Arr extends Obj {
   override get describe() {
     return "an array"
   }
+  // Arrays can share sub-arrays, so the text can be exponentially longer than the arrays it is made of: it is written
+  // in one pass that counts toward the string limit as it goes, a nested array as one character so that chains of
+  // one-item arrays count too.
   override toString() {
-    return this.items.map((item) => (item === null || item === undefined ? "" : coerceToString(item))).join(",")
+    const parts: Array<string> = []
+    let length = 0
+    const write = (items: Array<Value>) => {
+      for (let at = 0; at < items.length; at++) {
+        const item = items[at]
+        if (at > 0) parts.push(",")
+        const text = item instanceof Arr || item === null || item === undefined ? "" : coerceToString(item)
+        length += (at > 0 ? 1 : 0) + (item instanceof Arr ? 1 : text.length)
+        checkStringLength(length)
+        if (item instanceof Arr) write(item.items)
+        else parts.push(text)
+      }
+    }
+    write(this.items)
+    return parts.join("")
   }
   override inspect(item: (value: Value) => string) {
     return `[${this.items.map(item).join(",")}]`
@@ -338,6 +355,10 @@ export class StackSlot {
   get trace(): string | undefined {
     return this.#trace
   }
+  /** Sets the `    at` lines of an error made with none, while its header is not formatted yet. */
+  locate(trace: string): void {
+    if (this.#trace === "") this.#trace = trace
+  }
 }
 
 /** Interpreter machinery a program can hold but never inspect, serialize, or hand to the host. */
@@ -371,6 +392,14 @@ export abstract class Callable extends Opaque {
   override get describe() {
     return "a function"
   }
+  /**
+   * What `Function.prototype.toString` returns: a program function's source text as written. A built-in, host or bound
+   * function has none, so it gets the spec's NativeFunction form. Conversions such as `String(fn)` don't use it.
+   */
+  source(): string {
+    const name = get(this, "name")
+    return `function ${typeof name === "string" ? name : ""}() { [native code] }`
+  }
 }
 
 /** A program or prelude function: its bytecode, and the cells of the bindings it captured. */
@@ -389,6 +418,10 @@ export class Fn extends Callable {
   klass: ClassInfo | undefined = undefined
   get generator(): boolean {
     return (this.code.flags & CodeFlags.GENERATOR) !== 0
+  }
+  override source() {
+    if ((this.code.flags & CodeFlags.INTERNAL) !== 0) return super.source()
+    return this.code.text ?? super.source()
   }
   override inspect() {
     if (this.klass === undefined) return super.inspect()
@@ -493,6 +526,8 @@ export class Native extends Builtin {
   readonly call: NativeCall
   readonly construct: NativeConstruct | undefined
   readonly callback: boolean
+  /** Whether a call passes the call site: `call` takes one, or the native isn't admitted at callback sites. */
+  readonly wantsSite: boolean
 
   constructor(proto: Obj, options: NativeOptions) {
     if (nativeRule.check && options.runtime === undefined && nativeRule.sealed.has(proto)) {
@@ -503,6 +538,7 @@ export class Native extends Builtin {
     this.call = options.call
     this.construct = options.construct
     this.callback = options.callback ?? true
+    this.wantsSite = !this.callback || options.call.length >= 3
   }
 
   invoke(thisValue: Value, args: Array<Value>, site: AstNode | undefined): NativeResult {
@@ -611,9 +647,6 @@ export class GeneratorObj extends Opaque {
   }
 }
 
-/** One pull from an iterator, as `for...of` sees it. */
-export type Step = { readonly done: boolean; readonly value: Value }
-
 /**
  * An iterator the interpreter drives, as data: a built-in cursor over a collection (`Position`), or a program
  * iterator driven by its own `next` method (`CustomIterator`).
@@ -626,8 +659,6 @@ export type CustomIterator = {
   readonly next: Value
   readonly asynchronous: boolean
 }
-
-const finished: Step = { done: true, value: undefined }
 
 /** What a built-in iterator yields for each entry: `keys()`, `values()`, or `entries()`. */
 export type IterationKind = "keys" | "values" | "entries"
@@ -646,7 +677,8 @@ export type PositionSource =
 /**
  * A built-in iterator's place in its source, as data: what it walks, what it yields, and the next index. Iteration is
  * live, as in JS: an array iterator reads the length on every step, and a Map or Set iterator is kept in place by its
- * table. Once done it stays done. There is nothing to close.
+ * table. Once done it stays done. There is nothing to close. `next` returns only the value; `done` distinguishes an
+ * actual `undefined` value from the end without allocating an internal result object for every step.
  */
 export class Position implements TableCursor {
   index = 0
@@ -661,20 +693,20 @@ export class Position implements TableCursor {
     if (source instanceof SetObj) source.set.track(this)
   }
 
-  step(): Step {
-    if (this.done) return finished
+  next(): Value {
+    if (this.done) return undefined
     const source = this.source
     if (typeof source === "string") {
       if (this.index >= source.length) return this.finish()
       const point = source.codePointAt(this.index)!
       const value = source.slice(this.index, this.index + (point > 0xffff ? 2 : 1))
       this.index += value.length
-      return { done: false, value }
+      return value
     }
     if (source instanceof MapObj || source instanceof SetObj) {
       const table = source instanceof MapObj ? source.map : source.set
       const at = table.advance(this)
-      if (at < 0) return finished
+      if (at < 0) return this.finish()
       const key = table.keys[at] as Value
       return this.yield(key, source instanceof MapObj ? table.values[at] : key)
     }
@@ -692,15 +724,15 @@ export class Position implements TableCursor {
     return this.yield(at, items[at])
   }
 
-  private yield(key: Value, value: Value): Step {
-    if (this.kind === "keys") return { done: false, value: key }
-    if (this.kind === "values") return { done: false, value }
-    return { done: false, value: new Arr(this.arrays, [key, value]) }
+  private yield(key: Value, value: Value): Value {
+    if (this.kind === "keys") return key
+    if (this.kind === "values") return value
+    return new Arr(this.arrays, [key, value])
   }
 
-  private finish(): Step {
+  private finish(): undefined {
     this.done = true
-    return finished
+    return undefined
   }
 }
 
@@ -826,7 +858,7 @@ export class SetObj extends Wrapper {
 }
 
 /**
- * Keys are held strongly for the run, which is short-lived; garbage collection is not observable in psychoscript, and a
+ * Keys are held strongly for the run, which is short-lived; garbage collection is not observable in forkscript, and a
  * plain table keeps the state as data.
  */
 export class WeakMapObj extends Wrapper {
@@ -923,6 +955,27 @@ export class ArrayBufferObj extends Wrapper {
   }
 }
 
+/** A `DataView`: numbers of any width and byte order read and written on part of an ArrayBuffer's memory. */
+export class DataViewObj extends Wrapper {
+  override readonly tag = "DataView"
+  constructor(
+    proto: Obj,
+    readonly view: DataView,
+    readonly buffer: ArrayBufferObj,
+  ) {
+    super(proto)
+  }
+  override toString() {
+    return "[object DataView]"
+  }
+  override inspect() {
+    return `DataView { byteLength: ${this.view.byteLength}, byteOffset: ${this.view.byteOffset} }`
+  }
+  override toHost() {
+    return new Uint8Array(this.view.buffer.slice(this.view.byteOffset, this.view.byteOffset + this.view.byteLength))
+  }
+}
+
 /**
  * A `Uint8Array`: the host array does the byte clamping and ignores out-of-range writes, as JS does. It owns its
  * memory, unless it was made as a view over an `ArrayBuffer` the program has, which is then its `buffer`.
@@ -947,9 +1000,18 @@ export class Bytes extends Wrapper {
   get memory(): ArrayBuffer {
     return this.bytes.buffer as ArrayBuffer
   }
-  /** The program `ArrayBuffer` for this memory, made when first asked for. */
+  /**
+   * The program `ArrayBuffer` for this memory, made when first asked for. It belongs to this array's effect world, not
+   * to the world that first asks: a continuation shot that shares the array shares its buffer, and one that copies the
+   * array copies the buffer with it.
+   */
   bufferObj(builtins: Builtins): ArrayBufferObj {
-    return (this.buffer ??= new ArrayBufferObj(builtins.ArrayBuffer, this.memory))
+    if (this.buffer === undefined) {
+      const buffer = new ArrayBufferObj(builtins.ArrayBuffer, this.memory)
+      buffer.world = this.world
+      this.buffer = buffer
+    }
+    return this.buffer
   }
   /** A view of `count` bytes from `start` on this one's memory, of this one's kind. */
   view(builtins: Builtins, start: number, count: number): Bytes {
@@ -981,10 +1043,13 @@ export class Bytes extends Wrapper {
   }
 }
 
-/** The memory an ArrayBuffer holds or a Uint8Array views, as bytes (not a copy); undefined for others. */
+/** The memory an ArrayBuffer holds or a Uint8Array or DataView views, as bytes (not a copy); undefined for others. */
 export const binaryBytes = (value: Value): Uint8Array | undefined => {
   if (value instanceof ArrayBufferObj) return new Uint8Array(value.data)
   if (value instanceof Bytes) return value.bytes
+  if (value instanceof DataViewObj) {
+    return new Uint8Array(value.view.buffer, value.view.byteOffset, value.view.byteLength)
+  }
   return undefined
 }
 
@@ -1010,6 +1075,8 @@ export const coerceToString = (value: Value): string => (value instanceof Obj ? 
 export const coerceToNumber = (value: Value): number => {
   if (value instanceof Obj) return value.toNumber()
   if (typeof value === "bigint") throw typeError("Cannot convert a BigInt value to a number.")
+  // Number() would throw the host engine's own wording.
+  if (typeof value === "symbol") throw typeError("Cannot convert a symbol to a number.")
   return value instanceof HostNamespace ? Number.NaN : Number(value)
 }
 
@@ -1028,6 +1095,8 @@ const MAX_ARRAY_INDEX = 4_294_967_295
 export const parseArrayIndex = (key: string | number): number | undefined => {
   if (typeof key === "number") return Number.isInteger(key) && key >= 0 && key < MAX_ARRAY_INDEX ? key : undefined
   const property = String(key)
+  const first = property.charCodeAt(0)
+  if (!(first >= 48 && first <= 57)) return undefined
   if (!/^(0|[1-9]\d*)$/.test(property)) return undefined
   const index = Number(property)
   return index < MAX_ARRAY_INDEX ? index : undefined
@@ -1511,11 +1580,29 @@ export const enumerableKeys = (target: Obj): Array<string | symbol> =>
   )
 
 /** Own enumerable string keys: `Object.keys`. */
-export const keys = (target: Obj): Array<string> =>
+export const keys = (target: Obj): Array<string> => {
+  // A plain object's string keys, when none is an index, are its slots' in insertion order.
+  if (!isIndexed(target)) {
+    const out: Array<string> = []
+    for (const [key, slot] of target.props) {
+      if (typeof key !== "string") continue
+      if (parseArrayIndex(key) !== undefined) return orderedKeys(target)
+      if (slot.enumerable) out.push(key)
+    }
+    return out
+  }
+  return orderedKeys(target)
+}
+
+const orderedKeys = (target: Obj): Array<string> =>
   ownKeys(target).filter((key): key is string => typeof key === "string" && enumerable(target, key))
 
 /** Own enumerable string entries: `Object.entries` and serialization. */
-export const entries = (target: Obj): Array<[string, Value]> => keys(target).map((key) => [key, getOwn(target, key)])
+export const entries = (target: Obj): Array<[string, Value]> =>
+  keys(target).map((key) => {
+    const slot = isIndexed(target) ? undefined : target.props.get(key)
+    return [key, slot !== undefined && "value" in slot ? slot.value : getOwn(target, key)]
+  })
 
 /** Own enumerable string entries for display, which runs no program code: a program accessor shows as its label. */
 export const shownEntries = (target: Obj): Array<[string, Value]> => {

@@ -6,11 +6,11 @@ mod buffer;
 pub mod bytes;
 pub(crate) mod collections;
 pub mod date;
-mod date_locale;
+pub(crate) mod date_locale;
 pub mod exotic;
 pub(crate) mod fuel;
 pub mod iterator;
-mod number_locale;
+pub(crate) mod number_locale;
 mod numfmt;
 pub(crate) mod object;
 pub mod regexp;
@@ -25,8 +25,53 @@ use crate::object::*;
 use crate::value::{Id, Value};
 use crate::vm::{NativeFn, Res, Vm};
 
+/// The fresh runtime, made once for the process: what `Vm::new_scratch` and `Vm::setup` make before any program or
+/// host global, which is the same for every run. A run copies it instead of making it again, which was most of what
+/// a short program cost. Its strings come first in every run's (`Strings::fresh`), so its atoms and string ids are
+/// the same in all of them.
+pub(crate) struct Image {
+    pub atoms: crate::strings::Strings,
+    pub heap: crate::collector::Heap,
+    pub realm: crate::vm::Realm,
+    pub names: crate::vm::Names,
+    pub global_map: rustc_hash::FxHashMap<Atom, Value>,
+    pub char_strs: Vec<crate::strings::StrId>,
+}
+
+impl Image {
+    /// Whether `atoms` started as this image's: its strings and atoms are the first of them.
+    pub fn seeds(&self, atoms: &crate::strings::Strings) -> bool {
+        let (bufs, count) = self.atoms.counts();
+        let (have_bufs, have) = atoms.counts();
+        have_bufs >= bufs
+            && have >= count
+            && atoms.lookup("length") == Some(self.names.length)
+            && atoms.lookup("buffer") == Some(self.names.buffer)
+    }
+}
+
+pub(crate) fn image() -> &'static Image {
+    static IMAGE: std::sync::OnceLock<Image> = std::sync::OnceLock::new();
+    IMAGE.get_or_init(|| {
+        let mut vm = Vm::new_scratch(
+            crate::host::RunHost::bare(),
+            crate::Limits::default(),
+            crate::strings::Strings::new(),
+        );
+        vm.setup();
+        Image {
+            atoms: std::mem::replace(&mut vm.atoms, crate::strings::Strings::new()),
+            heap: std::mem::replace(&mut vm.heap, crate::collector::Heap::with_capacity(0)),
+            realm: vm.realm.clone(),
+            names: vm.names.clone(),
+            global_map: std::mem::take(&mut vm.global_map),
+            char_strs: std::mem::take(&mut vm.char_strs),
+        }
+    })
+}
+
 /// Prototypes of the standard-library kinds beyond the core ones in `Realm`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct StdProtos {
     pub regexp: Id,
     pub date: Id,
@@ -42,6 +87,8 @@ pub struct StdProtos {
     pub params: Id,
     pub headers: Id,
     pub array_buffer: Id,
+    /// `DataView.prototype`, made with the typed arrays (`LAZY_TYPED`).
+    pub data_view: Id,
     /// `Math`, `JSON` and `crypto` (with its lazy group), whose `Symbol.toStringTag` objects inheriting from them
     /// report (see `object::class_tag`).
     pub math: Id,
@@ -50,7 +97,7 @@ pub struct StdProtos {
     /// `BigInt.prototype`, made with its lazy group (`LAZY_BIGINT`).
     pub bigint: Id,
     /// The prototypes of the typed arrays other than Uint8Array, in `Elem::TYPED` order.
-    pub typed: [Id; 5],
+    pub typed: [Id; 11],
     /// The prototypes of effect ops, continuations, shared cells, resource guards and delimited schedulers,
     /// plus the built-in `Fx.Schedule` op (`LAZY_EFFECTS`).
     pub effect_op: Id,
@@ -69,7 +116,11 @@ impl StdProtos {
         match elem {
             bytes::Elem::U8 => self.uint8,
             bytes::Elem::ArrayBuffer => self.array_buffer,
-            e => self.typed[e as usize - 1],
+            bytes::Elem::DataView => self.data_view,
+            e => {
+                let i = bytes::Elem::TYPED.iter().position(|t| *t == e).unwrap_or(1);
+                self.typed[i.saturating_sub(1)]
+            }
         }
     }
 }
@@ -100,11 +151,18 @@ const LAZY: &[LazyGroup] = &[
         LAZY_TYPED,
         &[
             "ArrayBuffer",
+            "DataView",
             "Uint16Array",
             "Uint32Array",
             "Int32Array",
             "Float32Array",
             "Float64Array",
+            "Int8Array",
+            "Uint8ClampedArray",
+            "Int16Array",
+            "Float16Array",
+            "BigInt64Array",
+            "BigUint64Array",
         ],
         typed::setup,
     ),
@@ -158,6 +216,12 @@ pub fn ensure(vm: &mut Vm, bit: u16) {
     if let Some((_, _, setup)) = LAZY.iter().find(|(b, _, _)| *b == bit) {
         vm.making_builtins(*setup);
     }
+}
+
+/// Whether `name` triggers any lazy built-in group not yet loaded in `vm`.
+pub(crate) fn has_unloaded_global(vm: &Vm, name: &str) -> bool {
+    LAZY.iter()
+        .any(|(bit, names, _)| vm.realm.std.loaded & *bit == 0 && names.contains(&name))
 }
 
 /// Installs the lazy groups `name` brings (one defines it, others add to it); false when no group does.
@@ -226,11 +290,18 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "Uint8Array",
     "Buffer",
     "ArrayBuffer",
+    "DataView",
     "Uint16Array",
     "Uint32Array",
     "Int32Array",
     "Float32Array",
     "Float64Array",
+    "Int8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Float16Array",
+    "BigInt64Array",
+    "BigUint64Array",
     "WeakMap",
     "WeakSet",
     "Iterator",
@@ -268,6 +339,18 @@ impl Vm {
     // Inlined into `method`; see there.
     #[inline(always)]
     pub fn native_fn(&mut self, name: &'static str, length: u8, f: NativeFn, data: Value) -> Value {
+        self.native_fn_fast(name, length, f, data, FastMath::None)
+    }
+
+    #[inline(always)]
+    pub(crate) fn native_fn_fast(
+        &mut self,
+        name: &'static str,
+        length: u8,
+        f: NativeFn,
+        data: Value,
+        fast: FastMath,
+    ) -> Value {
         let name = self.atoms.intern_static(name);
         let proto = self.realm.function_proto;
         Value::Obj(self.alloc(Obj::new(
@@ -278,8 +361,24 @@ impl Vm {
                 name,
                 length,
                 ctor: false,
+                fast,
             },
         )))
+    }
+
+    #[inline(always)]
+    pub(crate) fn fast_method(
+        &mut self,
+        target: Id,
+        name: &'static str,
+        length: u8,
+        f: NativeFn,
+        fast: FastMath,
+    ) -> Value {
+        let v = self.native_fn_fast(name, length, f, Value::Undef, fast);
+        let key = self.atoms.intern(name);
+        self.define_hidden(target, key, v);
+        v
     }
 
     // Inlined into the setup of built-ins, which runs for every run: with the collector's hooks in `alloc`, `heap[_]`
@@ -302,6 +401,7 @@ impl Vm {
     #[inline(always)]
     pub(crate) fn constant(&mut self, target: Id, name: &'static str, v: Value) {
         let key = self.atoms.intern_static(name);
+        self.heap.mark_contained(v);
         self.heap[target as usize].props.insert(key, v, FIXED);
     }
 
@@ -317,6 +417,7 @@ impl Vm {
                 name: name_atom,
                 length,
                 ctor: true,
+                fast: FastMath::None,
             },
         ));
         let (pk, ck) = (self.names.prototype, self.names.constructor);
@@ -348,13 +449,18 @@ impl Vm {
     pub fn iter_result(&mut self, value: Value, done: bool) -> Value {
         let id = self.new_object();
         let (vk, dk) = (self.names.value, self.names.done);
+        self.heap.mark_contained(value);
         let props = &mut self.heap[id as usize].props;
         props.push_new(vk, value, DEFAULT_FLAGS);
         props.push_new(dk, Value::Bool(done), DEFAULT_FLAGS);
         Value::Obj(id)
     }
 
+    /// Makes the fresh runtime's built-ins, unless the VM was made with them (`Vm::new` from the image).
     pub fn setup(&mut self) {
+        if self.heap.len() != 0 {
+            return;
+        }
         let object_proto = self.alloc(Obj::new(None, Kind::Ordinary));
         self.realm.object_proto = object_proto;
         // Function.prototype is itself a function that accepts anything and returns undefined, as in JS.
@@ -367,6 +473,7 @@ impl Vm {
                 name,
                 length: 0,
                 ctor: false,
+                fast: FastMath::None,
             },
         ));
         self.realm.function_proto = function_proto;
@@ -484,6 +591,7 @@ pub fn builtin_string(vm: &mut Vm, v: &Value) -> Result<String, Value> {
         Kind::Date(t) => date::display(*t),
         Kind::RegExp(_) => regexp::inspect(vm, id),
         Kind::Bytes(b) if b.elem == bytes::Elem::ArrayBuffer => "[object ArrayBuffer]".to_owned(),
+        Kind::Bytes(b) if b.elem == bytes::Elem::DataView => "[object DataView]".to_owned(),
         Kind::Bytes(b) if b.elem != bytes::Elem::U8 => bytes::join_nums(vm, b, ","),
         Kind::Bytes(b) if b.buffer => {
             crate::strings::external_text(String::from_utf8_lossy(&b.to_vec(vm)).into_owned())

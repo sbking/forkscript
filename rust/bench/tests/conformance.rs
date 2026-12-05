@@ -59,6 +59,7 @@ fn check(name: &str, code: &str, expected: &Json, future: bool) -> Result<(), St
             warnings: Vec::new(),
             logs: Vec::new(),
             truncated: false,
+            value_truncated: false,
             metadata: forkscript::Data::Null,
         }),
         false => rt.execute_with(code, &options),

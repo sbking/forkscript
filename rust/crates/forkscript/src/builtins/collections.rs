@@ -108,14 +108,14 @@ pub fn setup(vm: &mut Vm) {
     vm.define_hidden(ip, SYM_ITERATOR, self_iter);
 
     let gp = vm.realm.generator_proto;
-    vm.methods(
+    vm.fast_method(
         gp,
-        &[
-            ("next", 1, gen_next),
-            ("return", 1, gen_return),
-            ("throw", 1, gen_throw),
-        ],
+        "next",
+        1,
+        gen_next,
+        crate::object::FastMath::GeneratorNext,
     );
+    vm.methods(gp, &[("return", 1, gen_return), ("throw", 1, gen_throw)]);
 }
 
 // ---------- Map and Set ----------
@@ -137,8 +137,17 @@ fn map_of<const SET: bool>(vm: &mut Vm, this: &Value, what: &str) -> Result<Id, 
     ))
 }
 
+#[inline(always)]
 fn table(vm: &mut Vm, id: Id) -> &mut OrderedMap {
     match &mut vm.heap[id as usize].kind {
+        Kind::Map(m) | Kind::Set(m) => m,
+        _ => unreachable!("checked by map_of"),
+    }
+}
+
+#[inline(always)]
+fn table_ref(vm: &Vm, id: Id) -> &OrderedMap {
+    match &vm.heap[id as usize].kind {
         Kind::Map(m) | Kind::Set(m) => m,
         _ => unreachable!("checked by map_of"),
     }
@@ -224,8 +233,10 @@ fn set_ctor(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 
 fn map_get(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = map_of::<false>(vm, &this, "get")?;
-    let key = vm.map_key(&arg(args, 0));
-    Ok(table(vm, id).get(key).unwrap_or_default())
+    let Some(key) = vm.lookup_map_key(&arg(args, 0)) else {
+        return Ok(Value::Undef);
+    };
+    Ok(table_ref(vm, id).get(key).unwrap_or_default())
 }
 
 fn map_set(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
@@ -250,13 +261,17 @@ pub(crate) const MAP_HAS: crate::vm::NativeFn = map_has::<false>;
 
 fn map_has<const SET: bool>(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = map_of::<SET>(vm, &this, "has")?;
-    let key = vm.map_key(&arg(args, 0));
-    Ok(Value::Bool(table(vm, id).has(key)))
+    let Some(key) = vm.lookup_map_key(&arg(args, 0)) else {
+        return Ok(Value::Bool(false));
+    };
+    Ok(Value::Bool(table_ref(vm, id).has(key)))
 }
 
 fn map_delete<const SET: bool>(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = map_of::<SET>(vm, &this, "delete")?;
-    let key = vm.map_key(&arg(args, 0));
+    let Some(key) = vm.lookup_map_key(&arg(args, 0)) else {
+        return Ok(Value::Bool(false));
+    };
     Ok(Value::Bool(table(vm, id).delete(key)))
 }
 
@@ -402,7 +417,7 @@ pub(crate) fn gen_resume_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<St
     }
 }
 
-fn gen_next(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+pub(crate) fn gen_next(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     gen_resume(vm, &this, 0, arg(args, 0), callee)
 }
 
@@ -453,6 +468,8 @@ fn promise_resolve(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
 
 fn promise_reject(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let p = vm.new_promise();
+    // A new throw, at this call.
+    vm.thrown = None;
     vm.reject(p, arg(args, 0));
     Ok(Value::Obj(p))
 }
@@ -560,8 +577,10 @@ fn locate_call(vm: &mut Vm, e: &Value) {
             .find(|f| !matches!(f.kind, crate::vm::FrameKind::Native(..)))
         && let Kind::Error(Some(f)) = &mut vm.heap[id as usize].kind
         && f.offset.is_none()
+        && let Some(offset) = caller.func.pos.get(caller.pc.saturating_sub(1)).copied()
     {
-        f.offset = caller.func.pos.get(caller.pc.saturating_sub(1)).copied();
+        f.offset = Some(offset);
+        f.source = caller.func.source();
     }
 }
 

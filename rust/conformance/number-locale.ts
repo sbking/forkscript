@@ -9,19 +9,19 @@
 // its kind and message. Every case is recorded from the reference; then the Rust side runs the same matrix (the
 // `date_locale` example) and the differences — where ICU4X's data or rendering differs from the host's ICU — are
 // written to the differences file. The styles and notations Rust refuses (percent, currency, unit; scientific,
-// engineering, compact) are not here: crates/psychoscript/tests/number_locale.rs pins that refusal.
+// engineering, compact) are not here: crates/forkscript/tests/number_locale.rs pins that refusal.
 //
 // The recordings were made on macOS, whose ICU the reference uses there; date-locale.ts is run on Linux, whose ICU may
 // render a few locales otherwise: regenerate both on the same platform.
 //
 // Usage: bun conformance/number-locale.ts [reference] — the reference package directory, from the argument,
-// PSYCHOSCRIPT_REF, or by default the repository root.
+// FORKSCRIPT_REF, or by default the repository root.
 
 import { join } from "node:path"
 import { writeRecording } from "./recording.js"
 import { reference } from "./reference.js"
 
-const ref = await reference(process.argv[2] ?? process.env.PSYCHOSCRIPT_REF)
+const ref = await reference(process.argv[2] ?? process.env.FORKSCRIPT_REF)
 const Effect = ref.Effect
 const Runtime = ref.Language.Runtime
 

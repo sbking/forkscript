@@ -9,7 +9,7 @@ mins and means are shown for spread, never compared.
 
 - CPU: Apple M5 Max, 18 cores, 48 GiB RAM, macOS 26.7.1 arm64
 - Reference: anomalyco/psychoscript 104de6f5ce313211d0602757d829811d038aca6c, `src/`
-- PsychoScript: d520cec90162f2e133c7b15d65f21db2269158c6
+- ForkScript: d520cec90162f2e133c7b15d65f21db2269158c6
 - bun 1.4.4; rustc 1.99.1 (58cf8f9c3 2026-10-13); cargo 1.99.1 (5f94df478 2026-08-27)
 
 ## (a) Per-case wall time, 11 iterations after one warm-up
@@ -107,24 +107,24 @@ The same events run from the program `runtime.compile` made of the source once, 
 ## Commands
 
 ```sh
-bash bench/compare.sh  # reference at the repository root, or PSYCHOSCRIPT_REF=<package dir>
-cargo build --release --locked -p psychoscript-bench --bin psychoscript-bench --example embed
+bash bench/compare.sh  # reference at the repository root, or FORKSCRIPT_REF=<package dir>
+cargo build --release --locked -p forkscript-bench --bin forkscript-bench --example embed
 # (a)
 bun bench/ref/bench.ts --iterations 11 <slug>...
-target/release/psychoscript-bench --filter <slug> --iterations 11 --json
+target/release/forkscript-bench --filter <slug> --iterations 11 --json
 # (b) 20 timed runs each after one untimed run, wall time from bash $EPOCHREALTIME (perl's clock without it)
 bun bench/ref/embed.ts
 target/release/examples/embed
 # (c) -l instead of -v on macOS
 /usr/bin/time -v bun bench/ref/run-case.ts <slug>
-/usr/bin/time -v target/release/psychoscript-bench --filter <slug> --iterations 0
+/usr/bin/time -v target/release/forkscript-bench --filter <slug> --iterations 0
 # (d) stat -f %z on macOS
 strip -o embed target/release/examples/embed && stat -c %s embed
 stat -c %s "$(readlink -f "$(command -v bun)")"
 # (e) values must match their originals, on both sides
 bun bench/ref/variants.ts --iterations 11 <slug>...
-target/release/psychoscript-bench --cases bench/variants --filter <slug> --iterations 11 --json
+target/release/forkscript-bench --cases bench/variants --filter <slug> --iterations 11 --json
 # (f)
 bun bench/ref/plugin.ts --runs 2000 bench/plugin/reducer.js bench/plugin/reducer-padded.js bench/plugin/reducer-100k.js
-target/release/psychoscript-bench --plugin --runs 2000 bench/plugin/reducer.js bench/plugin/reducer-padded.js bench/plugin/reducer-100k.js
+target/release/forkscript-bench --plugin --runs 2000 bench/plugin/reducer.js bench/plugin/reducer-padded.js bench/plugin/reducer-100k.js
 ```

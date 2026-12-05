@@ -59,9 +59,20 @@ pub enum Op {
     Rest(u32),
 
     GetProp(Atom),
+    /// `GetLocal(i)` followed by `GetProp(a)`: reads property `a` of local `i` without pushing the receiver.
+    GetPropLocal(u32, Atom),
     SetProp(Atom),
     GetElem,
+    /// `local_arr[local_idx]` (`off == 0`) or `local_arr[local_idx + off]` (`off >= 1`): `(off, arr, idx)`.
+    GetElemLocalOff(u8, u32, u32),
     SetElem,
+    /// Statement-position `SetElem` that discards the assigned value.
+    SetElemDrop,
+    /// Pre-RHS target preparation for statement-position `local_arr[local_idx + off] = rhs`:
+    /// pushes `[arr, key]` after `write_key` so `rhs` runs after base/key evaluation and validation.
+    PrepElemLocalOff(u8, u32, u32),
+    /// Statement-position `local_arr[local_idx + off] = pop()` when RHS is proven pure: `(off, arr, idx)`.
+    SetElemLocalOff(u8, u32, u32),
     /// A destructuring pattern's read of `key`: a member read that lets a promise's missing key read as undefined.
     DestructProp(Atom),
     /// `obj key` -> `value`: [`Op::DestructProp`] with a key that `ToKey` made.
@@ -119,7 +130,8 @@ pub enum Op {
     CtorReturn(bool),
     /// A class field, `[o, (key), v] -> [o]` (key on the stack when `.1`): defined as data, or a TypeError.
     DefineClassField(Atom, bool),
-    NewObject,
+    /// A new object; the operand is how many properties its literal names, which it gets room for at once.
+    NewObject(u32),
     NewArray(u32),
     ArrayPush,
     ArraySpread,
@@ -150,8 +162,33 @@ pub enum Op {
     Le,
     Gt,
     Ge,
-    /// A binary operator whose right operand is an integer immediate.
+    /// Direct binary arithmetic with an integer immediate right operand (1-stage dispatch).
+    AddI(i32),
+    SubI(i32),
+    MulI(i32),
+    DivI(i32),
+    /// A binary operator whose right operand is an integer immediate (mod and comparisons).
     ArithI(Arith, i32),
+    /// `local[a] op local[b]` -> pushes result.
+    ArithLocals(Arith, u32, u32),
+    /// `<tos> op local[b]` -> replaces top of stack in place.
+    ArithLocalR(Arith, u32),
+    /// `local[a] op <tos>` -> replaces top of stack in place (when RHS does not write `local[a]`).
+    ArithLocalL(Arith, u32),
+    /// Fused 3-local linear-algebra ops (plain local slots < 256).
+    /// Uses `Op`'s existing `(u8, u32, u32)` / `(u32, u32)` payload shapes (leaving bytes 2..4
+    /// dead padding) so the dispatch header stays at 4 loads.
+    /// `local[a] + (local[b] * local[c])`
+    AddMulLocals(u8, u32, u32),
+    /// `(local[a] * local[b]) + local[c]`
+    MulAddLocals(u8, u32, u32),
+    /// `local[a] - (local[b] * local[c])`
+    SubMulLocals(u8, u32, u32),
+    /// `(local[a] * local[b]) - local[c]`
+    MulSubLocals(u8, u32, u32),
+    /// Fused 4-local dot-product op: `(local[a] * local[b]) + (local[c] * local[d])`,
+    /// packed as `((a as u32) | ((b as u32) << 16), (c as u32) | ((d as u32) << 16))`.
+    Dot2Locals(u32, u32),
     Neg,
     ToNumber,
     ToNumeric,
@@ -168,8 +205,20 @@ pub enum Op {
     Template(u32),
     /// `local += pop()` in statement position, appending in place to a string only this local holds.
     AddLocal(u32),
+    /// `local += k` on a plain local in statement position for an integer immediate.
+    AddLocalI(u32, i32),
+    /// `local -= k` on a plain local in statement position for an integer immediate.
+    SubLocalI(u32, i32),
     /// `local++` on a plain local in statement position.
     IncLocal(u32),
+    /// `local--` on a plain local in statement position.
+    DecLocal(u32),
+    /// Counted `for` loop footer (`((idx as u32) | ((lim as u32) << 16), body_target)`):
+    /// back-edge tick, `idx++`, branch to `body_target` while `idx < lim`.
+    ForLoopLt(u32, u32),
+    /// Counted `for` loop footer (`((idx as u32) | ((lim as u32) << 16), body_target)`):
+    /// back-edge tick, `idx++`, branch to `body_target` while `idx <= lim`.
+    ForLoopLe(u32, u32),
 
     Jump(u32),
     JumpIfFalse(u32),
@@ -178,6 +227,10 @@ pub enum Op {
     JumpUnless(Arith, u32),
     /// `JumpUnless` with an integer immediate as the right operand: `a` -> ``.
     JumpUnlessI(Arith, i32, u32),
+    /// Fused `GetLocal2(a, b) + Lt + JumpIfFalse(t)`: `((a as u32) | ((b as u32) << 16), t)`.
+    JumpIfFalseLtLocal(u32, u32),
+    /// Fused `GetLocal2(a, b) + Le + JumpIfFalse(t)`: `((a as u32) | ((b as u32) << 16), t)`.
+    JumpIfFalseLeLocal(u32, u32),
     JumpIfFalseKeep(u32),
     JumpIfTrueKeep(u32),
     JumpIfNotNullishKeep(u32),
@@ -230,8 +283,28 @@ pub enum Op {
     IterClose(u32),
     IterCloseQuiet(u32),
     ForIn(u32),
+    /// Direct destination-register local superinstruction (`LOCAL_OP_*`):
+    /// - `LOCAL_OP_ADD/SUB/MUL/DIV`: `local[dst] = local[a] op local[b]` with `x = dst | (a << 16)`, `y = b`.
+    /// - `LOCAL_OP_GET_ELEM`: `local[dst] = local[arr][local[idx] + off]` with `x = dst | (arr << 16)`, `y = idx | (off << 16)`.
+    /// - `LOCAL_OP_ADD_I/SUB_I/SUB_IMM/MUL_I/DIV_I`: `local[dst] = local[src] op k` (or `k - local[src]`) with `x = dst | (src << 16)`, `y = k as u32`.
+    ///
+    /// Uses `Op`'s existing `(u8, u32, u32)` payload shape so the dispatch header stays at 4 loads.
+    LocalStore(u8, u32, u32),
 }
 
+// Keep bytecode dense: new superinstructions must fit within the existing 12-byte Op layout.
+const _: () = assert!(std::mem::size_of::<Op>() == 12);
+
+pub const LOCAL_OP_ADD: u8 = 0;
+pub const LOCAL_OP_SUB: u8 = 1;
+pub const LOCAL_OP_MUL: u8 = 2;
+pub const LOCAL_OP_DIV: u8 = 3;
+pub const LOCAL_OP_GET_ELEM: u8 = 4;
+pub const LOCAL_OP_ADD_I: u8 = 5;
+pub const LOCAL_OP_SUB_I: u8 = 6;
+pub const LOCAL_OP_SUB_IMM: u8 = 7;
+pub const LOCAL_OP_MUL_I: u8 = 8;
+pub const LOCAL_OP_DIV_I: u8 = 9;
 pub const ITER_FOR_OF: u8 = 0;
 pub const ITER_DESTRUCTURE: u8 = 1;
 pub const ITER_DELEGATE: u8 = 2;
@@ -290,8 +363,297 @@ pub enum Capture {
 pub const CLASS_BASE: u8 = 1;
 pub const CLASS_DERIVED: u8 = 2;
 
+/// Per-module source metadata attached to [`FuncProto`]s compiled as named modules.
+#[derive(Clone, Debug)]
+pub struct ModuleSource {
+    pub name: Arc<str>,
+    pub code: Arc<str>,
+}
+
+/// Source tag for `Vm::code` (`source == 0`), stored as `1` so `Option<CallSite>` uses niche `0`
+/// and stays 8 bytes with `offset` uninitialized on `None` (matching `Option<u32>` exactly).
+pub(crate) const PROGRAM_SOURCE_TAG: std::num::NonZeroU32 = std::num::NonZeroU32::MIN;
+
+/// A bytecode source site: `tag = source + 1` (`1` = `Vm::code`, `2..` = loaded named module) and
+/// byte `offset`. `Option<CallSite>` is 8 bytes, identical to `Option<u32>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CallSite {
+    pub(crate) tag: std::num::NonZeroU32,
+    pub(crate) offset: u32,
+}
+
+impl CallSite {
+    #[inline(always)]
+    pub(crate) fn new(offset: u32, source: u32) -> Self {
+        Self {
+            tag: std::num::NonZeroU32::new(source.saturating_add(1)).unwrap_or(PROGRAM_SOURCE_TAG),
+            offset,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_tag(tag: std::num::NonZeroU32, offset: u32) -> Self {
+        Self { tag, offset }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_program(self) -> bool {
+        self.tag == PROGRAM_SOURCE_TAG
+    }
+
+    #[inline(always)]
+    pub(crate) fn offset(self) -> u32 {
+        self.offset
+    }
+
+    #[inline(always)]
+    pub(crate) fn source(self) -> u32 {
+        self.tag.get() - 1
+    }
+}
+
+/// Rebases table indices and remaps interned atoms in a single instruction when merging a
+/// precompiled module into a live VM. Returns `false` on `u32` table index overflow.
+///
+/// Intentionally exhaustive (no wildcard arm): adding a new [`Op`] variant forces classification
+/// here so proto/const/global/template/atom operands can never be silently corrupted.
+pub(crate) fn rebase_op(
+    op: &mut Op,
+    proto_base: u32,
+    const_base: u32,
+    global_base: u32,
+    template_base: u32,
+    remap_atom: &mut impl FnMut(Atom) -> Atom,
+) -> bool {
+    match op {
+        // Proto index
+        Op::Closure(i) => {
+            let Some(next) = i.checked_add(proto_base) else {
+                return false;
+            };
+            *i = next;
+        }
+        // Constant pool index
+        Op::Const(i)
+        | Op::ThrowType(i)
+        | Op::ThrowUnsupported(i)
+        | Op::ThrowSyntax(i)
+        | Op::ThrowRange(i)
+        | Op::ThrowReference(i) => {
+            let Some(next) = i.checked_add(const_base) else {
+                return false;
+            };
+            *i = next;
+        }
+        // Global slot index
+        Op::GetGlobal(i) | Op::TypeofGlobal(i) => {
+            let Some(next) = i.checked_add(global_base) else {
+                return false;
+            };
+            *i = next;
+        }
+        // Tagged template site index
+        Op::Template(i) => {
+            let Some(next) = i.checked_add(template_base) else {
+                return false;
+            };
+            *i = next;
+        }
+        // Interned property/binding name atoms
+        Op::GetLocalChk(_, a)
+        | Op::GetCellChk(_, a)
+        | Op::GetUpvalChk(_, a)
+        | Op::ThrowConst(a)
+        | Op::ThrowRef(a)
+        | Op::GetProp(a)
+        | Op::GetPropLocal(_, a)
+        | Op::SetProp(a)
+        | Op::DestructProp(a)
+        | Op::GetPropW(a)
+        | Op::GetMethod(a)
+        | Op::DelProp(a)
+        | Op::DefineField(a)
+        | Op::DefineAccessor(a, _)
+        | Op::DefineMethod(a, _)
+        | Op::GetSuper(a, _)
+        | Op::PutSuper(a, _)
+        | Op::DefineClassField(a, _) => *a = remap_atom(*a),
+        // Instructions carrying no table indices or atoms
+        Op::Nop
+        | Op::Pop
+        | Op::Dup
+        | Op::Dup2
+        | Op::Swap
+        | Op::Rot3
+        | Op::Rot3Back
+        | Op::Undef
+        | Op::Null
+        | Op::True
+        | Op::False
+        | Op::Uninit
+        | Op::Int(_)
+        | Op::GetLocal(_)
+        | Op::GetLocal2(_, _)
+        | Op::SetLocal(_)
+        | Op::NewCell(_)
+        | Op::GetCell(_)
+        | Op::SetCell(_)
+        | Op::GetUpval(_)
+        | Op::SetUpval(_)
+        | Op::This
+        | Op::Callee
+        | Op::Arguments
+        | Op::Rest(_)
+        | Op::GetElem
+        | Op::GetElemLocalOff(_, _, _)
+        | Op::SetElem
+        | Op::SetElemDrop
+        | Op::PrepElemLocalOff(_, _, _)
+        | Op::SetElemLocalOff(_, _, _)
+        | Op::DestructElem
+        | Op::WriteKey
+        | Op::DelElem
+        | Op::In
+        | Op::InstanceOf
+        | Op::DefineElem
+        | Op::DefineAccessorElem(_)
+        | Op::NameByKey(_)
+        | Op::Class(_)
+        | Op::SetFields
+        | Op::InitFields
+        | Op::InitStatic
+        | Op::SuperCall(_, _)
+        | Op::SuperBind
+        | Op::SetHome(_)
+        | Op::Home
+        | Op::CtorReturn(_)
+        | Op::NewObject(_)
+        | Op::NewArray(_)
+        | Op::ArrayPush
+        | Op::ArraySpread
+        | Op::ObjectSpread
+        | Op::ObjRest(_)
+        | Op::RequireCoercible
+        | Op::ToKey
+        | Op::Add
+        | Op::Sub
+        | Op::Mul
+        | Op::Div
+        | Op::Mod
+        | Op::Pow
+        | Op::BitAnd
+        | Op::BitOr
+        | Op::BitXor
+        | Op::Shl
+        | Op::Shr
+        | Op::UShr
+        | Op::Eq
+        | Op::Ne
+        | Op::StrictEq
+        | Op::StrictNe
+        | Op::Lt
+        | Op::Le
+        | Op::Gt
+        | Op::Ge
+        | Op::AddI(_)
+        | Op::SubI(_)
+        | Op::MulI(_)
+        | Op::DivI(_)
+        | Op::ArithI(_, _)
+        | Op::ArithLocals(_, _, _)
+        | Op::ArithLocalR(_, _)
+        | Op::ArithLocalL(_, _)
+        | Op::AddMulLocals(_, _, _)
+        | Op::MulAddLocals(_, _, _)
+        | Op::SubMulLocals(_, _, _)
+        | Op::MulSubLocals(_, _, _)
+        | Op::Dot2Locals(_, _)
+        | Op::Neg
+        | Op::ToNumber
+        | Op::ToNumeric
+        | Op::Not
+        | Op::BitNot
+        | Op::Typeof
+        | Op::RegExp
+        | Op::Inc
+        | Op::Dec
+        | Op::ToStr
+        | Op::Concat(_)
+        | Op::AddLocal(_)
+        | Op::AddLocalI(_, _)
+        | Op::SubLocalI(_, _)
+        | Op::LocalStore(_, _, _)
+        | Op::IncLocal(_)
+        | Op::DecLocal(_)
+        | Op::ForLoopLt(_, _)
+        | Op::ForLoopLe(_, _)
+        | Op::Jump(_)
+        | Op::JumpIfFalse(_)
+        | Op::JumpIfTrue(_)
+        | Op::JumpUnless(_, _)
+        | Op::JumpUnlessI(_, _, _)
+        | Op::JumpIfFalseLtLocal(_, _)
+        | Op::JumpIfFalseLeLocal(_, _)
+        | Op::JumpIfFalseKeep(_)
+        | Op::JumpIfTrueKeep(_)
+        | Op::JumpIfNotNullishKeep(_)
+        | Op::JumpIfNotUndef(_)
+        | Op::OptChain(_)
+        | Op::OptCall(_)
+        | Op::Call(_)
+        | Op::CallSpread
+        | Op::New(_)
+        | Op::NewSpread
+        | Op::Return
+        | Op::GeneratorStart
+        | Op::Await
+        | Op::Yield(_)
+        | Op::YieldDrop(_)
+        | Op::YieldStar(_)
+        | Op::Throw
+        | Op::PushCatch(_)
+        | Op::PushFinally(_)
+        | Op::PopTry
+        | Op::GetIter(_, _)
+        | Op::IterNext(_, _)
+        | Op::DelegateCall(_, _, _)
+        | Op::DelegateResult(_, _)
+        | Op::GetAsyncIter(_, _)
+        | Op::AsyncClose(_, _)
+        | Op::CheckObject
+        | Op::IterStep(_)
+        | Op::IterRest(_)
+        | Op::IterClose(_)
+        | Op::IterCloseQuiet(_)
+        | Op::ForIn(_) => {}
+    }
+    true
+}
+
+const _: () = assert!(std::mem::size_of::<Op>() == 12);
+
+/// One inline-cache word per instruction: where a member instruction last found its key in the holder's
+/// properties. A hint only, checked on every use, so a stale or shared one is never wrong.
+#[derive(Debug, Default)]
+pub(crate) struct Ic(pub(crate) Box<[std::sync::atomic::AtomicU32]>);
+
+impl Ic {
+    pub(crate) fn new(n: usize) -> Ic {
+        Ic((0..n)
+            .map(|_| std::sync::atomic::AtomicU32::new(0))
+            .collect())
+    }
+}
+
+impl Clone for Ic {
+    fn clone(&self) -> Ic {
+        Ic::new(self.0.len())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FuncProto {
+    pub(crate) ic: Ic,
     pub name: Atom,
     pub code: Vec<Op>,
     /// Source offset of each instruction, for diagnostics.
@@ -304,18 +666,28 @@ pub struct FuncProto {
     pub is_generator: bool,
     pub is_arrow: bool,
     pub is_program: bool,
+    /// Top-level entry prototype of a synchronous [`CompiledModule`](crate::CompiledModule).
+    pub(crate) is_module_entry: bool,
     /// A class constructor: `CLASS_BASE` or `CLASS_DERIVED`, else 0. Only `new` may call it.
     pub class: u8,
     /// An arrow that reads its method's home object (`super`): it takes it when it is made.
     pub home: bool,
     /// Keeps arguments beyond `nparams` for rest parameters and `arguments`.
     pub needs_extra: bool,
+    /// A class's implicit constructor, which the program didn't write: its frame never shows in a stack, as in the
+    /// reference.
+    pub implicit: bool,
     /// How each call or `new` names its callee in errors (`o.f`, `f(...)`), by the instruction's index, ascending.
     /// A callee that cannot be named is not listed.
     pub callees: Vec<(u32, Box<str>)>,
     /// The source offsets of the object and the key of each member instruction whose errors may point at them
     /// instead of at the member, by the instruction's index, ascending.
     pub sites: Vec<(u32, [u32; 2])>,
+    /// Where the function's source text starts and ends in the program, as `Function.prototype.toString` returns
+    /// it; `None` for built-in or compiler-made code.
+    pub text: Option<[u32; 2]>,
+    /// Loaded module source tag (`1` = `Vm::code`, `source + 1` for a loaded module).
+    pub(crate) source_tag: std::num::NonZeroU32,
     /// The locals that hold a closure cell's raw index (each `NewCell`'s slot), ascending: the compiler never reuses a
     /// local, so these slots hold a cell once their `NewCell` ran. A relocating continuation clone reads them to know
     /// which stack slots are cells rather than tiny numbers (see `relocate.rs`).
@@ -337,6 +709,11 @@ pub fn cell_slots(code: &[Op]) -> Box<[u32]> {
 }
 
 impl FuncProto {
+    /// Loaded module source index (`0` = `Vm::code`, `1..` = 1-based index into `Vm::loaded_code`).
+    #[inline(always)]
+    pub(crate) fn source(&self) -> u32 {
+        self.source_tag.get() - 1
+    }
     /// The atoms the function's code names: its own name, and the keys and binding names of its instructions.
     pub fn atoms(&self) -> impl Iterator<Item = Atom> + '_ {
         std::iter::once(self.name).chain(self.code.iter().filter_map(|op| match *op {
@@ -346,6 +723,7 @@ impl FuncProto {
             | Op::ThrowConst(a)
             | Op::ThrowRef(a)
             | Op::GetProp(a)
+            | Op::GetPropLocal(_, a)
             | Op::SetProp(a)
             | Op::DestructProp(a)
             | Op::GetPropW(a)

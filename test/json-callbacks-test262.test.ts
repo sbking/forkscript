@@ -16,9 +16,9 @@
  * - test/built-ins/JSON/stringify/replacer-function-result-undefined.js
  * - test/built-ins/JSON/stringify/replacer-function-result.js
  *
- * Function-context assertions are omitted because psychoscript functions intentionally
- * have no `this`. Number/String wrapper cases are omitted because psychoscript does not
- * support primitive wrapper objects. Proxy and Symbol cases are outside psychoscript.
+ * Function-context assertions are omitted because forkscript functions intentionally
+ * have no `this`. Number/String wrapper cases are omitted because forkscript does not
+ * support primitive wrapper objects. Proxy and Symbol cases are outside forkscript.
  *
  * Copyright (C) 2012 Ecma International. All rights reserved.
  * Copyright (C) 2016 the V8 project authors. All rights reserved.
@@ -223,7 +223,7 @@ describe("Test262 JSON.stringify replacer adaptations", () => {
   })
 })
 
-describe("psychoscript JSON callback boundaries", () => {
+describe("forkscript JSON callback boundaries", () => {
   test("revivers and replacers see the holder as this", async () => {
     expect(
       await value(`

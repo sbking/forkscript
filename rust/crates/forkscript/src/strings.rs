@@ -45,6 +45,8 @@ pub struct StrBuf {
     pub builder: bool,
     /// When not `NO_GROW`, the text is the `len` bytes at `aux` in `Strings::grow[grow]` rather than `s`.
     pub(crate) grow: u32,
+    /// For a string in a `grow` buffer, its length. Otherwise `BUILTIN` for one built-in setup made, which the heap
+    /// limit doesn't count as a property key (`Strings::is_builtin`), and 0 for the rest.
     len: u32,
     /// For a string in a `grow` buffer, its offset there. Otherwise, when not `NO_WTF`, the text is a carrier and
     /// `Strings::wtf[aux]` holds the code units.
@@ -55,6 +57,8 @@ pub(crate) const NO_GROW: u32 = u32::MAX;
 /// The string of a freed atom.
 pub(crate) const NO_ATOM: StrId = StrId::MAX;
 const NO_WTF: u32 = u32::MAX;
+/// `StrBuf::len` of a string with text of its own that built-in setup made.
+const BUILTIN: u32 = u32::MAX;
 
 impl StrBuf {
     /// The entry of a freed string, or of one whose entry moved to another id.
@@ -211,6 +215,13 @@ pub struct Strings {
     pub(crate) gc: crate::collector::LazyStrGc,
 }
 
+/// One string entry serialized in a snapshot.
+pub(crate) struct SavedStr {
+    pub(crate) text: String,
+    pub(crate) builder: bool,
+    pub(crate) builtin: bool,
+}
+
 /// A borrowed string with its ASCII flag and, for a carrier, its code units, for code-unit arithmetic.
 #[derive(Clone, Copy)]
 pub struct StrRef<'a> {
@@ -222,13 +233,15 @@ pub struct StrRef<'a> {
 impl Strings {
     pub fn new() -> Self {
         let mut s = Strings {
-            bufs: Vec::new(),
+            // Sized for what a fresh runtime makes (about 380 strings, 250 of them atoms), so setting one up grows none
+            // of these.
+            bufs: Vec::with_capacity(448),
             grow: Vec::new(),
             arena: NO_GROW,
             wtf: Vec::new(),
-            map: FxHashMap::default(),
-            atom_str: Vec::new(),
-            atom_index: Vec::new(),
+            map: FxHashMap::with_capacity_and_hasher(448, Default::default()),
+            atom_str: Vec::with_capacity(320),
+            atom_index: Vec::with_capacity(320),
             gc_limit: crate::collector::first_limit(),
             gc: Default::default(),
         };
@@ -243,6 +256,43 @@ impl Strings {
             s.atom_index.push(u32::MAX);
         }
         s
+    }
+
+    /// A string of text borrowed from elsewhere, a piece of another string as a rule. A short one goes at the end of
+    /// the buffer short strings share, so it allocates nothing of its own.
+    pub fn alloc_str(&mut self, s: &str) -> StrId {
+        if s.len() >= GROW_MIN || !s.is_ascii() {
+            return self.alloc(s.to_owned());
+        }
+        let g = self.arena();
+        let mut buf = std::mem::take(&mut self.grow[g]);
+        let start = buf.len();
+        buf.push_str(s);
+        self.push_grown(buf, g, start, true)
+    }
+
+    /// The strings a compile starts from: the fresh runtime's (`builtins::image`), so they have the same ids in
+    /// every run and a run's VM is a copy of the image.
+    pub fn fresh() -> Self {
+        let image = &crate::builtins::image().atoms;
+        // Copied with room for a short program's own strings and names: a plain copy has none, and its first push
+        // would double it.
+        fn roomy<T: Clone>(from: &[T], room: usize) -> Vec<T> {
+            let mut v = Vec::with_capacity(from.len() + room);
+            v.extend_from_slice(from);
+            v
+        }
+        Strings {
+            bufs: roomy(&image.bufs, 64),
+            grow: image.grow.clone(),
+            arena: image.arena,
+            wtf: image.wtf.clone(),
+            map: image.map.clone(),
+            atom_str: roomy(&image.atom_str, 32),
+            atom_index: roomy(&image.atom_index, 32),
+            gc_limit: image.gc_limit,
+            gc: image.gc.clone(),
+        }
     }
 
     #[inline]
@@ -291,7 +341,7 @@ impl Strings {
             ascii: s.is_ascii(),
             builder: false,
             grow: NO_GROW,
-            len: 0,
+            len: BUILTIN,
             aux: NO_WTF,
         });
         (self.bufs.len() - 1) as StrId
@@ -316,6 +366,9 @@ impl Strings {
             // A freed slot holds `StrBuf::empty()`, which owns nothing: see `Heap::put`.
             std::mem::forget(std::mem::replace(&mut self.bufs[id as usize], entry));
             return id;
+        }
+        if self.bufs.len() == self.bufs.capacity() {
+            crate::collector::grow_arena(&mut self.bufs);
         }
         self.bufs.push(entry);
         (self.bufs.len() - 1) as StrId
@@ -573,20 +626,53 @@ impl Strings {
         self.insert_atom(text, id)
     }
 
+    /// Live string slots, excluding freed slots waiting on the collector's free list.
+    #[inline(always)]
+    pub fn live_len(&self) -> usize {
+        self.bufs.len().saturating_sub(self.gc.free.len())
+    }
+
+    /// Whether live strings have reached `max`; checks `bufs.len()` first so the hot path avoids touching `gc`.
+    #[inline(always)]
+    pub(crate) fn at_limit(&self, max: usize) -> bool {
+        self.bufs.len() >= max && self.live_len() >= max
+    }
+
+    /// Whether built-in setup made string `id` (`StrBuf::len`).
+    pub(crate) fn is_builtin(&self, id: StrId) -> bool {
+        let b = &self.bufs[id as usize];
+        b.grow == NO_GROW && b.len == BUILTIN
+    }
+
+    /// Notes that built-in setup made string `id`, giving it text of its own first if it is in a shared buffer.
+    pub(crate) fn set_builtin(&mut self, id: StrId) {
+        if self.bufs[id as usize].grow != NO_GROW {
+            let text = self.get(id).to_owned();
+            let b = &mut self.bufs[id as usize];
+            b.s = Cow::Owned(text);
+            b.set_own();
+        }
+        self.bufs[id as usize].len = BUILTIN;
+    }
+
     /// How many strings and atoms there are, for a snapshot's base.
     pub(crate) fn counts(&self) -> (usize, usize) {
         (self.bufs.len(), self.atom_str.len())
     }
 
-    /// The strings and atoms made after the given counts: each string's text and builder flag, and each atom's
-    /// string, `None` for a freed atom.
+    /// The strings and atoms made after the given counts: each string's text, builder flag, and built-in provenance,
+    /// and each atom's string (`None` for a freed atom).
     pub(crate) fn save_from(
         &self,
         bufs: usize,
         atoms: usize,
-    ) -> (Vec<(String, bool)>, Vec<Option<StrId>>) {
+    ) -> (Vec<SavedStr>, Vec<Option<StrId>>) {
         let texts = (bufs..self.bufs.len())
-            .map(|i| (self.get(i as StrId).to_owned(), self.bufs[i].builder))
+            .map(|i| SavedStr {
+                text: self.get(i as StrId).to_owned(),
+                builder: self.bufs[i].builder,
+                builtin: self.is_builtin(i as StrId),
+            })
             .collect();
         let atoms = self.atom_str[atoms..]
             .iter()
@@ -598,12 +684,20 @@ impl Strings {
     /// Appends saved strings and atoms after the base this table has, each atom at its saved id.
     pub(crate) fn restore(
         &mut self,
-        texts: Vec<(String, bool)>,
+        texts: Vec<SavedStr>,
         atoms: Vec<Option<StrId>>,
     ) -> Result<(), String> {
-        for (text, builder) in texts {
+        for SavedStr {
+            text,
+            builder,
+            builtin,
+        } in texts
+        {
             let id = self.alloc(text);
             self.bufs[id as usize].builder = builder;
+            if builtin {
+                self.set_builtin(id);
+            }
         }
         for id in atoms {
             let Some(id) = id else {
@@ -664,6 +758,149 @@ impl Strings {
     pub fn index(&self, a: Atom) -> Option<u32> {
         let i = self.atom_index[a as usize];
         if i == u32::MAX { None } else { Some(i) }
+    }
+}
+
+/// Read-only string/atom lookup shared between full [`Strings`] (used during snapshot restore)
+/// and compact [`ModuleStrings`] (stored in [`CompiledModule`](crate::CompiledModule)).
+pub(crate) trait StrTable {
+    fn get_str(&self, id: StrId) -> &str;
+    fn atom_text(&self, a: Atom) -> &str;
+}
+
+impl StrTable for Strings {
+    #[inline]
+    fn get_str(&self, id: StrId) -> &str {
+        self.get(id)
+    }
+
+    #[inline]
+    fn atom_text(&self, a: Atom) -> &str {
+        self.text(a)
+    }
+}
+
+/// Compact, immutable string/atom delta table stored inside a [`CompiledModule`](crate::CompiledModule).
+///
+/// Built-in strings and atoms (`0..base_bufs`, `0..base_atoms`) resolve directly from
+/// `builtins::image().atoms` without cloning it; only strings and atoms introduced by the module
+/// itself are stored here in three flat allocations (`text`, `ends`, `atom_str`).
+pub(crate) struct ModuleStrings {
+    /// Concatenated UTF-8 (or canonical carrier) text of all delta strings.
+    text: Box<str>,
+    /// Cumulative byte end offset in `text` for each delta string (`len == delta_bufs`).
+    ends: Box<[u32]>,
+    /// `StrId` of each delta atom beyond `builtins::image().atoms` (`len == delta_atoms`).
+    atom_str: Box<[StrId]>,
+}
+
+impl ModuleStrings {
+    /// Extracts the delta beyond `builtins::image().atoms` from a freshly compiled `Strings`.
+    pub(crate) fn from_strings(strings: &Strings) -> Self {
+        let (base_bufs, base_atoms) = crate::builtins::image().atoms.counts();
+        let (total_bufs, total_atoms) = strings.counts();
+        let delta_bufs = total_bufs.saturating_sub(base_bufs);
+        let delta_atoms = total_atoms.saturating_sub(base_atoms);
+
+        let total_bytes: usize = (base_bufs..total_bufs)
+            .map(|i| strings.get(i as StrId).len())
+            .sum();
+        let mut text = String::with_capacity(total_bytes);
+        let mut ends = Vec::with_capacity(delta_bufs);
+        for i in base_bufs..total_bufs {
+            text.push_str(strings.get(i as StrId));
+            let end =
+                u32::try_from(text.len()).expect("module string table exceeds u32::MAX bytes");
+            ends.push(end);
+        }
+
+        let mut atom_str = Vec::with_capacity(delta_atoms);
+        for a in base_atoms..total_atoms {
+            atom_str.push(strings.atom_str(a as Atom));
+        }
+
+        Self {
+            text: text.into_boxed_str(),
+            ends: ends.into_boxed_slice(),
+            atom_str: atom_str.into_boxed_slice(),
+        }
+    }
+
+    /// Constructs a `ModuleStrings` from pre-validated decoded delta buffers.
+    pub(crate) fn from_delta(text: Box<str>, ends: Box<[u32]>, atom_str: Box<[StrId]>) -> Self {
+        Self {
+            text,
+            ends,
+            atom_str,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        let (base_bufs, base_atoms) = crate::builtins::image().atoms.counts();
+        (
+            base_bufs + self.ends.len(),
+            base_atoms + self.atom_str.len(),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn delta_text(&self) -> &str {
+        &self.text
+    }
+
+    #[inline]
+    pub(crate) fn delta_ends(&self) -> &[u32] {
+        &self.ends
+    }
+
+    #[inline]
+    pub(crate) fn delta_atom_str(&self) -> &[StrId] {
+        &self.atom_str
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, id: StrId) -> &str {
+        let base = &crate::builtins::image().atoms;
+        let base_bufs = base.bufs.len();
+        let idx = id as usize;
+        if idx < base_bufs {
+            base.get(id)
+        } else {
+            let i = idx - base_bufs;
+            let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+            let end = self.ends[i] as usize;
+            &self.text[start..end]
+        }
+    }
+
+    #[inline]
+    pub(crate) fn atom_str(&self, a: Atom) -> StrId {
+        let base = &crate::builtins::image().atoms;
+        let base_atoms = base.atom_str.len();
+        let idx = a as usize;
+        if idx < base_atoms {
+            base.atom_str(a)
+        } else {
+            self.atom_str[idx - base_atoms]
+        }
+    }
+
+    #[inline]
+    pub(crate) fn text(&self, a: Atom) -> &str {
+        self.get(self.atom_str(a))
+    }
+}
+
+impl StrTable for ModuleStrings {
+    #[inline]
+    fn get_str(&self, id: StrId) -> &str {
+        self.get(id)
+    }
+
+    #[inline]
+    fn atom_text(&self, a: Atom) -> &str {
+        self.text(a)
     }
 }
 

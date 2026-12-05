@@ -3,7 +3,7 @@
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
-use crate::bytecode::Program;
+use crate::bytecode::{ModuleSource, Program};
 use crate::compiler::{self, CompileError};
 use crate::convert;
 use crate::host::{self, RunHost};
@@ -11,7 +11,7 @@ use crate::nesting;
 use crate::object::{Closure, Kind, Obj};
 use crate::program::Running;
 use crate::runtime::{ProgramOptions, Run};
-use crate::strings::Strings;
+use crate::strings::{ModuleStrings, Strings};
 use crate::value::Value;
 use crate::vm::Vm;
 use crate::{Data, Diagnostic, DiagnosticKind, HostString, Outcome, Runtime};
@@ -29,6 +29,12 @@ pub const COMPILE_STACK_PER_LEVEL: usize = if cfg!(debug_assertions) {
 pub const RUN_STACK_BUDGET: usize = 512 << 10;
 /// Room on a thread beyond what its work is measured to need.
 pub(crate) const THREAD_STACK_BASE: usize = 256 << 10;
+/// The most levels, by [`nesting::bound`], a program is parsed with: a deeper one is refused unparsed. The parser
+/// has no guard of its own and recurses once a level, so it takes stack, memory and time by a program's depth (1 MiB
+/// of `{` took 961 MiB and 0.6 s in a release build), for a program the compiler then refuses past 2,000 levels.
+/// The bound counts a level for each token of the longest item at each depth, so this is far above what a program
+/// that compiles needs: of 35 minified bundles, up to 1.1 MB, the deepest was bounded at 591.
+pub const MAX_COMPILE_LEVELS: usize = 1 << 16;
 
 /// A program compiled once to run many times: its bytecode and the strings it interned, which every run starts from
 /// a copy of, so a run of it is the same as a run of its source. Cheap to clone, and shared across threads.
@@ -81,10 +87,84 @@ impl<'a> From<&'a Compiled> for Code<'a> {
     }
 }
 
+/// A synchronous named module compiled once to be merged and executed in any
+/// [`Session`](crate::Session) or [`HostCtx`](crate::HostCtx) without re-parsing or re-compiling.
+/// Cheap to clone, immutable, and `Send + Sync`.
+#[derive(Clone)]
+pub struct CompiledModule(Arc<CompiledModuleInner>);
+
+struct CompiledModuleInner {
+    source: Arc<ModuleSource>,
+    program: Program,
+    atoms: ModuleStrings,
+}
+
+impl CompiledModule {
+    /// The module's name, shown in stack traces (e.g. `"helper.js"`).
+    pub fn name(&self) -> &str {
+        &self.0.source.name
+    }
+
+    /// The module's source text.
+    pub fn code(&self) -> &str {
+        &self.0.source.code
+    }
+
+    pub(crate) fn source_arc(&self) -> Arc<ModuleSource> {
+        self.0.source.clone()
+    }
+
+    pub(crate) fn parts(&self) -> (&Program, &ModuleStrings) {
+        (&self.0.program, &self.0.atoms)
+    }
+
+    pub(crate) fn from_parts(
+        source: Arc<ModuleSource>,
+        program: Program,
+        atoms: ModuleStrings,
+    ) -> Self {
+        Self(Arc::new(CompiledModuleInner {
+            source,
+            program,
+            atoms,
+        }))
+    }
+
+    /// Encodes this compiled module into a compact, version-checked binary representation that
+    /// can be stored or embedded and restored with [`CompiledModule::from_bytes`] without
+    /// re-parsing or re-compiling its JavaScript source.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        crate::module_bytes::encode(self)
+    }
+
+    /// Decodes a compiled module previously produced by [`CompiledModule::to_bytes`] in the same
+    /// build of `forkscript`.
+    ///
+    /// **Trust model:** serialized `.psbc` blobs are host-trusted precompiled artifacts (e.g.
+    /// generated in `build.rs` or stored in a host-controlled cache). Untrusted user JavaScript
+    /// should be compiled from source via [`Runtime::compile_module`](crate::Runtime::compile_module).
+    /// Decoding verifies a 64-bit payload checksum and structurally validates all tables, slots,
+    /// spans, and jump targets, rejecting corrupted, truncated, or wrong-build bytes without
+    /// panicking.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, crate::DecodeError> {
+        crate::module_bytes::decode(bytes)
+    }
+}
+
+impl std::fmt::Debug for CompiledModule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledModule")
+            .field("name", &self.0.source.name)
+            .field("bytes", &self.0.source.code.len())
+            .finish()
+    }
+}
+
 /// Parses and compiles a program, or the diagnostic a run of it would fail with before running anything.
-pub fn compile_program(code: &str) -> Result<Compiled, Diagnostic> {
-    let mut atoms = Strings::new();
-    let program = compile(code, &mut atoms).map_err(|e| compile_diagnostic(code, e))?;
+pub fn compile_program(code: &str, max_source_bytes: usize) -> Result<Compiled, Diagnostic> {
+    let mut atoms = Strings::fresh();
+    let program = compile(code, &mut atoms, max_source_bytes)
+        .map_err(|e| compile_diagnostic(code, None, e))?;
     Ok(Compiled(Arc::new(CompiledProgram {
         code: Arc::from(code),
         program,
@@ -92,9 +172,54 @@ pub fn compile_program(code: &str) -> Result<Compiled, Diagnostic> {
     })))
 }
 
-fn compile_diagnostic(code: &str, e: CompileError) -> Diagnostic {
+/// Parses and compiles a synchronous named module once, tagging it with `name` for per-module
+/// `file:line:col` stack traces and `Function.prototype.toString`.
+pub fn compile_module(
+    code: &str,
+    name: &str,
+    max_source_bytes: usize,
+) -> Result<CompiledModule, Diagnostic> {
+    compile_module_with_budget(code, name, max_source_bytes, RUN_STACK_BUDGET)
+        .map_err(|e| compile_diagnostic(code, Some(name), e))
+}
+
+/// Compiles a synchronous named module using `budget` bytes of native stack before moving to a
+/// helper thread.
+pub(crate) fn compile_module_with_budget(
+    code: &str,
+    name: &str,
+    max_source_bytes: usize,
+    budget: usize,
+) -> Result<CompiledModule, CompileError> {
+    let mut atoms = Strings::fresh();
+    let program = compile_with_budget(code, &mut atoms, max_source_bytes, budget, true)?;
+    let source = Arc::new(ModuleSource {
+        name: Arc::from(name),
+        code: Arc::from(code),
+    });
+    let atoms = ModuleStrings::from_strings(&atoms);
+    Ok(CompiledModule(Arc::new(CompiledModuleInner {
+        source,
+        program,
+        atoms,
+    })))
+}
+
+pub(crate) fn compile_module_program(
+    code: &str,
+    atoms: &mut Strings,
+    max_source_bytes: usize,
+) -> Result<Program, CompileError> {
+    compile_with_budget(code, atoms, max_source_bytes, RUN_STACK_BUDGET, true)
+}
+
+fn compile_diagnostic(code: &str, name: Option<&str>, e: CompileError) -> Diagnostic {
     let location = e.offset.map(|o| line_col(code, o));
-    let message = format!("{}{}", e.message, suffix(location));
+    let message = format!(
+        "{}{}",
+        e.message,
+        frame_line_for(name.unwrap_or("<program>"), location)
+    );
     Diagnostic {
         kind: e.kind,
         message: message.into(),
@@ -110,26 +235,90 @@ pub fn execute(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Outcom
 
 /// Compiles on the caller's thread when the program's syntax is shallow enough to compile within the run's stack
 /// budget, whatever its length; a deeper one compiles on a thread with the stack its nesting needs. Running needs no
-/// more native stack for deep syntax, so only compiling moves.
-pub fn compile(code: &str, atoms: &mut Strings) -> Result<Program, CompileError> {
-    let need = nesting::bound(code).saturating_mul(COMPILE_STACK_PER_LEVEL);
-    if need <= RUN_STACK_BUDGET {
-        return compiler::compile(code, atoms);
+/// more native stack for deep syntax, so only compiling moves. On `wasm32`, where spawning a helper thread is
+/// unsupported, programs exceeding `RUN_STACK_BUDGET` return an error instead of attempting to spawn or overflowing
+/// the wasm stack.
+/// Minimum free native stack required to compile inline when nested inside a running VM.
+const COMPILE_NESTED_BASE: usize = 64 << 10;
+
+pub fn compile(
+    code: &str,
+    atoms: &mut Strings,
+    max_source_bytes: usize,
+) -> Result<Program, CompileError> {
+    compile_with_budget(code, atoms, max_source_bytes, RUN_STACK_BUDGET, false)
+}
+
+fn compile_with_budget(
+    code: &str,
+    atoms: &mut Strings,
+    max_source_bytes: usize,
+    budget: usize,
+    sync_module: bool,
+) -> Result<Program, CompileError> {
+    if code.len() > max_source_bytes {
+        return Err(CompileError {
+            kind: DiagnosticKind::ParseError,
+            message: format!("Program is larger than {max_source_bytes} bytes."),
+            offset: None,
+        });
     }
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(need.saturating_add(THREAD_STACK_BASE))
-            .spawn_scoped(s, || compiler::compile(code, atoms))
-            .map_err(|_| CompileError {
-                kind: DiagnosticKind::ExecutionFailure,
-                message:
-                    "The program is nested too deeply to compile: no thread with enough stack."
-                        .into(),
-                offset: None,
-            })?
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    })
+    let run_compile = |code: &str, atoms: &mut Strings| {
+        if sync_module {
+            compiler::compile_module(code, atoms)
+        } else {
+            compiler::compile(code, atoms)
+        }
+    };
+    let headroom = if budget < RUN_STACK_BUDGET {
+        COMPILE_NESTED_BASE
+    } else {
+        0
+    };
+    let inline_budget = budget.saturating_sub(headroom);
+    // A program nests no deeper than it has bytes, so a short one needs no scan to know it fits.
+    let fits = |levels: usize| levels.saturating_mul(COMPILE_STACK_PER_LEVEL) <= inline_budget;
+    let need = match fits(code.len()) {
+        true => 0,
+        false => nesting::bound(code).saturating_mul(COMPILE_STACK_PER_LEVEL),
+    };
+    if budget >= headroom && need <= inline_budget {
+        return run_compile(code, atoms);
+    }
+    if need > MAX_COMPILE_LEVELS.saturating_mul(COMPILE_STACK_PER_LEVEL) {
+        return Err(CompileError {
+            kind: DiagnosticKind::ParseError,
+            message: "SyntaxError: Program is nested too deeply to compile.".into(),
+            offset: None,
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Err(CompileError {
+            kind: DiagnosticKind::ExecutionFailure,
+            message: "The program is nested too deeply to compile: no thread with enough stack."
+                .into(),
+            offset: None,
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let stack_size = need.max(RUN_STACK_BUDGET).saturating_add(THREAD_STACK_BASE);
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .stack_size(stack_size)
+                .spawn_scoped(s, || run_compile(code, atoms))
+                .map_err(|_| CompileError {
+                    kind: DiagnosticKind::ExecutionFailure,
+                    message:
+                        "The program is nested too deeply to compile: no thread with enough stack."
+                            .into(),
+                    offset: None,
+                })?
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
 }
 
 /// The outcome of a run, or for an interrupted one, an `ExecutionFailure` that says so.
@@ -153,6 +342,7 @@ fn failed(error: Diagnostic) -> Outcome {
         warnings: Vec::new(),
         logs: Vec::new(),
         truncated: false,
+        value_truncated: false,
         metadata: Data::Null,
     }
 }
@@ -166,10 +356,10 @@ pub fn start(
     let (code, mut program, atoms) = match code {
         Code::Compiled(c) => (c.0.code.clone(), c.0.program.clone(), c.0.atoms.clone()),
         Code::Source(code) => {
-            let mut atoms = Strings::new();
-            match compile(code, &mut atoms) {
+            let mut atoms = Strings::fresh();
+            match compile(code, &mut atoms, rt.setup().limits.source_limit()) {
                 Ok(p) => (Arc::from(code), p, atoms),
-                Err(e) => return Err(Box::new(failed(compile_diagnostic(code, e)))),
+                Err(e) => return Err(Box::new(failed(compile_diagnostic(code, None, e)))),
             }
         }
     };
@@ -192,7 +382,7 @@ pub fn start(
     host::install(&mut vm, &program.globals);
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
-    vm.start_heap_meter(false);
+    vm.start_heap_meter(false, setup.measure_heap);
     for (k, v) in &options.bindings {
         // Host globals of the same name win, as in the reference.
         if k.as_str().is_some_and(|k| host::has_host_global(&vm, k)) {
@@ -203,6 +393,8 @@ pub fn start(
         vm.global_map.insert(a, val);
     }
     vm.code = code.clone();
+    vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
+    vm.locale = setup.locale.clone();
     vm.load(program);
     Ok(Box::new(Running::new(vm, code)))
 }
@@ -219,8 +411,9 @@ pub fn start_for_resume(
     allow_effect_swap: bool,
 ) -> Result<Resumed, crate::snapshot::SnapshotError> {
     let code = restored.code;
-    let mut atoms = Strings::new();
-    let mut program = compile(&code, &mut atoms).map_err(|_| {
+    let mut atoms = Strings::fresh();
+    // The run that saved the state accepted its source: it compiles again whatever its size.
+    let mut program = compile(&code, &mut atoms, code.len()).map_err(|_| {
         crate::snapshot::SnapshotError::new(
             "Source main does not compile in this build, so it can't resume.",
         )
@@ -269,6 +462,10 @@ pub fn start_for_resume(
                 setup.limits.max_value_depth,
                 restored.limits.max_value_depth,
             ),
+            max_source_bytes: stricter(
+                setup.limits.max_source_bytes,
+                restored.limits.max_source_bytes,
+            ),
         }
     } else {
         restored.limits
@@ -280,9 +477,11 @@ pub fn start_for_resume(
     host::install(&mut vm, &program.globals);
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
-    vm.start_heap_meter(true);
+    vm.start_heap_meter(true, setup.measure_heap);
     let code: Arc<str> = Arc::from(code);
     vm.code = code.clone();
+    vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
+    vm.locale = setup.locale.clone();
     vm.load(program);
     Ok(Resumed {
         running: Box::new(Running::new(vm, code)),
@@ -326,6 +525,7 @@ pub fn aborted_noop() -> Outcome {
         warnings: Vec::new(),
         logs: Vec::new(),
         truncated: false,
+        value_truncated: false,
         metadata: Data::Null,
     }
 }
@@ -346,7 +546,7 @@ pub fn finish_host_effect(
             return Err(crate::Interrupted);
         }
         Err(he) => {
-            let e = crate::host::thrown_value(&mut r.vm, &he, "effect handler", None);
+            let e = crate::host::thrown_value(&mut r.vm, &he, "effect handler", None, None);
             r.vm.outcome = Some(Err(e));
         }
     }
@@ -381,9 +581,12 @@ pub fn call_main(vm: &mut Vm) {
 /// The outcome of a run that ended: host work it left running is interrupted, then the result is copied out.
 pub fn finish(r: Running) -> Outcome {
     let Running { mut vm, code, .. } = r;
-    let code: &str = &code;
     vm.host.tasks.clear();
-    let vm = &mut vm;
+    outcome(&mut vm, &code)
+}
+
+/// The outcome of the run's program, or of a session's call, copied out of the VM: its result, warnings and logs.
+pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
     if vm.outcome.is_some() {
         vm.heap_final();
     }
@@ -422,6 +625,7 @@ pub fn finish(r: Running) -> Outcome {
             warnings,
             logs,
             truncated: false,
+            value_truncated: false,
             metadata,
         },
         vm.limits.max_output_bytes,
@@ -439,7 +643,12 @@ fn warnings(vm: &mut Vm, code: &str) -> Vec<Diagnostic> {
     unhandled.sort_by_key(|(p, _)| *p);
     unhandled
         .into_iter()
-        .map(|(_, reason)| {
+        .map(|(p, reason)| {
+            // Where its reason was thrown, as the promise keeps it.
+            vm.thrown = match &vm.heap[p as usize].kind {
+                Kind::Promise(d) => d.thrown.as_ref().map(|t| Box::new((reason, (**t).clone()))),
+                _ => None,
+            };
             diagnose_with(
                 vm,
                 &reason,
@@ -472,7 +681,7 @@ fn diagnostic_json(d: &Diagnostic) -> String {
 }
 
 /// A diagnostic whose message is a run's text (see `strings`), which keeps unpaired surrogates.
-fn diagnostic(kind: DiagnosticKind, message: String) -> Diagnostic {
+pub(crate) fn diagnostic(kind: DiagnosticKind, message: String) -> Diagnostic {
     Diagnostic {
         kind,
         message: HostString::from_run_text(&message),
@@ -500,48 +709,167 @@ fn diagnose_with(vm: &mut Vm, e: &Value, code: &str, prefix: &str) -> Diagnostic
 /// An uncaught value's kind, message as a run's text, location and suggestions.
 type Diagnosed = (DiagnosticKind, String, Option<(u32, u32)>, Vec<HostString>);
 
+/// The reference's `normalizeError`: the message is what Node prints for an uncaught error, `name: message` and the
+/// program's stack where it was thrown, or for a value that is not an Error, `Uncaught <value>` and the stack of the
+/// throw. The location is the stack's innermost frame.
 fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
+    // Where the run first saw it thrown, when it is the value the run last threw.
+    let thrown = match vm.thrown.as_deref() {
+        Some((v, t)) if crate::stack::same_value(v, e) => t.clone(),
+        _ => crate::object::Thrown::default(),
+    };
     if let Value::Obj(id) = e
         && let Kind::Error(failure) = &vm.heap[*id as usize].kind
     {
         let id = *id;
         if let Some(f) = failure.clone() {
-            let location = f.offset.map(|o| line_col(code, o));
+            let (file, src_code) = if f.source == 0 {
+                ("<program>", code)
+            } else {
+                vm.source_info(f.source)
+            };
+            let location = f.offset.map(|o| line_col(src_code, o));
+            let trace = f
+                .trace
+                .clone()
+                .unwrap_or_else(|| frame_line_for(file, location));
             let message = match f.kind {
-                _ if f.host => f.message.clone(),
+                // A host's failure reads as an Error of its message, whatever its kind.
+                _ if f.host && f.message.is_empty() => format!("Error{trace}"),
+                _ if f.host => format!("Error: {}{trace}", f.message),
                 DiagnosticKind::ExecutionFailure
                 | DiagnosticKind::InvalidDataValue
                 | DiagnosticKind::UnsupportedSyntax => {
                     let (name, _) = convert::error_parts(vm, id);
-                    format!("{name}: {}{}", f.message, suffix(location))
+                    format!("{name}: {}{trace}", f.message)
                 }
                 _ => f.message.clone(),
             };
             let suggestions = vm.host.suggestions.get(&id).cloned().unwrap_or_default();
             return (f.kind, message, location, suggestions);
         }
-        let message = convert::error_to_string(vm, id);
-        return (DiagnosticKind::ExecutionFailure, message, None, Vec::new());
+        let sk = vm.names.stack;
+        // Read as display reads it: its header formatted if not yet, a program getter not run.
+        let pending = vm.heap[id as usize]
+            .props
+            .prop(sk)
+            .is_some_and(|p| p.flags & crate::object::PENDING_STACK != 0);
+        let stack = match pending {
+            true => vm.fix_stack(id, sk),
+            false => vm.peek(id, sk),
+        };
+        let text = match stack {
+            Value::Str(s) if !vm.text(s).is_empty() => vm.text(s).to_owned(),
+            _ => convert::error_to_string(vm, id),
+        };
+        // A `stack` the program replaced with text naming no frame still says where the error was thrown.
+        return match first_frame(&text, vm.module_sources()) {
+            Some(location) => (DiagnosticKind::ExecutionFailure, text, location, Vec::new()),
+            None => {
+                let (file, src_code) = if thrown.source == 0 {
+                    ("<program>", code)
+                } else {
+                    vm.source_info(thrown.source)
+                };
+                let location = thrown.offset.map(|o| line_col(src_code, o));
+                let message = format!("{text}{}", frame_line_for(file, location));
+                (
+                    DiagnosticKind::ExecutionFailure,
+                    message,
+                    location,
+                    Vec::new(),
+                )
+            }
+        };
     }
     // As the reference does, a thrown value's internals never show through a failure.
     let text = if convert::holds_runtime_reference(vm, e) {
         "a non-data value".to_owned()
     } else {
-        convert::format_value(vm, e)
+        let text = convert::format_value(vm, e);
+        // Past the string limit the reference's failure is the RangeError its formatting threw.
+        if convert::text_too_long(&text) {
+            return (
+                DiagnosticKind::ExecutionFailure,
+                "RangeError: Invalid string length".to_owned(),
+                None,
+                Vec::new(),
+            );
+        }
+        text
     };
+    let (file, src_code) = if thrown.source == 0 {
+        ("<program>", code)
+    } else {
+        vm.source_info(thrown.source)
+    };
+    let location = thrown.offset.map(|o| line_col(src_code, o));
+    let trace = thrown
+        .trace
+        .unwrap_or_else(|| frame_line_for(file, location));
     (
         DiagnosticKind::ExecutionFailure,
-        format!("Uncaught: {text}"),
-        None,
+        format!("Uncaught {text}{trace}"),
+        location,
         Vec::new(),
     )
 }
 
-fn suffix(location: Option<(u32, u32)>) -> String {
+/// The `    at <file>:line:col` line a location stands for; none without one.
+fn frame_line_for(file: &str, location: Option<(u32, u32)>) -> String {
     match location {
-        Some((line, col)) => format!(" (line {line}, col {col})"),
+        Some((line, col)) => format!("\n    at {file}:{line}:{col}"),
         None => String::new(),
     }
+}
+
+/// The first `stack` line of `text` naming a program or loaded module place,
+/// `    at [name (]<file>:line:col[)]`: `Some` with its line and column when it names a real one,
+/// `Some(None)` when its numbers name none, `None` when there is no such line.
+fn first_frame(text: &str, modules: &[Arc<ModuleSource>]) -> Option<Option<(u32, u32)>> {
+    fn match_file<'a>(rest: &'a str, file: &str) -> Option<(&'a str, &'a str)> {
+        let after = if let Some(after) = rest.strip_prefix(file) {
+            after
+        } else {
+            let at = rest.rfind(file)?;
+            if at == 0 || !rest[..at].ends_with(" (") {
+                return None;
+            }
+            &rest[at + file.len()..]
+        };
+        after.strip_prefix(':')?.split_once(':')
+    }
+    text.split(['\n', '\r', '\u{2028}', '\u{2029}'])
+        .find_map(|line| {
+            let rest = line.strip_prefix("    at ")?;
+            let rest = rest.strip_suffix(')').unwrap_or(rest);
+            let (l, c) = match_file(rest, "<program>")
+                .or_else(|| modules.iter().find_map(|m| match_file(rest, &m.name)))?;
+            let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+            if !digits(l) || !digits(c) {
+                return None;
+            }
+            Some(match (l.parse::<u32>(), c.parse::<u32>()) {
+                (Ok(l), Ok(c)) if l >= 1 && c >= 1 => Some((l, c)),
+                _ => None,
+            })
+        })
+}
+
+/// The byte offsets `[start, end)` of 1-based lines `first` to `last` (inclusive) of `code`.
+fn program_range(code: &str, (first, last): (u32, u32)) -> (u32, u32) {
+    let start_of = |line: u32| -> usize {
+        if line <= 1 {
+            return 0;
+        }
+        code.match_indices('\n')
+            .nth(line as usize - 2)
+            .map_or(code.len(), |(i, _)| i + 1)
+    };
+    (
+        start_of(first) as u32,
+        start_of(last.saturating_add(1)) as u32,
+    )
 }
 
 /// 1-based line and column (in UTF-16 units) of a byte offset.
@@ -571,6 +899,7 @@ fn bound_output(mut outcome: Outcome, max: Option<usize>) -> Outcome {
                 &text[..cut]
             ))));
             outcome.truncated = true;
+            outcome.value_truncated = true;
         }
     }
     // Warnings have a budget of their own, so result data cannot starve them.
@@ -614,8 +943,9 @@ fn bound_output(mut outcome: Outcome, max: Option<usize>) -> Outcome {
     outcome
 }
 
-// A compiled program is shared by runs on any thread.
+// Compiled programs and modules are immutable and shared across threads.
 const _: () = {
     const fn shared<T: Send + Sync>() {}
-    shared::<Compiled>()
+    shared::<Compiled>();
+    shared::<CompiledModule>();
 };

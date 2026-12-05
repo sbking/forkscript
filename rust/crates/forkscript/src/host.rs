@@ -7,6 +7,7 @@ use std::task::Poll;
 
 use rustc_hash::FxHashMap;
 
+use crate::data::Kept;
 use crate::exec::{BoxFuture, Tasks, block_on};
 use crate::host_function::{
     Body, DurableCall, DurableFunction, HostError, HostFunction, HostResult, HostString, HostValue,
@@ -54,11 +55,18 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "Buffer",
     // Rust only: the typed arrays besides Uint8Array.
     "ArrayBuffer",
+    "DataView",
     "Uint16Array",
     "Uint32Array",
     "Int32Array",
     "Float32Array",
     "Float64Array",
+    "Int8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Float16Array",
+    "BigInt64Array",
+    "BigUint64Array",
     "TextEncoder",
     "TextDecoder",
     "encodeURI",
@@ -92,20 +100,47 @@ pub enum Settlement {
     Host(Box<Settled>),
     /// A value a snapshot couldn't keep (a live response, the reference's `Lost`): the call fails with this message
     /// once the run resumes, at the call's source offset.
-    Lost(String, Option<u32>),
+    Lost(String, Option<crate::bytecode::CallSite>),
     /// The call interrupts the whole run.
     Interrupted,
 }
 
 /// A host call's outcome, with what converting it needs.
 pub struct Settled {
-    pub result: HostResult,
+    pub result: Held,
     /// Names the call in conversion errors.
     pub label: String,
     /// The global host function whose `snapshot` hooks save functions in the value, by label.
     pub owner: Option<String>,
-    /// The source offset of the call, where an error converting its value points.
-    pub site: Option<u32>,
+    /// The source site of the call, where an error converting its value points.
+    pub site: Option<crate::bytecode::CallSite>,
+}
+
+/// A host call's outcome, which the host makes and may nest at any depth: dropped without recursing, unless the program
+/// took it (`true`), which leaves nothing deeper than `Limits::max_value_depth`.
+pub struct Held(HostResult, bool);
+
+impl std::ops::Deref for Held {
+    type Target = HostResult;
+
+    fn deref(&self) -> &HostResult {
+        &self.0
+    }
+}
+
+impl Drop for Held {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.1 {
+            dispose(&mut self.0);
+        }
+    }
+}
+
+#[cold]
+fn dispose(r: &mut HostResult) {
+    let (Ok(v) | Err(v)) = r;
+    std::mem::take(v).discard();
 }
 
 impl Settlement {
@@ -113,10 +148,10 @@ impl Settlement {
         result: HostResult,
         label: String,
         owner: Option<String>,
-        site: Option<u32>,
+        site: Option<crate::bytecode::CallSite>,
     ) -> Self {
         Settlement::Host(Box::new(Settled {
-            result,
+            result: Held(result, false),
             label,
             owner,
             site,
@@ -149,11 +184,20 @@ impl Failed {
     }
 }
 
-/// What a program function made from the host calls: a host function, or a durable one.
+/// What a program function made from the host calls: a host function, a durable one, or a
+/// single-thread live-session closure.
 #[derive(Clone)]
 pub enum Callee {
     Fn(HostFunction),
     Durable(DurableFunction),
+    /// A single-thread closure registered in a `LiveSession`'s thread-local store.
+    Local {
+        live_id: u64,
+        slot: u32,
+        generation: u32,
+    },
+    /// A reclaimed `FnEntry` slot awaiting reuse via `LiveRoots::fn_free`.
+    Reclaimed,
 }
 
 impl Callee {
@@ -168,7 +212,7 @@ impl Callee {
     fn length(&self) -> u8 {
         match self {
             Callee::Fn(f) => f.length,
-            Callee::Durable(_) => 0,
+            Callee::Durable(_) | Callee::Local { .. } | Callee::Reclaimed => 0,
         }
     }
 }
@@ -185,6 +229,11 @@ pub struct FnEntry {
     /// Whether it is among the globals, even where no path leads (inside an array): such a function never crosses
     /// back to the host as itself.
     pub(crate) installed: bool,
+    /// Whether GC may reclaim this slot when its JS function object is swept (`HostCtx::local_fn`).
+    pub(crate) reclaimable: bool,
+    /// Function objects naming this slot besides the one `local_fn` made: copies a multi-shot resume relocated into
+    /// another world (`relocate.rs`). The sweep reclaims the slot only once the last of them is swept.
+    pub(crate) copies: u32,
 }
 
 /// A host call in flight, as a suspend sees it.
@@ -198,8 +247,10 @@ pub struct InFlight {
     /// The arguments as they crossed, for a call that starts again on resume.
     pub args: Vec<HostValue>,
     pub owner: Option<String>,
-    pub site: Option<u32>,
+    pub site: Option<crate::bytecode::CallSite>,
     pub kind: CallKind,
+    /// The tag's raw strings (`Call::raw_strings`), saved with a call that starts again on resume.
+    pub raw: Option<Vec<HostString>>,
     /// Whether host functions crossed back among its arguments: a suspend is refused until it completes.
     pub holds_functions: bool,
     /// Set when a suspend detaches the call, so its durable work is not cancelled.
@@ -212,7 +263,7 @@ pub enum CallKind {
     /// Interrupted on suspend and run again on resume.
     Idempotent,
     /// A durable call: its data once `start` returned it (a suspend is refused before that), and what cancels it.
-    Durable(Arc<Mutex<Option<Data>>>, DurableFunction, DurableCall),
+    Durable(Arc<Mutex<Option<Kept>>>, DurableFunction, DurableCall),
 }
 
 /// A host result whose functions its owner's `snapshot` hooks can bring back: the value as the host returned it,
@@ -221,6 +272,13 @@ pub struct ResultRoot {
     pub owner: String,
     pub value: HostValue,
     pub functions: std::ops::Range<usize>,
+}
+
+// What it keeps is a host's result, which may nest at any depth past what the program took of it.
+impl Drop for ResultRoot {
+    fn drop(&mut self) {
+        std::mem::take(&mut self.value).discard();
+    }
 }
 
 /// A run's id, shared by its calls and made the first time it is read, when the host gave none.
@@ -321,6 +379,9 @@ pub struct RunHost {
     pub(crate) promise_like: Option<Id>,
     /// Whether a call interrupted the run.
     pub interrupted: bool,
+    /// Set when a host value copied in had an error, whose cause and fields the copy may leave out: the value may then
+    /// nest past `Limits::max_value_depth`.
+    pub(crate) partial: bool,
     /// Moving long stretches of compute to a worker thread, for a run driven as a future. Boxed: the VM's hot fields
     /// sit after this struct, and a few more bytes here measurably slow its dispatch loop.
     pub(crate) offload: Option<Box<crate::offload::Offload>>,
@@ -345,8 +406,10 @@ pub struct Restart {
     pub path: Option<Vec<HostString>>,
     pub args: Vec<HostValue>,
     pub owner: Option<String>,
-    pub site: Option<u32>,
+    pub site: Option<crate::bytecode::CallSite>,
     pub start: Start,
+    /// The tag's raw strings (`Call::raw_strings`).
+    pub raw: Option<Vec<HostString>>,
 }
 
 /// A call that starts at the next handover: an async or durable function's call, or the work a synchronous function
@@ -359,6 +422,15 @@ pub(crate) enum Queued {
 /// Starts the calls made since the last handover, in the order they were made: the reference hands its queued calls
 /// to the driver at every stop.
 pub fn launch(vm: &mut Vm) {
+    if vm.host.queued.is_empty() {
+        return;
+    }
+    let span = vm.host_span();
+    launch_inner(vm);
+    vm.end_host_span(span);
+}
+
+fn launch_inner(vm: &mut Vm) {
     for queued in std::mem::take(&mut vm.host.queued) {
         match queued {
             Queued::Call(p, f, r, holds) => spawn_call(vm, p, &f, *r, holds),
@@ -415,6 +487,7 @@ impl RunHost {
             suggestions: FxHashMap::default(),
             promise_like: None,
             interrupted: false,
+            partial: false,
             unhandled: Vec::new(),
             offload: None,
             modules_loaded: FxHashMap::default(),
@@ -469,8 +542,12 @@ impl RunHost {
     }
 
     /// What a host function's call gets.
-    pub(crate) fn call(&self, call: u64) -> crate::host_function::Call {
-        crate::host_function::Call::new(self.run.id.clone(), call, self.suspending.clone())
+    pub(crate) fn call(
+        &self,
+        call: u64,
+        site: Option<(u32, std::sync::Arc<str>)>,
+    ) -> crate::host_function::Call {
+        crate::host_function::Call::new(self.run.id.clone(), call, self.suspending.clone(), site)
     }
 
     /// A synchronous host call starts: a suspend is refused until it returns (`SuspendWatch::enter_sync`).
@@ -505,10 +582,10 @@ impl RunHost {
             if call.detached.load(Ordering::Relaxed) {
                 continue;
             }
-            let data = data.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let data = data.lock().unwrap_or_else(|e| e.into_inner()).take();
             // On wasm32, a cancel that can't finish on this thread is dropped: the thread can't wait for it.
             if let Some(data) = data {
-                let _ = block_on((f.cancel)(data, durable.clone()));
+                let _ = block_on((f.cancel)(data.into_inner(), durable.clone()));
             }
         }
     }
@@ -548,6 +625,10 @@ impl RunHost {
                     };
                 }
                 HostValue::Object(fields) => at = &fields.iter().find(|(k, _)| k == key)?.1,
+                HostValue::Function(HostFunction { properties, .. })
+                | HostValue::Durable(DurableFunction { properties, .. }) => {
+                    at = &properties.iter().find(|(k, _)| k == key)?.1
+                }
                 _ => return None,
             }
         }
@@ -573,7 +654,17 @@ pub(crate) fn labeled_functions(
     f: &mut dyn FnMut(&str, &HostFunction),
 ) {
     match v {
-        HostValue::Function(hf) => f(label, hf),
+        HostValue::Function(hf) => {
+            f(label, hf);
+            for (k, item) in hf.properties.iter() {
+                labeled_functions(item, &format!("{label}.{k}"), f);
+            }
+        }
+        HostValue::Durable(d) => {
+            for (k, item) in d.properties.iter() {
+                labeled_functions(item, &format!("{label}.{k}"), f);
+            }
+        }
         HostValue::Object(fields) => {
             for (k, item) in fields {
                 labeled_functions(item, &format!("{label}.{k}"), f);
@@ -594,8 +685,18 @@ pub fn install(vm: &mut Vm, referenced: &[Atom]) {
     }
 }
 
-/// Defines one host global by name; false when there is none.
+/// Defines one host global by name when it exists; returns `false` otherwise.
+pub(crate) fn define_host_global_by_name(vm: &mut Vm, name: &str) -> bool {
+    define_host_global(vm, name)
+}
+
+/// Defines one host global by name; false when there is none. Made on first use, it belongs to the run's root world
+/// (see `Vm::in_root_world`), whichever effect world first names it.
 fn define_host_global(vm: &mut Vm, name: &str) -> bool {
+    vm.in_root_world(|vm| define_host_global_in(vm, name))
+}
+
+fn define_host_global_in(vm: &mut Vm, name: &str) -> bool {
     let v = match name {
         "require" if !has_host_global(vm, name) => {
             native(vm, "require", 1, require_native, Value::Undef)
@@ -611,7 +712,10 @@ fn define_host_global(vm: &mut Vm, name: &str) -> bool {
                 installed: true,
                 within: None,
             };
-            from_host(vm, value, name, &place, 0).unwrap_or(Value::Undef)
+            let v = from_host(vm, value, name, &place, 0).unwrap_or(Value::Undef);
+            // The runtime keeps its globals, whole or not.
+            vm.host.partial = false;
+            v
         }
     };
     global(vm, name, v);
@@ -639,6 +743,7 @@ pub(crate) fn native(vm: &mut Vm, name: &str, length: u8, f: NativeFn, data: Val
             name,
             length,
             ctor: false,
+            fast: FastMath::None,
         },
     )))
 }
@@ -650,7 +755,7 @@ pub(crate) fn native(vm: &mut Vm, name: &str, length: u8, f: NativeFn, data: Val
 pub enum Start {
     Call,
     Again,
-    Wait(Data),
+    Wait(Kept),
 }
 
 /// A promise was rejected with nothing to handle it: a warning, unless something handles it before the run ends.
@@ -691,31 +796,34 @@ pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
         }
         Settlement::Lost(message, site) => {
             let e = vm.type_error(&message);
-            locate_at(vm, &e, site);
+            locate_settled(vm, &e, site, Some(p));
             vm.reject(p, e);
         }
-        Settlement::Host(settled) => {
+        Settlement::Host(mut settled) => {
             let Settled {
                 result,
                 label,
                 owner,
                 site,
-            } = *settled;
-            match result {
+            } = &mut *settled;
+            match &mut result.0 {
                 Ok(v) => {
-                    let v = result_from_host(vm, v, &label, owner.as_deref());
+                    let v = result_from_host(vm, v, label, owner.as_deref());
                     match v {
-                        Ok(v) => vm.fulfill(p, v),
+                        Ok(v) => {
+                            result.1 = true;
+                            vm.fulfill(p, v)
+                        }
                         Err(e) => {
                             // The reference converts the value at the call, so its errors point there.
-                            locate_at(vm, &e, site);
+                            locate_settled(vm, &e, *site, Some(p));
                             vm.reject(p, e)
                         }
                     }
                 }
                 Err(HostValue::Interrupt) => interrupt(vm),
                 Err(thrown) => {
-                    let e = thrown_value(vm, &thrown, &label, site);
+                    let e = thrown_value(vm, thrown, label, *site, Some(p));
                     vm.reject(p, e);
                 }
             }
@@ -724,45 +832,69 @@ pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
 }
 
 /// What a host function threw, as the program sees it: a failure keeps its kind and suggestions, and a
-/// [`HostValue::Located`] is an error of its class located at `site`, the call's.
+/// [`HostValue::Located`] is an error of its class located at `site`, the call's, with its own fields.
 pub(crate) fn thrown_value(
     vm: &mut Vm,
     thrown: &HostValue,
     label: &str,
-    site: Option<u32>,
+    site: Option<crate::bytecode::CallSite>,
+    settled: Option<Id>,
 ) -> Value {
-    match thrown {
-        HostValue::Located(e) => {
-            let proto = error_proto(vm, e.name.as_str().unwrap_or_default());
+    let e = match thrown {
+        HostValue::Located(he) => {
+            let proto = error_proto(vm, he.name.as_str().unwrap_or_default());
             let e = vm.failure(
                 proto,
-                &e.message.to_run_text(),
+                &he.message.to_run_text(),
                 DiagnosticKind::ExecutionFailure,
             );
-            locate_at(vm, &e, site);
+            if let Value::Obj(id) = e {
+                error_fields(vm, id, he, label, 0);
+            }
+            locate_settled(vm, &e, site, settled);
             e
         }
-        HostValue::Failure(f) => failure_value(
-            vm,
-            DiagnosticKind::named(&f.kind),
-            f.message.clone(),
-            f.suggestions.clone(),
-        ),
+        HostValue::Failure(f) => {
+            let e = failure_value(
+                vm,
+                DiagnosticKind::named(&f.kind),
+                f.message.clone(),
+                f.suggestions.clone(),
+            );
+            // Made at the call: its `stack` is the program's there.
+            if let (Value::Obj(id), Some(s)) = (e, site) {
+                vm.host_failure_stack(id, s.offset(), s.source(), settled);
+            }
+            e
+        }
         thrown => from_host(vm, thrown, label, &Place::default(), 0).unwrap_or_else(|e| e),
-    }
+    };
+    // The caller discards what was thrown, whole or not.
+    vm.host.partial = false;
+    e
 }
 
-/// Points an error the VM made, not yet located, at a host call's source offset.
-pub(crate) fn locate_at(vm: &mut Vm, e: &Value, site: Option<u32>) {
+/// Points an error the VM made, not yet located, at a host call's source site.
+pub(crate) fn locate_at(vm: &mut Vm, e: &Value, site: Option<crate::bytecode::CallSite>) {
+    locate_settled(vm, e, site, None);
+}
+
+/// `locate_at` for a call that settles `settled` while the program is elsewhere (see `Vm::stack_trace_at`).
+fn locate_settled(
+    vm: &mut Vm,
+    e: &Value,
+    site: Option<crate::bytecode::CallSite>,
+    settled: Option<Id>,
+) {
     if let Value::Obj(id) = e
         && let Kind::Error(Some(f)) = &mut vm.heap[*id as usize].kind
         && f.offset.is_none()
+        && let Some(s) = site
     {
-        f.offset = site;
-        if let Some(o) = site {
-            let id = *id;
-            vm.locate_stack(id, o);
-        }
+        f.offset = Some(s.offset());
+        f.source = s.source();
+        let id = *id;
+        vm.locate_stack_settled(id, s.offset(), s.source(), settled);
     }
 }
 
@@ -811,12 +943,11 @@ pub fn call_namespace(vm: &mut Vm, id: Id, args: &[Value], callee: Value) -> Res
     };
     let f = match resolved {
         Resolved::Missing(f) => {
-            return Err(failure_value(
-                vm,
-                DiagnosticKind::named(&f.kind),
-                f.message,
-                f.suggestions,
-            ));
+            let e = failure_value(vm, DiagnosticKind::named(&f.kind), f.message, f.suggestions);
+            if let (Value::Obj(id), Some(s)) = (e, vm.call_location()) {
+                vm.host_failure_stack(id, s.offset(), s.source(), None);
+            }
+            return Err(e);
         }
         Resolved::Function(f) => Callee::Fn(f),
         Resolved::Durable(f) => Callee::Durable(f),
@@ -835,7 +966,33 @@ pub fn call_namespace(vm: &mut Vm, id: Id, args: &[Value], callee: Value) -> Res
         path,
         owner: None,
     };
-    call_host(vm, &f, args, target, callee)
+    call_host(vm, &f, Value::Undef, args, target, callee)
+}
+
+/// The raw strings of a tagged template's strings array in the first argument: one of the template objects the program
+/// made (`Vm::template_object`, one per site), whose fixed `raw` holds them. A plain array with a `raw` is not one.
+fn template_raw(vm: &mut Vm, args: &[Value]) -> Option<Vec<HostString>> {
+    let Some(Value::Obj(id)) = args.first() else {
+        return None;
+    };
+    if !vm.template_objs_ref().contains(&Some(*id)) {
+        return None;
+    }
+    let key = vm.atoms.intern_static("raw");
+    let props = &vm.heap[*id as usize].props;
+    let Value::Obj(raw) = props.items[props.find(key)?].value() else {
+        return None;
+    };
+    let Kind::Array(items) = &vm.heap[raw as usize].kind else {
+        return None;
+    };
+    items
+        .iter()
+        .map(|v| match v {
+            Value::Str(s) => Some(HostString::from_run_text(vm.text(*s))),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Invokes a tail-resumptive `HostFunction` registered via `Runtime::effects` for an unhandled named effect.
@@ -856,7 +1013,14 @@ pub(crate) fn invoke_host_effect_fn(
         path,
         owner: None,
     };
-    call_host(vm, &Callee::Fn(f.clone()), &[arg], target, callee)
+    call_host(
+        vm,
+        &Callee::Fn(f.clone()),
+        Value::Undef,
+        &[arg],
+        target,
+        callee,
+    )
 }
 
 /// Converts a performed effect's payload into a `HostValue` for a full `HostEffect` continuation handler.
@@ -908,16 +1072,42 @@ struct Target {
     owner: Option<String>,
 }
 
+/// A synchronous `Returned::Block` host call parked cooperatively on the driving thread.
+pub(crate) struct PendingBlock {
+    pub(crate) work: BoxFuture<'static, HostResult>,
+    pub(crate) result: Option<HostResult>,
+    call_id: u64,
+    target: Target,
+    thenable: bool,
+    /// When the wait on the driving thread last resumed, to exclude it from `Clock::Wall` slices.
+    pub(crate) wall_since: crate::time::Instant,
+}
+
 /// Calls a host function from the program, which reached it as `callee`. Its arguments cross to the host now. An
 /// async or durable function's call starts at once and the program gets its promise; a failure crossing rejects it.
 /// A synchronous one is called now: its value crosses back at once, and work it left pending is a promise. When the
 /// runtime awaits promises in arguments and one hasn't fulfilled, the call waits for them first.
-fn call_host(vm: &mut Vm, f: &Callee, args: &[Value], target: Target, callee: Value) -> Res {
+fn call_host(
+    vm: &mut Vm,
+    f: &Callee,
+    this: Value,
+    args: &[Value],
+    target: Target,
+    callee: Value,
+) -> Res {
+    if let Callee::Fn(f) = f
+        && let Body::Direct(body) = &f.body
+    {
+        let label = vm.host.shared.watched().then_some(target.label);
+        return crate::session::call_direct(vm, body.clone(), this, args, label);
+    }
     let takes = matches!(f, Callee::Fn(f) if f.takes_functions);
+    let raw = template_raw(vm, args);
     vm.lends.clear();
     let concurrent = match f {
         Callee::Durable(_) => true,
         Callee::Fn(f) => f.is_async(),
+        Callee::Local { .. } | Callee::Reclaimed => false,
     };
     let mut back = false;
     // Program getters in the arguments run first, as program code, before anything else happens for the call: no
@@ -954,14 +1144,14 @@ fn call_host(vm: &mut Vm, f: &Callee, args: &[Value], target: Target, callee: Va
     // What the arguments can't cross fails at the call, as the reference locates it.
     let crossed = match crossed {
         Err(e) => {
-            let site = vm.call_offset();
+            let site = vm.call_location();
             locate_at(vm, &e, site);
             Err(e)
         }
         ok => ok,
     };
     if concurrent {
-        let site = vm.call_offset();
+        let site = vm.call_location();
         // The program runs on while the call works: it gets copies of the bytes of the typed arrays it was passed.
         copy_lends(vm);
         let host_args = match crossed {
@@ -989,6 +1179,7 @@ fn call_host(vm: &mut Vm, f: &Callee, args: &[Value], target: Target, callee: Va
             owner: target.owner,
             site,
             start: Start::Call,
+            raw,
         };
         vm.host
             .queued
@@ -1016,7 +1207,11 @@ fn call_host(vm: &mut Vm, f: &Callee, args: &[Value], target: Target, callee: Va
     };
     let call_id = vm.host.next_call();
     vm.host.enter_sync(call_id, target.label.clone());
-    let call = vm.host.call(call_id);
+    let call_site = vm.call_location();
+    let call = vm
+        .host
+        .call(call_id, vm.call_site_code(call_site))
+        .with_raw(raw);
     // Host work, which neither the CPU time nor the stretch under `Limits::slice_ms` counts.
     let span = vm.host_span();
     let returned = match home_of(vm) {
@@ -1030,24 +1225,143 @@ fn call_host(vm: &mut Vm, f: &Callee, args: &[Value], target: Target, callee: Va
     let returned = match returned {
         // The run waits for the work: the reference's driver takes over, starting the calls queued so far.
         Returned::Block(work) => {
-            vm.host.next_epoch();
-            launch(vm);
-            Returned::Now(block(vm, work))
+            return handle_block(vm, f.thenable, work, target, call_id, callee, span);
         }
         returned => returned,
     };
     vm.end_host_span(span);
     vm.host.leave_sync();
-    take_back(vm);
-    let r = sync_result(vm, f, returned, target, call_id);
+    if !vm.lends.is_empty() {
+        take_back(vm);
+    }
+    let r = sync_result(vm, f.thenable, returned, target, call_id);
     vm.lends.clear();
     r
 }
 
+/// Cold path for a synchronous host call that returned `Returned::Block`: either yields cooperatively to
+/// `Program::poll_run` at `run_depth == 1` on the driving thread, or blocks (cooperatively via `ToHome::Await`
+/// when offloaded on a worker thread, inline otherwise).
+#[cold]
+#[inline(never)]
+fn handle_block(
+    vm: &mut Vm,
+    thenable: bool,
+    work: BoxFuture<'static, HostResult>,
+    target: Target,
+    call_id: u64,
+    callee: Value,
+    span: Option<crate::time::Instant>,
+) -> Res {
+    vm.host.next_epoch();
+    launch_inner(vm);
+    if home_of(vm).is_none() && vm.cooperative_block && vm.run_depth() == 1 {
+        // End the host span for `body` + `launch_inner` before yielding; `Program::poll_run` excludes
+        // the wait and each poll of `work` from CPU time and slices.
+        vm.end_host_span(span);
+        let sub = if matches!(callee, Value::Obj(id) if vm.is_namespace(id)) {
+            2
+        } else {
+            1
+        };
+        if let Err(e) = vm.enter_native_with(
+            crate::native::NativeOp::EntryPause,
+            sub,
+            Value::Undef,
+            Value::Undef,
+            &[],
+        ) {
+            drop(work);
+            vm.host.leave_sync();
+            take_back(vm);
+            vm.lends.clear();
+            return Err(e);
+        }
+        vm.pending_block = Some(Box::new(PendingBlock {
+            work,
+            result: None,
+            call_id,
+            target,
+            thenable,
+            wall_since: crate::time::Instant::now(),
+        }));
+        return Ok(Value::Undef);
+    }
+    let host_result = block(vm, work);
+    vm.end_host_span(span);
+    vm.host.leave_sync();
+    take_back(vm);
+    let r = sync_result(vm, thenable, Returned::Now(host_result), target, call_id);
+    vm.lends.clear();
+    r
+}
+
+/// Step function for `NativeOp::EntryPause` with `sub != 0`: pauses a resumable run at `run_depth == 1` so
+/// `Program::poll_run` can poll `PendingBlock::work` cooperatively, then delivers its result or thrown error.
+#[cold]
+#[inline(never)]
+pub(crate) fn block_step(vm: &mut Vm, sub: u16) -> Result<crate::native::Step, Value> {
+    if vm.run_depth() == 1
+        && vm.cooperative_block
+        && vm
+            .pending_block
+            .as_ref()
+            .is_some_and(|pb| pb.result.is_none())
+    {
+        if let Some(f) = vm.frames.last_mut() {
+            f.pc = crate::native::START;
+        }
+        vm.suspended = true;
+        return Err(Value::Uninit);
+    }
+    let Some(pb) = vm.pending_block.take() else {
+        return Ok(crate::native::Step::Done(Value::Undef));
+    };
+    let host_result = match pb.result {
+        Some(r) => r,
+        None => {
+            // Re-entrant Rust frame (`run_depth > 1`) or non-cooperative entry: block inline.
+            let span = vm.host_span();
+            let r = block(vm, pb.work);
+            vm.end_host_span(span);
+            r
+        }
+    };
+    vm.host.leave_sync();
+    take_back(vm);
+    let r = sync_result(
+        vm,
+        pb.thenable,
+        Returned::Now(host_result),
+        pb.target,
+        pb.call_id,
+    );
+    vm.lends.clear();
+    if sub == 2 {
+        vm.bytecode_builtin();
+    }
+    r.map(crate::native::Step::Done)
+}
+
+/// Cancels an in-progress cooperative `Returned::Block` wait (on timeout, fatal error, or `Program::drop`):
+/// drops its future on the driving thread, clears the sync-call guard, and returns any lent typed-array bytes.
+#[cold]
+#[inline(never)]
+pub(crate) fn abandon_pending_block(vm: &mut Vm) {
+    if let Some(pb) = vm.pending_block.take() {
+        vm.suspended = false;
+        drop(pb);
+        vm.host.leave_sync();
+        take_back(vm);
+        vm.lends.clear();
+    }
+}
+
 /// What a synchronous call's result is to the program, once the bytes it was lent are back.
+#[inline(always)]
 fn sync_result(
     vm: &mut Vm,
-    f: &HostFunction,
+    thenable: bool,
     returned: Returned,
     target: Target,
     call_id: u64,
@@ -1057,18 +1371,23 @@ fn sync_result(
             interrupt(vm);
             Err(Value::Undef)
         }
-        Returned::Now(Ok(v)) => {
-            let site = vm.call_offset();
-            let v = result_from_host(vm, v, &target.label, target.owner.as_deref())
-                .inspect_err(|e| locate_at(vm, e, site))?;
-            Ok(if f.thenable { promise_like(vm, v) } else { v })
+        Returned::Now(Ok(mut v)) => {
+            let site = vm.call_location();
+            let v = result_from_host(vm, &mut v, &target.label, target.owner.as_deref())
+                .inspect_err(|e| {
+                    locate_at(vm, e, site);
+                    std::mem::take(&mut v).discard();
+                })?;
+            Ok(if thenable { promise_like(vm, v) } else { v })
         }
         Returned::Now(Err(thrown)) => {
-            let site = vm.call_offset();
-            Err(thrown_value(vm, &thrown, &target.label, site))
+            let site = vm.call_location();
+            let e = thrown_value(vm, &thrown, &target.label, site, None);
+            thrown.discard();
+            Err(e)
         }
         Returned::Pending(work) => {
-            let site = vm.call_offset();
+            let site = vm.call_location();
             let p = vm.new_promise();
             let (label, owner) = (target.label.clone(), target.owner.clone());
             let future: BoxFuture<'_, Settlement> =
@@ -1082,6 +1401,7 @@ fn sync_result(
                 owner: None,
                 site,
                 kind: CallKind::Blocking,
+                raw: None,
                 holds_functions: false,
                 detached: Arc::default(),
             };
@@ -1125,7 +1445,9 @@ fn take_back(vm: &mut Vm) {
     let lends = std::mem::take(&mut vm.lends);
     for (store, h) in &lends {
         let data = std::mem::take(&mut *h.lock());
-        if let Some(slot) = vm.heap.bytes_of(*store) {
+        // Past the trail: `lend` imaged the full bytes before they moved out. Trailing here could only image the
+        // emptied storage, which a later shot would restore as an empty buffer.
+        if let Some(slot) = vm.heap.bytes_raw(*store) {
             *slot = data;
         }
     }
@@ -1146,14 +1468,34 @@ fn block(vm: &mut Vm, work: BoxFuture<'static, HostResult>) -> HostResult {
         None => wait(&mut vm.host.tasks, work, deadline),
         Some(home) => {
             let mut tasks = std::mem::take(&mut vm.host.tasks);
-            let Some((tasks, waited)) = home.run(move || {
-                let waited = wait(&mut tasks, work, deadline);
-                (tasks, waited)
+            let Some((tasks, settled, done)) = home.block_on(async move {
+                let mut settled = Vec::new();
+                let mut armed = false;
+                let mut work = work;
+                let done = std::future::poll_fn(|cx| {
+                    tasks.set_parent(Some(cx.waker()));
+                    settled.extend(tasks.poll_ready());
+                    if let Poll::Ready(r) = work.as_mut().poll(cx) {
+                        return Poll::Ready(Some(r));
+                    }
+                    match deadline {
+                        Some(at) if crate::time::Instant::now() >= at => Poll::Ready(None),
+                        Some(at) if !armed => {
+                            armed = true;
+                            crate::exec::wake_at(at, &tasks.parent_waker());
+                            Poll::Pending
+                        }
+                        _ => Poll::Pending,
+                    }
+                })
+                .await;
+                tasks.set_parent(None);
+                (tasks, settled, Some(done))
             }) else {
                 return Err(HostValue::Interrupt);
             };
             vm.host.tasks = tasks;
-            waited
+            (settled, done)
         }
     };
     if let Some(c) = &mut vm.cpu {
@@ -1234,7 +1576,10 @@ fn track(
 
 /// Starts an async or durable call whose promise is `p`, or starts one again on resume.
 fn spawn_call(vm: &mut Vm, p: Id, f: &Callee, mut r: Restart, holds_functions: bool) {
-    let call = vm.host.call(r.call);
+    let call = vm
+        .host
+        .call(r.call, vm.call_site_code(r.site))
+        .with_raw(r.raw.clone());
     let home = home_of(vm);
     let detached = Arc::new(AtomicBool::new(false));
     let (label, owner, site) = (r.label.clone(), r.owner.clone(), r.site);
@@ -1261,22 +1606,23 @@ fn spawn_call(vm: &mut Vm, p: Id, f: &Callee, mut r: Restart, holds_functions: b
                 Box::pin(async move { Settlement::host(work.await, label, owner, site) }),
             )
         }
+        Callee::Local { .. } | Callee::Reclaimed => {
+            unreachable!("local/reclaimed functions are never spawned asynchronously")
+        }
         Callee::Durable(d) => {
-            let data = Arc::new(Mutex::new(match &r.start {
-                Start::Wait(data) => Some(data.clone()),
+            let again = match std::mem::replace(&mut r.start, Start::Call) {
+                Start::Wait(data) => Some(data),
                 _ => None,
-            }));
+            };
+            let data = Arc::new(Mutex::new(again.as_ref().map(|d| Kept(d.copy()))));
             let durable = DurableCall {
                 call: call.clone(),
                 args: r.args.clone(),
             };
             let (d2, phase, waiting) = (d.clone(), data.clone(), durable.clone());
-            let started: BoxFuture<'static, Result<Data, HostValue>> = match &r.start {
-                Start::Wait(data) => {
-                    let data = data.clone();
-                    Box::pin(async move { Ok(data) })
-                }
-                _ => match &home {
+            let started: BoxFuture<'static, Result<Data, HostValue>> = match again {
+                Some(data) => Box::pin(async move { Ok(data.into_inner()) }),
+                None => match &home {
                     None => (d.start)(r.args.clone(), call),
                     Some(home) => {
                         let (d, args) = (d.clone(), r.args.clone());
@@ -1288,7 +1634,7 @@ fn spawn_call(vm: &mut Vm, p: Id, f: &Callee, mut r: Restart, holds_functions: b
             let future: BoxFuture<'static, Settlement> = Box::pin(async move {
                 let result = match started.await {
                     Ok(data) => {
-                        *phase.lock().unwrap_or_else(|e| e.into_inner()) = Some(data.clone());
+                        *phase.lock().unwrap_or_else(|e| e.into_inner()) = Some(Kept(data.copy()));
                         let r = (d2.wait)(data, waiting).await;
                         // Finished: there is nothing left to cancel.
                         *phase.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1310,6 +1656,7 @@ fn spawn_call(vm: &mut Vm, p: Id, f: &Callee, mut r: Restart, holds_functions: b
         owner: r.owner,
         site: r.site,
         kind,
+        raw: r.raw,
         holds_functions,
         detached,
     });
@@ -1355,10 +1702,10 @@ pub fn cancel_restarts_for_abort(vm: &mut Vm) {
             continue;
         };
         let durable = DurableCall {
-            call: vm.host.call(r.call),
+            call: vm.host.call(r.call, None),
             args: r.args,
         };
-        let _ = crate::exec::block_on((d.cancel)(data, durable));
+        let _ = crate::exec::block_on((d.cancel)(data.into_inner(), durable));
     }
 }
 
@@ -2046,6 +2393,7 @@ fn error_proto(vm: &mut Vm, name: &str) -> Id {
 }
 
 fn error_from_host(vm: &mut Vm, e: &HostError, label: &str, depth: usize) -> Result<Value, Value> {
+    vm.host.partial = true;
     let next = |key: &str| format!("{label}.{key}");
     let proto = error_proto(vm, e.name.as_str().unwrap_or_default());
     let err = vm.make_error(proto, &e.message.to_run_text());
@@ -2056,27 +2404,33 @@ fn error_from_host(vm: &mut Vm, e: &HostError, label: &str, depth: usize) -> Res
             let key = vm.names.cause;
             vm.define_hidden(id, key, c);
         }
-        for (k, item) in &e.fields {
-            if matches!(
-                k.as_str(),
-                Some("stack" | "message" | "constructor" | "toString" | "__proto__")
-            ) {
-                continue;
-            }
-            if matches!(
-                item,
-                HostValue::Function(_) | HostValue::Durable(_) | HostValue::Namespace(_)
-            ) {
-                continue;
-            }
-            let shown = k.to_string_lossy();
-            if let Ok(val) = from_host(vm, item, &next(&shown), &Place::default(), depth + 1) {
-                let key = vm.atoms.intern(&k.to_run_text());
-                vm.define(id, key, val);
-            }
-        }
+        error_fields(vm, id, e, label, depth);
     }
     Ok(err)
+}
+
+/// Gives the error `id` the host error's own data, as fields.
+fn error_fields(vm: &mut Vm, id: crate::value::Id, e: &HostError, label: &str, depth: usize) {
+    let next = |key: &str| format!("{label}.{key}");
+    for (k, item) in &e.fields {
+        if matches!(
+            k.as_str(),
+            Some("stack" | "message" | "constructor" | "toString" | "__proto__")
+        ) {
+            continue;
+        }
+        if matches!(
+            item,
+            HostValue::Function(_) | HostValue::Durable(_) | HostValue::Namespace(_)
+        ) {
+            continue;
+        }
+        let shown = k.to_string_lossy();
+        if let Ok(val) = from_host(vm, item, &next(&shown), &Place::default(), depth + 1) {
+            let key = vm.atoms.intern(&k.to_run_text());
+            vm.define(id, key, val);
+        }
+    }
 }
 
 // Apart in a debug build, to keep the frames of a deep value small; inlined in a release build.
@@ -2101,9 +2455,13 @@ fn leaf_from_host(
                 (Some(_), Some(_)) => Some(label.to_owned()),
                 _ => place.within.clone(),
             };
-            wrap(vm, Callee::Fn(f.clone()), label, place, owner)
+            let made = wrap(vm, Callee::Fn(f.clone()), label, place, owner);
+            own_properties(vm, made, &f.properties, label, place, depth)?
         }
-        HostValue::Durable(f) => wrap(vm, Callee::Durable(f.clone()), label, place, None),
+        HostValue::Durable(f) => {
+            let made = wrap(vm, Callee::Durable(f.clone()), label, place, None);
+            own_properties(vm, made, &f.properties, label, place, depth)?
+        }
         HostValue::FunctionMarker => {
             let msg = format!("{label} produced a function marker, which the program cannot hold.");
             return Err(vm.type_error(&msg));
@@ -2355,10 +2713,10 @@ fn response_fn(vm: &mut Vm, f: HostFunction, label: &str, place: &Place) -> Valu
 }
 
 /// A host call's result copied in. When it is saved by an owner's `snapshot` hooks and holds functions, the value is
-/// kept so a suspend can save them.
+/// kept so a suspend can save them. What is left of a value it refuses may nest at any depth: the caller discards it.
 fn result_from_host(
     vm: &mut Vm,
-    v: HostValue,
+    v: &mut HostValue,
     label: &str,
     owner: Option<&str>,
 ) -> Result<Value, Value> {
@@ -2368,31 +2726,38 @@ fn result_from_host(
         installed: false,
         within: owner.map(str::to_owned),
     };
-    let out = from_host(vm, &v, label, &place, 0);
+    let out = from_host(vm, v, label, &place, 0);
     // The buffers its typed arrays matched are done with.
     vm.lends.clear();
     let end = vm.host.functions.len();
     if let Some(owner) = owner
         && end > start
+        && out.is_ok()
     {
         vm.host.results.push(ResultRoot {
             owner: owner.to_owned(),
-            value: v,
+            value: std::mem::take(v),
             functions: start..end,
         });
+        vm.host.partial = false;
+    } else if vm.host.partial {
+        // An error copied without parts it couldn't take: it may nest at any depth. Copied in whole, it is no deeper
+        // than `max_value_depth`, and drops as Rust drops it.
+        vm.host.partial = false;
+        std::mem::take(v).discard();
     }
     out
 }
 
 /// Natives the host makes, which a snapshot names like the built-ins'.
-pub fn snapshot_natives() -> [NativeFn; 6] {
+pub fn snapshot_natives() -> [(&'static str, NativeFn); 6] {
     [
-        require_native,
-        import_native,
-        host_native,
-        promise_like_method,
-        crate::cross::park,
-        reader_closed,
+        ("require_native", require_native),
+        ("import_native", import_native),
+        ("host_native", host_native),
+        ("promise_like_method", promise_like_method),
+        ("park", crate::cross::park),
+        ("reader_closed", reader_closed),
     ]
 }
 
@@ -2403,6 +2768,41 @@ pub fn lost_function(name: &str) -> HostFunction {
         "The function {shown} came from the host and was lost when the run was suspended; get it again after resuming."
     );
     HostFunction::lost(name, message)
+}
+
+/// Gives the program function `made` a host function's own properties, crossed as a result's values are.
+fn own_properties(
+    vm: &mut Vm,
+    made: Value,
+    properties: &[(HostString, HostValue)],
+    label: &str,
+    place: &Place,
+    depth: usize,
+) -> Result<Value, Value> {
+    let Value::Obj(id) = made else {
+        return Ok(made);
+    };
+    for (k, item) in properties {
+        let path = format!("{label}.{}", k.to_string_lossy());
+        let val = from_host(vm, item, &path, &place.child(Some(k)), depth + 1)
+            .inspect_err(|_| shed_properties(vm, id))?;
+        let key = vm.atoms.intern(&k.to_run_text());
+        vm.define(id, key, val);
+    }
+    Ok(made)
+}
+
+/// A function whose own properties the program refused keeps none: they may nest at any depth, and the value they came
+/// in, which the caller discards, is left their only holder.
+#[cold]
+fn shed_properties(vm: &mut Vm, id: Id) {
+    if let Value::Num(index) = vm.native_data(id) {
+        match &mut vm.host.functions[index as usize].f {
+            Callee::Fn(f) => f.properties = Arc::new([]),
+            Callee::Durable(f) => f.properties = Arc::new([]),
+            Callee::Local { .. } | Callee::Reclaimed => {}
+        }
+    }
 }
 
 /// A host function as a program function, at `label`. A host function made with no name is named by where it is.
@@ -2421,6 +2821,8 @@ fn wrap(vm: &mut Vm, f: Callee, label: &str, place: &Place, owner: Option<String
         path: place.global.clone(),
         owner,
         installed: place.installed,
+        reclaimable: false,
+        copies: 0,
     });
     let made = native(vm, &name, length, host_native, Value::Num(index as f64));
     if constructible
@@ -2432,32 +2834,52 @@ fn wrap(vm: &mut Vm, f: Callee, label: &str, place: &Place, owner: Option<String
     made
 }
 
-fn host_native(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+pub(crate) fn host_native(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let Value::Num(index) = vm.native_data(callee) else {
         return Ok(Value::Undef);
     };
     let entry = &vm.host.functions[index as usize];
-    if let Callee::Fn(f) = &entry.f
-        && let Body::Lost(message) = &f.body
-    {
-        let message = message.clone();
-        return Err(vm.type_error(&message));
-    }
-    if let Callee::Fn(f) = &entry.f
-        && let Body::Native(n) = &f.body
-    {
-        let n = n.clone();
-        return n(vm, args);
-    }
-    // A live response's state is read where the run is driven, with no host call.
-    if let Callee::Fn(f) = &entry.f
-        && let Body::Getter(g) = &f.body
-    {
-        let g = g.clone();
-        return Ok(match crate::offload::home(&vm.host.offload) {
-            Some(home) => home.run(move || g()).unwrap_or(Value::Undef),
-            None => g(),
-        });
+    match &entry.f {
+        Callee::Local {
+            live_id,
+            slot,
+            generation,
+        } => {
+            let (live_id, slot, generation) = (*live_id, *slot, *generation);
+            let label = vm.host.shared.watched().then(|| entry.label.clone());
+            return crate::live_session::call_local(
+                vm, live_id, slot, generation, this, args, label,
+            );
+        }
+        Callee::Reclaimed => {
+            return Err(vm.type_error("Local host function has been reclaimed."));
+        }
+        Callee::Fn(f) => match &f.body {
+            // A direct function is called in place: nothing about its call is recorded unless someone watches the run.
+            Body::Direct(body) => {
+                let body = body.clone();
+                let label = vm.host.shared.watched().then(|| entry.label.clone());
+                return crate::session::call_direct(vm, body, this, args, label);
+            }
+            Body::Lost(message) => {
+                let message = message.clone();
+                return Err(vm.type_error(&message));
+            }
+            Body::Native(n) => {
+                let n = n.clone();
+                return n(vm, args);
+            }
+            // A live response's state is read where the run is driven, with no host call.
+            Body::Getter(g) => {
+                let g = g.clone();
+                return Ok(match crate::offload::home(&vm.host.offload) {
+                    Some(home) => home.run(move || g()).unwrap_or(Value::Undef),
+                    None => g(),
+                });
+            }
+            Body::Sync(_) | Body::Async(_) => {}
+        },
+        Callee::Durable(_) => {}
     }
     let f = entry.f.clone();
     let target = Target {
@@ -2465,7 +2887,7 @@ fn host_native(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
         path: entry.path.clone(),
         owner: entry.owner.clone(),
     };
-    call_host(vm, &f, args, target, Value::Obj(callee))
+    call_host(vm, &f, this, args, target, Value::Obj(callee))
 }
 
 // ---------- modules ----------
@@ -2487,12 +2909,18 @@ fn global_value(vm: &mut Vm, name: &str) -> Option<Value> {
     }
 }
 
-/// A module, as `require` returns it and a default import binds it: a global, by its Node module name.
+/// A module, as `require` returns it and a default import binds it: a global, by its Node module name. The run caches
+/// it, so what it makes (the object an alias like `url` collects) belongs to the run's root world (see
+/// `Vm::in_root_world`): every continuation shot gets the one module the run has.
 fn module(vm: &mut Vm, specifier: &str) -> Res {
     let name = module_name(specifier).to_owned();
     if let Some(v) = vm.host.modules_loaded.get(&name) {
         return Ok(*v);
     }
+    vm.in_root_world(|vm| load_module(vm, specifier, name))
+}
+
+fn load_module(vm: &mut Vm, specifier: &str, name: String) -> Res {
     // A module name the runtime maps to a global.
     let modules = vm.host.modules.clone();
     let named = modules
@@ -2624,7 +3052,8 @@ fn namespace(vm: &mut Vm, specifier: &str) -> Res {
     if let Some(v) = vm.host.namespaces.get(&name) {
         return Ok(*v);
     }
-    let id = vm.alloc(Obj::new(None, Kind::Ordinary));
+    // Cached for the run, like the module.
+    let id = vm.in_root_world(|vm| vm.alloc(Obj::new(None, Kind::Ordinary)));
     if let Value::Obj(m) = module {
         for (k, v) in vm.own_entries(m) {
             vm.define(id, k, v);
@@ -2684,7 +3113,7 @@ fn import_native(vm: &mut Vm, _this: Value, args: &[Value], _callee: Id) -> Res 
                 Ok(ns) => vm.fulfill(p, ns),
                 // The rejection reports the `import()`, as the reference locates it.
                 Err(e) => {
-                    let site = vm.call_offset();
+                    let site = vm.call_location();
                     locate_at(vm, &e, site);
                     vm.reject(p, e)
                 }
@@ -2715,7 +3144,9 @@ pub(crate) fn namespace_keys(vm: &mut Vm, id: Id) -> Result<Vec<HostString>, Val
     };
     listed.map_err(|thrown| {
         let label = vm.ns_label(&ns);
-        let site = vm.call_offset();
-        thrown_value(vm, &thrown, &label, site)
+        let site = vm.call_location();
+        let e = thrown_value(vm, &thrown, &label, site, None);
+        thrown.discard();
+        e
     })
 }

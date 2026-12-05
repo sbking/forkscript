@@ -13,13 +13,13 @@
 // Run it on Linux: the recordings come from the reference's ICU there, and macOS's renders some locales otherwise.
 //
 // Usage: bun conformance/date-locale.ts [reference] — the reference package directory, from the argument,
-// PSYCHOSCRIPT_REF, or by default the repository root.
+// FORKSCRIPT_REF, or by default the repository root.
 
 import { join } from "node:path"
 import { writeRecording } from "./recording.js"
 import { reference } from "./reference.js"
 
-const ref = await reference(process.argv[2] ?? process.env.PSYCHOSCRIPT_REF)
+const ref = await reference(process.argv[2] ?? process.env.FORKSCRIPT_REF)
 const Effect = ref.Effect
 const Runtime = ref.Language.Runtime
 

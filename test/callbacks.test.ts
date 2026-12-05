@@ -245,7 +245,7 @@ describe("Array.fromAsync", () => {
 })
 
 describe("thisArg is accepted and ignored, like JS arrows", () => {
-  // psychoscript functions have no `this`, so a thisArg can never change behavior —
+  // forkscript functions have no `this`, so a thisArg can never change behavior —
   // exactly like passing one alongside an arrow function in real JS.
   test("iteration methods and Array.from ignore a thisArg", async () => {
     expect(await value(`return [1, 2].map((x) => x * 2, {})`)).toEqual([2, 4])

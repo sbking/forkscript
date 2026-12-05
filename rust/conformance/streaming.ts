@@ -6,7 +6,7 @@
 // suspending a run that holds a response or waits in a crossing does. The reference has no tests of its own for this;
 // the Rust tests replay this recording.
 // Usage: bun conformance/streaming.ts [reference] — the reference package directory, from the argument,
-// PSYCHOSCRIPT_REF, or by default the repository root.
+// FORKSCRIPT_REF, or by default the repository root.
 //
 // Every run's runtime: `Runtime.make({ globals, translate: { functions: "drop", promises: "await" } })`, no `modules`,
 // no `limits`. `globals()` (the same for every run and resume; none keeps state in `run.metadata`) gives:
@@ -41,7 +41,7 @@ import { join } from "node:path"
 import { writeRecording } from "./recording.js"
 import { describe, reference, toolsGlobal } from "./reference.js"
 
-const ref = await reference(process.argv[2] ?? process.env.PSYCHOSCRIPT_REF)
+const ref = await reference(process.argv[2] ?? process.env.FORKSCRIPT_REF)
 const Effect = ref.Effect
 const Fiber = ref.Fiber
 const Host = ref.Language.Host

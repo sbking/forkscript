@@ -178,6 +178,28 @@ export const Op = {
   PUT_SUPER: 97,
   // An object literal method that uses `super` gets the object at depth `a` as its home: `[o, .., fn]` unchanged.
   SET_HOME: 98,
+  // `i++;` on an uncaptured mutable local: a number in local `bx` steps by one (a 1: down) and the next three
+  // words (the GET_LOCAL, INC, PUT_LOCAL they stand for) are skipped; anything else runs those words.
+  INC_LOCAL: 99,
+  // A built-in's loop that calls program code, in internal code only (`$Each("map", ...window)`, `a` the `Each` kind):
+  // the `bx` values on top are its state, the last the callback's result. It runs until it calls the callback (whose
+  // result lands in that last slot, then the `LOOP` after it brings it back) or ends (`[...window] -> [result]`, past
+  // the `LOOP`).
+  EACH: 100,
+} as const
+
+/** The loops `Op.EACH` runs: `test` is some and every, `from` Array.from of an array, `table` Map and Set forEach. */
+export const Each = {
+  filter: 0,
+  map: 1,
+  forEach: 2,
+  reduce: 3,
+  sort: 4,
+  test: 5,
+  find: 6,
+  flatMap: 7,
+  from: 8,
+  table: 9,
 } as const
 
 export type OpCode = (typeof Op)[keyof typeof Op]
@@ -294,6 +316,8 @@ export const CodeFlags = {
   METHOD: 1 << 11,
   /** A class's hidden field-initializer function. */
   FIELD_INIT: 1 << 12,
+  /** The compiler-made constructor of a class with no explicit constructor. */
+  DEFAULT_CONSTRUCTOR: 1 << 13,
 } as const
 
 /** Constant pool descriptors. */

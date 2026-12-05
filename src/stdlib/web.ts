@@ -12,6 +12,7 @@ import {
   Arr,
   ArrayBufferObj,
   Bytes,
+  DataViewObj,
   DateObj,
   ErrorObj,
   HostNamespace,
@@ -29,7 +30,7 @@ import { describeValue } from "../runtime/references.js"
 import type { Interpreter } from "../runtime/interpreter.js"
 
 // WebIDL DOMString conversion: a missing argument is a TypeError, anything else stringifies. Invalid input is a
-// TypeError as well; browsers throw a DOMException named InvalidCharacterError, which psychoscript does not have.
+// TypeError as well; browsers throw a DOMException named InvalidCharacterError, which forkscript does not have.
 export const base64Global = <R>(ctx: Interpreter<R>, name: "atob" | "btoa") =>
   fn(ctx.builtins, name, 1, (_, args) => {
     if (args.length === 0) throw typeError(`${name} requires 1 argument (a string)`)
@@ -41,7 +42,7 @@ export const base64Global = <R>(ctx: Interpreter<R>, name: "atob" | "btoa") =>
     }
   })
 
-// HTML structured clone over psychoscript's data kinds. Shared references survive through the memo; prototypes and
+// HTML structured clone over forkscript's data kinds. Shared references survive through the memo; prototypes and
 // frozen state do not, as in JS. Without a DOMException, DataCloneError is a TypeError carrying that prefix.
 export const structuredCloneGlobal = <R>(ctx: Interpreter<R>) =>
   fn(ctx.builtins, "structuredClone", 1, (_, args) => {
@@ -86,6 +87,16 @@ export const structuredCloneGlobal = <R>(ctx: Interpreter<R>) =>
         const copy = new Uint8Array(memory(value.memory), bytes.byteOffset, bytes.length)
         const buffer = value.buffer === undefined ? undefined : (clone(value.buffer) as ArrayBufferObj)
         return remember(new Bytes(builtins.Uint8Array, copy, buffer))
+      }
+      if (value instanceof DataViewObj) {
+        const buffer = clone(value.buffer) as ArrayBufferObj
+        return remember(
+          new DataViewObj(
+            builtins.DataView,
+            new DataView(buffer.data, value.view.byteOffset, value.view.byteLength),
+            buffer,
+          ),
+        )
       }
       if (value instanceof ErrorObj) {
         const name = get(value, "name")

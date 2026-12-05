@@ -297,7 +297,7 @@ describe("suspended while a getter waits on a host call", () => {
     expect(run.plain).toMatchObject({ ok: true, value: 16 })
     expect(run.resumed).toEqual(run.plain)
     expect(frames(run.state)).toEqual(expect.arrayContaining(["set x", "$vmSet"]))
-    const file = path.join(tmpdir(), `psychoscript-getters-${crypto.randomUUID()}.state`)
+    const file = path.join(tmpdir(), `forkscript-getters-${crypto.randomUUID()}.state`)
     await Bun.write(file, run.bytes)
     try {
       const child = Bun.spawn(["bun", path.join(import.meta.dir, "fixtures/resume-getters-process.ts"), file], {
@@ -390,7 +390,7 @@ describe("suspended while a getter waits on a host call", () => {
     expect(run.plain).toMatchObject({ ok: true, value: [0, 1] })
     expect(run.resumed).toEqual(run.plain)
     expect(frames(run.state)).toEqual(expect.arrayContaining(["get done", "$vmRedo (redo)", "$vmHostWait"]))
-    const file = path.join(tmpdir(), `psychoscript-getters-${crypto.randomUUID()}.state`)
+    const file = path.join(tmpdir(), `forkscript-getters-${crypto.randomUUID()}.state`)
     await Bun.write(file, run.bytes)
     try {
       const child = Bun.spawn(["bun", path.join(import.meta.dir, "fixtures/resume-getters-process.ts"), file], {

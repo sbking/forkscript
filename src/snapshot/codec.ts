@@ -1,4 +1,4 @@
-import type { DurableFn, Fn } from "../runtime/contract.js"
+import { type DurableFn, type Fn, functionMarker } from "../runtime/contract.js"
 import { Interpreter } from "../runtime/interpreter.js"
 import {
   type AstNode,
@@ -25,6 +25,7 @@ import {
   ArrayBufferObj,
   Bytes,
   changed,
+  DataViewObj,
   DateObj,
   ErrorObj,
   StackSlot,
@@ -49,6 +50,7 @@ import {
   Protector,
 } from "../runtime/objects.js"
 import { MAX_BIGINT_BITS } from "../runtime/limits.js"
+import { nodeId } from "../runtime/source.js"
 import { Convert, Interruption, Invoke, Prefetch } from "../runtime/signals.js"
 import { deleted, OrderedTable } from "../runtime/table.js"
 import { AsyncFromSyncIterator } from "../generators.js"
@@ -183,6 +185,7 @@ const symbols = new Map<string, symbol>([
   ["toPrimitive", ToPrimitiveSymbol],
   ["toStringTag", ToStringTagSymbol],
   ["deleted", deleted],
+  ["functionMarker", functionMarker],
 ])
 const symbolNames = new Map([...symbols].map(([name, symbol]) => [symbol, name]))
 
@@ -220,7 +223,7 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
   { name: "ErrorObj", ctor: ErrorObj, fields: ["failure"], obj: true, constants: { tag: "Error" } },
   { name: "Arguments", ctor: Arguments, fields: [], obj: true, constants: { tag: "Arguments" } },
   // Only named natives are saved (by name); an unnamed one is a host function, saved as `LostNative`.
-  { name: "Native", ctor: Native, fields: [], skip: ["length", "call", "construct", "callback"], obj: true },
+  { name: "Native", ctor: Native, fields: [], skip: ["length", "call", "construct", "callback", "wantsSite"], obj: true },
   {
     name: "BoundFn",
     ctor: BoundFn,
@@ -279,6 +282,19 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
   { name: "Bytes", ctor: Bytes, fields: ["bytes", "buffer"], obj: true, constants: { tag: "Uint8Array" } },
   { name: "BufferObj", ctor: BufferObj, fields: ["bytes", "buffer"], obj: true, constants: { tag: "Uint8Array" } },
   {
+    name: "DataViewObj",
+    ctor: DataViewObj,
+    fields: ["view", "buffer"],
+    obj: true,
+    constants: { tag: "DataView" },
+    reset: (value: { view: unknown; buffer: unknown }) => {
+      const buffer = value.buffer instanceof ArrayBufferObj ? value.buffer.data : undefined
+      if (!(value.view instanceof DataView) || value.view.buffer !== buffer) {
+        invalid("a DataView is not a view of its buffer.")
+      }
+    },
+  },
+  {
     name: "TextDecoderObj",
     ctor: TextDecoderObj,
     fields: ["decoder", "ignoreBOM", "queued", "seen"],
@@ -292,7 +308,22 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
     obj: true,
     constants: { tag: "AsyncFromSyncIterator" },
   },
-  { name: "Position", ctor: Position, fields: ["index", "done", "source", "kind", "arrays"] },
+  {
+    name: "Position",
+    ctor: Position,
+    fields: ["index", "done", "source", "kind", "arrays"],
+    // A cursor steps by its index natively (for...of, Map and Set forEach), so it must be one it could have reached.
+    reset: (position: { index: unknown; done: unknown; kind: unknown; arrays: unknown }) => {
+      if (
+        typeof position.done !== "boolean" ||
+        !Number.isSafeInteger(position.index) ||
+        (position.index as number) < 0 ||
+        (position.kind !== "keys" && position.kind !== "values" && position.kind !== "entries") ||
+        !(position.arrays instanceof Obj)
+      )
+        invalid("an iteration cursor is malformed.")
+    },
+  },
   {
     name: "OrderedTable",
     ctor: OrderedTable,
@@ -330,8 +361,13 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
     },
   },
   { name: "Resolving", ctor: Resolving, fields: ["done", "scheduler", "promise", "site"] },
-  { name: "Throw", ctor: Throw, fields: ["value"] },
-  { name: "PendingThrow", ctor: PendingThrow, fields: ["type", "message", "kind", "suggestions", "node", "value"] },
+  { name: "Throw", ctor: Throw, fields: ["value", "node", "trace"], reset: checkLocated },
+  {
+    name: "PendingThrow",
+    ctor: PendingThrow,
+    fields: ["type", "message", "kind", "suggestions", "node", "trace", "value"],
+    reset: checkLocated,
+  },
   { name: "Convert", ctor: Convert, fields: ["hints", "values", "ordinal", "coerce"] },
   { name: "Prefetch", ctor: Prefetch, fields: ["reads"] },
   { name: "Invoke", ctor: Invoke, fields: ["callable", "thisValue", "args", "site"] },
@@ -358,6 +394,8 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
       "moduleGlobals",
       "sources",
       "prelude",
+      "made",
+      "intrinsicGlobals",
     ],
   },
 ]
@@ -379,6 +417,8 @@ const hostFunction: ClassSpec = {
   name: "LostNative",
   ctor: Native,
   fields: ["length"],
+  // What calling it does comes from the restored runtime: a function that throws, or the host's function again.
+  skip: ["call", "construct", "callback", "wantsSite"],
   obj: true,
   constants: callable,
 }
@@ -506,18 +546,22 @@ class Encoder {
       }
     }
     if (Array.isArray(object)) {
+      // A host tag's strings keep their `raw` (see `toHost`), for a call that starts again on resume.
+      const raw = Object.hasOwn(object, "raw") ? this.value((object as { raw?: unknown }).raw) : undefined
       // A sparse array (`length` can be ten million with nothing in it) saves only the indexes it has.
       if (object.length > 1024) {
         const present = Object.keys(object)
         if (present.length * 2 < object.length) {
           const entries: Array<Encoded> = []
           for (const key of present) entries.push(Number(key), this.value(object[Number(key)]))
-          return { t: "Array", l: object.length, s: entries }
+          return raw === undefined
+            ? { t: "Array", l: object.length, s: entries }
+            : { t: "Array", l: object.length, s: entries, r: raw }
         }
       }
       const items: Array<Encoded> = []
       for (let at = 0; at < object.length; at++) items.push(at in object ? this.value(object[at]) : ["h"])
-      return { t: "Array", v: items }
+      return raw === undefined ? { t: "Array", v: items } : { t: "Array", v: items, r: raw }
     }
     if (object instanceof Map) {
       const entries: Array<Encoded> = []
@@ -539,11 +583,11 @@ class Encoder {
       const origin = this.env.hosts?.origin(object)
       if (origin !== undefined) {
         const root = this.hostValue(origin.owner, origin.root)
-        const fields = this.fields(object, hostFunction, hostFunction.fields)
+        const fields = this.fields(object, hostFunction)
         return { t: "HostFunction", e: origin.owner, h: root, k: [...origin.path], l: origin.label, ...fields }
       }
       this.env.lost.push(`the function ${functionName(object)}`)
-      return { t: "LostNative", ...this.fields(object, hostFunction, hostFunction.fields) }
+      return { t: "LostNative", ...this.fields(object, hostFunction) }
     }
     const proto = Object.getPrototypeOf(object)
     if (proto === Object.prototype || proto === null) {
@@ -566,6 +610,9 @@ class Encoder {
     if (object instanceof Headers) return { t: "Headers", e: [...object].map(([key, item]) => [key, item]) }
     if (object instanceof Uint8Array) {
       return { t: "Uint8Array", b: this.ref(object.buffer), o: object.byteOffset, l: object.length }
+    }
+    if (object instanceof DataView) {
+      return { t: "DataView", b: this.ref(object.buffer), o: object.byteOffset, l: object.byteLength }
     }
     if (object instanceof ArrayBuffer) return { t: "ArrayBuffer", d: base64(new Uint8Array(object)) }
     if (object instanceof TextDecoder) return { t: "TextDecoder", f: object.fatal, i: object.ignoreBOM }
@@ -600,19 +647,17 @@ class Encoder {
 
   // A class instance's saved fields, positional, with its `Obj` header when it is one. Fields the spec does not know
   // are a codec gap: they would be silently dropped.
-  private fields(object: object, spec: ClassSpec, only?: ReadonlyArray<string>): { [field: string]: Json } {
+  private fields(object: object, spec: ClassSpec): { [field: string]: Json } {
     const record = object as { [field: string]: unknown }
-    const fields = only ?? spec.fields
-    if (only === undefined && spec.view === undefined) {
-      for (const key of Object.keys(object)) {
-        if (fields.includes(key) || spec.skip?.includes(key) || (spec.constants !== undefined && key in spec.constants))
-          continue
-        if (spec.obj && (objFields.includes(key) || key === "tag" || key === "hasProgramAccessors" || key === "guard")) continue
-        throw new SnapshotError(`Codec gap: ${spec.name}.${key} is not saved.`)
-      }
+    const fields = spec.fields
+    for (const key of Object.keys(object)) {
+      if (fields.includes(key) || spec.skip?.includes(key) || (spec.constants !== undefined && key in spec.constants))
+        continue
+      if (spec.obj && (objFields.includes(key) || key === "tag" || key === "hasProgramAccessors" || key === "guard")) continue
+      throw new SnapshotError(`Codec gap: ${spec.name}.${key} is not saved.`)
     }
     const values =
-      only === undefined && spec.view !== undefined
+      spec.view !== undefined
         ? spec.view(object as never).map((item) => this.value(item))
         : fields.map((field) => (Object.hasOwn(object, field) ? this.value(record[field]) : ["-"]))
     if (!(object instanceof Obj)) return { f: values }
@@ -711,6 +756,21 @@ const count = (value: unknown, what: string): number =>
 
 const forbidden = new Set(["__proto__", "constructor", "prototype"])
 
+// What `Vm.stackTrace` writes: at most 10 `    at` lines naming program locations, each name at most 200 characters.
+const TRACE =
+  /^(?:\n {4}at (?:async )?(?:[^\r\n\u2028\u2029]{1,200} \(<program>:[1-9]\d{0,8}:[1-9]\d{0,8}\)|<program>:[1-9]\d{0,8}:[1-9]\d{0,8})){1,10}$/
+
+const isTrace = (value: unknown): value is string =>
+  typeof value === "string" && value.length <= 4_000 && TRACE.test(value)
+
+// A failure's location and stack reach its diagnostic's message, so they must be what the run would have made.
+function checkLocated(failure: { readonly node?: unknown; readonly trace?: unknown }): void {
+  if (failure.node !== undefined && nodeId(failure.node as AstNode) === undefined)
+    invalid("a failure is located at something that is not a program node.")
+  if (failure.trace !== undefined && failure.trace !== "" && !isTrace(failure.trace))
+    invalid("a failure's stack is not stack lines.")
+}
+
 class Decoder {
   private readonly shells: Array<object | undefined>
   private readonly filled: Array<boolean>
@@ -806,13 +866,14 @@ class Decoder {
       }
       case "ArrayBuffer":
         return fromBase64(text(record.d, "bytes")).buffer
-      case "Uint8Array": {
+      case "Uint8Array":
+      case "DataView": {
         const buffer = this.value(record.b)
         if (!(buffer instanceof ArrayBuffer)) return invalid(`record ${id} names no buffer.`)
         const offset = count(record.o, "a byte offset")
         const length = count(record.l, "a byte length")
         if (offset + length > buffer.byteLength) return invalid(`record ${id} reaches past its buffer.`)
-        return new Uint8Array(buffer, offset, length)
+        return record.t === "DataView" ? new DataView(buffer, offset, length) : new Uint8Array(buffer, offset, length)
       }
       case "TextDecoder":
         return new TextDecoder("utf-8", { fatal: record.f === true, ignoreBOM: record.i === true })
@@ -841,6 +902,11 @@ class Decoder {
     switch (record.t) {
       case "Array": {
         const array = target as unknown as Array<unknown>
+        if (record.r !== undefined) {
+          const raw = this.value(record.r)
+          if (!Array.isArray(raw)) invalid("a template's raw strings are not a list.")
+          Object.defineProperty(array, "raw", { value: raw })
+        }
         if (record.v === undefined) {
           const length = count(record.l, "an array length")
           if (length > 4_294_967_295) invalid("an array is too long.")
@@ -874,6 +940,7 @@ class Decoder {
             configurable: true,
           })
         }
+        if (target instanceof HostFailure) this.resets.push(() => checkLocated(target))
         return
       }
       case "Map": {
@@ -894,7 +961,13 @@ class Decoder {
         return changed(target as unknown as Obj)
       case "LostNative": {
         this.fillClass(target, record, hostFunction, false)
-        const native = target as unknown as { tag: string; call: unknown; construct: unknown; callback: boolean }
+        const native = target as unknown as {
+          tag: string
+          call: unknown
+          construct: unknown
+          callback: boolean
+          wantsSite: boolean
+        }
         const name = functionName(target as unknown as Obj)
         native.tag = "Function"
         native.call = (_: unknown, __: unknown, site: AstNode | undefined) => {
@@ -902,6 +975,7 @@ class Decoder {
         }
         native.construct = undefined
         native.callback = true
+        native.wantsSite = true
         return
       }
       case "HostFunction":
@@ -917,6 +991,7 @@ class Decoder {
       case "Headers":
       case "ArrayBuffer":
       case "Uint8Array":
+      case "DataView":
       case "TextDecoder":
         return
     }
@@ -987,10 +1062,14 @@ class Decoder {
     if (typeof record.x !== "boolean") invalid("an object's extensibility is not a boolean.")
     const entries = list(record.o, "an object's properties")
     const props = new Map<string | symbol, Slot>()
+    let programAccessors = false
+    let rescanAccessors = false
     for (let at = 0; at < entries.length; at += 3) {
       const raw = entries[at]
       const key = typeof raw === "string" ? raw : this.value(raw)
       if (typeof key !== "string" && typeof key !== "symbol") invalid("a property key is not a string or symbol.")
+      // Encoders emit unique keys, but a forged record can overwrite a program accessor with another kind of slot.
+      if (programAccessors && props.has(key as string | symbol)) rescanAccessors = true
       const flags = count(entries[at + 2], "property flags")
       const enumerable = (flags & 2) !== 0
       const configurable = (flags & 4) !== 0
@@ -1002,17 +1081,19 @@ class Decoder {
           if (fn !== undefined && !(fn instanceof Callable)) invalid(`the accessor ${String(key)} is not a function.`)
           return accessorHalf(fn as Callable | undefined)
         }
-        props.set(key as string | symbol, {
+        const slot = {
           get: half(halves[0]) as Getter | Callable | undefined,
           set: half(halves[1]) as Setter | Callable | undefined,
           enumerable,
           configurable,
-        })
+        }
+        props.set(key as string | symbol, slot)
+        if (isProgramAccessor(slot)) programAccessors = true
         continue
       }
       if ((flags & 16) !== 0) {
         const trace = entries[at + 1]
-        if (!(target instanceof ErrorObj) || typeof trace !== "string")
+        if (!(target instanceof ErrorObj) || (trace !== "" && !isTrace(trace)))
           return invalid(`the stack ${String(key)} is not an error's.`)
         const slot = new StackSlot(target, trace)
         slot.writable = (flags & 1) !== 0
@@ -1038,7 +1119,9 @@ class Decoder {
     }
     writable.intrinsic ??= 0
     writable.props = props
-    writable.hasProgramAccessors = [...props.values()].some(isProgramAccessor)
+    writable.hasProgramAccessors = rescanAccessors
+      ? [...props.values()].some(isProgramAccessor)
+      : programAccessors
     writable.extensible = record.x as boolean
     writable.proto = proto as Obj | null
     writable.world = typeof record.w === "number" ? record.w : 0

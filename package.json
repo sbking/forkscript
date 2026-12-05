@@ -66,6 +66,7 @@
     "test:roundtrip": "FORKSCRIPT_ROUNDTRIP=1 bun test",
     "test:content-mapper": "bun run packages/content-mapper/script/e2e.ts",
     "bench": "bun run script/bench.ts",
+    "perf": "bun run script/perf/run.ts",
     "prepublishOnly": "bun run build"
   },
   "dependencies": {
@@ -80,6 +81,7 @@
     }
   },
   "devDependencies": {
+    "@hona/strobe": "0.44.1",
     "@tsconfig/bun": "1.0.9",
     "@types/bun": "1.4.3",
     "@typescript/native": "npm:typescript@7.1.0-beta",

@@ -3,28 +3,26 @@ export * as Runtime from "./runtime.js"
 import { Interrupted } from "./runtime/contract.js"
 import type { Diagnostic } from "./runtime/model.js"
 import {
-  abortHostContinuation,
   checkMaxBytes,
-  Compiled,
   compileProgram,
   finishExecution,
   makeProgram,
   type Outcome,
   type Result,
-  resumeHostContinuation,
   resumeProgram,
   type Run,
+  Script,
   startProgram,
   SuspendError,
   type Suspended,
-  throwHostContinuation,
 } from "./runtime/execute.js"
+import { abortHostContinuation, resumeHostContinuation, throwHostContinuation } from "./runtime/host-continuations.js"
 import type { Json } from "./data.js"
 import { guestFunctionProgram, type PrivateBindings, privatePrefix } from "./runtime/guest-function.js"
 import type { ForkProgram, GuestContext, Jsonify } from "./sdk.js"
 import { type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "./runtime/options.js"
 
-export { Compiled, SuspendError }
+export { Script, SuspendError }
 export type { Outcome, Result, Run, Suspended }
 export type { Globals, Limits, Options, ProgramOptions, SuspendOptions, Translate } from "./runtime/options.js"
 
@@ -39,12 +37,12 @@ export type ExecuteOptions = ProgramOptions & RunOptions
 /** A reusable confined runtime over host globals. */
 export type Runtime = {
   /**
-   * Runs a program, from its source or compiled, to its end. Rejects with an `AbortError` when `options.signal`
+   * Runs a program, from its source or a `Script`, to its end. Rejects with an `AbortError` when `options.signal`
    * aborts. A `ForkProgram<T>` (a `.fork` file's import, say) resolves with a `Result<T>`.
    */
   readonly execute: {
     <T>(code: ForkProgram<T>, options?: ExecuteOptions): Promise<Result<T>>
-    (code: string | Compiled, options?: ExecuteOptions): Promise<Result>
+    (code: string | Script, options?: ExecuteOptions): Promise<Result>
   }
   /**
    * Runs a function written in the host's own source file inside the VM, like a browser automation `evaluate`: its
@@ -61,15 +59,15 @@ export type Runtime = {
    * on its own, and for an `input` that isn't JSON (a `Date`, a `Map`, a class instance, a function, a cycle, ...).
    */
   readonly run: RunFunction
-  /** A program, from its source or compiled, ready to run once; nothing runs until `program.run()`. */
-  readonly program: (code: string | Compiled, options?: ProgramOptions) => Program
+  /** A program, from its source or a `Script`, ready to run once; nothing runs until `program.run()`. */
+  readonly program: (code: string | Script, options?: ProgramOptions) => Program
   /**
-   * Parses and compiles a program once, for `program` and `execute` to run many times without doing it again; or the
-   * diagnostic a run of it would fail with first (an empty program, a syntax error).
+   * Parses and compiles a program once into a `Script`, for `program` and `execute` to run many times without doing it
+   * again; or the diagnostic a run of it would fail with first (an empty program, a syntax error).
    */
   readonly compile: (
     code: string,
-  ) => { readonly ok: true; readonly compiled: Compiled } | { readonly ok: false; readonly error: Diagnostic }
+  ) => { readonly ok: true; readonly value: Script } | { readonly ok: false; readonly error: Diagnostic }
   /**
    * A suspended run (its `state`, or that state as bytes) as a program to continue in this runtime, which must be the
    * same build with the same host globals. The state is checked when it runs: `run()` rejects with a `SnapshotError`
@@ -131,10 +129,10 @@ export const make = <const G extends Globals = {}, const E extends Globals = {}>
 ): Runtime => {
   const setup = makeSetup<never>(options)
   const prefix = privatePrefix()
-  const start = (code: string | Compiled, programOptions?: ProgramOptions, privates?: PrivateBindings) =>
+  const start = (code: string | Script, programOptions?: ProgramOptions, privates?: PrivateBindings) =>
     makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId, privates))
   // The overloads differ only in types: a ForkProgram is its source string.
-  const execute = ((code: string | Compiled, executeOptions?: ExecuteOptions): Promise<Result> =>
+  const execute = ((code: string | Script, executeOptions?: ExecuteOptions): Promise<Result> =>
     aborting(
       finishExecution(start(code, executeOptions).run({ signal: executeOptions?.signal })),
       executeOptions?.signal,

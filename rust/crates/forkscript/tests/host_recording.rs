@@ -316,7 +316,14 @@ fn globals(state: &State, run: &forkscript::Run) -> Vec<(String, HostValue)> {
         (
             "wait".into(),
             HostFunction::new_async(move |_, call| {
-                wait.push(json!(["wait", call.key()]));
+                wait.push(match call.raw_strings() {
+                    Some(raw) => json!([
+                        "wait",
+                        call.key(),
+                        describe(&HostValue::array(raw.into_iter().map(HostValue::String)))
+                    ]),
+                    None => json!(["wait", call.key()]),
+                });
                 wait.pending(7.0)
             })
             .idempotent()
@@ -412,6 +419,9 @@ fn result(o: &Outcome) -> Json {
         Ok(value) => json!({ "ok": true, "value": marks(value) }),
         Err(d) => json!({ "ok": false, "error": diagnostic(d) }),
     };
+    if o.value_truncated {
+        out["valueTruncated"] = json!(true);
+    }
     if !o.warnings.is_empty() {
         out["warnings"] = Json::Array(o.warnings.iter().map(diagnostic).collect());
     }
@@ -663,7 +673,7 @@ fn located_host_errors() {
                         "ok": false,
                         "error": {
                             "kind": "ExecutionFailure",
-                            "message": "TypeError: Not a name: 1 (line 2, col 3)",
+                            "message": "TypeError: Not a name: 1\n    at <program>:2:3",
                             "location": { "line": 2, "column": 3 }
                         },
                         "metadata": null
@@ -678,7 +688,7 @@ fn located_host_errors() {
                         "ok": false,
                         "error": {
                             "kind": "ExecutionFailure",
-                            "message": "RangeError: Out of range (line 2, col 7)",
+                            "message": "RangeError: Out of range\n    at <program>:2:7",
                             "location": { "line": 2, "column": 7 }
                         },
                         "metadata": null
@@ -824,7 +834,7 @@ fn located_host_errors() {
                         "ok": false,
                         "error": {
                             "kind": "ExecutionFailure",
-                            "message": "RangeError: Out of range (line 2, col 7)",
+                            "message": "RangeError: Out of range\n    at <program>:2:7",
                             "location": { "line": 2, "column": 7 }
                         },
                         "metadata": null
@@ -921,7 +931,7 @@ fn function_markers() {
                         "ok": false,
                         "error": {
                             "kind": "ExecutionFailure",
-                            "message": "TypeError: load.f produced a function marker, which the program cannot hold. (line 1, col 14)",
+                            "message": "TypeError: load.f produced a function marker, which the program cannot hold.\n    at <program>:1:14",
                             "location": { "line": 1, "column": 14 }
                         },
                         "metadata": null
@@ -960,7 +970,7 @@ fn function_markers() {
                         "ok": false,
                         "error": {
                             "kind": "ExecutionFailure",
-                            "message": "TypeError: Argument 1 to note contains an un-awaited Promise, which cannot be passed to the host. (line 1, col 1)",
+                            "message": "TypeError: Argument 1 to note contains an un-awaited Promise, which cannot be passed to the host.\n    at <program>:1:1",
                             "location": { "line": 1, "column": 1 }
                         },
                         "metadata": null
@@ -1029,6 +1039,7 @@ fn function_markers() {
                     "outcome": {
                         "ok": true,
                         "value": "{\"list\":[null,\"xxxxxxxxxxxxxxx [result truncated: 38 bytes exceeds the 30-byte output limit; return a smaller value]",
+                        "valueTruncated": true,
                         "truncated": true,
                         "metadata": null
                     },

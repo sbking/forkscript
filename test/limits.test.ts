@@ -56,6 +56,36 @@ describe("one built-in cannot build an unbounded value", () => {
     }
   }, 15_000)
 
+  test("buffers: alloc, allocUnsafe, concat, from array-likes, sparse arrays and strings", async () => {
+    expect(await value(`return Buffer.alloc(${A}).length`)).toBe(A)
+    for (const code of [
+      `Buffer.alloc(${A + 1}, 1)`,
+      `Buffer.allocUnsafe(${A + 1})`,
+      `Buffer.allocUnsafeSlow(${A + 1})`,
+      `Buffer.concat([], ${A + 1})`,
+    ]) {
+      expect(await failure(`try { ${code} } catch (e) { throw Error(e.name + ": " + e.message) }`)).toContain(
+        `RangeError: The argument 'size' is invalid. Received ${A + 1}`,
+      )
+    }
+    for (const code of [
+      `const b = Buffer.alloc(${A / 2}); Buffer.concat([b, b, Buffer.of(1)])`,
+      `Buffer.concat(Array(1000).fill(Buffer.alloc(${A})))`,
+      `Buffer.from({ length: ${A + 1} })`,
+      `const a = []; a[50_000_000] = 1; Buffer.from(a)`,
+      `const a = []; a[50_000_000] = 1; Buffer.from({ type: "Buffer", data: a })`,
+      `const a = []; a[${A}] = Buffer.of(1); Buffer.concat(a)`,
+      `Buffer.from("a".repeat(${A + 1}))`,
+      `Buffer.from("€".repeat(5_000_000))`,
+      `Buffer.from("a".repeat(6_000_000), "utf16le")`,
+      `Buffer.from("A".repeat(14_000_000), "base64")`,
+    ]) {
+      expect(await failure(`try { ${code} } catch (e) { throw Error(e.name + ": " + e.message) }`)).toContain(
+        "RangeError: Invalid array length",
+      )
+    }
+  })
+
   test("promises: too many pending at once, while settled ones do not count", async () => {
     const n = MAX_PENDING_PROMISES
     expect(await value(`for (let i = 0; i < ${n * 2}; i++) Promise.resolve(i); return 1`)).toBe(1)
@@ -68,6 +98,34 @@ describe("one built-in cannot build an unbounded value", () => {
       "Too many pending promises",
     )
   }, 10_000)
+
+  // Thirty doublings make a text 2^30 times longer than the thirty arrays holding it, built in one native step.
+  describe("values that share parts", () => {
+    const shared = `let a = [1]; for (let i = 0; i < 30; i++) a = [a, a];`
+    const refused = async (code: string) =>
+      expect(await failure(`${shared} try { ${code} } catch (e) { throw Error(e.name + ": " + e.message) }`)).toContain(
+        "RangeError: Invalid string length",
+      )
+
+    test("an array's text", async () => {
+      await refused("encodeURIComponent(a)")
+      expect(await value(`return encodeURIComponent([[1, [2, 3]], null, undefined, [], [[]], "x"])`)).toBe(
+        "1%2C2%2C3%2C%2C%2C%2C%2Cx",
+      )
+    })
+
+    test("console.log and an uncaught value", async () => {
+      await refused("console.log(a)")
+      expect(await failure(`${shared} throw a`)).toContain("RangeError: Invalid string length")
+    }, 10_000)
+
+    test("console.table with a cell per row and column", async () => {
+      await refused(`const rows = []; for (let i = 0; i < 5000; i++) rows.push({ ["k" + i]: i }); console.table(rows)`)
+      await refused(
+        `const columns = Array.from({ length: 5000 }, (_, i) => "k" + i); console.table(Array(5000).fill({}), columns)`,
+      )
+    })
+  })
 })
 
 describe("the host stays in control", () => {
@@ -106,6 +164,18 @@ describe("the host stays in control", () => {
     [
       "reporting many unhandled rejections",
       `const a = Array(10_000).fill(0); for (let i = 0; i < 20_000; i++) Promise.reject(a); return 1`,
+    ],
+    [
+      "constructors that only construct",
+      `class B { constructor(n) { if (n) { new B(n - 1); new B(n - 1) } } }; new B(40)`,
+    ],
+    [
+      "constructors that only construct with spread",
+      `class B { constructor(n) { if (n) { new B(...[n - 1]); new B(...[n - 1]) } } }; new B(40)`,
+    ],
+    [
+      "derived constructors that only construct",
+      `class A { constructor(n) { if (n) { new C(n - 1); new C(n - 1) } } }; class C extends A { constructor(n) { super(n) } }; new C(40)`,
     ],
   ])("%s still times out", async (_, code) => {
     const result = await Effect.runPromise(Runtime.make({ limits: { timeoutMs: 100 } }).execute(code))

@@ -39,6 +39,68 @@ pub(crate) fn host_string(vm: &Vm, s: crate::strings::StrId) -> String {
     vm.text(s).to_owned()
 }
 
+/// Host data as a fresh program value, bounded by `vm.value_depth()`, failing with a `TypeError` past it.
+pub fn from_data_bounded(vm: &mut Vm, d: &crate::Data) -> Res {
+    from_data_at(vm, d, 0)
+}
+
+#[allow(clippy::question_mark)]
+fn from_data_at(vm: &mut Vm, d: &crate::Data, depth: usize) -> Res {
+    use crate::Data;
+    if depth > vm.value_depth() {
+        let msg = format!(
+            "Value exceeds the maximum value depth of {}.",
+            vm.value_depth()
+        );
+        return Err(vm.type_error(&msg));
+    }
+    match d {
+        Data::Array(items) => array_from_data(vm, items, depth),
+        Data::Object(fields) => object_from_data(vm, fields, depth),
+        _ => Ok(leaf_from_data(vm, d)),
+    }
+}
+
+#[allow(clippy::question_mark)]
+fn array_from_data(vm: &mut Vm, items: &[crate::Data], depth: usize) -> Res {
+    let mut vals = Vec::with_capacity(items.len());
+    for item in items {
+        match from_data_at(vm, item, depth + 1) {
+            Ok(v) => vals.push(v),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(vm.new_array(vals))
+}
+
+#[allow(clippy::question_mark)]
+fn object_from_data(vm: &mut Vm, fields: &[(crate::HostString, crate::Data)], depth: usize) -> Res {
+    let id = vm.new_object();
+    for (k, v) in fields {
+        match from_data_at(vm, v, depth + 1) {
+            Ok(val) => {
+                let a = vm.atoms.intern(&k.to_run_text());
+                vm.define(id, a, val);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Value::Obj(id))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn leaf_from_data(vm: &mut Vm, d: &crate::Data) -> Value {
+    use crate::Data;
+    match d {
+        Data::Null => Value::Null,
+        Data::FunctionMarker => Value::Undef,
+        Data::Bool(b) => Value::Bool(*b),
+        Data::Number(n) => Value::Num(n.as_f64().unwrap_or(f64::NAN)),
+        Data::String(s) => vm.string_val(s.to_run_text()),
+        Data::Array(_) | Data::Object(_) => Value::Undef,
+    }
+}
+
 /// Host data as a fresh program value, its strings exactly as the host gave them.
 pub fn from_data(vm: &mut Vm, d: &crate::Data) -> Value {
     use crate::Data;
@@ -1054,8 +1116,8 @@ fn plain_prop(
         return None;
     }
     let p = o.props.items.get(fr.index(vm, top(vm, fr) + L_I))?;
-    (p.key == atom && p.flags & ACCESSOR == 0 && !matches!(p.value, Value::Uninit))
-        .then_some(p.value)
+    (p.key == atom && p.flags & ACCESSOR == 0 && !matches!(p.value(), Value::Uninit))
+        .then_some(p.value())
 }
 
 /// The key of the value the walk visits, as a `toJSON` or the replacer receives it.
@@ -1508,9 +1570,13 @@ impl<'s> Parser<'s> {
             return Err(vm.range_error("Maximum call stack size exceeded"));
         }
         self.i += 1;
-        let id = vm.new_object();
+        let id = vm.new_object_contained(self.depth > 1);
         let children = self.children(vm);
         self.ws();
+        if self.s.get(self.i) != Some(&b'}') {
+            // Its count is not known yet: room for four, which most parsed objects fill without growing again.
+            vm.heap[id as usize].props.reserve_exact(4);
+        }
         if self.s.get(self.i) == Some(&b'}') {
             self.i += 1;
             self.depth -= 1;
@@ -1530,7 +1596,7 @@ impl<'s> Parser<'s> {
             self.ws();
             let v = self.value(vm)?;
             let a = vm.atoms.intern(&k);
-            vm.define(id, a, v);
+            vm.define_marked(id, a, v);
             if let Some(c) = children {
                 vm.define(c, a, self.snapshot);
             }
@@ -1560,8 +1626,9 @@ impl<'s> Parser<'s> {
         self.ws();
         if self.s.get(self.i) == Some(&b']') {
             self.i += 1;
+            let nested = self.depth > 1;
             self.depth -= 1;
-            let a = vm.new_array(items);
+            let a = vm.new_array_marked_contained(items, nested);
             return Ok(self.snapshot_of(vm, a, children));
         }
         loop {
@@ -1576,8 +1643,9 @@ impl<'s> Parser<'s> {
                 Some(b',') => self.i += 1,
                 Some(b']') => {
                     self.i += 1;
+                    let nested = self.depth > 1;
                     self.depth -= 1;
-                    let a = vm.new_array(items);
+                    let a = vm.new_array_marked_contained(items, nested);
                     return Ok(self.snapshot_of(vm, a, children));
                 }
                 _ => return Err(self.error(vm)),
@@ -1589,10 +1657,10 @@ impl<'s> Parser<'s> {
     #[inline(never)]
     fn scalar(&mut self, vm: &mut Vm, c: u8) -> Res {
         match c {
-            b'"' => {
-                let s = self.string(vm)?;
-                Ok(vm.string_val(s))
-            }
+            b'"' => Ok(match self.string(vm)? {
+                std::borrow::Cow::Borrowed(s) => vm.string_of_str(s),
+                std::borrow::Cow::Owned(s) => vm.string_val(s),
+            }),
             b't' if self.s[self.i..].starts_with(b"true") => {
                 self.i += 4;
                 Ok(Value::Bool(true))
@@ -1648,9 +1716,12 @@ impl<'s> Parser<'s> {
         }
     }
 
-    fn string(&mut self, vm: &mut Vm) -> Result<String, Value> {
+    /// A string's text: the input's own when it has no escape, which is nearly every key and most values, so
+    /// reading it allocates nothing.
+    fn string(&mut self, vm: &mut Vm) -> Result<std::borrow::Cow<'s, str>, Value> {
         self.i += 1;
         let mut out = String::new();
+        let mut escaped = false;
         let mut start = self.i;
         loop {
             let Some(&c) = self.s.get(self.i) else {
@@ -1658,11 +1729,17 @@ impl<'s> Parser<'s> {
             };
             match c {
                 b'"' => {
-                    out.push_str(&self.text[start..self.i]);
+                    let text: &'s str = self.text;
+                    let rest = &text[start..self.i];
                     self.i += 1;
-                    return Ok(out);
+                    if !escaped {
+                        return Ok(std::borrow::Cow::Borrowed(rest));
+                    }
+                    out.push_str(rest);
+                    return Ok(std::borrow::Cow::Owned(out));
                 }
                 b'\\' => {
+                    escaped = true;
                     out.push_str(&self.text[start..self.i]);
                     self.i += 1;
                     let Some(&e) = self.s.get(self.i) else {
@@ -1719,7 +1796,24 @@ impl<'s> Parser<'s> {
 
 // ---------- console ----------
 
-/// One value as `console.log` shows it.
+/// One value as `console.log` shows it, refused with the reference's RangeError past the string limit: shared parts
+/// show in full wherever they recur, so the text can be exponentially longer than the value.
+pub fn format_value_bounded(vm: &mut Vm, v: &Value) -> Result<String, Value> {
+    let text = format_value(vm, v);
+    if text_too_long(&text) {
+        return Err(vm.range_error("Invalid string length"));
+    }
+    Ok(text)
+}
+
+/// Whether `text` is longer than the string limit, in UTF-16 units.
+pub fn text_too_long(text: &str) -> bool {
+    text.len() > crate::ops::MAX_STRING_LEN
+        && text.encode_utf16().count() > crate::ops::MAX_STRING_LEN
+}
+
+/// One value as `console.log` shows it. Past the string limit (three bytes per UTF-16 unit) the rest is left out,
+/// for `format_value_bounded` to refuse.
 pub fn format_value(vm: &mut Vm, v: &Value) -> String {
     match v {
         Value::Undef | Value::Uninit => "undefined".into(),
@@ -1734,6 +1828,9 @@ pub fn format_value(vm: &mut Vm, v: &Value) -> String {
 }
 
 fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
+    if out.len() > 3 * crate::ops::MAX_STRING_LEN {
+        return;
+    }
     match v {
         Value::Undef => out.push_str("undefined"),
         Value::Uninit | Value::Null => out.push_str("null"),
@@ -1870,7 +1967,7 @@ pub fn holds_runtime_reference(vm: &Vm, v: &Value) -> bool {
                 .items
                 .iter()
                 .filter(|p| p.flags & ACCESSOR == 0)
-                .map(|p| p.value),
+                .map(|p| p.value()),
         );
     }
     false

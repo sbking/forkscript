@@ -1183,7 +1183,7 @@ fn malformed_states_are_refused_or_resume_without_panicking() {
 fn resumes<'r>(
     rt: &'r Runtime,
     label: &str,
-    resume: impl FnOnce(&'r Runtime) -> Result<forkscript::Program<'r>, forkscript::SnapshotError>,
+    resume: impl FnOnce(&'r Runtime) -> Result<forkscript::Program, forkscript::SnapshotError>,
 ) -> Vec<(String, String)> {
     guarded(label, || {
         if let Ok(program) = resume(rt) {

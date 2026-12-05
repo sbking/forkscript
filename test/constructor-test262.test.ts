@@ -9,7 +9,7 @@
  *
  * Only the instance-side assertions are ported. Test262 otherwise reaches `constructor` through
  * `X.prototype.constructor`, boxed primitives (`new Object(1)`), `Function`, `isPrototypeOf`, or
- * `.call`, none of which psychoscript exposes: values have no prototype chain, so `x.constructor`
+ * `.call`, none of which forkscript exposes: values have no prototype chain, so `x.constructor`
  * resolves directly to the owning built-in.
  */
 import { describe, expect, test } from "bun:test"

@@ -1,10 +1,9 @@
-import { parse, type Program } from "acorn"
+import { Parser, type Program } from "acorn"
 import { fromJson, type Json } from "../data.js"
 import {
   type Call,
   DurableFn,
   EffectHandler,
-  Fn as HostFn,
   type HostContinuation,
   HostWork,
   Interrupted,
@@ -13,18 +12,26 @@ import { fromBytes, header, type Snapshot, SnapshotError, toBytes } from "../sna
 import { normalizeError } from "./errors.js"
 import { hostGlobals } from "./extensions.js"
 import { createBuiltins } from "./intrinsics.js"
-import { Interpreter } from "./interpreter.js"
+import { type AttachOptions, Interpreter } from "./interpreter.js"
 import type { Value } from "./objects.js"
-import { type Diagnostic, formatLocation, PendingThrow, sourceLocation, Throw } from "./model.js"
-import { CANCELLED, Driver, SUSPENDED } from "./driver.js"
-import { abrupt, type Completion, Interruption, normal } from "./signals.js"
+import { type Diagnostic, formatLocation, sourceLocation } from "./model.js"
+import { CANCELLED, Driver, FINISHING, SUSPENDED } from "./driver.js"
+import { DEFAULT_VALUE_DEPTH, fitsBigIntSize } from "./limits.js"
+import { abrupt, type Completion, Interruption } from "./signals.js"
 import { Source } from "./source.js"
 import { compileCodes, type Vm } from "../vm.js"
 import type { PrivateBindings } from "./guest-function.js"
 import type { Code } from "../code.js"
 import type { Translate } from "../runtime.js"
 import { stripTypeScript } from "../typescript.js"
-import { continuationKeyBytes, openSealed, seal } from "./seal.js"
+import { continuationKeyBytes } from "./seal.js"
+import {
+  continuationShots,
+  encodeHostContinuation,
+  type RestoreAction,
+  runRestoredHostContinuation,
+  wrapHostEffect,
+} from "./host-continuations.js"
 
 /**
  * A suspend that failed, leaving the run running: `running` names each host call that blocked it by its key and its
@@ -52,7 +59,10 @@ export type RunOptions = {
  */
 export const makeProgram = <R>(start: () => Running<R>) => {
   let claimed = false
-  const started = Promise.withResolvers<Running<R>>()
+  // The run while it runs; once it ended, only its outcome, so a kept handle holds nothing a later run uses.
+  let current: Running<R> | undefined
+  let ended: Promise<Outcome> | undefined
+  const started = Promise.withResolvers<void>()
   started.promise.catch(() => {})
   return {
     run: async (options?: RunOptions): Promise<Outcome> => {
@@ -63,12 +73,20 @@ export const makeProgram = <R>(start: () => Running<R>) => {
         started.reject(new SuspendError({ message: "The program didn't start.", running: [] }))
         throw running.error
       }
-      started.resolve(running.value)
-      return running.value.run(options)
+      current = running.value
+      started.resolve()
+      const outcome = current.run(options)
+      outcome.catch(() => {})
+      try {
+        return await outcome
+      } finally {
+        ended = outcome
+        current = undefined
+      }
     },
     suspend: (maxBytes?: number): Promise<Outcome> => {
       checkMaxBytes(maxBytes)
-      return started.promise.then((running) => running.suspend(maxBytes))
+      return started.promise.then(() => current?.suspend(maxBytes) ?? ended!)
     },
   }
 }
@@ -90,6 +108,7 @@ export const checkMaxBytes = (maxBytes: number | undefined): void => {
 export type Result<T = Json> =
   | {
       readonly ok: true
+      /** Under `translate: { functions: "mark" }`, it also holds `Host.functionMarker` where each function was. */
       readonly value: T
       /** Absent (or `false`) when `value` is the whole value. */
       readonly valueTruncated?: false
@@ -139,6 +158,7 @@ export type Run = {
 export type Limits = {
   readonly timeoutMs: number | undefined
   readonly maxOutputBytes: number | undefined
+  readonly maxValueDepth?: number | undefined
 }
 
 type Globals<R> = (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
@@ -157,6 +177,11 @@ export type Setup<R> = {
   readonly modules?: Readonly<Record<string, string>> | undefined
   /** Globals made as program values (a test harness), made again the same way for a restored run. */
   readonly programGlobals?: Globals<R> | undefined
+  /**
+   * Runtimes whose built-ins no run changed, waiting for this runtime's next runs (see `Options.reuse`); absent when
+   * every run makes its own.
+   */
+  readonly idle?: Array<Interpreter<unknown>> | undefined
   /** Strip TypeScript type annotations before parsing guest code. */
   readonly typescript?: boolean | undefined
   /** The secret sealing this runtime's continuation bytes (see `Options.continuationKey`); random when absent. */
@@ -165,7 +190,8 @@ export type Setup<R> = {
 
 // A setup made without a key (an internal harness) gets one random key for its lifetime.
 const generatedKeys = new WeakMap<object, Uint8Array>()
-const keyOf = <R>(setup: Setup<R>): Uint8Array => {
+/** @internal The runtime's continuation key (see `Setup.continuationKey`). */
+export const keyOf = <R>(setup: Setup<R>): Uint8Array => {
   if (setup.continuationKey !== undefined) return setup.continuationKey
   let key = generatedKeys.get(setup)
   if (key === undefined) generatedKeys.set(setup, (key = continuationKeyBytes(undefined)))
@@ -185,9 +211,10 @@ export const finishExecution = async (outcome: Promise<Outcome>): Promise<Result
 
 /**
  * A program compiled once to run many times, in any runtime: its parse and its bytecode, which no run changes. A run
- * of it is the same as a run of its source, and so is a state saved from one.
+ * of it is the same as a run of its source, and so is a state saved from one. A TypeScript program (`typescript: true`)
+ * is the JavaScript left once its types are stripped: `code`, `ast` and every position in them are that text's.
  */
-export class Compiled {
+export class Script {
   /** @internal */
   constructor(
     /** The program's source. */
@@ -197,6 +224,14 @@ export class Compiled {
     /** @internal */
     readonly codes: ReadonlyArray<Code> | RangeError,
   ) {}
+
+  /**
+   * The program's syntax tree, as `parseProgram` gives it. Every run of the script and the compile cache share it, so
+   * read it and don't change it.
+   */
+  get ast(): Program {
+    return this.source.program
+  }
 }
 
 /**
@@ -206,45 +241,81 @@ export class Compiled {
 export const compileProgram = (
   code: string,
   options?: { readonly typescript?: boolean | undefined },
-): { readonly ok: true; readonly compiled: Compiled } | { readonly ok: false; readonly error: Diagnostic } => {
+): { readonly ok: true; readonly value: Script } | { readonly ok: false; readonly error: Diagnostic } => {
   if (code.trim().length === 0) return { ok: false, error: { kind: "ParseError", message: "Code cannot be empty." } }
-  let jsCode = code
-  if (options?.typescript) {
+  if (options?.typescript === true) {
+    // A TypeScript program is the JavaScript left once its types are stripped, compiled (and cached) as that text: a
+    // `typescript: false` runtime given that JavaScript shares its Script, and no runtime sees TypeScript as JavaScript.
+    const known = recall(strippedTexts, code)
+    if (known !== undefined) return { ok: true, value: known }
+    let stripped: string
     try {
-      jsCode = stripTypeScript(code)
+      stripped = stripTypeScript(code)
     } catch (error) {
-      return {
-        ok: false,
-        error: {
-          kind: "ParseError",
-          message: error instanceof Error ? error.message : String(error),
-        },
-      }
+      return { ok: false, error: { kind: "ParseError", message: error instanceof Error ? error.message : String(error) } }
     }
+    const compiled = compileText(stripped)
+    if (compiled.ok) remember(strippedTexts, code, compiled.value)
+    return compiled
   }
-  const parsed = parseProgram(jsCode)
+  return compileText(code)
+}
+
+// Compiles JavaScript text through the cache (see `compiledTexts`).
+const compileText = (
+  code: string,
+): { readonly ok: true; readonly value: Script } | { readonly ok: false; readonly error: Diagnostic } => {
+  const known = recall(compiledTexts, code)
+  if (known !== undefined) return { ok: true, value: known }
+  const parsed = parseProgram(code)
   if (!parsed.ok) return parsed
-  return { ok: true, compiled: new Compiled(jsCode, parsed.source, compileCodes(parsed.source)) }
+  const script = new Script(code, parsed.source, compileCodes(parsed.source))
+  remember(compiledTexts, code, script)
+  return { ok: true, value: script }
+}
+
+// Programs compiled recently, by text, most recent last: the one cache of program sources, used by runs and restores.
+// A `Script` is never changed, so runs of the same text share its parse and bytecode, as runs of one
+// `runtime.compile` result do.
+const compiledTexts = new Map<string, Script>()
+// TypeScript programs compiled recently, by their TypeScript text: the Script of the JavaScript stripping left.
+const strippedTexts = new Map<string, Script>()
+const MAX_COMPILED_TEXTS = 64
+const MAX_COMPILED_TEXT = 100_000
+
+// A cached Script, moved to most recent.
+const recall = (cache: Map<string, Script>, code: string): Script | undefined => {
+  const known = cache.get(code)
+  if (known !== undefined) {
+    cache.delete(code)
+    cache.set(code, known)
+  }
+  return known
+}
+
+// A RangeError (a program nested deeper than the host stack allowed this time) is never kept: another try may compile.
+const remember = (cache: Map<string, Script>, code: string, script: Script): void => {
+  if (code.length > MAX_COMPILED_TEXT || script.codes instanceof RangeError) return
+  if (cache.size >= MAX_COMPILED_TEXTS) cache.delete(cache.keys().next().value!)
+  cache.set(code, script)
 }
 
 /** A program ready to run on the VM: nothing runs until `run`. */
 export const startProgram = <R>(
   setup: Setup<R>,
-  code: string | Compiled,
+  code: string | Script,
   bindings?: Readonly<Record<string, Json>>,
   runId: string = crypto.randomUUID(),
   privates?: PrivateBindings,
 ): Running<R> =>
   new Running(setup, 0, () => {
     const compiled =
-      typeof code === "string"
-        ? compileProgram(code, { typescript: setup.typescript })
-        : { ok: true as const, compiled: code }
+      typeof code === "string" ? compileProgram(code, { typescript: setup.typescript }) : { ok: true as const, value: code }
     if (!compiled.ok) return { ok: false, error: compiled.error, metadata: null }
     const run: Run = { id: runId, metadata: null }
-    const runtime = instantiate(setup, run, bindings, privates)
+    const runtime = acquire(setup, run, bindings, privates)
     runtime.vm.hosts.runId = runId
-    runtime.vm.start(compiled.compiled.source, compiled.compiled.codes)
+    runtime.vm.start(compiled.value.source, compiled.value.codes)
     return [runtime, run] as const
   })
 
@@ -266,6 +337,7 @@ export const resumeProgram = <R>(
         limits: {
           timeoutMs: saw.limits.timeoutMs ?? undefined,
           maxOutputBytes: saw.limits.maxOutputBytes ?? undefined,
+          maxValueDepth: saw.limits.maxValueDepth,
         },
       }
       const run: Run = { id: saw.runId, metadata: saw.metadata }
@@ -285,258 +357,46 @@ export const resumeProgram = <R>(
   }
 }
 
-// Sources restored recently, by text: the AST is never changed, so runs restored from the same program share it.
-const restoredSources = new Map<string, Source>()
-
-const restoreInto = (saved: unknown, vm: Vm): Snapshot =>
+// A saved source comes from the same cache as a program's, so runs restored from the same program share its parse.
+/** @internal */
+export const restoreInto = (saved: unknown, vm: Vm): Snapshot =>
   vm.restore(saved, {
     parse: (code) => {
-      const known = restoredSources.get(code)
-      if (known !== undefined) return known
-      const parsed = parseProgram(code)
-      if (!parsed.ok) throw new SnapshotError(`A saved source no longer parses: ${parsed.error.message}`)
-      if (restoredSources.size >= 16) restoredSources.delete(restoredSources.keys().next().value!)
-      restoredSources.set(code, parsed.source)
-      return parsed.source
+      const compiled = compileProgram(code)
+      if (!compiled.ok) throw new SnapshotError(`A saved source no longer parses: ${compiled.error.message}`)
+      return compiled.value.source
     },
     interruption: () => new Interruption(),
   })
 
-const HOST_CONTINUATION_FORMAT = "forkscript-host-continuation-v1"
-
-type HostContinuationEnvelope = {
-  readonly format: typeof HOST_CONTINUATION_FORMAT
-  readonly op: string
-  readonly snapshot: Snapshot
-}
-
-// Host continuation bytes are sealed with the runtime's continuation key (see `seal.ts`): only a runtime holding the
-// same key restores them, and it checks the seal before parsing anything.
-const encodeHostContinuation = (key: Uint8Array, op: string, snapshot: Snapshot): Uint8Array =>
-  seal(key, HOST_CONTINUATION_FORMAT, new TextEncoder().encode(JSON.stringify({ format: HOST_CONTINUATION_FORMAT, op, snapshot })))
-
-const decodeHostContinuation = (key: Uint8Array, bytes: Uint8Array): HostContinuationEnvelope => {
-  if (!(bytes instanceof Uint8Array)) throw new SnapshotError("Invalid host continuation bytes: expected a Uint8Array.")
-  const opened = openSealed(key, HOST_CONTINUATION_FORMAT, bytes)
-  if (!opened.ok) throw new SnapshotError(`Invalid host continuation bytes: ${opened.reason}`)
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(opened.payload))
-  } catch (err) {
-    throw new SnapshotError(`Invalid host continuation bytes: ${String(err)}`)
-  }
-  if (
-    typeof parsed !== "object" ||
-    parsed === null ||
-    (parsed as HostContinuationEnvelope).format !== HOST_CONTINUATION_FORMAT
-  ) {
-    throw new SnapshotError("Invalid host continuation payload format.")
-  }
-  return parsed as HostContinuationEnvelope
-}
-
-// How each `Host.fx` continuation handed to a handler runs a shot (see `Running`'s host effect stop).
-const continuationShots = new WeakMap<
-  object,
-  (action: RestoreAction, options: RunOptions | undefined) => Promise<Result | undefined>
->()
-
-/**
- * Runs a shot of a `Host.fx` continuation `k` under `options` rather than the run that made it: the Effect adapter
- * (`forkscript/effect`) runs each shot with the resuming fiber's abort signal and services. Counts shots, refuses an
- * aborted continuation, and hands durable work over, as `k.resume`/`k.throw`/`k.abort` do. An abort (or a repeated
- * one) gives no result.
- */
-export const runHostContinuation = (
-  k: HostContinuation,
-  action: RestoreAction,
-  options: RunOptions,
-): Promise<Result | undefined> => {
-  const shoot = continuationShots.get(k)
-  if (shoot === undefined) return Promise.reject(new TypeError("Not a host continuation handed to a Host.fx handler."))
-  return shoot(action, options)
-}
-
-/** What a restored host continuation does at its paused `Fx.perform`. */
-export type RestoreAction =
-  | { readonly kind: "resume"; readonly value: unknown }
-  | { readonly kind: "throw"; readonly error: unknown }
-  | { readonly kind: "abort"; readonly reason: unknown }
-
-const runRestoredHostContinuation = async <R>(
-  setup: Setup<R>,
-  snapshot: Snapshot,
-  action: RestoreAction,
-  options?: RunOptions,
-  /**
-   * Called once the restored run exists and the action has been applied to it, just before it starts. Nothing in this
-   * function awaits before then, so a caller learns synchronously whether the replacement run was created.
-   */
-  onReady?: () => void,
-): Promise<Result> => {
-  const saw = header(snapshot)
-  const resumed: Setup<R> = {
-    ...setup,
-    continuationKey: keyOf(setup),
-    limits: {
-      timeoutMs: setup.limits.timeoutMs ?? saw.limits.timeoutMs ?? undefined,
-      maxOutputBytes: setup.limits.maxOutputBytes ?? saw.limits.maxOutputBytes ?? undefined,
-    },
-  }
-  const run: Run = { id: saw.runId, metadata: saw.metadata }
-  let fresh: Interpreter<R>
-  try {
-    fresh = prepareRestored(resumed, run, snapshot, action)
-  } catch (error) {
-    throw hostSideError(error)
-  }
-  onReady?.()
-  const running = new Running(resumed, saw.budget.activeMs, () => [fresh, run] as const, true)
-  return finishExecution(running.run(options))
-}
-
-/**
- * A failure the VM raised before a restored run started (a resume value that can't cross into the program), as the
- * host-side error the caller's promise rejects with, rather than the VM's internal record of it.
- */
-const hostSideError = (error: unknown): unknown => {
-  if (error instanceof PendingThrow) {
-    const Type = hostErrorTypes[error.type] ?? Error
-    return new Type(error.message)
-  }
-  if (error instanceof Throw) return new Error(normalizeError(error).message)
-  return error
-}
-
-const hostErrorTypes: Readonly<Record<string, ErrorConstructor>> = {
-  Error,
-  TypeError,
-  RangeError,
-  ReferenceError,
-  SyntaxError,
-  URIError,
-  EvalError,
-}
-
-/** A fresh instance holding `snapshot`'s state, with `action` applied at the paused `Fx.perform`. */
-const prepareRestored = <R>(
-  resumed: Setup<R>,
-  run: Run,
-  snapshot: Snapshot,
-  action: RestoreAction,
-): Interpreter<R> => {
-  const fresh = instantiate(resumed, run)
-  restoreInto(snapshot, fresh.vm)
-  if (action.kind === "resume") {
-    const val =
-      fresh.hosts !== undefined
-        ? fresh.hosts.fromHost(action.value, "continuation.resume", undefined)
-        : fromJson(fresh, (action.value as Json) ?? null)
-    fresh.vm.resumeFromHostEffect(val)
-  } else if (action.kind === "throw") {
-    const errVal =
-      action.error instanceof Error
-        ? action.error
-        : new Throw(
-            fresh.hosts !== undefined
-              ? fresh.hosts.fromHost(action.error, "continuation.throw", undefined)
-              : fromJson(fresh, (action.error as Json) ?? null),
-          )
-    fresh.vm.throwFromHostEffect(errVal)
-  } else {
-    const reasonVal =
-      fresh.hosts !== undefined
-        ? fresh.hosts.fromHost(action.reason, "continuation.abort", undefined)
-        : fromJson(fresh, (action.reason as Json) ?? null)
-    fresh.vm.abortFromHostEffect(reasonVal)
-  }
-  return fresh
-}
-
-/** Resumes a serialized host continuation (`k.toBytes()`) with `value` inside `setup` (allowing hot-swapped handlers). */
-export const resumeHostContinuation = async <R>(
-  setup: Setup<R>,
-  bytes: Uint8Array,
-  value?: unknown,
-  options?: RunOptions,
-): Promise<Result> => {
-  const env = decodeHostContinuation(keyOf(setup), bytes)
-  return runRestoredHostContinuation(setup, env.snapshot, { kind: "resume", value }, options)
-}
-
-/** Resumes a serialized host continuation (`k.toBytes()`) by throwing `error` at the paused `Fx.perform` site. */
-export const throwHostContinuation = async <R>(
-  setup: Setup<R>,
-  bytes: Uint8Array,
-  error: unknown,
-  options?: RunOptions,
-): Promise<Result> => {
-  const env = decodeHostContinuation(keyOf(setup), bytes)
-  return runRestoredHostContinuation(setup, env.snapshot, { kind: "throw", error }, options)
-}
-
-/** Aborts a serialized host continuation (`k.toBytes()`), running its pending `finally` blocks and resource guards. */
-export const abortHostContinuation = async <R>(
-  setup: Setup<R>,
-  bytes: Uint8Array,
-  reason?: unknown,
-  options?: RunOptions,
-): Promise<void> => {
-  const env = decodeHostContinuation(keyOf(setup), bytes)
-  await runRestoredHostContinuation(setup, env.snapshot, { kind: "abort", reason }, options)
-}
-
-// Wraps a Promise returned by a host effect comodel into a blocking HostWork so `Fx.perform` stays colorless.
-const promiseToHostWork = (promise: Promise<unknown>): HostWork =>
-  new HostWork((_context, done) => {
-    let cancelled = false
-    promise.then(
-      (value) => {
-        if (!cancelled) done({ ok: true, value })
-      },
-      (error) => {
-        if (!cancelled) done({ ok: false, error })
-      },
-    )
-    return () => {
-      cancelled = true
-    }
-  })
-
-// Normalizes a host effect entry (Host.fn or plain function) into a blocking HostFn for colorless `Fx.perform`.
-const wrapHostEffect = (
-  entry: unknown,
-  adapt: ((value: unknown, call: Call) => unknown) | undefined,
-): HostFn<unknown> => {
-  const invoke = (args: ReadonlyArray<unknown>, call: Call): unknown => {
-    let res: unknown
-    if (entry instanceof HostFn) {
-      res = entry.run(args, call)
-    } else if (typeof entry === "function") {
-      res = (entry as (arg: unknown, call: Call) => unknown)(args[0], call)
-    } else {
-      throw new TypeError("Host effect handler must be a function or Host.fn.")
-    }
-    if (adapt !== undefined) res = adapt(res, call)
-    if (res instanceof Promise) return promiseToHostWork(res)
-    return res
-  }
-  return new HostFn(invoke, "sync", false, undefined, false, false)
-}
-
 // A new runtime for a run: intrinsics, the host globals, host effects, the program's bindings, `runtime.run`'s private
 // bindings, and its VM.
-const instantiate = <R>(
+/** @internal */
+export const instantiate = <R>(
   setup: Setup<R>,
   run: Run,
   bindings?: Readonly<Record<string, Json>>,
   privates?: PrivateBindings,
 ): Interpreter<R> => {
+  const ctx = new Interpreter<R>({ builtins: createBuiltins(), ...runOptions(setup, run, bindings, privates) })
+  if (roundTrip) ctx.vm.tripEvery = ROUND_TRIP_TICKS
+  ctx.vm.valueDepth = setup.limits.maxValueDepth ?? DEFAULT_VALUE_DEPTH
+  ctx.vm.markFunctions = setup.translate?.functions === "mark"
+  return ctx
+}
+
+// What binds a runtime to one run: the host globals and host effects made for it, its module names, its bindings,
+// `runtime.run`'s private bindings and the continuation key. Made for each run, so nothing in it outlives the run.
+const runOptions = <R>(
+  setup: Setup<R>,
+  run: Run,
+  bindings: Readonly<Record<string, Json>> | undefined,
+  privates?: PrivateBindings,
+): AttachOptions<R> => {
+  // Filled while the globals are made (`attach` reads both after `globals`).
   const effectValues: Array<readonly [string, Value]> = []
   const effectHandlers: Array<readonly [string, EffectHandler<unknown>]> = []
-  const ctx = new Interpreter<R>({
-    builtins: createBuiltins(),
-    logs: [],
+  return {
     modules: setup.modules,
     globals: (ctx) => {
       const programGlobals = setup.programGlobals?.(ctx) ?? []
@@ -550,7 +410,14 @@ const instantiate = <R>(
         if (handler instanceof EffectHandler) effectHandlers.push([name, handler])
         else tailEffects[name] = wrapHostEffect(handler, setup.adapt)
       }
-      const converted = hostGlobals(ctx, userGlobals ?? {}, setup.translate, setup.adapt, tailEffects)
+      const converted = hostGlobals(
+        ctx,
+        userGlobals ?? {},
+        setup.translate,
+        setup.adapt,
+        setup.limits.maxValueDepth,
+        tailEffects,
+      )
       effectValues.push(...converted.effects)
       return [...programGlobals, ...converted]
     },
@@ -568,10 +435,53 @@ const instantiate = <R>(
             ...privates.intrinsics.map(([name, intrinsic]) => [name, ctx.prelude.scope.get(intrinsic)] as const),
             ...(privates.input === undefined ? [] : [[privates.input[0], fromJson(ctx, privates.input[1])] as const]),
           ],
-  })
+  }
+}
+
+/**
+ * A runtime for a new run: one an earlier run of this runtime left clean (see `release`), bound to this run, or a new
+ * one. Nothing of the earlier run is left in it: `reset` dropped its state, and its built-ins are as made.
+ */
+const acquire = <R>(
+  setup: Setup<R>,
+  run: Run,
+  bindings?: Readonly<Record<string, Json>>,
+  privates?: PrivateBindings,
+): Interpreter<R> => {
+  const ctx = idleOf(setup)?.pop() as Interpreter<R> | undefined
+  if (ctx === undefined) return instantiate(setup, run, bindings, privates)
+  ctx.attach(runOptions(setup, run, bindings, privates))
   if (roundTrip) ctx.vm.tripEvery = ROUND_TRIP_TICKS
+  ctx.vm.valueDepth = setup.limits.maxValueDepth ?? DEFAULT_VALUE_DEPTH
+  ctx.vm.markFunctions = setup.translate?.functions === "mark"
   return ctx
 }
+
+// Idle runtimes a Runtime keeps; runs in flight past this many make their own and drop them after.
+const MAX_IDLE = 8
+
+/**
+ * Hands a run's runtime to the next run when its built-ins are as made, after dropping the run's own state. The caller
+ * checks that the run may hand it on at all (see `Running.execute`).
+ */
+const release = <R>(setup: Setup<R>, ctx: Interpreter<R>): void => {
+  const idle = idleOf(setup)
+  if (idle === undefined || idle.length >= MAX_IDLE || !ctx.clean) return
+  ctx.reset()
+  reuseRule.released?.(ctx as Interpreter<unknown>)
+  idle.push(ctx as Interpreter<unknown>)
+}
+
+/**
+ * The test suite's reuse mode: with `shared`, every runtime that reuses built-ins takes them from one list, so each
+ * test runs on built-ins earlier tests used; `released` sees each runtime handed on. Internal: only tests set them.
+ */
+export const reuseRule: {
+  shared: Array<Interpreter<unknown>> | undefined
+  released?: ((ctx: Interpreter<unknown>) => void) | undefined
+} = { shared: undefined }
+
+const idleOf = <R>(setup: Setup<R>) => (setup.idle === undefined ? undefined : (reuseRule.shared ?? setup.idle))
 
 /**
  * The round-trip test mode: at every host stop and every slice, which come every few loop back-edges and calls, a run's
@@ -595,6 +505,8 @@ export class Running<R> {
   private finished = false
   private suspended: Suspended | undefined
   private trips = 0
+  // Set once the body returned with no host call in flight: only then may the run hand its runtime on.
+  private settled = false
   // Checkpoints to let pass before the next round trip, so a large state is not saved at every one.
   private skip = 0
   private readonly started = Promise.withResolvers<void>()
@@ -633,7 +545,7 @@ export class Running<R> {
     this.ctx = ctx
     this.run_ = run
     this.driver = new Driver(ctx.vm, options?.context)
-    this.driver.onHostEffect = (stop, driverSignal) => this.runHostEffect(stop, options, driverSignal)
+    this.driver.onHostEffect = (stop, driverSignal, key) => this.runHostEffect(stop, options, driverSignal, key)
     if (roundTrip) this.driver.checkpoint = () => this.trip()
     this.startedAt = Date.now()
     return this.execute(options?.signal)
@@ -643,7 +555,8 @@ export class Running<R> {
     stop: { readonly opName: string; readonly arg: unknown; readonly handler: EffectHandler<unknown> },
     options: RunOptions | undefined,
     driverSignal: AbortSignal,
-  ): Promise<Completion | typeof CANCELLED> {
+    key: string,
+  ): Promise<Completion | typeof CANCELLED | typeof FINISHING> {
     // Reuse the same suspend-eligibility and idempotent-replay rules as `Running.save()` so restored
     // continuations never strand live `running` host calls!
     const blocking = this.driver.blocking(false)
@@ -659,10 +572,12 @@ export class Running<R> {
     for (const c of replayed) c.status = "queued"
     let snapshot: Snapshot
     try {
+      const limits = this.setup.limits
       snapshot = this.ctx.vm.capture({
         limits: {
-          timeoutMs: this.setup.limits.timeoutMs ?? null,
-          maxOutputBytes: this.setup.limits.maxOutputBytes ?? null,
+          timeoutMs: limits.timeoutMs ?? null,
+          maxOutputBytes: limits.maxOutputBytes ?? null,
+          ...(limits.maxValueDepth === undefined ? {} : { maxValueDepth: limits.maxValueDepth }),
         },
         activeMs: this.activeBefore + (Date.now() - this.startedAt),
         metadata: this.run_.metadata,
@@ -730,7 +645,7 @@ export class Running<R> {
     options?.signal?.addEventListener("abort", onAbort, { once: true })
 
     const call: Call = {
-      key: `${this.run_.id}:effect:${stop.opName}`,
+      key,
       suspending: () => false,
       signal: linked.signal,
       context: options?.context,
@@ -761,11 +676,11 @@ export class Running<R> {
       } else if (raw instanceof Promise) {
         workPromise = raw
       } else {
-        return normal(raw)
+        return this.finishHostEffect(raw)
       }
       const raced = await Promise.race([workPromise.then((v) => ({ done: true as const, v })), cancelled.then(() => ({ done: false as const }))])
       if (!raced.done) return CANCELLED
-      return normal(raced.v)
+      return this.finishHostEffect(raced.v)
     } catch (error) {
       if (linked.signal.aborted) return CANCELLED
       return abrupt(error)
@@ -773,6 +688,21 @@ export class Running<R> {
       driverSignal.removeEventListener("abort", onAbort)
       options?.signal?.removeEventListener("abort", onAbort)
     }
+  }
+
+  /**
+   * The run's result when a `Host.fx` handler answers it instead of resuming the program: the value crosses into the
+   * program as a host call's result does, then the VM copies it out as a returned value (`Vm.finishFromHostEffect`),
+   * within `limits.maxValueDepth`, so the result is the run's own copy, never the host's object.
+   */
+  private finishHostEffect(raw: unknown): Completion | typeof FINISHING {
+    let value: Value
+    try {
+      value = this.ctx.hosts!.fromHost(raw, "effect handler", undefined)
+    } catch (error) {
+      return abrupt(error)
+    }
+    return this.ctx.vm.finishFromHostEffect(value) ?? FINISHING
   }
 
   /**
@@ -810,12 +740,14 @@ export class Running<R> {
         if (outcome === SUSPENDED) return this.suspended!
         this.finished = true
         if (!outcome.ok) return failed(normalizeError(outcome.error))
+        const settled = driver.idle
         const result = (outcome.value as Json | undefined) ?? null
         const vm = this.ctx.vm
         returned = { value: result, warnings: () => vm.diagnostics() }
         // Host work the program left running is interrupted, not awaited.
         await driver.interrupt()
         const warnings = vm.diagnostics()
+        this.settled = settled
         return {
           ok: true,
           value: result,
@@ -863,7 +795,7 @@ export class Running<R> {
       (error: unknown) => ({ error }),
     )
     const first = await Promise.race([running, stopped.promise]).finally(() => {
-      clearTimeout(timer)
+      if (timer !== undefined) clearTimeout(timer)
       signal?.removeEventListener("abort", onAbort)
     })
     if (typeof first === "string") {
@@ -874,11 +806,14 @@ export class Running<R> {
       return this.bound(late)
     }
     if ("error" in first) {
-      if (first.error instanceof Interrupted) throw first.error
+      if (first.error instanceof Interrupted || first.error instanceof SnapshotError) throw first.error
       return this.bound(failed(normalizeError(first.error)))
     }
     // Only a cancelled run gives CANCELLED, and that is the other branch.
-    return this.bound(first.outcome as Outcome)
+    const outcome = first.outcome as Outcome
+    // A run that failed, was stopped, suspended or restored, or left host work running keeps its runtime to itself.
+    if (outcome.ok === true && this.settled && !this.resuming && this.trips === 0) release(this.setup, this.ctx)
+    return this.bound(outcome)
   }
 
   private bound(result: Outcome): Outcome {
@@ -915,7 +850,11 @@ export class Running<R> {
     const limits = this.setup.limits
     const saved = attempt(() =>
       vm.capture({
-        limits: { timeoutMs: limits.timeoutMs ?? null, maxOutputBytes: limits.maxOutputBytes ?? null },
+        limits: {
+          timeoutMs: limits.timeoutMs ?? null,
+          maxOutputBytes: limits.maxOutputBytes ?? null,
+          ...(limits.maxValueDepth === undefined ? {} : { maxValueDepth: limits.maxValueDepth }),
+        },
         activeMs: this.activeBefore + Date.now() - this.startedAt,
         metadata: this.run_.metadata,
         strict: false,
@@ -992,7 +931,7 @@ export const parseProgram = (
   code: string,
 ): { ok: true; program: Program; source: Source } | { ok: false; error: Diagnostic } => {
   try {
-    const program = parse(code, {
+    const program = BigIntLimitParser.parse(code, {
       ecmaVersion: "latest",
       sourceType: "script",
       allowReturnOutsideFunction: true,
@@ -1021,6 +960,31 @@ export const parseProgram = (
   }
 }
 
+const BIGINT_TOO_LARGE = "Maximum BigInt size exceeded"
+
+// Acorn makes a BigInt literal's value with the engine's BigInt(), which V8 allows far past the limit and Firefox and
+// Safari refuse with their own RangeError. Either way a literal past the limit fails to parse, at its start.
+type Tokenizer = { pos: number; value: unknown; raise(pos: number, message: string): never }
+type ReadNumber = (this: Tokenizer, arg: number | boolean) => void
+const BigIntLimitParser = Parser.extend((Base) => {
+  const Limited = class extends Base {}
+  const tokenizer = Limited.prototype as unknown as Record<"readNumber" | "readRadixNumber", ReadNumber>
+  for (const name of ["readNumber", "readRadixNumber"] as const) {
+    const read = tokenizer[name]
+    tokenizer[name] = function (arg) {
+      const start = this.pos
+      try {
+        read.call(this, arg)
+      } catch (error) {
+        if (error instanceof RangeError) this.raise(start, BIGINT_TOO_LARGE)
+        throw error
+      }
+      if (typeof this.value === "bigint" && !fitsBigIntSize(this.value)) this.raise(start, BIGINT_TOO_LARGE)
+    }
+  }
+  return Limited
+})
+
 // Acorn appends ` (line:column)` to its messages; its lines are 1-based and its columns 0-based.
 type AcornError = { readonly message: string; readonly loc: { readonly line: number; readonly column: number } }
 
@@ -1037,6 +1001,7 @@ const isAcornError = (error: SyntaxError): error is SyntaxError & AcornError => 
 const parseDiagnostic = (error: AcornError): Diagnostic => {
   const location = { line: error.loc.line, column: error.loc.column + 1 }
   const reason = error.message.replace(/ \(\d+:\d+\)$/, "")
+  if (reason === BIGINT_TOO_LARGE) return { kind: "ParseError", message: `RangeError: ${reason}${formatLocation(location)}`, location }
   const feature = reason === "Unexpected character '@'"
     ? "Decorators are not supported."
     : /^Private field '#/.test(reason)

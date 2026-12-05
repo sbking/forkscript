@@ -238,9 +238,9 @@ impl Vm {
             let o = &self.heap[cur as usize];
             if let Some(p) = o.props.prop(key) {
                 if p.flags & ACCESSOR == 0 {
-                    return p.value;
+                    return p.value();
                 }
-                let pair = p.value;
+                let pair = p.value();
                 return self.accessor_read(pair, Value::Obj(id), key);
             }
             match o.proto {
@@ -274,7 +274,7 @@ impl Vm {
                     .props
                     .prop(key)
                     .filter(|p| p.flags & ACCESSOR != 0)
-                    .map(|p| p.value);
+                    .map(|p| p.value());
             }
             cur = self.heap[c as usize].proto;
         }
@@ -294,7 +294,7 @@ impl Vm {
                     .props
                     .prop(key)
                     .filter(|p| p.flags & ACCESSOR != 0)
-                    .map(|p| p.value);
+                    .map(|p| p.value());
             }
             cur = self.heap[c as usize].proto;
         }
@@ -347,7 +347,7 @@ impl Vm {
             return None;
         }
         let key = self.atoms.lookup(&i.to_string())?;
-        self.heap[id as usize].props.get(key).copied()
+        self.heap[id as usize].props.get(key)
     }
 
     /// Element `i` of `id`'s prototypes, if one has it. An index never used as a key can still sit in an array
@@ -358,7 +358,7 @@ impl Vm {
             && let Some(key) = self.atoms.lookup(&i.to_string())
             && let Some(v) = self.heap[id as usize].props.get(key)
         {
-            return Some(*v);
+            return Some(v);
         }
         let proto = self.heap[id as usize].proto?;
         if let Some(key) = self.atoms.lookup(&i.to_string()) {
@@ -394,7 +394,7 @@ impl Vm {
                         }
                     }
                     // A typed array's element, read in place; out of range is undefined.
-                    Kind::Bytes(b) if b.elem != crate::builtins::bytes::Elem::ArrayBuffer => {
+                    Kind::Bytes(b) if b.elem.has_elements() && !b.elem.is_big() => {
                         let i = *n as usize;
                         if i as f64 == *n {
                             return Ok(b.num(self, i).map_or(Value::Undef, Value::Num));
@@ -553,26 +553,106 @@ impl Vm {
 
     // ---------- property writes ----------
 
-    /// Rejects storing `value` into `container` when `container` is reachable from it through data objects, as
-    /// the reference does, so a value never refers to itself. Opaque values (functions, promises, collections) end
-    /// the walk but still match.
+    #[cold]
     #[inline(never)]
-    pub fn reject_circular(
-        &mut self,
+    fn circular_error(&mut self, label: &str) -> Value {
+        let msg = format!("{label} contains a circular value.");
+        let p = self.realm.type_error_proto;
+        self.failure(p, &msg, crate::DiagnosticKind::InvalidDataValue)
+    }
+
+    fn reaches_container(&self, container: Id, start: Id) -> bool {
+        const INLINE: usize = 8;
+        if !matches!(
+            self.heap[start as usize].kind,
+            Kind::Array(_) | Kind::Arguments(_) | Kind::Ordinary | Kind::Error(_)
+        ) {
+            return false;
+        }
+        let mut pending = [0u32; INLINE];
+        let mut p_len = 1usize;
+        pending[0] = start;
+        let mut seen = [0u32; INLINE];
+        let mut s_len = 0usize;
+        while p_len > 0 {
+            p_len -= 1;
+            let id = pending[p_len];
+            if id == container {
+                return true;
+            }
+            if seen[..s_len].contains(&id) {
+                continue;
+            }
+            if s_len == INLINE {
+                return self.reaches_container_slow(container, id, &pending[..p_len], &seen);
+            }
+            seen[s_len] = id;
+            s_len += 1;
+            let o = &self.heap[id as usize];
+            let mut spill = false;
+            if let Kind::Array(items) | Kind::Arguments(items) = &o.kind {
+                for v in items {
+                    if let Value::Obj(child) = *v {
+                        if child == container {
+                            return true;
+                        }
+                        if p_len == INLINE {
+                            spill = true;
+                            break;
+                        }
+                        pending[p_len] = child;
+                        p_len += 1;
+                    }
+                }
+            } else if !matches!(o.kind, Kind::Ordinary | Kind::Error(_)) {
+                continue;
+            }
+            if !spill {
+                for p in &o.props.items {
+                    if p.flags & ACCESSOR == 0
+                        && let Value::Obj(child) = p.value()
+                    {
+                        if child == container {
+                            return true;
+                        }
+                        if p_len == INLINE {
+                            spill = true;
+                            break;
+                        }
+                        pending[p_len] = child;
+                        p_len += 1;
+                    }
+                }
+            }
+            if spill {
+                s_len -= 1;
+                return self.reaches_container_slow(
+                    container,
+                    id,
+                    &pending[..p_len],
+                    &seen[..s_len],
+                );
+            }
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reaches_container_slow(
+        &self,
         container: Id,
-        value: &Value,
-        label: &str,
-    ) -> Result<(), Value> {
-        let Value::Obj(start) = value else {
-            return Ok(());
-        };
-        let mut pending = vec![*start];
-        let mut seen = rustc_hash::FxHashSet::default();
+        current: Id,
+        rest_pending: &[Id],
+        prior_seen: &[Id],
+    ) -> bool {
+        let mut pending = Vec::with_capacity(rest_pending.len() + 16);
+        pending.extend_from_slice(rest_pending);
+        pending.push(current);
+        let mut seen: rustc_hash::FxHashSet<Id> = prior_seen.iter().copied().collect();
         while let Some(id) = pending.pop() {
             if id == container {
-                let msg = format!("{label} contains a circular value.");
-                let p = self.realm.type_error_proto;
-                return Err(self.failure(p, &msg, crate::DiagnosticKind::InvalidDataValue));
+                return true;
             }
             if !seen.insert(id) {
                 continue;
@@ -588,8 +668,40 @@ impl Vm {
                     .items
                     .iter()
                     .filter(|p| p.flags & ACCESSOR == 0)
-                    .filter_map(|p| p.value.as_obj()),
+                    .filter_map(|p| p.value().as_obj()),
             );
+        }
+        false
+    }
+
+    /// Rejects storing `value` into `container` when `container` is reachable from it through data objects, as
+    /// the reference does, so a value never refers to itself. Opaque values (functions, promises, collections) end
+    /// the walk but still match. An object nothing stored in an array or as a data property (`Obj::contained`) is
+    /// reachable only from itself, so the walk is skipped for it: every such store marks what it stores
+    /// (`Heap::mark_contained`).
+    #[inline(never)]
+    pub fn reject_circular(
+        &mut self,
+        container: Id,
+        value: &Value,
+        label: &str,
+    ) -> Result<(), Value> {
+        let Value::Obj(start) = value else {
+            return Ok(());
+        };
+        if *start == container {
+            return Err(self.circular_error(label));
+        }
+        if !self.heap.is_contained(container) {
+            #[cfg(debug_assertions)]
+            debug_assert!(
+                !self.reaches_container(container, *start),
+                "uncontained object {container} reached from {start}"
+            );
+            return Ok(());
+        }
+        if self.reaches_container(container, *start) {
+            return Err(self.circular_error(label));
         }
         Ok(())
     }
@@ -738,6 +850,7 @@ impl Vm {
         if matches!(self.heap[id as usize].kind, Kind::Promise(_)) && !self.has_key(id, key) {
             return Err(self.unawaited());
         }
+        self.heap.mark_contained(val);
         let flags = self.heap[id as usize].flags;
         let length = self.names.length;
         let index = self.atoms.index(key);
@@ -830,11 +943,11 @@ impl Vm {
             Some(i) => {
                 let p = &o.props.items[i];
                 if p.flags & ACCESSOR != 0 {
-                    let pair = p.value;
+                    let pair = p.value();
                     return self.accessor_write(pair, Value::Obj(id), key, val);
                 }
                 // A built-in accessor on the prototype itself: as the inherited one, its getter takes no write.
-                if matches!(p.value, Value::Uninit) {
+                if matches!(p.value(), Value::Uninit) {
                     let text = self.atoms.text(key).to_owned();
                     if id == self.realm.std.url && text != "origin" && text != "searchParams" {
                         return Err(crate::builtins::incompatible(
@@ -850,7 +963,7 @@ impl Vm {
                 }
                 self.guard(id, key);
                 let p = &mut self.heap[id as usize].props.items[i];
-                p.value = val;
+                p.set_value(val);
                 p.flags &= !PENDING_STACK;
             }
             None => {
@@ -908,7 +1021,7 @@ impl Vm {
         let mut cur = self.heap[id as usize].proto;
         while let Some(c) = cur {
             if let Some(p) = self.heap[c as usize].props.prop(key) {
-                if !matches!(p.value, Value::Uninit) {
+                if !matches!(p.value(), Value::Uninit) {
                     return None;
                 }
                 let text = self.atoms.text(key).to_owned();
@@ -950,7 +1063,8 @@ impl Vm {
         }
         if let (Value::Obj(id), Value::Num(n), Value::Num(x)) = (v, k, &val)
             && let Kind::Bytes(b) = &self.heap[*id as usize].kind
-            && b.elem != crate::builtins::bytes::Elem::ArrayBuffer
+            && b.elem.has_elements()
+            && !b.elem.is_big()
         {
             let b = **b;
             // A typed array's element, written in place; out of range writes nothing.
@@ -968,10 +1082,12 @@ impl Vm {
                 let i = *n as usize;
                 if i as f64 == *n && i < items.len() {
                     items[i] = val;
+                    self.heap.mark_contained(val);
                     return Ok(());
                 }
                 if i as f64 == *n && i == items.len() {
                     items.push(val);
+                    self.heap.mark_contained(val);
                     return Ok(());
                 }
             }
@@ -1006,6 +1122,30 @@ impl Vm {
     /// Defines an own enumerable data property, as object literals do.
     #[inline(never)]
     pub fn define(&mut self, id: Id, key: Atom, val: Value) {
+        self.heap.mark_contained(val);
+        let o = &mut self.heap[id as usize];
+        if matches!(o.kind, Kind::Ordinary) {
+            o.props.define_field(key, val);
+            self.guard(id, key);
+            return;
+        }
+        self.define_other(id, key, val);
+    }
+
+    /// Like `define`, when any object in `val` is already marked `contained`.
+    #[inline(never)]
+    pub(crate) fn define_marked(&mut self, id: Id, key: Atom, val: Value) {
+        let o = &mut self.heap[id as usize];
+        if matches!(o.kind, Kind::Ordinary) {
+            o.props.define_field(key, val);
+            self.guard(id, key);
+            return;
+        }
+        self.define_other(id, key, val);
+    }
+
+    #[inline(never)]
+    fn define_other(&mut self, id: Id, key: Atom, val: Value) {
         let index = self.atoms.index(key);
         let o = &mut self.heap[id as usize];
         if let (Kind::Array(items), Some(i)) = (&mut o.kind, index) {
@@ -1023,17 +1163,12 @@ impl Vm {
             }
             return;
         }
-        match o.props.find(key) {
-            Some(i) => {
-                o.props.items[i].value = val;
-                o.props.items[i].flags = DEFAULT_FLAGS;
-            }
-            None => o.props.push_new(key, val, DEFAULT_FLAGS),
-        }
+        o.props.define_field(key, val);
         self.guard(id, key);
     }
 
     pub fn define_hidden(&mut self, id: Id, key: Atom, val: Value) {
+        self.heap.mark_contained(val);
         self.heap[id as usize].props.insert(key, val, HIDDEN);
     }
 
@@ -1242,7 +1377,7 @@ impl Vm {
         let o = &self.heap[id as usize];
         match &o.kind {
             Kind::Array(_) if o.flags & SPARSE != 0 => match o.props.get(self.names.length) {
-                Some(Value::Num(n)) => *n as usize,
+                Some(Value::Num(n)) => n as usize,
                 _ => 0,
             },
             Kind::Array(items) => items.len(),
@@ -1272,7 +1407,7 @@ impl Vm {
             .props
             .items
             .iter()
-            .filter_map(|p| Some((self.atoms.index(p.key)? as usize, p.value)))
+            .filter_map(|p| Some((self.atoms.index(p.key)? as usize, p.value())))
             .collect();
         tail.sort_unstable_by_key(|(i, _)| *i);
         tail
@@ -1390,7 +1525,7 @@ impl Vm {
                     .items
                     .iter()
                     .filter(|p| p.flags & ENUMERABLE != 0 && p.key > SYM_LAST)
-                    .map(|p| (p.key, p.value))
+                    .map(|p| (p.key, p.value()))
                     .collect();
             }
         }
@@ -1586,6 +1721,9 @@ impl Vm {
                 }
                 let mut entries = self.own_entries(*id);
                 entries.extend(self.own_symbol_entries(*id));
+                self.heap[target as usize]
+                    .props
+                    .reserve_exact(entries.len().saturating_sub(excluded.len()));
                 for (k, v) in entries {
                     if !excluded.contains(&k) {
                         self.define(target, k, v);
@@ -1645,7 +1783,7 @@ impl Vm {
             Value::Bool(b) => *b,
             Value::Num(n) => *n != 0.0 && !n.is_nan(),
             Value::Str(s) => !self.atoms.get(*s).is_empty(),
-            Value::Big(id) => !num_traits::Zero::is_zero(self.big(*id)),
+            Value::Big(id) => !self.big_is_zero(*id),
             Value::Obj(_) | Value::Sym(_) => true,
             Value::Undef | Value::Null | Value::Uninit => false,
         }
@@ -1691,6 +1829,15 @@ impl Vm {
         s
     }
 
+    /// ToNumber of a binary operator's primitive operand: the reference's host operator refuses a symbol in its own
+    /// words, without the full stop of its ToNumber.
+    pub(crate) fn operand_number(&mut self, p: &Value) -> Result<f64, Value> {
+        if let Value::Sym(_) = p {
+            return Err(self.type_error("Cannot convert a symbol to a number"));
+        }
+        self.number_of(p)
+    }
+
     #[inline(never)]
     pub fn number_of(&mut self, v: &Value) -> Result<f64, Value> {
         Ok(match v {
@@ -1700,7 +1847,7 @@ impl Vm {
             Value::Null => 0.0,
             Value::Undef | Value::Uninit => f64::NAN,
             Value::Sym(_) => {
-                return Err(self.type_error("Cannot convert a symbol to a number"));
+                return Err(self.type_error("Cannot convert a symbol to a number."));
             }
             Value::Big(_) => {
                 return Err(self.type_error("Cannot convert a BigInt value to a number."));
@@ -1725,7 +1872,7 @@ impl Vm {
                     return Ok(self.char_strs[b'0' as usize + *n as usize]);
                 }
                 if self.atoms.bufs.len() >= crate::vm::MAX_STRINGS {
-                    self.out_of_memory();
+                    self.strings_full();
                 }
                 self.atoms.alloc_num(*n)
             }
@@ -1753,8 +1900,11 @@ impl Vm {
         })
     }
 
-    pub fn map_key(&mut self, v: &Value) -> MapKey {
-        match v {
+    /// `map_key` for a read (`get`, `has`, `delete`): `None` for a string no key was ever made of, which no Map or
+    /// Set holds, rather than interning it.
+    #[inline]
+    pub fn lookup_map_key(&self, v: &Value) -> Option<MapKey> {
+        Some(match v {
             Value::Undef | Value::Uninit => MapKey::Undef,
             Value::Null => MapKey::Null,
             Value::Bool(b) => MapKey::Bool(*b),
@@ -1766,10 +1916,19 @@ impl Vm {
                     n.to_bits()
                 })
             }
-            Value::Str(s) => MapKey::Str(self.atoms.intern_id(*s)),
+            Value::Str(s) => MapKey::Str(self.atoms.lookup(self.atoms.get(*s))?),
             // The interner gives each BigInt value one object.
             Value::Obj(id) | Value::Big(id) => MapKey::Obj(*id),
             Value::Sym(s) => MapKey::Sym(*s),
+        })
+    }
+
+    #[inline]
+    pub fn map_key(&mut self, v: &Value) -> MapKey {
+        match v {
+            Value::Str(s) => MapKey::Str(self.atoms.intern_id(*s)),
+            // Only a string's key can be missing.
+            _ => self.lookup_map_key(v).unwrap_or(MapKey::Undef),
         }
     }
 
@@ -1859,10 +2018,17 @@ impl Vm {
         self.primitive_of(v, hint)
     }
 
+    /// Whether freed string slots leave no room under `MAX_STRINGS`; out of line, as strings past it are rare.
+    #[cold]
+    #[inline(never)]
+    fn strings_at_limit(&self) -> bool {
+        self.atoms.at_limit(crate::vm::MAX_STRINGS)
+    }
+
     /// `Strings::concat_num`, counted against the strings a run may make.
     #[inline]
     fn concat_num(&mut self, s: StrId, n: f64, num_first: bool) -> Option<Value> {
-        if self.atoms.bufs.len() >= crate::vm::MAX_STRINGS {
+        if self.atoms.bufs.len() >= crate::vm::MAX_STRINGS && self.strings_at_limit() {
             return None;
         }
         self.atoms.concat_num(s, n, num_first).map(Value::Str)
@@ -1922,7 +2088,9 @@ impl Vm {
         if matches!(pa, Value::Big(_)) || matches!(pb, Value::Big(_)) {
             return self.big_binary(crate::conversion::code::ADD, &pa, &pb);
         }
-        Ok(Value::Num(self.number_of(&pa)? + self.number_of(&pb)?))
+        Ok(Value::Num(
+            self.operand_number(&pa)? + self.operand_number(&pb)?,
+        ))
     }
 
     /// The generic form of an operator fused with an immediate operand.
@@ -1947,7 +2115,7 @@ impl Vm {
                     };
                     return self.big_binary(c, &pa, &pb);
                 }
-                let (x, y) = (self.number_of(&pa)?, self.number_of(&pb)?);
+                let (x, y) = (self.operand_number(&pa)?, self.operand_number(&pb)?);
                 Value::Num(match op {
                     A::Sub => x - y,
                     A::Mul => x * y,
@@ -1985,8 +2153,8 @@ impl Vm {
         if matches!(pa, Value::Big(_)) || matches!(pb, Value::Big(_)) {
             return self.big_less_than(&pa, &pb);
         }
-        let x = self.number_of(&pa)?;
-        let y = self.number_of(&pb)?;
+        let x = self.operand_number(&pa)?;
+        let y = self.operand_number(&pb)?;
         if x.is_nan() || y.is_nan() {
             return Ok(None);
         }
@@ -2665,7 +2833,7 @@ impl Vm {
                 Ok(Some(match kind {
                     IterKind::Values => v,
                     IterKind::Keys => Value::Num(pos as f64),
-                    IterKind::Entries => self.new_array(vec![Value::Num(pos as f64), v]),
+                    IterKind::Entries => self.new_array_marked(vec![Value::Num(pos as f64), v]),
                 }))
             }
             Kind::MapIter { target, pos, kind } if direct => {
@@ -2684,7 +2852,11 @@ impl Vm {
                 Ok(Some(match kind {
                     IterKind::Keys => k,
                     IterKind::Values => v,
-                    IterKind::Entries => self.new_array(vec![k, v]),
+                    IterKind::Entries => {
+                        self.heap.mark_contained(k);
+                        self.heap.mark_contained(v);
+                        self.new_array_marked(vec![k, v])
+                    }
                 }))
             }
             Kind::StrIter { s, pos } if direct => {

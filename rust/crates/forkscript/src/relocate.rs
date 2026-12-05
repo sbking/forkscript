@@ -17,7 +17,7 @@
 //! What can't be copied (a crossing to the host in progress, a promise an `await` parks a coroutine on) makes the
 //! resume a TypeError before anything the program can see changed.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 
 use crate::effects::{
@@ -57,6 +57,9 @@ struct Cloner {
     arm: Vec<Id>,
     /// Coroutines made for copied async frames or cloned await reactions, freed again if the copy fails.
     coroutines: Vec<u32>,
+    /// The working state of the native loops the copied frames are paused in (see `native::loop_state`): each shot's
+    /// own, like its frames, even when the shots share the program's objects.
+    own: FxHashSet<Id>,
 }
 
 fn unsupported(vm: &mut Vm, what: &str) -> Value {
@@ -115,7 +118,7 @@ impl Cloner {
             && let Some(t) = &c.trail
             && let Some(o) = t.objs.get(&id)
         {
-            return o.clone();
+            return Obj::clone(o);
         }
         vm.heap[id as usize].clone()
     }
@@ -202,6 +205,8 @@ impl Cloner {
             | Kind::BigInt(_) => false,
             // Control state, each shot's own: a promise and the functions that settle it go together.
             _ if crate::worlds::is_control(&vm.heap, &image) => true,
+            // A paused native loop's working state, which the shot's copy of its frame goes on filling.
+            _ if self.own.contains(&id) => true,
             _ => self.isolate,
         };
         if !copy {
@@ -327,6 +332,35 @@ impl Cloner {
         mut made: Option<&mut Vec<(u32, Id)>>,
     ) -> Result<(), Value> {
         let mut cell_at = vec![false; s.stack.len()];
+        // Each loop's working state is known before any of the frames' references is relocated. Under `isolate: true`
+        // the copy takes it with everything else in the worlds.
+        if !self.isolate {
+            let first = match layout {
+                Layout::Park => 2,
+                Layout::Generator => s.frame.as_deref().map_or(0, |f| f.base),
+            };
+            let starts = s.frame.iter().map(|f| (&**f, first));
+            for (f, start) in starts.chain(s.above.iter().map(|f| (&**f, f.base + 2))) {
+                let Some(slots) = s.stack.get(start..) else {
+                    continue;
+                };
+                match f.kind {
+                    FrameKind::Native(op, sub) => {
+                        crate::native::loop_state(vm, op, sub, slots, &mut self.own)
+                    }
+                    // A `for...of` (or a destructuring) keeps the iterator it steps in the local `Op::GetIter` names.
+                    _ => {
+                        for op in f.func.code.iter() {
+                            if let crate::bytecode::Op::GetIter(at, _) = *op
+                                && let Some(it) = slots.get(at as usize).and_then(|v| v.obj())
+                            {
+                                crate::native::own_cursor(vm, it, &mut self.own);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mark = |f: &Frame, start: usize, cell_at: &mut Vec<bool>| {
             if matches!(f.kind, FrameKind::Native(..)) {
                 return;
@@ -349,6 +383,8 @@ impl Cloner {
             mark(f, f.base + 2, &mut cell_at);
             self.frame(vm, f, asyncs, made.as_deref_mut())?;
         }
+        // The copy and its source now both hold these strings: neither may grow one in place.
+        vm.unbuild_slots(&s.stack);
         let cells = vm.cells.len() as u64;
         for (i, slot) in s.stack.iter_mut().enumerate() {
             if cell_at[i] && slot.0 < cells {
@@ -374,7 +410,7 @@ impl Cloner {
 
     fn job(&mut self, vm: &mut Vm, j: &mut Job) -> Result<(), Value> {
         match j {
-            Job::Reaction(r, o) => {
+            Job::Reaction(r, o, _) => {
                 self.reaction(vm, r)?;
                 match o {
                     Ok(v) | Err(v) => *v = self.val(vm, *v)?,
@@ -525,6 +561,7 @@ impl Cloner {
         }
         worlds.sort_unstable();
         worlds.dedup();
+        vm.note_live_worlds(&worlds);
         c.worlds = worlds.into_boxed_slice();
         let mut pending = None;
         if let Some(t) = c.trail.as_deref_mut() {
@@ -535,7 +572,7 @@ impl Cloner {
                 let mut entries = Vec::with_capacity(objs.len());
                 for (id, image) in objs {
                     let n = self.obj(vm, id)?;
-                    entries.push((n, image));
+                    entries.push((n, std::sync::Arc::unwrap_or_clone(image)));
                 }
                 pending = Some(entries);
             }
@@ -583,9 +620,9 @@ impl Cloner {
             key: Id,
             img: Obj,
             pending: Vec<(Id, Obj)>,
-            done: FxHashMap<Id, Obj>,
+            done: crate::effects::Ordered<Id, std::sync::Arc<Obj>>,
         }
-        let mut root_done = FxHashMap::default();
+        let mut root_done = crate::effects::Ordered::default();
         let mut stack: Vec<TrailFrame> = Vec::new();
         loop {
             let next = match stack.last_mut() {
@@ -599,15 +636,15 @@ impl Cloner {
                             key,
                             img,
                             pending,
-                            done: FxHashMap::default(),
+                            done: crate::effects::Ordered::default(),
                         });
                     }
                     None => match stack.last_mut() {
                         Some(f) => {
-                            f.done.insert(key, img);
+                            f.done.insert(key, std::sync::Arc::new(img));
                         }
                         None => {
-                            root_done.insert(key, img);
+                            root_done.insert(key, std::sync::Arc::new(img));
                         }
                     },
                 }
@@ -619,10 +656,10 @@ impl Cloner {
                 }
                 match stack.last_mut() {
                     Some(parent) => {
-                        parent.done.insert(f.key, f.img);
+                        parent.done.insert(f.key, std::sync::Arc::new(f.img));
                     }
                     None => {
-                        root_done.insert(f.key, f.img);
+                        root_done.insert(f.key, std::sync::Arc::new(f.img));
                     }
                 }
             } else {
@@ -649,7 +686,8 @@ impl Cloner {
             o.proto = Some(self.obj(vm, p)?);
         }
         for p in o.props.items.iter_mut() {
-            p.value = self.val(vm, p.value)?;
+            let v = self.val(vm, p.value())?;
+            p.set_value(v);
         }
         match &mut o.kind {
             Kind::Ordinary
@@ -829,7 +867,7 @@ impl Cloner {
                 if let Kind::Continuation(c) = &image.kind {
                     vm.charge_heap(crate::heap::cont_bytes(c));
                 }
-                *vm.heap.raw_mut(n as usize) = image;
+                fill_copy(vm, n, image);
                 continue;
             }
             if let Some((n, s)) = self.cell_work.pop() {
@@ -840,7 +878,7 @@ impl Cloner {
             break;
         }
         for k in std::mem::take(&mut self.arm) {
-            vm.heap.arm(k);
+            vm.arm_trail(k);
         }
         Ok(())
     }
@@ -851,6 +889,35 @@ impl Cloner {
         for c in std::mem::take(&mut self.coroutines) {
             vm.free_coroutine(c);
         }
+    }
+}
+
+/// Fills copy `n`, which nothing could see yet, with `image` relocated, past the barrier.
+///
+/// - `contained` is set: the copy may sit in any container of its world, so the cycle walk (#209) never skips it.
+/// - `visit` is cleared: a resume from inside a `toJSON` callback must not copy the live walk's stamp.
+/// - A weak table is registered with the collector, so marking scans it and the weak sweep sweeps it (#155).
+/// - A host-function wrapper's table slot counts the copy, so sweeping one copy never reclaims a slot another still
+///   calls (`HostCtx::local_fn`).
+fn fill_copy(vm: &mut Vm, n: Id, mut image: Obj) {
+    image.contained = true;
+    image.visit = 0;
+    let weak = matches!(image.kind, Kind::WeakMap(_) | Kind::WeakSet(_));
+    if let Kind::Native {
+        f,
+        data: Value::Num(index),
+        ..
+    } = &image.kind
+        && std::ptr::fn_addr_eq(*f, crate::host::host_native as crate::vm::NativeFn)
+        && *index >= 0.0
+        && let Some(entry) = vm.host.functions.get_mut(*index as usize)
+        && entry.reclaimable
+    {
+        entry.copies += 1;
+    }
+    *vm.heap.raw_mut(n as usize) = image;
+    if weak {
+        vm.gc_new_weak(n);
     }
 }
 
@@ -936,6 +1003,7 @@ fn copy(
         cell_work: Vec::new(),
         arm: Vec::new(),
         coroutines: Vec::new(),
+        own: FxHashSet::default(),
     };
     if let Some((orig_outer, shot_outer)) = sub_outer {
         c.objs.insert(orig_outer, shot_outer);
@@ -1069,6 +1137,7 @@ pub(crate) fn template(vm: &mut Vm, k: Id) -> Result<Id, Value> {
     let hid = vm.alloc(Obj::new(None, Kind::Handler(Box::new(h))));
     vm.tag_obj(hid, root);
     let worlds = vm.worlds_mut().subtree(root);
+    vm.note_live_worlds(&worlds);
     let one_shot = flags & crate::effects::ONE_SHOT != 0;
     let proto = vm.realm.std.continuation;
     let cont = Cont {
@@ -1090,6 +1159,6 @@ pub(crate) fn template(vm: &mut Vm, k: Id) -> Result<Id, Value> {
     };
     let n = vm.alloc(Obj::new(Some(proto), Kind::Continuation(Box::new(cont))));
     vm.own_coroutines(n);
-    vm.heap.arm(n);
+    vm.arm_trail(n);
     Ok(n)
 }

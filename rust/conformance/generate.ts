@@ -3,7 +3,7 @@
 // Regenerates conformance/cases/<name>.json by running every <name>.js through the reference's language layer
 // (`Language.Runtime.make`).
 // Usage: bun conformance/generate.ts [reference] — the reference package directory, from the argument,
-// PSYCHOSCRIPT_REF, or by default the repository root.
+// FORKSCRIPT_REF, or by default the repository root.
 //
 // Host globals: only `tools`, the namespace of conformance/reference.ts (`tools.echo`, `tools.fail`, `tools.git.status`,
 // all async; any other path an async function that rejects with NotFound). No `modules`.
@@ -26,7 +26,7 @@ import { readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { reference, toolsGlobal } from "./reference.js"
 
-const ref = await reference(process.argv[2] ?? process.env.PSYCHOSCRIPT_REF)
+const ref = await reference(process.argv[2] ?? process.env.FORKSCRIPT_REF)
 const Effect = ref.Effect
 const tools = toolsGlobal(ref)
 

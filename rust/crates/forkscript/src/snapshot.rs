@@ -30,7 +30,7 @@ use crate::vm::{
 use crate::{DiagnosticKind, Json, Limits};
 
 /// Bumped whenever the shape of saved state changes.
-pub const FORMAT: u64 = 2;
+pub const FORMAT: u64 = 4;
 
 /// A run's saved state: plain JSON, with a `header` that says where it can resume. A state changed since it was saved
 /// is refused, by a hash of it in the header; the hash guards against damage, not forgery, so resume only states your
@@ -118,60 +118,165 @@ struct Natives {
     shape: u64,
 }
 
+/// A fresh VM with every lazy group made, and how many objects it had before them.
+fn image() -> (Vm, usize) {
+    let mut vm = Vm::new(
+        host::RunHost::bare(),
+        Limits::default(),
+        crate::strings::Strings::fresh(),
+    );
+    vm.setup();
+    let base = vm.heap.len();
+    for bit in 0..16 {
+        crate::builtins::ensure(&mut vm, 1 << bit);
+    }
+    (vm, base)
+}
+
+/// The natives made outside the image, with their names.
+fn named_natives() -> impl Iterator<Item = (&'static str, NativeFn)> {
+    host::snapshot_natives()
+        .into_iter()
+        .chain(crate::builtins::array::snapshot_natives())
+        .chain(crate::promise::snapshot_natives())
+        .chain(crate::effects::snapshot_natives())
+}
+
+/// Where the effect prototypes start in a state's `std` list: after upstream's built-ins (`bigint` at 16,
+/// `data_view` at 17, `crypto` at 18), so neither side's slots move when the other grows.
+const EFFECT_STD: usize = 19;
+
 fn natives() -> &'static Natives {
     static TABLE: OnceLock<Natives> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut vm = Vm::new(
-            host::RunHost::bare(),
-            Limits::default(),
-            crate::strings::Strings::new(),
-        );
-        vm.setup();
-        let base = vm.heap.len();
-        for bit in 0..16 {
-            crate::builtins::ensure(&mut vm, 1 << bit);
-        }
-        let host_list = host::snapshot_natives();
-        let mut host_natives: Vec<usize> = host_list.iter().map(|f| *f as usize).collect();
+        let (mut vm, base) = image();
+        let (names, mut list): (Vec<_>, Vec<NativeFn>) = named_natives().unzip();
+        let mut host_natives: Vec<usize> = host::snapshot_natives()
+            .iter()
+            .map(|(_, f)| *f as usize)
+            .collect();
         host_natives.push((crate::effects::host_effect_fn_retry as NativeFn) as usize);
-        let mut list: Vec<NativeFn> = Vec::new();
-        list.extend(host_list);
-        list.extend(crate::builtins::array::snapshot_natives());
-        list.extend(crate::promise::snapshot_natives());
-        list.extend(crate::effects::snapshot_natives());
         for o in vm.heap.iter() {
             if let Kind::Native { f, .. } = &o.kind {
                 list.push(*f);
             }
         }
+        // Numbered by position, not by address: an optimized build may fold natives with the same code into one
+        // address, which would renumber the ones after them. A native is saved as its address's first position.
         let mut index = FxHashMap::default();
-        let mut unique = Vec::new();
-        for f in list {
-            if let std::collections::hash_map::Entry::Vacant(e) = index.entry(f as usize) {
-                e.insert(unique.len() as u32);
-                unique.push(f);
-            }
+        for (i, f) in list.iter().enumerate() {
+            index.entry(*f as usize).or_insert(i as u32);
         }
-        let shape = hash(
-            format!(
-                "{FORMAT} {} {base} {} {:?}",
-                unique.len(),
-                vm.heap.len(),
-                vm.atoms.counts()
-            )
-            .as_bytes(),
-        );
-        Natives {
-            list: unique,
+        let mut natives = Natives {
+            list,
             index,
             core_heap: base,
             host_natives,
-            shape,
-        }
+            shape: 0,
+        };
+        natives.shape = shape(&mut vm, base, &natives, &names);
+        natives
     })
 }
 
-/// The build a snapshot belongs to: the package version and the shape of what the VM makes.
+/// A hash of what a snapshot refers to by position: the natives the heap doesn't hold and the native-frame steps, by
+/// name in order, then every string, atom, object, cell and global of `vm` (from `image`) and the code of the bytecode
+/// built-ins. Natives in the heap are named by their objects. Nothing in it is an address or in hash order, so a build
+/// hashes the same on every platform and profile. The `locale` feature makes the same image, and a state resumes under
+/// any locale provider, so it is not in it.
+fn shape(vm: &mut Vm, base: usize, natives: &Natives, names: &[&str]) -> u64 {
+    use std::io::Write;
+    crate::builtins::array::from_async_code(vm, false);
+    let vm = &*vm;
+    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+    let (bufs, atoms) = vm.atoms.counts();
+    for n in [
+        FORMAT,
+        base as u64,
+        natives.list.len() as u64,
+        bufs as u64,
+        atoms as u64,
+    ] {
+        h.n(n);
+    }
+    for name in names {
+        h.text(name);
+    }
+    // What a continuation names by position: effects' frame steps and flags, its payload version and its std slots.
+    for (name, n) in crate::effects::SHAPE {
+        h.text(name);
+        h.n(*n);
+    }
+    h.n(STD_SLOT_COUNT as u64);
+    // Writing to it can't fail.
+    for op in (0..).map_while(crate::native::NativeOp::from_code) {
+        let _ = write!(h, "{op:?},");
+    }
+    for id in 0..bufs {
+        h.text(vm.atoms.get(id as crate::strings::StrId));
+    }
+    for a in 0..atoms {
+        h.n(vm.atoms.atom_str(a as crate::strings::Atom) as u64);
+    }
+    let mut enc = Enc {
+        vm,
+        natives,
+        protos: FxHashMap::default(),
+    };
+    for o in vm.heap.iter() {
+        h.n(o.proto.map_or(u64::MAX, u64::from));
+        h.n(o.flags as u64);
+        h.n(o.props.items.len() as u64);
+        for p in o.props.items.iter() {
+            h.n(p.key as u64);
+            h.val(&p.value());
+            h.n(p.flags as u64);
+        }
+        match &o.kind {
+            Kind::Ordinary => h.n(0),
+            // Its number is its address's first position, which folding changes; its object names it.
+            Kind::Native {
+                data,
+                name,
+                length,
+                ctor,
+                ..
+            } => {
+                h.n(1);
+                h.val(data);
+                h.n(*name as u64);
+                h.n(*length as u64);
+                h.n(*ctor as u64);
+            }
+            k => {
+                h.n(2);
+                let saved = enc.kind(k).unwrap_or_else(|e| J::from(e.message));
+                let _ = serde_json::to_writer(&mut h, &saved);
+            }
+        }
+    }
+    let mut global_map: Vec<_> = vm.global_map.iter().collect();
+    global_map.sort_by_key(|(a, _)| **a);
+    for (a, v) in global_map {
+        h.n(*a as u64);
+        h.val(v);
+    }
+    for v in vm
+        .cells
+        .iter()
+        .map(|s| s.get())
+        .chain(vm.globals.iter().copied())
+        .chain(vm.consts.iter().copied())
+    {
+        h.val(&v);
+    }
+    for p in &vm.protos {
+        let _ = write!(h, "{:?}|{};", p.code, p.nlocals);
+    }
+    h.0
+}
+
+/// The build a snapshot belongs to: the package version and a hash of what its snapshots refer to by position.
 pub fn build_id() -> String {
     format!("{}+{:016x}", env!("CARGO_PKG_VERSION"), natives().shape)
 }
@@ -192,20 +297,53 @@ fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
 /// The hash of a state's JSON text, made as it is written: the header keeps it, so a state changed since (truncated,
 /// corrupted, edited) is refused before anything of it is read. It guards against damage, not forgery.
 fn state_hash(state: &J) -> String {
-    struct Fnv(u64);
-    impl std::io::Write for Fnv {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = fnv(self.0, bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     let mut h = Fnv(0xcbf2_9ce4_8422_2325);
     // Writing to it can't fail, and a `J` always serializes.
     let _ = serde_json::to_writer(&mut h, state);
     hex(h.0)
+}
+
+/// FNV-1a over what is written to it.
+struct Fnv(u64);
+
+impl std::io::Write for Fnv {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = fnv(self.0, bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Fnv {
+    /// A number at once, as FNV-1a takes a byte.
+    fn n(&mut self, n: u64) {
+        self.0 = (self.0 ^ n).wrapping_mul(0x0100_0000_01b3);
+    }
+
+    fn text(&mut self, s: &str) {
+        self.n(s.len() as u64);
+        self.0 = fnv(self.0, s.as_bytes());
+    }
+
+    /// A value as `val` saves it: a NaN as one, whatever its bits.
+    fn val(&mut self, v: &Value) {
+        let (tag, n) = match *v {
+            Value::Undef => (0, 0),
+            Value::Null => (1, 0),
+            Value::Bool(b) => (2, b as u64),
+            Value::Num(x) if x.is_nan() => (3, 0),
+            Value::Num(x) => (4, x.to_bits()),
+            Value::Str(s) => (5, s as u64),
+            Value::Obj(o) => (6, o as u64),
+            Value::Sym(s) => (7, s as u64),
+            Value::Big(b) => (8, b as u64),
+            Value::Uninit => (9, 0),
+        };
+        self.n(tag);
+        self.n(n);
+    }
 }
 
 fn hex(h: u64) -> String {
@@ -223,10 +361,16 @@ pub(crate) fn hosts_id(
             HostValue::Function(f) => {
                 text.push_str(label);
                 text.push_str(if f.snapshot.is_some() { "+;" } else { ";" });
+                for (k, item) in f.properties.iter() {
+                    shape(item, &format!("{label}.{k}"), text);
+                }
             }
-            HostValue::Durable(_) => {
+            HostValue::Durable(f) => {
                 text.push_str(label);
                 text.push_str("~;");
+                for (k, item) in f.properties.iter() {
+                    shape(item, &format!("{label}.{k}"), text);
+                }
             }
             HostValue::Namespace(_) => {
                 text.push_str(label);
@@ -310,6 +454,60 @@ fn vals(items: &[Value]) -> J {
     J::Array(items.iter().map(val).collect())
 }
 
+/// Encodes a call site: plain `offset` when in `Vm::code` (preserving the existing format),
+/// or `[offset, source]` when in a loaded named module.
+fn call_site(s: &Option<crate::bytecode::CallSite>) -> J {
+    match s {
+        None => J::Null,
+        Some(s) if s.is_program() => json!(s.offset()),
+        Some(s) => json!([s.offset(), s.source()]),
+    }
+}
+
+/// Where a rejection's reason was thrown, as `[offset, trace]` (or `[offset, trace, source]` for a module).
+fn thrown(t: &Option<Box<crate::object::Thrown>>) -> J {
+    match t {
+        Some(t) if t.source == 0 => json!([t.offset, t.trace]),
+        Some(t) => json!([t.offset, t.trace, t.source]),
+        None => J::Null,
+    }
+}
+
+/// A failure's stack lines, as the run writes them: at most 10 `    at` lines naming program or loaded module places,
+/// each name at most 200 characters. They reach a diagnostic's message, so a saved state can't make them anything else.
+fn trace_from(j: Option<&J>, modules: &[Arc<crate::bytecode::ModuleSource>]) -> R<Option<String>> {
+    let text = match j {
+        None | Some(J::Null) => return Ok(None),
+        Some(j) => string(j)?,
+    };
+    let max_name = modules
+        .iter()
+        .map(|m| m.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let max_line = 240usize.saturating_add(max_name);
+    let max_total = 4_000usize.saturating_add(max_name.saturating_mul(10));
+    let has_known_file = |line: &str| {
+        line.contains("<program>:")
+            || modules.iter().any(|m| {
+                line.match_indices(&*m.name)
+                    .any(|(i, _)| line[i + m.name.len()..].starts_with(':'))
+            })
+    };
+    let lines: Vec<&str> = text.split('\n').collect();
+    let valid = text.len() <= max_total
+        && lines.first() == Some(&"")
+        && lines.len() <= 11
+        && lines[1..].iter().all(|l| {
+            l.strip_prefix("    at ")
+                .is_some_and(|l| has_known_file(l) && l.chars().count() <= max_line)
+        });
+    if !valid {
+        return Err(invalid("a failure's stack is not stack lines."));
+    }
+    Ok(Some(text))
+}
+
 fn outcome(o: &Result<Value, Value>) -> J {
     match o {
         Ok(v) => json!(["ok", val(v)]),
@@ -369,12 +567,13 @@ fn cross(c: &crate::cross::Cross) -> J {
 /// What a capture needs to know beyond the VM.
 pub struct Capture<'c> {
     pub code: &'c str,
-    pub active_ms: u64,
+    pub active: std::time::Duration,
+    pub carried: crate::cpu::Carried,
 }
 
 struct Enc<'v> {
     vm: &'v Vm,
-    natives: &'static Natives,
+    natives: &'v Natives,
     protos: FxHashMap<usize, usize>,
 }
 
@@ -417,17 +616,24 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     };
     let state = enc.state(c).map_err(|e| Refusal::Other(e.message))?;
     let base = vm.snapshot_base;
-    let program = crate::run::compile(c.code, &mut crate::strings::Strings::new())
-        .map_err(|e| Refusal::Other(e.message))?;
+    // The run accepted its source when it started: it compiles again whatever its size.
+    let fresh = &mut crate::strings::Strings::fresh();
+    let program =
+        crate::run::compile(c.code, fresh, c.code.len()).map_err(|e| Refusal::Other(e.message))?;
     let limits = *vm.limits;
-    let metadata = vm.host.run.metadata();
+    // Deep metadata is saved flat: as plain JSON, it would pass the nesting limit of the JSON reader in `from_bytes`.
+    let (metadata, metadata_data) = vm.host.run.update_metadata(|m| {
+        let deep = nested_past(m, FLAT_METADATA);
+        let json = if deep { J::Null } else { m.to_json() };
+        (json, (deep || !well_formed(m)).then(|| data_value(m)))
+    });
     let mut header = json!({
         "build": build_id(),
         "hosts": hosts_id(&vm.host.globals, &vm.host.effects),
         "globalsHosts": hosts_id(&vm.host.globals, &[]),
         "runId": vm.host.run.id.get().cloned(),
-        "metadata": metadata.to_json(),
-        "metadataData": (!well_formed(&metadata)).then(|| host_value(&metadata.to_host())),
+        "metadata": metadata,
+        "metadataData": metadata_data,
         "source": {
             "code": c.code,
             "hash": hex(hash(c.code.as_bytes())),
@@ -437,19 +643,31 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
             "timeoutMs": limits.timeout_ms,
             "maxOutputBytes": limits.max_output_bytes,
         },
-        "budget": { "activeMs": c.active_ms },
+        "budget": {
+            "activeMs": c.active.as_millis() as u64,
+            "activeUs": c.active.as_micros() as u64,
+        },
         "base": base.json(),
         "state": state_hash(&state),
     });
     if let Some(n) = limits.max_heap_bytes {
         header["limits"]["maxHeapBytes"] = json!(n);
     }
+    // What the run spent besides its active time, in microseconds, so that a resume goes on from it (`cpu::Carried`):
+    // a round trip makes one, which would lose a stretch rounded to milliseconds.
+    let us = |d: std::time::Duration| json!(d.as_micros() as u64);
     // The run's time is its CPU time (`activeMs` too); a wall-clock run's header is as it always was.
     if limits.clock == crate::Clock::ThreadCpu {
         header["limits"]["clock"] = json!("threadCpu");
+        header["budget"]["totalUs"] = us(c.carried.total);
+        header["budget"]["waitedUs"] = us(c.carried.waited);
     }
     if let Some(ms) = limits.slice_ms {
         header["limits"]["sliceMs"] = json!(ms);
+        header["budget"]["stretchUs"] = us(c.carried.stretch);
+        if limits.clock == crate::Clock::ThreadCpu {
+            header["budget"]["stretchTotalUs"] = us(c.carried.stretch_total);
+        }
     }
     if let Some(n) = limits.max_value_depth {
         header["limits"]["maxValueDepth"] = json!(n);
@@ -481,8 +699,17 @@ impl Enc<'_> {
         global_map.sort_by_key(|(a, _)| **a);
         let host = self.host(c)?;
         let std = &vm.realm.std;
-        Ok(json!({
-            "strings": texts.iter().map(|(t, b)| json!([t, b])).collect::<Vec<_>>(),
+        let mut state = json!({
+            "strings": texts
+                .iter()
+                .map(|s| {
+                    if s.builtin {
+                        json!([s.text, s.builder, true])
+                    } else {
+                        json!([s.text, s.builder])
+                    }
+                })
+                .collect::<Vec<_>>(),
             "atoms": atoms,
             "cells": vm.cells[base.cells.min(vm.cells.len())..].iter().map(slot).collect::<Vec<_>>(),
             "changed": changed,
@@ -508,14 +735,32 @@ impl Enc<'_> {
             "lazyBuiltins": vm.lazy_builtins,
             "std": [std.regexp, std.date, std.uint8, std.buffer, std.text_encoder, std.text_decoder,
                     std.weak_map, std.weak_set, std.iterator_helper, std.uri_error, std.url, std.params,
-                    std.headers, std.loaded, std.array_buffer, std.typed, std.bigint, std.effect_op,
-                    std.continuation, std.shared_cell, std.resource_guard, std.delimited_scheduler,
-                    std.schedule_op],
+                    std.headers, std.loaded, std.array_buffer, std.typed, std.bigint, std.data_view, std.crypto,
+                    std.effect_op, std.continuation, std.shared_cell, std.resource_guard,
+                    std.delimited_scheduler, std.schedule_op],
             "world": vm.heap.world,
             "worlds": worlds_json(vm),
             "delimited": opt_id(vm.delimited),
             "host": host,
-        }))
+        });
+        // Only a session's state has one (`session.rs`).
+        if let Some(s) = &vm.session {
+            state["session"] = json!({ "exports": s.exports.as_ref().map(val) });
+        }
+        // Only runs that loaded named modules emit `modules`, keeping single-file snapshots unchanged.
+        if let Some(loaded) = vm.loaded_code.as_deref()
+            && !loaded.sources.is_empty()
+        {
+            state["modules"] = json!({
+                "sources": loaded
+                    .sources
+                    .iter()
+                    .map(|s| json!([&*s.name, &*s.code]))
+                    .collect::<Vec<_>>(),
+                "loads": loaded.loads,
+            });
+        }
+        Ok(state)
     }
 
     fn host(&mut self, _c: &Capture) -> R<J> {
@@ -540,7 +785,7 @@ impl Enc<'_> {
             .map(|f| {
                 let (name, length, own) = match &f.f {
                     Callee::Fn(hf) => (hf.name(), hf.length, hf.own_name),
-                    Callee::Durable(_) => ("", 0, false),
+                    Callee::Durable(_) | Callee::Local { .. } | Callee::Reclaimed => ("", 0, false),
                 };
                 json!([
                     f.label,
@@ -564,11 +809,12 @@ impl Enc<'_> {
             let args = J::Array(call.args.iter().map(host_value).collect());
             let start = match &call.kind {
                 CallKind::Idempotent => json!(["again"]),
-                CallKind::Durable(data, ..) => match data.lock().map(|d| d.clone()).unwrap_or(None)
-                {
-                    Some(data) => json!(["wait", host_value(&data.to_host())]),
-                    None => continue,
-                },
+                CallKind::Durable(data, ..) => {
+                    match data.lock().ok().and_then(|d| d.as_deref().map(data_value)) {
+                        Some(data) => json!(["wait", data]),
+                        None => continue,
+                    }
+                }
                 CallKind::Blocking => continue,
             };
             if !call.args.iter().all(plain_arg) {
@@ -578,7 +824,7 @@ impl Enc<'_> {
                     call.label
                 )));
             }
-            calls.push(json!([
+            let mut entry = json!([
                 start,
                 call.promise,
                 call.call,
@@ -586,8 +832,13 @@ impl Enc<'_> {
                 call.path.as_deref().map(texts),
                 args,
                 call.owner,
-                call.site
-            ]));
+                call_site(&call.site)
+            ]);
+            // A tag's raw strings, only for a call that has them.
+            if let (Some(raw), J::Array(entry)) = (&call.raw, &mut entry) {
+                entry.push(texts(raw));
+            }
+            calls.push(entry);
         }
         Ok(json!({
             "nextCall": h.next_call,
@@ -607,7 +858,7 @@ impl Enc<'_> {
             .props
             .items
             .iter()
-            .map(|p| json!([p.key, val(&p.value), p.flags]))
+            .map(|p| json!([p.key, val(&p.value()), p.flags]))
             .collect();
         Ok(json!([
             opt_id(o.proto),
@@ -639,6 +890,7 @@ impl Enc<'_> {
                 name,
                 length,
                 ctor,
+                ..
             } => {
                 let Some(i) = self.natives.index.get(&(*f as usize)).map(|&i| i as usize) else {
                     return Err(SnapshotError::new(
@@ -651,8 +903,20 @@ impl Enc<'_> {
             Kind::Error(f) => match f {
                 None => json!(["e", J::Null]),
                 // A host's failure keeps that it is one: its kind may be named like the language's.
-                Some(f) if f.host => json!(["e", [f.kind.name(), f.message, f.offset, true]]),
-                Some(f) => json!(["e", [f.kind.name(), f.message, f.offset]]),
+                Some(f) if f.source == 0 => {
+                    json!(["e", [f.kind.name(), f.message, f.offset, f.host, f.trace]])
+                }
+                Some(f) => json!([
+                    "e",
+                    [
+                        f.kind.name(),
+                        f.message,
+                        f.offset,
+                        f.host,
+                        f.trace,
+                        f.source
+                    ]
+                ]),
             },
             Kind::Promise(d) => {
                 let state = match &d.state {
@@ -668,7 +932,7 @@ impl Enc<'_> {
                         None => reaction(&sr.reaction),
                     })
                     .collect();
-                json!(["p", state, reactions])
+                json!(["p", state, reactions, call_site(&d.site), thrown(&d.thrown)])
             }
             Kind::Map(m) => json!(["m", map(m)]),
             Kind::Set(m) => json!(["s", map(m)]),
@@ -698,7 +962,7 @@ impl Enc<'_> {
             Kind::Bytes(b) => json!(["y", b.store, b.start, b.len, b.buffer, b.elem.code()]),
             Kind::Storage(data) => json!(["st", bytes_hex(data)]),
             // Hexadecimal converts in linear time either way; decimal is quadratic for large values.
-            Kind::BigInt(n) => json!(["bi", n.to_str_radix(16)]),
+            Kind::BigInt(n) => json!(["bi", n.to_big().to_str_radix(16)]),
             Kind::TextDecoder(d) => {
                 json!(["td", d.fatal, d.ignore_bom, bytes_hex(&d.queued), d.seen])
             }
@@ -808,7 +1072,8 @@ impl Enc<'_> {
                 let trail = match &c.trail {
                     None => J::Null,
                     Some(t) => {
-                        let mut objs: Vec<(&Id, &Obj)> = t.objs.iter().collect();
+                        let mut objs: Vec<(&Id, &Obj)> =
+                            t.objs.iter().map(|(id, o)| (id, &**o)).collect();
                         objs.sort_by_key(|(id, _)| **id);
                         let mut images = Vec::with_capacity(objs.len());
                         for (id, o) in objs {
@@ -959,7 +1224,7 @@ impl Enc<'_> {
 
     fn job(&self, j: &Job) -> J {
         match j {
-            Job::Reaction(r, o) => json!(["r", reaction(r), outcome(o)]),
+            Job::Reaction(r, o, t) => json!(["r", reaction(r), outcome(o), thrown(t)]),
             Job::Thenable {
                 promise,
                 thenable,
@@ -976,7 +1241,7 @@ impl Enc<'_> {
                 let (kind, message, suggestions) = f.parts();
                 json!([p, "fail", kind.name(), text(message), texts(suggestions)])
             }
-            Settlement::Lost(message, site) => json!([p, "lost", message, site]),
+            Settlement::Lost(message, site) => json!([p, "lost", message, call_site(site)]),
             Settlement::Host(h) => {
                 let Settled {
                     result,
@@ -984,25 +1249,35 @@ impl Enc<'_> {
                     owner,
                     site,
                 } = h.as_ref();
-                let (ok, v) = match result {
+                let (ok, v) = match &**result {
                     Ok(v) => (true, v),
                     Err(v) => (false, v),
                 };
                 let hooks = owner.as_deref().and_then(|o| self.vm.host.hooks(o));
-                let (hooked, data) = match (hooks, owner) {
+                let encoded = match (hooks, owner) {
                     (Some(hooks), Some(owner)) if ok && has_functions(v) => {
-                        (true, encode(&hooks, owner, v)?)
+                        Some(encode(&hooks, owner, v)?)
                     }
-                    _ => (false, v.clone()),
+                    _ => None,
                 };
+                let (hooked, data) = (encoded.is_some(), encoded.as_ref().unwrap_or(v));
                 // The reference saves a value with no data form (a live response) as a `Lost`, which can't cross into
                 // the program once the run resumes: the call fails there, at the place that names it.
-                if ok && let Some(at_label) = lost_path(&data, label) {
+                if ok && let Some(at_label) = lost_path(data, label) {
                     let message =
                         format!("{at_label} produced a Lost, which the program cannot hold.");
-                    return Ok(json!([p, "lost", message, site]));
+                    return Ok(json!([p, "lost", message, call_site(site)]));
                 }
-                json!([p, "host", ok, label, owner, hooked, host_value(&data), site])
+                json!([
+                    p,
+                    "host",
+                    ok,
+                    label,
+                    owner,
+                    hooked,
+                    host_value(data),
+                    call_site(site)
+                ])
             }
             Settlement::Interrupted => json!([p, "interrupted"]),
         })
@@ -1107,9 +1382,9 @@ fn hex_bytes(s: &str) -> R<Vec<u8>> {
 
 /// Each object of a fresh run's base, encoded, to see which ones the run changed.
 fn baseline(vm: &Vm, code: &str) -> R<Vec<J>> {
-    let mut atoms = crate::strings::Strings::new();
-    let program =
-        crate::run::compile(code, &mut atoms).map_err(|e| SnapshotError::new(e.message))?;
+    let mut atoms = crate::strings::Strings::fresh();
+    let program = crate::run::compile(code, &mut atoms, code.len())
+        .map_err(|e| SnapshotError::new(e.message))?;
     let h = &vm.host;
     let host = host::RunHost::new(
         h.globals.clone(),
@@ -1142,7 +1417,12 @@ fn has_functions(v: &HostValue) -> bool {
 /// The functions of a host value, in the order the VM wraps them when it copies the value in.
 fn collect_functions(v: &HostValue, out: &mut Vec<HostFunction>) {
     match v {
-        HostValue::Function(f) => out.push(f.clone()),
+        HostValue::Function(f) => {
+            out.push(f.clone());
+            f.properties
+                .iter()
+                .for_each(|(_, i)| collect_functions(i, out));
+        }
         HostValue::Array(items) => items
             .iter()
             .flatten()
@@ -1179,50 +1459,69 @@ fn plain(v: &HostValue) -> bool {
 
 /// A host value as saved: `["hv", node, ...]`, its nodes in preorder, where a container's node says how many children
 /// follow (an object's and an error's fields each as its key, then its value). It is one level of JSON however deep the
-/// value is, so reading it back neither recurses nor meets the JSON reader's nesting limit (see `host_value_from`).
-fn host_value(v: &HostValue) -> J {
-    let mut nodes = vec![J::from("hv")];
-    host_nodes(v, &mut nodes);
-    J::Array(nodes)
-}
-
-fn host_nodes(v: &HostValue, out: &mut Vec<J>) {
-    // Only containers recurse here; every other node is made apart, so each level's frame stays small (see
-    // `tests/value_depth.rs`).
-    match v {
-        HostValue::Array(items) => {
-            out.push(count_node("a", items.len()));
-            for item in items {
-                match item {
-                    Some(item) => host_nodes(item, out),
-                    None => out.push(hole_node()),
-                }
-            }
-        }
-        HostValue::Object(fields) => {
-            out.push(count_node("o", fields.len()));
-            field_nodes(fields, out);
-        }
-        HostValue::Map(entries) => {
-            out.push(count_node("m", entries.len()));
-            for (k, v) in entries {
-                host_nodes(k, out);
-                host_nodes(v, out);
-            }
-        }
-        HostValue::Set(items) => {
-            out.push(count_node("set", items.len()));
-            items.iter().for_each(|i| host_nodes(i, out));
-        }
-        HostValue::Error(e) => {
-            out.push(error_node(e));
-            if let Some(c) = &e.cause {
-                host_nodes(c, out);
-            }
-            field_nodes(&e.fields, out);
-        }
-        _ => out.push(scalar_node(v)),
+/// value is, so reading it back neither recurses nor meets the JSON reader's nesting limit (see `host_value_from`), and
+/// it is made without recursing, as a call's result is the host's and may nest at any depth until the program takes it.
+fn host_value<'v>(v: &'v HostValue) -> J {
+    enum Next<'v> {
+        Value(&'v HostValue),
+        Key(&'v crate::HostString),
+        Hole,
     }
+    let mut nodes = vec![J::from("hv")];
+    let mut next = vec![Next::Value(v)];
+    while let Some(n) = next.pop() {
+        let v = match n {
+            Next::Value(v) => v,
+            Next::Key(k) => {
+                nodes.push(text(k));
+                continue;
+            }
+            Next::Hole => {
+                nodes.push(hole_node());
+                continue;
+            }
+        };
+        let first = next.len();
+        let fields = |fields: &'v [(crate::HostString, HostValue)]| {
+            fields
+                .iter()
+                .flat_map(|(k, v)| [Next::Key(k), Next::Value(v)])
+        };
+        match v {
+            HostValue::Array(items) => {
+                nodes.push(count_node("a", items.len()));
+                next.extend(
+                    items
+                        .iter()
+                        .map(|i| i.as_ref().map_or(Next::Hole, Next::Value)),
+                );
+            }
+            HostValue::Object(f) => {
+                nodes.push(count_node("o", f.len()));
+                next.extend(fields(f));
+            }
+            HostValue::Map(entries) => {
+                nodes.push(count_node("m", entries.len()));
+                next.extend(
+                    entries
+                        .iter()
+                        .flat_map(|(k, v)| [Next::Value(k), Next::Value(v)]),
+                );
+            }
+            HostValue::Set(items) => {
+                nodes.push(count_node("set", items.len()));
+                next.extend(items.iter().map(Next::Value));
+            }
+            HostValue::Error(e) => {
+                nodes.push(error_node(e));
+                next.extend(e.cause.as_deref().map(Next::Value));
+                next.extend(fields(&e.fields));
+            }
+            _ => nodes.push(scalar_node(v)),
+        }
+        next[first..].reverse();
+    }
+    J::Array(nodes)
 }
 
 #[inline(never)]
@@ -1277,30 +1576,170 @@ fn scalar_node(v: &HostValue) -> J {
     }
 }
 
-fn field_nodes(fields: &[(crate::HostString, HostValue)], out: &mut Vec<J>) {
-    for (k, v) in fields {
-        out.push(text(k));
-        host_nodes(v, out);
+/// Where a host value holds a live response, named as the reference names what crosses: `label.key` in an object,
+/// `label[i]` in an array, `label` in a Map or Set. It looks without recursing, as the host's value may nest at any
+/// depth until the program takes it.
+fn lost_path(v: &HostValue, label: &str) -> Option<String> {
+    enum Step<'v> {
+        Index(usize),
+        Key(&'v crate::HostString),
+        Within,
+    }
+    // What is left to look in, depth first in order: each value with how deep it is and the step to it.
+    let mut next = vec![(v, 0, Step::Within)];
+    let mut path = Vec::new();
+    while let Some((v, depth, step)) = next.pop() {
+        path.truncate(depth);
+        path.push(step);
+        let first = next.len();
+        match v {
+            HostValue::Response(_) => {
+                let mut named = label.to_owned();
+                for step in &path {
+                    match step {
+                        Step::Index(i) => named.push_str(&format!("[{i}]")),
+                        Step::Key(k) => named.push_str(&format!(".{}", k.to_string_lossy())),
+                        Step::Within => {}
+                    }
+                }
+                return Some(named);
+            }
+            HostValue::Array(items) => next.extend(
+                items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| Some((item.as_ref()?, depth + 1, Step::Index(i)))),
+            ),
+            HostValue::Object(fields) => {
+                next.extend(fields.iter().map(|(k, v)| (v, depth + 1, Step::Key(k))));
+            }
+            HostValue::Map(entries) => {
+                for (k, v) in entries {
+                    next.push((k, depth + 1, Step::Within));
+                    next.push((v, depth + 1, Step::Within));
+                }
+            }
+            HostValue::Set(items) => {
+                next.extend(items.iter().map(|i| (i, depth + 1, Step::Within)))
+            }
+            _ => {}
+        }
+        next[first..].reverse();
+    }
+    None
+}
+
+/// How deep metadata is saved as plain JSON, well within the JSON reader's nesting limit of 128.
+const FLAT_METADATA: usize = 64;
+
+/// Whether data has containers with something in them nested more than `n` levels deep, looking no deeper.
+fn nested_past(d: &crate::Data, n: usize) -> bool {
+    use crate::Data;
+    match d {
+        Data::Array(items) if !items.is_empty() => {
+            n == 0 || items.iter().any(|i| nested_past(i, n - 1))
+        }
+        Data::Object(fields) if !fields.is_empty() => {
+            n == 0 || fields.iter().any(|(_, v)| nested_past(v, n - 1))
+        }
+        _ => false,
     }
 }
 
-/// Where a host value holds a live response, named as the reference names what crosses: `label.key` in an object,
-/// `label[i]` in an array, `label` in a Map or Set.
-fn lost_path(v: &HostValue, label: &str) -> Option<String> {
-    match v {
-        HostValue::Response(_) => Some(label.to_owned()),
-        HostValue::Array(items) => items
-            .iter()
-            .enumerate()
-            .find_map(|(i, item)| lost_path(item.as_ref()?, &format!("{label}[{i}]"))),
-        HostValue::Object(fields) => fields
-            .iter()
-            .find_map(|(k, v)| lost_path(v, &format!("{label}.{}", k.to_string_lossy()))),
-        HostValue::Map(entries) => entries
-            .iter()
-            .find_map(|(k, v)| lost_path(k, label).or_else(|| lost_path(v, label))),
-        HostValue::Set(items) => items.iter().find_map(|item| lost_path(item, label)),
-        _ => None,
+/// Data as saved: the nodes `host_value` writes for `d.to_host()`, made without recursing, so data of any depth (a
+/// run's metadata, a durable call's data, which the host makes) saves on any stack; `data_from` reads it back.
+fn data_value(d: &crate::Data) -> J {
+    use crate::Data;
+    enum Next<'d> {
+        Key(&'d crate::HostString),
+        Data(&'d Data),
+    }
+    let mut nodes = vec![J::from("hv")];
+    let mut next = vec![Next::Data(d)];
+    while let Some(n) = next.pop() {
+        match n {
+            Next::Key(k) => nodes.push(text(k)),
+            Next::Data(Data::Array(items)) => {
+                nodes.push(count_node("a", items.len()));
+                next.extend(items.iter().rev().map(Next::Data));
+            }
+            Next::Data(Data::Object(fields)) => {
+                nodes.push(count_node("o", fields.len()));
+                for (k, v) in fields.iter().rev() {
+                    next.push(Next::Data(v));
+                    next.push(Next::Key(k));
+                }
+            }
+            Next::Data(d) => nodes.push(scalar_node(&d.to_host())),
+        }
+    }
+    J::Array(nodes)
+}
+
+/// Data back from `data_value`, as `Data::from_host` reads the host value, without recursing or a depth limit.
+fn data_from(j: &J) -> R<crate::Data> {
+    use crate::Data;
+    enum Open {
+        Array(Vec<Data>, usize),
+        Object(
+            Vec<(crate::HostString, Data)>,
+            Option<crate::HostString>,
+            usize,
+        ),
+    }
+    let malformed = || invalid("a host value is malformed.");
+    let mut nodes = match j {
+        J::Array(a) if a.first().and_then(J::as_str) == Some("hv") => a[1..].iter(),
+        _ => return Err(malformed()),
+    };
+    let mut open: Vec<Open> = Vec::new();
+    loop {
+        let node = nodes.next().ok_or_else(malformed)?;
+        if let Some(Open::Object(_, key @ None, _)) = open.last_mut() {
+            *key = Some(text_from(node)?);
+            continue;
+        }
+        let tag = node.as_array().and_then(|a| a.first()).and_then(J::as_str);
+        let mut done = match tag {
+            Some("a" | "o") => match uint(at(node, 1)?)? as usize {
+                0 if tag == Some("a") => Data::Array(Vec::new()),
+                0 => Data::Object(Vec::new()),
+                n => {
+                    open.push(match tag {
+                        Some("a") => Open::Array(Vec::new(), n),
+                        _ => Open::Object(Vec::new(), None, n),
+                    });
+                    continue;
+                }
+            },
+            Some("m" | "set" | "e" | "hole") => return Err(malformed()),
+            _ => Data::from_host(&host_scalar(node)?),
+        };
+        // The data is complete: it goes into what holds it, which may be complete in turn.
+        loop {
+            let left = match open.last_mut() {
+                None if nodes.next().is_none() => return Ok(done),
+                None => return Err(malformed()),
+                Some(Open::Array(items, n)) => {
+                    items.push(done);
+                    *n -= 1;
+                    *n
+                }
+                Some(Open::Object(fields, key, n)) => {
+                    fields.push((key.take().ok_or_else(malformed)?, done));
+                    *n -= 1;
+                    *n
+                }
+            };
+            if left > 0 {
+                break;
+            }
+            done = match open.pop() {
+                Some(Open::Array(items, _)) => Data::Array(items),
+                Some(Open::Object(fields, ..)) => Data::Object(fields),
+                None => return Err(malformed()),
+            };
+        }
     }
 }
 
@@ -1443,6 +1882,11 @@ impl Open {
 /// A saved host value back (see `host_value`), without recursing. One nested deeper than any value a run may cross
 /// (`MAX_VALUE_DEPTH_LIMIT`) is refused, as using it would recurse that deep.
 fn host_value_from(j: &J) -> R<HostValue> {
+    host_value_within(j, crate::MAX_VALUE_DEPTH_LIMIT)
+}
+
+/// A saved host value back, refused when nested more than `deepest` levels.
+fn host_value_within(j: &J, deepest: usize) -> R<HostValue> {
     let malformed = || invalid("a host value is malformed.");
     let mut nodes = match j {
         J::Array(a) if a.first().and_then(J::as_str) == Some("hv") => a[1..].iter(),
@@ -1482,7 +1926,7 @@ fn host_value_from(j: &J) -> R<HostValue> {
         };
         let mut done = match opened {
             Some(o) if o.left() > 0 => {
-                if open.len() >= crate::MAX_VALUE_DEPTH_LIMIT {
+                if open.len() >= deepest {
                     return Err(invalid("a host value is nested too deeply."));
                 }
                 open.push(o);
@@ -1509,7 +1953,7 @@ fn host_value_from(j: &J) -> R<HostValue> {
     }
 }
 
-/// A host value that holds no others, as `host_nodes` saved it.
+/// A host value that holds no others, as `host_value` saved it.
 fn host_scalar(j: &J) -> R<HostValue> {
     Ok(match j {
         J::Null => HostValue::Null,
@@ -1635,7 +2079,50 @@ struct Dec<'p> {
     heap_len: usize,
     bufs_len: usize,
     protos: usize,
+    sources: Vec<Arc<crate::bytecode::ModuleSource>>,
     _p: std::marker::PhantomData<&'p ()>,
+}
+
+impl Dec<'_> {
+    fn source_id(&self, j: Option<&J>) -> R<u32> {
+        let Some(j) = j else {
+            return Ok(0);
+        };
+        if j.is_null() {
+            return Ok(0);
+        }
+        let id = u32_(j)?;
+        if id as usize > self.sources.len() {
+            return Err(invalid("a module source index is out of range."));
+        }
+        Ok(id)
+    }
+
+    fn call_site(&self, j: Option<&J>) -> R<Option<crate::bytecode::CallSite>> {
+        match j {
+            None | Some(J::Null) => Ok(None),
+            Some(J::Number(_)) => Ok(Some(crate::bytecode::CallSite::new(u32_(j.unwrap())?, 0))),
+            Some(J::Array(_)) => {
+                let j = j.unwrap();
+                Ok(Some(crate::bytecode::CallSite::new(
+                    u32_(at(j, 0)?)?,
+                    self.source_id(Some(at(j, 1)?))?,
+                )))
+            }
+            _ => Err(invalid("a call site is malformed.")),
+        }
+    }
+
+    fn thrown_from(&self, j: Option<&J>) -> R<Option<Box<crate::object::Thrown>>> {
+        match j {
+            None | Some(J::Null) => Ok(None),
+            Some(j) => Ok(Some(Box::new(crate::object::Thrown {
+                offset: opt_u32(at(j, 0)?)?,
+                source: self.source_id(j.get(2))?,
+                trace: trace_from(j.get(1), &self.sources)?,
+            }))),
+        }
+    }
 }
 
 impl Dec<'_> {
@@ -1669,7 +2156,7 @@ impl Dec<'_> {
                 }
                 t if t.starts_with('b') => {
                     let b = id(t)?;
-                    if b as usize >= self.heap_len {
+                    if crate::builtins::bigint::on_heap(b) && b as usize >= self.heap_len {
                         return Err(invalid("a BigInt reference is out of range."));
                     }
                     Value::Big(b)
@@ -1894,16 +2381,28 @@ impl Dec<'_> {
         })
     }
 
-    fn map(&self, vm: &mut Vm, j: &J) -> R<Box<OrderedMap>> {
+    fn map(&self, vm: &mut Vm, j: &J, weak: bool, unit_val: bool) -> R<Box<OrderedMap>> {
         let mut entries = Vec::new();
         let mut keys = Vec::new();
+        let mut seen = weak.then(rustc_hash::FxHashSet::default);
         for e in at(j, 1)?
             .as_array()
             .ok_or_else(|| invalid("a map is not a list."))?
         {
             let k = self.val(at(e, 1)?)?;
+            if weak && !matches!(k, Value::Obj(_)) {
+                return Err(invalid("a weak collection key is not an object."));
+            }
             let v = self.val(at(e, 2)?)?;
+            if unit_val && !matches!(v, Value::Undef) {
+                return Err(invalid("a weak set entry value is not undefined."));
+            }
             let key = vm.map_key(&k);
+            if let Some(seen) = &mut seen
+                && !seen.insert(key)
+            {
+                return Err(invalid("a weak collection contains a duplicate key."));
+            }
             keys.push(key);
             entries.push((uint(at(e, 0)?)?, vm.map_entry_key(key, k), v));
         }
@@ -1929,11 +2428,11 @@ impl Dec<'_> {
             .as_array()
             .ok_or_else(|| invalid("properties are not a list."))?
         {
-            items.push(Prop {
-                key: u32_(at(p, 0)?)?,
-                value: self.val(at(p, 1)?)?,
-                flags: u32_(at(p, 2)?)? as u8,
-            });
+            items.push(Prop::new(
+                u32_(at(p, 0)?)?,
+                self.val(at(p, 1)?)?,
+                u32_(at(p, 2)?)? as u8,
+            ));
         }
         let kind = self.kind(vm, at(j, 3)?)?;
         Ok(Obj {
@@ -1941,6 +2440,7 @@ impl Dec<'_> {
             props: Props::from_items(items),
             kind,
             flags,
+            contained: true,
             visit: 0,
         })
     }
@@ -2040,6 +2540,7 @@ impl Dec<'_> {
                     name: u32_(f(3)?)?,
                     length: u32_(f(4)?)? as u8,
                     ctor: boolean(f(5)?)?,
+                    fast: crate::builtins::string::fast_math_of(*native),
                 }
             }
             "b" => Kind::Bound(Box::new((
@@ -2053,8 +2554,10 @@ impl Dec<'_> {
                     kind: kind_named(&string(at(e, 0)?)?)?,
                     message: string(at(e, 1)?)?,
                     offset: opt_u32(at(e, 2)?)?,
+                    source: self.source_id(e.get(5))?,
                     site: Default::default(),
                     host: e.get(3).is_some_and(|h| h == &J::Bool(true)),
+                    trace: trace_from(e.get(4), &self.sources)?,
                 })),
             }),
             "p" => {
@@ -2086,12 +2589,25 @@ impl Dec<'_> {
                         }
                     })
                     .collect::<R<_>>()?;
-                Kind::Promise(Box::new(PromiseData { state, reactions }))
+                let site = self.call_site(f(3).ok())?;
+                let thrown = self.thrown_from(f(4).ok())?;
+                Kind::Promise(Box::new(PromiseData {
+                    state,
+                    reactions,
+                    site,
+                    thrown,
+                }))
             }
-            "m" => Kind::Map(self.map(vm, f(1)?)?),
-            "s" => Kind::Set(self.map(vm, f(1)?)?),
-            "wm" => Kind::WeakMap(self.map(vm, f(1)?)?),
-            "ws" => Kind::WeakSet(self.map(vm, f(1)?)?),
+            "m" => Kind::Map(self.map(vm, f(1)?, false, false)?),
+            "s" => Kind::Set(self.map(vm, f(1)?, false, false)?),
+            "wm" => {
+                vm.heap.weak = true;
+                Kind::WeakMap(self.map(vm, f(1)?, true, false)?)
+            }
+            "ws" => {
+                vm.heap.weak = true;
+                Kind::WeakSet(self.map(vm, f(1)?, true, true)?)
+            }
             "gen" => Kind::Generator(self.gen_state(vm, f(1)?)?),
             "ai" | "mi" | "xi" => {
                 let target = self.id(f(1)?)?;
@@ -2180,9 +2696,9 @@ impl Dec<'_> {
                     .then(|| num_bigint::BigInt::parse_bytes(digits.as_bytes(), 16))
                     .flatten()
                     .filter(|_| magnitude.bytes().all(|c| c.is_ascii_hexdigit()));
-                Kind::BigInt(Box::new(
-                    n.ok_or_else(|| invalid("a BigInt is malformed."))?,
-                ))
+                // One small enough for an id is never an object: a state that holds one is not one this wrote.
+                let n = n.and_then(crate::builtins::bigint::BigNum::heap_form);
+                Kind::BigInt(n.ok_or_else(|| invalid("a BigInt is malformed."))?)
             }
             "td" => Kind::TextDecoder(Box::new(crate::builtins::bytes::Decoder {
                 fatal: boolean(f(1)?)?,
@@ -2355,9 +2871,10 @@ impl Dec<'_> {
                             .as_array()
                             .ok_or_else(|| invalid("a continuation's trail is not a list."))?
                         {
-                            trail
-                                .objs
-                                .insert(self.id(at(o, 0)?)?, self.obj(vm, at(o, 1)?)?);
+                            trail.objs.insert(
+                                self.id(at(o, 0)?)?,
+                                std::sync::Arc::new(self.obj(vm, at(o, 1)?)?),
+                            );
                         }
                         for c in at(t, 1)?
                             .as_array()
@@ -2441,7 +2958,11 @@ impl Dec<'_> {
 
     fn job(&self, j: &J) -> R<Job> {
         Ok(match at(j, 0)?.as_str() {
-            Some("r") => Job::Reaction(self.reaction(at(j, 1)?)?, self.outcome(at(j, 2)?)?),
+            Some("r") => Job::Reaction(
+                self.reaction(at(j, 1)?)?,
+                self.outcome(at(j, 2)?)?,
+                self.thrown_from(j.get(3))?,
+            ),
             Some("t") => Job::Thenable {
                 promise: self.id(at(j, 1)?)?,
                 thenable: self.val(at(j, 2)?)?,
@@ -2474,7 +2995,8 @@ pub struct Restored {
     /// The shape of host globals only (without host effects), checked when hot-swapping `HostEffect` handlers.
     pub globals_hosts: String,
     pub limits: Limits,
-    pub active_ms: u64,
+    pub active: std::time::Duration,
+    pub carried: crate::cpu::Carried,
 }
 
 /// Reads a state's header, checking it belongs to this build and its source matches its hash; the run's setup then
@@ -2503,6 +3025,10 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
     let limits = field(header, "limits")?;
     let opt = |name: &str| field(limits, name).map(J::as_u64);
     let budget = field(header, "budget")?;
+    // Saved only where they apply, and not before this build: none is nothing spent.
+    let us = |name: &str| {
+        std::time::Duration::from_micros(budget.get(name).and_then(J::as_u64).unwrap_or(0))
+    };
     let hosts = string(field(header, "hosts")?)?;
     let globals_hosts = header
         .get("globalsHosts")
@@ -2513,7 +3039,7 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
         code,
         run_id: field(header, "runId")?.as_str().map(str::to_owned),
         metadata: match header.get("metadataData") {
-            Some(saved) if !saved.is_null() => crate::Data::from_host(&host_value_from(saved)?),
+            Some(saved) if !saved.is_null() => data_from(saved)?,
             _ => crate::Data::from_json(header.get("metadata").unwrap_or(&J::Null)),
         },
         hosts,
@@ -2537,8 +3063,22 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
                         .ok_or_else(|| invalid("the value depth is out of range."))?,
                 ),
             },
+            // Not saved: it bounds the source a run starts from, and a state brings its own.
+            max_source_bytes: None,
         },
-        active_ms: field(budget, "activeMs")?.as_u64().unwrap_or(0),
+        active: {
+            let active_ms = field(budget, "activeMs")?.as_u64().unwrap_or(0);
+            match budget.get("activeUs").and_then(J::as_u64) {
+                Some(us) => std::time::Duration::from_micros(us),
+                None => std::time::Duration::from_millis(active_ms).max(us("stretchUs")),
+            }
+        },
+        carried: crate::cpu::Carried {
+            stretch: us("stretchUs"),
+            stretch_total: us("stretchTotalUs"),
+            total: us("totalUs"),
+            waited: us("waitedUs"),
+        },
     })
 }
 
@@ -2570,7 +3110,15 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     // Strings first: values refer to them.
     let mut texts = Vec::new();
     for t in field_list(st, "strings")? {
-        texts.push((string(at(t, 0)?)?, boolean(at(t, 1)?)?));
+        let builtin = match t.as_array().and_then(|a| a.get(2)) {
+            Some(v) => boolean(v)?,
+            None => false,
+        };
+        texts.push(crate::strings::SavedStr {
+            text: string(at(t, 0)?)?,
+            builder: boolean(at(t, 1)?)?,
+            builtin,
+        });
     }
     // A freed atom is saved as null and restored as a free id.
     let atoms: Vec<Option<u32>> = field_list(st, "atoms")?
@@ -2585,13 +3133,67 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         .collect::<R<_>>()?;
     vm.atoms.restore(texts, atoms).map_err(invalid)?;
 
-    // Built-in code the run compiled (`Array.fromAsync`'s), after the program's, compiled again.
+    // Dynamically compiled code (`Array.fromAsync` and named modules), replayed in exact load order.
     let code = st
         .get("code")
         .map(usize_)
         .transpose()?
         .unwrap_or(vm.protos.len());
-    if code > vm.protos.len() {
+    let mut restored_sources: Vec<Arc<crate::bytecode::ModuleSource>> = Vec::new();
+    let mut pending_bigints: Vec<(usize, num_bigint::BigInt)> = Vec::new();
+    if let Some(mods) = st.get("modules") {
+        for pair in field_list(mods, "sources")? {
+            restored_sources.push(Arc::new(crate::bytecode::ModuleSource {
+                name: Arc::from(string(at(pair, 0)?)?),
+                code: Arc::from(string(at(pair, 1)?)?),
+            }));
+        }
+        let loads: Vec<Option<u32>> = field_list(mods, "loads")?
+            .iter()
+            .map(|entry| {
+                if entry.is_null() {
+                    Ok(None)
+                } else {
+                    let idx = u32_(entry)?;
+                    if idx as usize >= restored_sources.len() {
+                        return Err(invalid("a loaded module index is out of range."));
+                    }
+                    Ok(Some(idx))
+                }
+            })
+            .collect::<R<_>>()?;
+        vm.loaded_code = Some(Box::new(crate::vm::LoadedCodeState {
+            sources: restored_sources.clone(),
+            loads: Vec::with_capacity(loads.len()),
+        }));
+        for entry in loads {
+            match entry {
+                None => {
+                    if crate::builtins::array::from_async_code(vm, false).is_none() {
+                        return Err(invalid("built-in code failed to compile."));
+                    }
+                }
+                Some(idx) => {
+                    let src = &restored_sources[idx as usize];
+                    let mut mod_atoms = crate::strings::Strings::fresh();
+                    let program = crate::run::compile_module_program(
+                        &src.code,
+                        &mut mod_atoms,
+                        src.code.len(),
+                    )
+                    .map_err(|_| {
+                        SnapshotError::new(format!(
+                            "Module {} does not compile in this build, so it can't resume.",
+                            src.name
+                        ))
+                    })?;
+                    vm.restore_module(idx + 1, &program, &mod_atoms, &mut pending_bigints)
+                        .map_err(invalid)?;
+                    vm.loaded_code.get_or_insert_default().loads.push(Some(idx));
+                }
+            }
+        }
+    } else if code > vm.protos.len() {
         crate::builtins::array::from_async_code(vm, false);
     }
     if code != vm.protos.len() {
@@ -2604,6 +3206,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         heap_len: base.heap + rest.len(),
         bufs_len: vm.atoms.counts().0,
         protos: vm.protos.len(),
+        sources: restored_sources,
         _p: std::marker::PhantomData,
     };
     if vm.heap.len() != base.heap {
@@ -2625,6 +3228,20 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     for (i, o) in rest.iter().enumerate() {
         vm.heap[base.heap + i] = dec.obj(vm, o)?;
     }
+    // Every heap object is decoded; verify weak collection keys are not host namespaces (matching `weak_key`).
+    for o in vm.heap.iter() {
+        if let Kind::WeakMap(m) | Kind::WeakSet(m) = &o.kind {
+            for &(k, _) in m.iter() {
+                if let Value::Obj(kid) = k
+                    && matches!(vm.heap[kid as usize].kind, Kind::Namespace(_))
+                {
+                    return Err(invalid("a weak collection key cannot be a namespace."));
+                }
+            }
+        }
+    }
+    // The restored state may hold what this runtime made anew for the run, a host global's value.
+    vm.heap.mark_all_contained();
 
     let cells = field_list(st, "cells")?;
     vm.cells.truncate(base.cells);
@@ -2704,6 +3321,15 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
             }))
         }
     };
+    vm.session = match st.get("session") {
+        None => None,
+        Some(s) => Some(Box::new(crate::session::SessionState {
+            exports: match field(s, "exports")? {
+                J::Null => None,
+                j => Some(dec.val(j)?),
+            },
+        })),
+    };
     vm.rng = field(st, "rng")?
         .as_str()
         .and_then(|r| r.parse().ok())
@@ -2747,10 +3373,12 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         .get(15)
         .and_then(J::as_array)
         .ok_or_else(|| invalid("built-in prototypes are missing."))?;
-    for (i, t) in typed.iter().enumerate().take(5) {
+    for (i, t) in typed.iter().enumerate().take(realm.typed.len()) {
         realm.typed[i] = u32_(t)?;
     }
     realm.bigint = id(16)?;
+    realm.data_view = id(17)?;
+    realm.crypto = id(18)?;
     let heap_len = vm.heap.len();
     let opt = |i: usize| -> R<Id> {
         let id = std.get(i).map_or(Ok(0), u32_)?;
@@ -2759,20 +3387,21 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         }
         Ok(id)
     };
-    realm.effect_op = opt(17)?;
-    realm.continuation = opt(18)?;
-    realm.shared_cell = opt(19)?;
-    realm.resource_guard = opt(20)?;
-    realm.delimited_scheduler = opt(21)?;
-    realm.schedule_op = opt(22)?;
+    realm.effect_op = opt(EFFECT_STD)?;
+    realm.continuation = opt(EFFECT_STD + 1)?;
+    realm.shared_cell = opt(EFFECT_STD + 2)?;
+    realm.resource_guard = opt(EFFECT_STD + 3)?;
+    realm.delimited_scheduler = opt(EFFECT_STD + 4)?;
+    realm.schedule_op = opt(EFFECT_STD + 5)?;
     vm.delimited = match st.get("delimited") {
         Some(d) => dec.opt_id(d)?,
         None => None,
     };
-    restore_worlds(vm, st)?;
-    vm.recount_active_handlers();
     if !vm.intern_restored(base.heap) {
         return Err(invalid("a BigInt is saved twice."));
+    }
+    for (const_idx, n) in pending_bigints {
+        vm.consts[const_idx] = vm.big_val(n);
     }
 
     restore_host(vm, &dec, field(st, "host")?, base)?;
@@ -2781,6 +3410,10 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         let entry = restore_settlement(vm, &dec, i)?;
         vm.inbox.push_back(entry);
     }
+    // Last: everything restore itself allocates (interned BigInts, module constants, host wrappers) is the run's,
+    // world 0, and only then does the run's own allocation world come back.
+    restore_worlds(vm, st)?;
+    vm.recount_active_handlers();
     Ok(())
 }
 
@@ -2790,8 +3423,10 @@ fn worlds_json(vm: &Vm) -> J {
     let Some(w) = vm.heap.worlds.as_deref() else {
         return J::Null;
     };
-    let tagged = |tags: &[u32]| -> Vec<J> {
+    // Only live ids: a trimmed heap's or arena's tail (`drop_free_tail`) may leave stale zeros past the end.
+    let tagged = |tags: &[u32], len: usize| -> Vec<J> {
         tags.iter()
+            .take(len)
             .enumerate()
             .filter(|(_, t)| **t != 0)
             .map(|(i, t)| json!([i, t]))
@@ -2805,8 +3440,8 @@ fn worlds_json(vm: &Vm) -> J {
         .collect();
     json!({
         "parent": w.parent,
-        "obj": tagged(&w.obj),
-        "cell": tagged(&w.cell),
+        "obj": tagged(&w.obj, vm.heap.len()),
+        "cell": tagged(&w.cell, vm.cells.len()),
         "guards": guards,
     })
 }
@@ -2882,8 +3517,12 @@ fn reachable(vm: &Vm) -> Vec<bool> {
                         && !*s
                     {
                         *s = true;
-                        if let Value::Obj(id) | Value::Big(id) = self.vm.cells[c as usize].get() {
-                            self.see(Ref::Obj(id));
+                        match self.vm.cells[c as usize].get() {
+                            Value::Obj(id) => self.see(Ref::Obj(id)),
+                            Value::Big(id) if crate::builtins::bigint::on_heap(id) => {
+                                self.see(Ref::Obj(id))
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -2901,8 +3540,12 @@ fn reachable(vm: &Vm) -> Vec<bool> {
         w.see(crate::reach::Ref::Obj(id as Id));
     }
     crate::reach::roots(vm, &mut |r| w.see(r));
+    // Conservative: a `WeakMap` value counts as reached whether or not its key is. Judging a continuation held only
+    // as a weak value unreachable would leave its trail disarmed while a live branch can still resume it.
     while let Some(id) = w.work.pop() {
-        crate::reach::children(&vm.heap[id as usize], &mut |r| w.see(r));
+        let o = &vm.heap[id as usize];
+        crate::reach::head(o, &mut |r| w.see(r));
+        crate::reach::bulk_of::<false>(o, 0, usize::MAX, &mut |r| w.see(r));
     }
     w.seen
 }
@@ -2960,7 +3603,7 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
             Job::Thenable { env, .. } => {
                 env.is_none_or(|e| matches!(kind(e), Some(Kind::HandlerEnv(_))))
             }
-            Job::Reaction(r, _) => reaction_ok(r),
+            Job::Reaction(r, _, _) => reaction_ok(r),
         }
     };
     let bad = |what: &str| invalid(format!("{what} is malformed."));
@@ -3172,7 +3815,7 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                         ));
                     }
                     if let Some(t) = c.trail.as_deref() {
-                        embedded.extend(t.objs.values());
+                        embedded.extend(t.objs.values().map(|o| &**o));
                     }
                 }
             }
@@ -3303,7 +3946,7 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                     ));
                 }
                 if let Some(t) = c.trail.as_deref() {
-                    embedded.extend(t.objs.values());
+                    embedded.extend(t.objs.values().map(|o| &**o));
                 }
             }
             _ => {}
@@ -3336,12 +3979,13 @@ fn restore_worlds(vm: &mut Vm, st: &J) -> R<()> {
         return Err(invalid("the run's worlds are malformed."));
     }
     w.kids = vec![Vec::new(); n];
+    w.slot = vec![0; n];
     for x in 1..n {
         let p = w.parent[x];
         if p == crate::worlds::FREE_WORLD {
             w.free.push(x as u32);
         } else if (p as usize) < n {
-            w.kids[p as usize].push(x as u32);
+            w.link(x as u32, p);
         } else {
             return Err(invalid("a world's parent is out of range."));
         }
@@ -3379,6 +4023,15 @@ fn restore_worlds(vm: &mut Vm, st: &J) -> R<()> {
             if i as usize >= len {
                 return Err(invalid("a world's object or cell is out of range."));
             }
+            // The fresh runtime's objects and cells are the run's, shared by every world: never a branch's.
+            let floor = if cells {
+                vm.snapshot_base.cells
+            } else {
+                vm.snapshot_base.heap
+            };
+            if t != 0 && (i as usize) < floor {
+                return Err(invalid("a built-in is tagged with a world."));
+            }
             if cells {
                 w.set_cell(i, t);
             } else {
@@ -3414,6 +4067,7 @@ fn restore_worlds(vm: &mut Vm, st: &J) -> R<()> {
         }
     }
     vm.heap.worlds = Some(Box::new(w));
+    vm.unbuild_all();
     let reached = match check_effects(vm) {
         Ok(r) => r,
         Err(e) => {
@@ -3433,7 +4087,7 @@ fn restore_worlds(vm: &mut Vm, st: &J) -> R<()> {
         }
     }
     for k in to_arm {
-        vm.heap.arm(k);
+        vm.arm_trail(k);
     }
     Ok(())
 }
@@ -3453,17 +4107,16 @@ fn restore_settlement(vm: &mut Vm, dec: &Dec, j: &J) -> R<(Id, Settlement)> {
             let owner = opt_string(at(j, 4)?)?;
             let hooked = boolean(at(j, 5)?)?;
             let saved = at(j, 6)?;
-            let site = j.get(7).and_then(J::as_u64).map(|s| s as u32);
-            let mut v = host_value_from(saved)?;
+            let site = dec.call_site(j.get(7))?;
+            // What a call returned is the host's until the program takes it, and may nest at any depth: the program
+            // meets `max_value_depth` when it takes it, as it would have without a suspend.
+            let mut v = host_value_within(saved, usize::MAX)?;
             if hooked && let Some(owner) = &owner {
                 v = decode(vm, owner, v)?;
             }
             Settlement::host(if ok { Ok(v) } else { Err(v) }, label, owner, site)
         }
-        Some("lost") => Settlement::Lost(
-            string(at(j, 2)?)?,
-            j.get(3).and_then(J::as_u64).map(|s| s as u32),
-        ),
+        Some("lost") => Settlement::Lost(string(at(j, 2)?)?, dec.call_site(j.get(3))?),
         Some("interrupted") => Settlement::Interrupted,
         _ => return Err(invalid("a settlement is unknown.")),
     };
@@ -3537,6 +4190,8 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
             path,
             owner,
             installed,
+            reclaimable: false,
+            copies: 0,
         });
     }
     vm.host.suggestions.clear();
@@ -3581,7 +4236,7 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
                         vm.host.key(call)
                     )));
                 }
-                host::Start::Wait(crate::Data::from_host(&host_value_from(at(start, 1)?)?))
+                host::Start::Wait(crate::data::Kept(data_from(at(start, 1)?)?))
             }
             _ => return Err(invalid("a call in flight is unknown.")),
         };
@@ -3597,8 +4252,9 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
                 .map(host_value_from)
                 .collect::<R<_>>()?,
             owner: opt_string(at(c, 6)?)?,
-            site: at(c, 7)?.as_u64().map(|s| s as u32),
+            site: dec.call_site(c.get(7))?,
             start,
+            raw: c.get(8).map(texts_from).transpose()?,
         };
         vm.host.restarts.push(restart);
     }
@@ -3607,9 +4263,14 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
 
 /// The calls a resumed run restarts, in the order they were in flight, so their futures start on the run's executor.
 pub fn restart_calls(vm: &mut Vm) {
+    if vm.host.restarts.is_empty() {
+        return;
+    }
+    let span = vm.host_span();
     for r in std::mem::take(&mut vm.host.restarts) {
         host::restart(vm, r);
     }
+    vm.end_host_span(span);
 }
 
 // ---------- portable guest continuations (`k.toBytes()` / `Continuation.fromBytes()`) ----------
@@ -3619,7 +4280,12 @@ const MAX_CONTINUATION_RECORDS: usize = 200_000;
 const MAX_CONTINUATION_AUX: usize = 200_000;
 const MAX_CONTINUATION_COROS: usize = 50_000;
 const MAX_CONTINUATION_WORLDS: usize = 50_000;
-const STD_SLOT_COUNT: usize = 26;
+const STD_SLOT_COUNT: usize = 34;
+
+/// The version of a guest continuation's payload (`k.toBytes()`), inside its `FRKSEAL1` envelope. 2: upstream 0.2.1's
+/// state (inline BigInts, error sources and traces, promise sites, `std` slots for every typed array, `DataView` and
+/// `crypto`). It is in the build id too, so a build only ever reads its own.
+pub(crate) const CONTINUATION_VERSION: u64 = 2;
 
 /// Error returned by [`serialize_continuation`]: distinguishes `TypeError` from `RangeError`.
 pub(crate) enum ContSerErr {
@@ -3629,11 +4295,37 @@ pub(crate) enum ContSerErr {
 
 /// Cryptographic SHA-256 digest binding a guest continuation to the exact program source and template table
 /// (so same-width literal substitutions or reordered globals can never cross-restore).
+/// The run's loaded module sources, in load order (`source_id - 1`).
+fn loaded_sources(vm: &Vm) -> Vec<Arc<crate::bytecode::ModuleSource>> {
+    vm.loaded_code
+        .as_deref()
+        .map(|l| l.sources.clone())
+        .unwrap_or_default()
+}
+
 fn vm_program_digest(vm: &Vm) -> String {
     let code_bytes = vm.code.as_bytes();
     let code_len = (code_bytes.len() as u64).to_le_bytes();
     let tmpl_len = (vm.template_objs_ref().len() as u64).to_le_bytes();
-    bytes_hex(&crate::seal::sha256(&[&code_len, code_bytes, &tmpl_len]))
+    let Some(loaded) = vm.loaded_code.as_deref().filter(|l| !l.loads.is_empty()) else {
+        return bytes_hex(&crate::seal::sha256(&[&code_len, code_bytes, &tmpl_len]));
+    };
+    // Named modules (#159) append code a parked frame names by proto index: the digest covers each source and the
+    // order they were loaded in, so a continuation never binds to another module layout under a valid seal.
+    let mut parts: Vec<Vec<u8>> = vec![code_len.to_vec(), code_bytes.to_vec(), tmpl_len.to_vec()];
+    parts.push((loaded.sources.len() as u64).to_le_bytes().to_vec());
+    for src in &loaded.sources {
+        for text in [src.name.as_bytes(), src.code.as_bytes()] {
+            parts.push((text.len() as u64).to_le_bytes().to_vec());
+            parts.push(text.to_vec());
+        }
+    }
+    parts.push((loaded.loads.len() as u64).to_le_bytes().to_vec());
+    for load in &loaded.loads {
+        parts.push(load.map_or(u64::MAX, u64::from).to_le_bytes().to_vec());
+    }
+    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    bytes_hex(&crate::seal::sha256(&refs))
 }
 
 fn has_from_async_compiled(vm: &Vm) -> bool {
@@ -3641,24 +4333,24 @@ fn has_from_async_compiled(vm: &Vm) -> bool {
         return false;
     }
     let (ap, ck) = (vm.realm.array_proto, vm.names.constructor);
-    let Some(Value::Obj(array)) = vm.heap[ap as usize].props.get(ck).copied() else {
+    let Some(Value::Obj(array)) = vm.heap[ap as usize].props.get(ck) else {
         return false;
     };
     let Some(fk) = vm.atoms.lookup("fromAsync") else {
         return false;
     };
-    let Some(Value::Obj(callee)) = vm.heap[array as usize].props.get(fk).copied() else {
+    let Some(Value::Obj(callee)) = vm.heap[array as usize].props.get(fk) else {
         return false;
     };
     matches!(vm.native_data(callee), Value::Num(_))
 }
 
-fn std_slot_of(vm: &Vm, id: Id) -> Option<usize> {
-    if id == 0 {
-        return None;
-    }
+/// The built-in prototypes a continuation names by slot rather than copying: every lazy group's, so a continuation that
+/// touches one never duplicates it on restore. Upstream's typed arrays (all eleven), `DataView` and `crypto` are here
+/// as well as the effects group's.
+fn std_slots(vm: &Vm) -> [Id; STD_SLOT_COUNT] {
     let s = &vm.realm.std;
-    let slots = [
+    [
         s.regexp,
         s.date,
         s.uint8,
@@ -3678,6 +4370,12 @@ fn std_slot_of(vm: &Vm, id: Id) -> Option<usize> {
         s.typed[2],
         s.typed[3],
         s.typed[4],
+        s.typed[5],
+        s.typed[6],
+        s.typed[7],
+        s.typed[8],
+        s.typed[9],
+        s.typed[10],
         s.bigint,
         s.effect_op,
         s.continuation,
@@ -3685,43 +4383,23 @@ fn std_slot_of(vm: &Vm, id: Id) -> Option<usize> {
         s.resource_guard,
         s.delimited_scheduler,
         s.schedule_op,
-    ];
-    slots.iter().position(|&x| x == id)
+        s.data_view,
+        s.crypto,
+    ]
+}
+
+fn std_slot_of(vm: &Vm, id: Id) -> Option<usize> {
+    if id == 0 {
+        return None;
+    }
+    std_slots(vm).iter().position(|&x| x == id)
 }
 
 fn std_slot_get(vm: &Vm, slot: usize) -> Id {
-    let s = &vm.realm.std;
-    match slot {
-        0 => s.regexp,
-        1 => s.date,
-        2 => s.uint8,
-        3 => s.buffer,
-        4 => s.text_encoder,
-        5 => s.text_decoder,
-        6 => s.weak_map,
-        7 => s.weak_set,
-        8 => s.iterator_helper,
-        9 => s.uri_error,
-        10 => s.url,
-        11 => s.params,
-        12 => s.headers,
-        13 => s.array_buffer,
-        14 => s.typed[0],
-        15 => s.typed[1],
-        16 => s.typed[2],
-        17 => s.typed[3],
-        18 => s.typed[4],
-        19 => s.bigint,
-        20 => s.effect_op,
-        21 => s.continuation,
-        22 => s.shared_cell,
-        23 => s.resource_guard,
-        24 => s.delimited_scheduler,
-        25 => s.schedule_op,
-        _ => 0,
-    }
+    std_slots(vm).get(slot).copied().unwrap_or(0)
 }
 
+/// The lazy group that makes each slot of `std_slots`.
 fn std_slot_lazy_bit(slot: usize) -> u16 {
     use crate::builtins::*;
     match slot {
@@ -3731,9 +4409,11 @@ fn std_slot_lazy_bit(slot: usize) -> u16 {
         6..=8 => LAZY_COLLECTIONS,
         9 => 16,
         10..=12 => LAZY_WEB,
-        13..=18 => LAZY_TYPED,
-        19 => LAZY_BIGINT,
-        20..=25 => LAZY_EFFECTS,
+        13..=24 => LAZY_TYPED,
+        25 => LAZY_BIGINT,
+        26..=31 => LAZY_EFFECTS,
+        32 => LAZY_TYPED,
+        33 => LAZY_WEB,
         _ => 0,
     }
 }
@@ -3839,11 +4519,17 @@ impl<'v> ContEnc<'v> {
         if self.bigints.len() >= MAX_CONTINUATION_AUX {
             return Err(self.range("too many BigInts in continuation payload."));
         }
-        let Some(Kind::BigInt(n)) = self.vm.heap.get(id as usize).map(|o| &o.kind) else {
+        // An inline BigInt (`bigint::INLINE`) is no heap id: its value is in the id itself.
+        if crate::builtins::bigint::on_heap(id)
+            && !matches!(
+                self.vm.heap.get(id as usize).map(|o| &o.kind),
+                Some(Kind::BigInt(_))
+            )
+        {
             return Err(self.refuse("invalid BigInt reference."));
-        };
+        }
         let i = self.bigints.len();
-        self.bigints.push(n.to_str_radix(16));
+        self.bigints.push(self.vm.big(id).to_str_radix(16));
         self.big_map.insert(id, i);
         Ok(i)
     }
@@ -4025,7 +4711,9 @@ impl<'v> ContEnc<'v> {
 
     fn job_ref(&mut self, j: &Job) -> Result<J, ContSerErr> {
         Ok(match j {
-            Job::Reaction(r, o) => json!(["r", self.reaction_ref(r)?, self.outcome_ref(o)?]),
+            Job::Reaction(r, o, t) => {
+                json!(["r", self.reaction_ref(r)?, self.outcome_ref(o)?, thrown(t)])
+            }
             Job::Thenable {
                 promise,
                 thenable,
@@ -4167,7 +4855,7 @@ impl<'v> ContEnc<'v> {
         for p in &o.props.items {
             props.push(json!([
                 self.atom_ref(p.key)?,
-                self.val_ref(&p.value)?,
+                self.val_ref(&p.value())?,
                 p.flags
             ]));
         }
@@ -4207,6 +4895,7 @@ impl<'v> ContEnc<'v> {
                 name,
                 length,
                 ctor,
+                ..
             } => {
                 let ptr = *f as usize;
                 if self.natives.host_natives.contains(&ptr) {
@@ -4234,8 +4923,17 @@ impl<'v> ContEnc<'v> {
             }
             Kind::Error(f) => match f {
                 None => json!(["e", J::Null]),
-                Some(f) if f.host => json!(["e", [f.kind.name(), f.message, f.offset, true]]),
-                Some(f) => json!(["e", [f.kind.name(), f.message, f.offset]]),
+                Some(f) => json!([
+                    "e",
+                    [
+                        f.kind.name(),
+                        f.message,
+                        f.offset,
+                        f.host,
+                        f.trace,
+                        f.source
+                    ]
+                ]),
             },
             Kind::Promise(d) => {
                 let state = match &d.state {
@@ -4251,7 +4949,7 @@ impl<'v> ContEnc<'v> {
                         None => reactions.push(rj),
                     }
                 }
-                json!(["p", state, reactions])
+                json!(["p", state, reactions, call_site(&d.site), thrown(&d.thrown)])
             }
             Kind::Map(m) => json!(["m", self.map_ref(m)?]),
             Kind::Set(m) => json!(["s", self.map_ref(m)?]),
@@ -4467,7 +5165,8 @@ impl<'v> ContEnc<'v> {
                     match &c.trail {
                         None => J::Null,
                         Some(t) => {
-                            let mut objs_t: Vec<(&Id, &'v Obj)> = t.objs.iter().collect();
+                            let mut objs_t: Vec<(&Id, &'v Obj)> =
+                                t.objs.iter().map(|(id, o)| (id, &**o)).collect();
                             objs_t.sort_by_key(|(id, _)| **id);
                             let mut images = Vec::with_capacity(objs_t.len());
                             for (id, o) in objs_t {
@@ -4561,7 +5260,7 @@ pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, Con
             let h_settling = c
                 .trail
                 .as_deref()
-                .and_then(|t| t.objs.get(&c.handler))
+                .and_then(|t| t.objs.get(&c.handler).map(|o| &**o))
                 .or_else(|| vm.heap.get(c.handler as usize))
                 .and_then(|o| match &o.kind {
                     Kind::Handler(h) => h.async_settling,
@@ -4629,7 +5328,7 @@ pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, Con
                 &vm.heap[id as usize]
             } else {
                 enc.root_trail
-                    .and_then(|t| t.objs.get(&id))
+                    .and_then(|t| t.objs.get(&id).map(|o| &**o))
                     .unwrap_or(&vm.heap[id as usize])
             };
             enc.objs[idx] = enc.encode_obj(obj, Some(id))?;
@@ -4729,6 +5428,7 @@ pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, Con
 
     let payload = json!({
         "format": crate::seal::GUEST_CONTINUATION_DOMAIN,
+        "version": CONTINUATION_VERSION,
         "build": build_id(),
         "program": vm_program_digest(vm),
         "code": vm.protos.len(),
@@ -4753,11 +5453,12 @@ pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, Con
             json_bytes.len()
         )));
     }
-    Ok(crate::seal::seal(
+    crate::seal::seal(
         &vm.host.continuation_key,
         crate::seal::GUEST_CONTINUATION_DOMAIN,
         &json_bytes,
-    ))
+    )
+    .map_err(|e| ContSerErr::Type(format!("Continuation sealing failed: {e}")))
 }
 
 /// Maps local references in a decoded continuation payload into receiver VM arena indices.
@@ -4778,9 +5479,47 @@ struct ContDec<'a> {
     caller_world: u32,
     std_ids: [Id; STD_SLOT_COUNT],
     used_std_bits: std::cell::Cell<u16>,
+    /// The resuming run's loaded module sources: what a saved error, call site or trace may name.
+    sources: Vec<Arc<crate::bytecode::ModuleSource>>,
 }
 
 impl ContDec<'_> {
+    fn source_id(&self, j: Option<&J>) -> R<u32> {
+        match j {
+            None | Some(J::Null) => Ok(0),
+            Some(j) => {
+                let id = u32_(j)?;
+                if id as usize > self.sources.len() {
+                    return Err(invalid("a module source index is out of range."));
+                }
+                Ok(id)
+            }
+        }
+    }
+
+    fn call_site(&self, j: Option<&J>) -> R<Option<crate::bytecode::CallSite>> {
+        match j {
+            None | Some(J::Null) => Ok(None),
+            Some(j @ J::Number(_)) => Ok(Some(crate::bytecode::CallSite::new(u32_(j)?, 0))),
+            Some(j @ J::Array(_)) => Ok(Some(crate::bytecode::CallSite::new(
+                u32_(at(j, 0)?)?,
+                self.source_id(Some(at(j, 1)?))?,
+            ))),
+            _ => Err(invalid("a call site is malformed.")),
+        }
+    }
+
+    fn thrown_from(&self, j: Option<&J>) -> R<Option<Box<crate::object::Thrown>>> {
+        match j {
+            None | Some(J::Null) => Ok(None),
+            Some(j) => Ok(Some(Box::new(crate::object::Thrown {
+                offset: opt_u32(at(j, 0)?)?,
+                source: self.source_id(j.get(2))?,
+                trace: trace_from(j.get(1), &self.sources)?,
+            }))),
+        }
+    }
+
     fn proto_meta(&self, idx: usize) -> R<(usize, usize)> {
         if let Some(p) = self.protos.get(idx) {
             return Ok((p.code.len(), p.captures.len()));
@@ -5029,7 +5768,11 @@ impl ContDec<'_> {
 
     fn job(&self, j: &J) -> R<Job> {
         Ok(match at(j, 0)?.as_str() {
-            Some("r") => Job::Reaction(self.reaction(at(j, 1)?)?, self.outcome(at(j, 2)?)?),
+            Some("r") => Job::Reaction(
+                self.reaction(at(j, 1)?)?,
+                self.outcome(at(j, 2)?)?,
+                self.thrown_from(j.get(3))?,
+            ),
             Some("t") => Job::Thenable {
                 promise: self.id(at(j, 1)?)?,
                 thenable: self.val(at(j, 2)?)?,
@@ -5255,11 +5998,11 @@ impl ContDec<'_> {
             .as_array()
             .ok_or_else(|| invalid("object properties are not a list."))?
         {
-            items.push(Prop {
-                key: self.atom(at(p, 0)?)?,
-                value: self.val(at(p, 1)?)?,
-                flags: u32_(at(p, 2)?)? as u8,
-            });
+            items.push(Prop::new(
+                self.atom(at(p, 0)?)?,
+                self.val(at(p, 1)?)?,
+                u32_(at(p, 2)?)? as u8,
+            ));
         }
         let kind = self.kind(vm, at(j, 3)?, is_root, decoded_imgs)?;
         Ok(Obj {
@@ -5267,6 +6010,8 @@ impl ContDec<'_> {
             proto,
             kind,
             flags,
+            // Not on the wire: a decoded object may be in any container (#209), so it is walked.
+            contained: true,
             visit: 0,
         })
     }
@@ -5324,6 +6069,7 @@ impl ContDec<'_> {
                     name: self.atom(f(3)?)?,
                     length: u32_(f(4)?)? as u8,
                     ctor: boolean(f(5)?)?,
+                    fast: crate::builtins::string::fast_math_of(native),
                 }
             }
             "b" => Kind::Bound(Box::new((
@@ -5337,8 +6083,10 @@ impl ContDec<'_> {
                     kind: kind_named(&string(at(e, 0)?)?)?,
                     message: string(at(e, 1)?)?,
                     offset: opt_u32(at(e, 2)?)?,
+                    source: self.source_id(e.get(5))?,
                     site: Default::default(),
                     host: e.get(3).and_then(J::as_bool).unwrap_or(false),
+                    trace: trace_from(e.get(4), &self.sources)?,
                 })),
             }),
             "p" => {
@@ -5371,7 +6119,12 @@ impl ContDec<'_> {
                     };
                     reactions.push(sr);
                 }
-                Kind::Promise(Box::new(PromiseData { state, reactions }))
+                Kind::Promise(Box::new(PromiseData {
+                    state,
+                    reactions,
+                    site: self.call_site(f(3).ok())?,
+                    thrown: self.thrown_from(f(4).ok())?,
+                }))
             }
             "m" => Kind::Map(Box::new(self.map(vm, f(1)?)?)),
             "s" => Kind::Set(Box::new(self.map(vm, f(1)?)?)),
@@ -5649,7 +6402,10 @@ impl ContDec<'_> {
                                         ));
                                     }
                                     if let Some(imgs) = decoded_imgs {
-                                        trail.objs.insert(target_id, imgs[img_idx].clone());
+                                        trail.objs.insert(
+                                            target_id,
+                                            std::sync::Arc::new(imgs[img_idx].clone()),
+                                        );
                                     }
                                 }
                                 for c in at(t, 1)?.as_array().ok_or_else(|| {
@@ -5900,7 +6656,9 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
     .map_err(fail)?;
     let parsed: J =
         serde_json::from_slice(&plain).map_err(|e| fail(format!("not valid UTF-8 JSON ({e}).")))?;
-    if parsed.get("format").and_then(J::as_str) != Some(crate::seal::GUEST_CONTINUATION_DOMAIN) {
+    if parsed.get("format").and_then(J::as_str) != Some(crate::seal::GUEST_CONTINUATION_DOMAIN)
+        || parsed.get("version").and_then(J::as_u64) != Some(CONTINUATION_VERSION)
+    {
         return Err(fail("unsupported or malformed continuation format."));
     }
     let build = parsed.get("build").and_then(J::as_str).unwrap_or("");
@@ -6078,6 +6836,7 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
         caller_world: 0,
         std_ids: synthetic_std,
         used_std_bits: std::cell::Cell::new(0),
+        sources: loaded_sources(vm),
     };
 
     let mut staged_trail_imgs = Vec::with_capacity(trail_imgs_j.len());
@@ -6259,6 +7018,7 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
         caller_world,
         std_ids,
         used_std_bits: std::cell::Cell::new(0),
+        sources: loaded_sources(vm),
     };
 
     let mut decoded_trail_imgs = Vec::with_capacity(trail_imgs_j.len());
@@ -6321,6 +7081,7 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
     let mut conts_to_arm = Vec::new();
     for (i, (&oid, obj)) in obj_ids.iter().zip(decoded_objs).enumerate() {
         let is_cont = matches!(obj.kind, Kind::Continuation(_));
+        let weak = matches!(obj.kind, Kind::WeakMap(_) | Kind::WeakSet(_));
         let should_arm = match &obj.kind {
             Kind::Continuation(c) if c.trail.is_some() && !c.aborted() => {
                 i == root_idx || nested_armed_flags[i]
@@ -6328,6 +7089,10 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
             _ => false,
         };
         vm.heap[oid as usize] = obj;
+        // A decoded weak table is one marking must scan and the weak sweep sweep, like any made since it began.
+        if weak {
+            vm.gc_new_weak(oid);
+        }
         if is_cont {
             vm.own_coroutines(oid);
         }
@@ -6336,7 +7101,7 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
         }
     }
     for oid in conts_to_arm {
-        vm.heap.arm(oid);
+        vm.arm_trail(oid);
     }
 
     Ok(obj_ids[root_idx])
@@ -6725,5 +7490,188 @@ mod tests {
             (e.name.as_str(), e.message.as_str()),
             (Some("RangeError"), Some("too big"))
         );
+    }
+
+    #[test]
+    fn data_of_any_depth_saves_and_reads_back_without_recursing() {
+        use crate::Data;
+        // How deep the data is, taking it apart without recursing, as dropping it would.
+        fn depth_of(mut d: Data) -> (usize, Data) {
+            let mut n = 0;
+            while let Data::Array(mut items) = d {
+                d = items.pop().unwrap();
+                assert_eq!(items, [Data::Null]);
+                n += 1;
+            }
+            (n, d)
+        }
+        let leaf = || Data::Object(vec![("k".into(), Data::Bool(true))]);
+        let depth = 1_000_000;
+        let read = std::thread::Builder::new()
+            .stack_size(64 << 10)
+            .spawn(move || {
+                let mut d = leaf();
+                for _ in 0..depth {
+                    d = Data::Array(vec![Data::Null, d]);
+                }
+                let saved = data_value(&d);
+                assert_eq!(depth_of(d), (depth, leaf()));
+                depth_of(data_from(&saved).unwrap())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(read, (depth, leaf()));
+    }
+
+    #[test]
+    fn weak_collection_with_namespace_key_is_refused_on_restore() {
+        use std::sync::mpsc;
+
+        use crate::{Namespace, ProgramOptions, RunOutcome, Runtime};
+
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let rt = Runtime::make().globals(move |_| {
+            let tx = tx.clone();
+            [
+                (
+                    "ns",
+                    HostValue::Namespace(Namespace::new(
+                        |_| Ok(Vec::new()),
+                        |_| -> crate::Resolved { crate::Failure::missing("none").into() },
+                    )),
+                ),
+                (
+                    "pause",
+                    HostValue::Function(
+                        HostFunction::new_async(move |_, _| {
+                            let tx = tx.clone();
+                            async move {
+                                let _ = tx.send(());
+                                std::future::pending::<()>().await;
+                                Ok(HostValue::Undefined)
+                            }
+                        })
+                        .idempotent(),
+                    ),
+                ),
+            ]
+        });
+        let code = r#"
+            const wm = new WeakMap([[{}, 1]])
+            const ws = new WeakSet([{}])
+            const sub = ns.child
+            await pause()
+            return [wm.has(sub), ws.has(sub)]
+        "#;
+        let program = rt.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let outcome = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                rx.recv().unwrap();
+                suspender.suspend(None).unwrap();
+            });
+            let out = program.run_resumable().unwrap();
+            h.join().unwrap();
+            out
+        });
+        let RunOutcome::Suspended(saved) = outcome else {
+            panic!("expected suspend");
+        };
+        let base_heap = saved.state.0["header"]["base"][0].as_u64().unwrap();
+        let heap = saved.state.0["state"]["heap"].as_array().unwrap();
+        let ns_id = heap
+            .iter()
+            .enumerate()
+            .find_map(|(i, o)| (o[3][0].as_str() == Some("t")).then_some(base_heap + i as u64))
+            .expect("namespace object in snapshot");
+        for tag in ["wm", "ws"] {
+            let mut tampered = saved.state.clone();
+            let rest = tampered.0["state"]["heap"].as_array_mut().unwrap();
+            let obj = rest
+                .iter_mut()
+                .find(|o| o[3][0].as_str() == Some(tag))
+                .expect("weak collection in snapshot");
+            // Replace the key of entry 0 with the namespace object id.
+            obj[3][1][1][0][1] = val(&Value::Obj(ns_id as Id));
+            tampered.0["header"]["state"] = json!(state_hash(&tampered.0["state"]));
+            let err = rt
+                .resume(&tampered)
+                .err()
+                .expect("namespace key must be rejected");
+            assert!(
+                err.message.contains("cannot be a namespace"),
+                "{tag}: unexpected error: {}",
+                err.message
+            );
+        }
+    }
+
+    /// The shape `natives` keeps, of a fresh image `change` was applied to.
+    fn shape_of(change: impl FnOnce(&mut Vm)) -> u64 {
+        shape_with(change, natives())
+    }
+
+    fn shape_with(change: impl FnOnce(&mut Vm), natives: &Natives) -> u64 {
+        let (mut vm, base) = image();
+        change(&mut vm);
+        let names: Vec<_> = named_natives().map(|(name, _)| name).collect();
+        shape(&mut vm, base, natives, &names)
+    }
+
+    fn id_of(shape: u64) -> String {
+        format!("{}+{shape:016x}", env!("CARGO_PKG_VERSION"))
+    }
+
+    /// `Boolean.prototype.toString` and `valueOf` made the other way around: each at the other's id.
+    fn swap_boolean_methods(vm: &mut Vm) {
+        let proto = vm.realm.boolean_proto as usize;
+        let keys = [vm.atoms.lookup("toString"), vm.atoms.lookup("valueOf")].map(Option::unwrap);
+        let at = keys.map(|k| vm.heap[proto].props.find(k).unwrap());
+        let ids = at.map(|i| match vm.heap[proto].props.items[i].value() {
+            Value::Obj(id) => id,
+            _ => unreachable!(),
+        });
+        vm.heap[proto].props.items[at[0]].set_value(Value::Obj(ids[1]));
+        vm.heap[proto].props.items[at[1]].set_value(Value::Obj(ids[0]));
+        let first = std::mem::replace(
+            &mut vm.heap[ids[0] as usize],
+            Obj::new(None, Kind::Ordinary),
+        );
+        let second = std::mem::replace(&mut vm.heap[ids[1] as usize], first);
+        vm.heap[ids[0] as usize] = second;
+    }
+
+    #[test]
+    fn a_state_from_a_build_that_made_its_built_ins_in_another_order_is_refused() {
+        assert_eq!(id_of(shape_of(|_| {})), build_id());
+        let swapped = id_of(shape_of(swap_boolean_methods));
+        assert_ne!(swapped, build_id());
+        let state = Snapshot(json!({ "format": FORMAT, "header": { "build": swapped } }));
+        let message = header(&state).err().unwrap().message;
+        assert_eq!(
+            message,
+            format!(
+                "This state was saved by another forkscript build ({swapped}); this runtime is {}, so it can't resume it.",
+                build_id()
+            )
+        );
+    }
+
+    #[test]
+    fn the_build_id_holds_no_addresses() {
+        // Addresses change with the platform and the build profile, and an optimized build may fold natives with the
+        // same code into one: two images, at other addresses, hash the same, and so does one whose natives' addresses
+        // are all unknown.
+        let shape = shape_of(|_| {});
+        assert_eq!(shape, shape_of(|_| {}));
+        let unknown = Natives {
+            list: natives().list.clone(),
+            index: FxHashMap::default(),
+            core_heap: natives().core_heap,
+            host_natives: natives().host_natives.clone(),
+            shape: 0,
+        };
+        assert_eq!(shape, shape_with(|_| {}, &unknown));
     }
 }

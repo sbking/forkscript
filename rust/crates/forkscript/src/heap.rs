@@ -3,14 +3,18 @@
 //! share, so a measurement is the same on every platform and garbage never counts.
 //!
 //! - An object made by the run: `OBJECT_BYTES`, plus `PROPERTY_BYTES` per own property, plus `ELEMENT_BYTES` per
-//!   array element or argument (holes included), `ENTRY_BYTES` per Map, Set, WeakMap or WeakSet entry. A function's
-//!   `name` and `length` are part of it, an accessor's own object part of its property, and the program body's
-//!   function object, which the reference has none of, counts nothing.
+//!   array element or argument (holes included), `ENTRY_BYTES` per Map or Set entry, and `ENTRY_BYTES` per reachable
+//!   WeakMap or WeakSet entry whose key is reachable (ephemerons). A function's `name` and `length` are part of it,
+//!   an accessor's own object part of its property, and the program body's function object, which the reference has
+//!   none of, counts nothing.
 //! - A typed array's storage: one per byte, once for every view and `ArrayBuffer` that shares it.
 //! - What the fresh runtime made (built-ins, host globals, and the lazy groups of built-ins it sets up later) counts
 //!   nothing, though the objects the program stored on it do.
-//! - A string value: `STRING_BYTES` plus two per UTF-16 code unit, once per distinct text. Property keys count as part
-//!   of their property, an error's `stack` text as part of the error, and a built-in's own texts nothing.
+//! - A string value or dynamically interned property key: `STRING_BYTES` plus two per UTF-16 code unit, once per
+//!   live string allocation (`StrId`). Compile-time/built-in property keys count as part of their property, an error's
+//!   `stack` text as part of the error, and a built-in's own texts nothing.
+//! - A BigInt wider than 128 bits: `BIGINT_BYTES` plus one per magnitude byte (`bits.div_ceil(8)`), once per
+//!   distinct value (BigInts are interned). Smaller BigInts count nothing.
 //!
 //! Measuring walks the reachable heap (`reach.rs`), so it is paced by allocation: the run counts roughly what it
 //! allocated since the last measurement (objects and strings made, what concatenations copy, array contents, elements
@@ -19,14 +23,14 @@
 //! still live) and when the run ends. Over the limit, the run stops with `MemoryLimitExceeded`. When the
 //! measurements between the first and the last fall differs from the reference's; what each one finds is the same.
 
-use rustc_hash::FxHashSet;
+use rustc_hash::FxHashMap;
 
 use crate::DiagnosticKind;
 use std::sync::Arc;
 
 use crate::object::{Kind, Obj};
 use crate::reach::Ref;
-use crate::strings::Atom;
+use crate::strings::{Atom, StrId};
 use crate::value::{Id, Value};
 use crate::vm::Vm;
 
@@ -35,12 +39,15 @@ pub(crate) const PROPERTY_BYTES: u64 = 32;
 pub(crate) const ELEMENT_BYTES: u64 = 16;
 pub(crate) const ENTRY_BYTES: u64 = 32;
 pub(crate) const STRING_BYTES: u64 = 16;
+pub(crate) const BIGINT_BYTES: u64 = 16;
 /// What a unit of fuel is assumed to allocate, for growth nothing else counts (`push`, a property added).
 pub(crate) const FUEL_BYTES: u64 = 2;
 
-/// One run's pacing of measurements against its limit.
+/// One run's pacing of measurements against its limit, or at its waits for the host when it has none.
 pub(crate) struct HeapMeter {
-    pub(crate) limit: u64,
+    pub(crate) limit: Option<u64>,
+    /// Measures at the run's waits for the host too ([`Runtime::measure_heap`](crate::Runtime::measure_heap)).
+    waits: bool,
     /// Roughly what the run allocated since the last measurement.
     pub(crate) debt: u64,
     /// The last measurement, or `None` before the first one of a restored run.
@@ -52,20 +59,41 @@ pub(crate) struct HeapMeter {
 
 impl HeapMeter {
     fn due(&self) -> bool {
+        let Some(limit) = self.limit else {
+            return false;
+        };
         match self.live {
             None => true,
-            Some(live) => self.debt >= self.limit.saturating_sub(live).max(self.limit / 16),
+            Some(live) => self.debt >= limit.saturating_sub(live).max(limit / 16),
         }
+    }
+
+    /// At a wait for the host: once the run allocated a sixteenth of what it last reached, the pacing of a limit's
+    /// last stretch.
+    fn due_at_wait(&self) -> bool {
+        match self.live {
+            None => true,
+            Some(live) => self.debt > 0 && self.debt >= live / 16,
+        }
+    }
+
+    /// Charges any uncharged object growth up to `old_len` and resets the high-water mark after the collector frees
+    /// slots at the heap's end.
+    pub(crate) fn on_heap_truncate(&mut self, old_len: usize, new_len: usize) {
+        self.debt += old_len.saturating_sub(self.objects) as u64 * OBJECT_BYTES;
+        self.objects = new_len;
     }
 }
 
 impl Vm {
-    /// Starts pacing measurements once the run is set up, if it has a heap limit; a restored run measures at its
-    /// first safe point.
-    pub(crate) fn start_heap_meter(&mut self, restored: bool) {
-        self.heap_meter = self.limits.max_heap_bytes.map(|limit| {
+    /// Starts pacing measurements once the run is set up, if it has a heap limit or measures at its waits; a restored
+    /// run measures at its first safe point under a limit, else at its first wait.
+    pub(crate) fn start_heap_meter(&mut self, restored: bool, waits: bool) {
+        let limit = self.limits.max_heap_bytes;
+        self.heap_meter = (limit.is_some() || waits).then(|| {
             Box::new(HeapMeter {
                 limit,
+                waits,
                 debt: 0,
                 live: if restored { None } else { Some(0) },
                 objects: self.heap.len(),
@@ -74,21 +102,40 @@ impl Vm {
         });
     }
 
-    /// Runs `setup`, a lazy group's, noting the objects it makes as built-ins when the run has a heap limit.
+    /// Runs `setup`, a lazy group's, noting the objects and strings it makes as built-ins, meter or not: a state saved
+    /// without one may resume with one.
+    /// Runs `f` with what it allocates in the run's root world: something the run keeps once made (a cached module, a
+    /// host global made on first use) belongs to the run, not to the effect world that first asked for it, so every
+    /// continuation shot reaches the one the run has.
+    pub(crate) fn in_root_world<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
+        let world = std::mem::take(&mut self.heap.world);
+        let r = f(self);
+        self.heap.world = world;
+        r
+    }
+
     pub(crate) fn making_builtins(&mut self, setup: fn(&mut Vm)) {
         // Built-ins belong to the run, not to the effect world a program happens to name them in (see `effects.rs`).
         let world = std::mem::take(&mut self.heap.world);
-        if self.heap_meter.is_none() {
-            setup(self);
-            self.heap.world = world;
-            return;
-        }
-        let (len, free) = (self.heap.len(), self.gc.free_objects().to_vec());
+        let len = self.heap.len();
+        let outer = self.gc.record_made();
+        // Its strings go at the end, as built-in names do, so they are the ones past `str_len`: freed slots wait.
+        let str_len = self.atoms.bufs.len();
+        let str_free =
+            (!self.atoms.gc.free.is_empty()).then(|| std::mem::take(&mut self.atoms.gc.free));
         setup(self);
         self.heap.world = world;
-        let left = self.gc.free_objects().len().min(free.len());
-        self.lazy_builtins.extend_from_slice(&free[left..]);
+        if let Some(free) = str_free {
+            // Only a collection step frees strings, and steps run only at safe points, never inside setup.
+            debug_assert!(self.atoms.gc.free.is_empty());
+            self.atoms.gc.free = free;
+        }
+        let made = self.gc.made(outer);
+        self.lazy_builtins.extend(made);
         self.lazy_builtins.extend(len as Id..self.heap.len() as Id);
+        for id in str_len..self.atoms.bufs.len() {
+            self.atoms.set_builtin(id as StrId);
+        }
     }
 
     /// Charges the heap meter with `bytes` an instruction or built-in adds to an existing array or object, which
@@ -146,7 +193,7 @@ impl Vm {
     /// `v` among them, as they are as it ends.
     #[cold]
     pub(crate) fn heap_body_end(&mut self, v: Value) {
-        if self.fatal.is_some() {
+        if self.fatal.is_some() || !self.heap_limited() {
             return;
         }
         self.heap_charge(0);
@@ -155,27 +202,92 @@ impl Vm {
         self.pop();
     }
 
-    /// The run ended: what it leaves reachable, its value among it, is measured once more.
-    pub(crate) fn heap_final(&mut self) {
-        if self.fatal.is_none() && self.heap_meter.is_some() {
+    /// The run stopped to wait for the host: with [`Runtime::measure_heap`](crate::Runtime::measure_heap), measures
+    /// when it allocated enough since the last measurement, so [`Run::heap_bytes`](crate::Run::heap_bytes) stays
+    /// current for an idle run.
+    #[cold]
+    pub(crate) fn heap_wait(&mut self) {
+        if self.fatal.is_some()
+            || self.outcome.is_some()
+            || self.replay_meter.is_some()
+            || !self.heap_meter.as_deref().is_some_and(|m| m.waits)
+        {
+            return;
+        }
+        self.heap_charge(0);
+        if self
+            .heap_meter
+            .as_deref()
+            .is_some_and(HeapMeter::due_at_wait)
+        {
             self.heap_measure();
         }
+    }
+
+    /// The run ended: what it leaves reachable, its value among it, is measured once more against the limit.
+    pub(crate) fn heap_final(&mut self) {
+        if self.fatal.is_none() && self.heap_limited() {
+            self.heap_measure();
+        }
+    }
+
+    /// End of a `LiveSession::enter` call: charges arena growth, measures whenever the limit
+    /// could have been exceeded (including Rust-side `HostCtx::set` mutations), and updates
+    /// `measure_heap` waits when enabled.
+    pub(crate) fn heap_enter_end(&mut self) {
+        if self.fatal.is_some() || self.heap_meter.is_none() {
+            return;
+        }
+        self.heap_charge(0);
+        let over_estimate = self.heap_meter.as_deref().is_some_and(|m| {
+            m.due()
+                || m.limit.is_some_and(|limit| {
+                    m.live
+                        .is_none_or(|live| live.saturating_add(m.debt) > limit)
+                })
+        });
+        if over_estimate {
+            self.heap_measure();
+        } else {
+            self.heap_wait();
+        }
+    }
+
+    fn heap_limited(&self) -> bool {
+        self.heap_meter
+            .as_deref()
+            .is_some_and(|m| m.limit.is_some())
     }
 
     /// Measures the heap; over the limit, the run stops at its next check, which no handler sees.
     fn heap_measure(&mut self) {
         let bytes = measure(self);
+        self.host.run.set_heap_bytes(bytes);
         let Some(m) = self.heap_meter.as_deref_mut() else {
             return;
         };
         m.live = Some(bytes);
         m.debt = 0;
-        if bytes <= m.limit || self.fatal.is_some() {
+        let Some(limit) = m.limit else {
+            return;
+        };
+        if bytes <= limit || self.fatal.is_some() {
             return;
         }
-        let message = format!("Execution exceeded its memory limit of {} bytes.", m.limit);
+        let message = format!("Execution exceeded its memory limit of {limit} bytes.");
         self.fatal = Some((DiagnosticKind::MemoryLimitExceeded, message));
         self.stop_soon();
+    }
+}
+
+/// Size of a heap BigInt in the shared model, independent of internal storage: `BIGINT_BYTES` plus its
+/// magnitude in bytes once wider than 128 bits, else `0`.
+pub(crate) fn bigint_bytes(n: &crate::builtins::bigint::BigNum) -> u64 {
+    match n {
+        crate::builtins::bigint::BigNum::Large(b) if b.bits() > 128 => {
+            BIGINT_BYTES + b.bits().div_ceil(8)
+        }
+        _ => 0,
     }
 }
 
@@ -186,8 +298,9 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
         objects: vec![false; vm.heap.len()],
         cells: vec![false; vm.cells.len()],
         strings: vec![false; vm.atoms.bufs.len()],
-        texts: FxHashSet::default(),
+        atoms: vec![false; vm.atoms.atom_str.len()],
         work: Vec::new(),
+        weak: Vec::new(),
         bytes: 0,
     };
     crate::reach::roots_but(vm, true, &mut |r| w.see(r));
@@ -203,42 +316,99 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
             *b = true;
         }
     }
-    while let Some(id) = w.work.pop() {
-        let o = &vm.heap[id as usize];
-        if (id as usize) < base || own[id as usize - base] {
-            // A built-in: what the program stored on it counts, its own names and texts do not.
-            crate::reach::children(o, &mut |r| {
-                if !matches!(r, Ref::Str(_)) {
-                    w.see(r)
+    // O(N + E) ephemeron fixpoint: each reachable `WeakMap` is scanned once, parking values whose keys are not yet
+    // visited in `waiting` and releasing them as soon as their key is popped.
+    let mut scanned_weak = 0;
+    let mut waiting: FxHashMap<Id, Vec<Value>> = FxHashMap::default();
+    loop {
+        while let Some(id) = w.work.pop() {
+            if !waiting.is_empty()
+                && let Some(vals) = waiting.remove(&id)
+            {
+                for v in vals {
+                    w.value(v);
                 }
-            });
-            continue;
-        }
-        w.bytes += object_bytes(vm, o);
-        // A typed array's storage counts once, whole, however many views and `ArrayBuffer`s share it.
-        if let Kind::Storage(data) = &o.kind {
-            w.bytes += data.len() as u64;
-        }
-        // What a continuation keeps outside the arenas: its frames, its worlds and its trail's before-images (whose
-        // references the walk follows to the objects themselves, counted once there).
-        if let Kind::Continuation(c) = &o.kind {
-            w.bytes += cont_bytes(c);
-        }
-        // An error's `stack` text counts as part of the error, a function's `name` and `length` as part of it.
-        let skip: &[Option<&Atom>] = match &o.kind {
-            Kind::Error(_) => &[stack, stack],
-            Kind::Closure(_) | Kind::Native { .. } | Kind::Bound(_) => &named,
-            _ => &[],
-        };
-        if skip.is_empty() {
-            crate::reach::children(o, &mut |r| w.see(r));
-            continue;
-        }
-        crate::reach::head(o, &mut |r| w.see(r));
-        for p in &o.props.items {
-            if !skip.contains(&Some(&p.key)) {
-                w.value(p.value);
             }
+            let o = &vm.heap[id as usize];
+            if let Kind::BigInt(n) = &o.kind {
+                w.bytes += bigint_bytes(n);
+                continue;
+            }
+            if (id as usize) < base || own[id as usize - base] {
+                // A built-in: what the program stored on it counts, its own names and texts do not.
+                crate::reach::children(o, &mut |r| {
+                    if !matches!(r, Ref::Str(_)) {
+                        w.see(r)
+                    }
+                });
+                continue;
+            }
+            if matches!(o.kind, Kind::WeakMap(_) | Kind::WeakSet(_)) {
+                w.weak.push(id);
+            }
+            w.bytes += object_bytes(vm, o);
+            // A typed array's storage counts once, whole, however many views and `ArrayBuffer`s share it.
+            if let Kind::Storage(data) = &o.kind {
+                w.bytes += data.len() as u64;
+            }
+            // What a continuation keeps outside the arenas: its frames, its worlds and its trail's before-images (whose
+            // references the walk follows to the objects themselves, counted once there).
+            if let Kind::Continuation(c) = &o.kind {
+                w.bytes += cont_bytes(c);
+            }
+            // An error's `stack` text counts as part of the error, a function's `name` and `length` as part of it.
+            let skip: &[Option<&Atom>] = match &o.kind {
+                Kind::Error(_) => &[stack, stack],
+                Kind::Closure(_) | Kind::Native { .. } | Kind::Bound(_) => &named,
+                _ => &[],
+            };
+            if skip.is_empty() {
+                crate::reach::children(o, &mut |r| w.see(r));
+                continue;
+            }
+            crate::reach::head(o, &mut |r| w.see(r));
+            for p in &o.props.items {
+                if !skip.contains(&Some(&p.key)) {
+                    w.see(Ref::Atom(p.key));
+                    w.value(p.value());
+                }
+            }
+        }
+        if scanned_weak >= w.weak.len() {
+            break;
+        }
+        while scanned_weak < w.weak.len() {
+            let id = w.weak[scanned_weak];
+            scanned_weak += 1;
+            if let Kind::WeakMap(m) = &vm.heap[id as usize].kind {
+                for &(k, v) in m.iter() {
+                    let Value::Obj(kid) = k else {
+                        w.value(k);
+                        w.value(v);
+                        continue;
+                    };
+                    if w.objects.get(kid as usize) == Some(&true) {
+                        w.value(v);
+                    } else {
+                        waiting.entry(kid).or_default().push(v);
+                    }
+                }
+            }
+        }
+        if w.work.is_empty() {
+            break;
+        }
+    }
+    for &id in &w.weak {
+        if let Kind::WeakMap(m) | Kind::WeakSet(m) = &vm.heap[id as usize].kind {
+            let live = m
+                .iter()
+                .filter(|(k, _)| match *k {
+                    Value::Obj(kid) => w.objects.get(kid as usize) == Some(&true),
+                    _ => true,
+                })
+                .count();
+            w.bytes += ENTRY_BYTES * live as u64;
         }
     }
     w.bytes
@@ -258,14 +428,13 @@ fn object_bytes(vm: &Vm, o: &Obj) -> u64 {
     let own = OBJECT_BYTES + PROPERTY_BYTES * props as u64;
     match &o.kind {
         // An accessor's own object is part of its property; a buffer's storage counts as its bytes.
-        // A BigInt counts nothing, as the reference counts its primitives.
+        // A BigInt is counted in `measure` before the built-in skip.
         Kind::Accessor(_) | Kind::Storage(_) | Kind::BigInt(_) => 0,
         // The program's body, which the reference runs with no function object.
         Kind::Closure(c) if vm.protos.first().is_some_and(|p| Arc::ptr_eq(p, &c.proto)) => 0,
         Kind::Array(items) | Kind::Arguments(items) => own + ELEMENT_BYTES * items.len() as u64,
-        Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => {
-            own + ENTRY_BYTES * m.live as u64
-        }
+        Kind::Map(m) | Kind::Set(m) => own + ENTRY_BYTES * m.live as u64,
+        Kind::WeakMap(_) | Kind::WeakSet(_) => own,
         Kind::HandlerSpec(s) => own + ENTRY_BYTES * s.clauses.len() as u64,
         Kind::DelimitedScheduler(d) => own + OBJECT_BYTES * d.queue.len() as u64,
 
@@ -316,7 +485,7 @@ pub(crate) fn image_bytes(o: &Obj) -> u64 {
                             total = total.saturating_add(saved_bytes(s));
                         }
                     }
-                    work.extend(t.objs.values());
+                    work.extend(t.objs.values().map(|o| &**o));
                 }
             }
             _ => {}
@@ -360,8 +529,9 @@ struct Walk<'v> {
     objects: Vec<bool>,
     cells: Vec<bool>,
     strings: Vec<bool>,
-    texts: FxHashSet<(&'v str, Option<&'v [u16]>)>,
+    atoms: Vec<bool>,
     work: Vec<Id>,
+    weak: Vec<Id>,
     bytes: u64,
 }
 
@@ -385,14 +555,34 @@ impl Walk<'_> {
                     self.value(self.vm.cells[c as usize].get());
                 }
             }
-            // A key, counted with its property.
-            Ref::Atom(_) => {}
+            Ref::Atom(a) => self.atom(a),
         }
+    }
+
+    fn atom(&mut self, a: Atom) {
+        if (a as usize) < self.vm.snapshot_base.atoms {
+            return;
+        }
+        match self.atoms.get_mut(a as usize) {
+            Some(seen) if !*seen => *seen = true,
+            _ => return,
+        }
+        let Some(&s) = self.vm.atoms.atom_str.get(a as usize) else {
+            return;
+        };
+        if s == crate::strings::NO_ATOM {
+            return;
+        }
+        if s as usize >= self.vm.atoms.bufs.len() || self.vm.atoms.is_builtin(s) {
+            return;
+        }
+        self.string(s);
     }
 
     fn value(&mut self, v: Value) {
         match v {
             Value::Obj(id) => self.see(Ref::Obj(id)),
+            Value::Big(id) if crate::builtins::bigint::on_heap(id) => self.see(Ref::Obj(id)),
             Value::Str(s) => self.string(s),
             _ => {}
         }
@@ -405,8 +595,6 @@ impl Walk<'_> {
         }
         self.strings[i] = true;
         let r = self.vm.atoms.sref(s);
-        if self.texts.insert((r.s, r.units)) {
-            self.bytes += STRING_BYTES + 2 * r.len16() as u64;
-        }
+        self.bytes += STRING_BYTES + 2 * r.len16() as u64;
     }
 }

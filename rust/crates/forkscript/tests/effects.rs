@@ -3754,3 +3754,288 @@ fn case_effect_define_namespaces_console_and_host_effects() {
         &[],
     );
 }
+
+// ---------- Multi-shot soundness: native loop state, lazy buffers, cyclic views, cached modules, Host.fx calls ----------
+
+/// A handler that resumes twice, keeps the first shot's result while the second runs, and reports whether it changed.
+const TWO_SHOTS: &str = r#"
+  const Choose = Fx.op("Choose")
+  const both = {
+    [Choose](opts, k) {
+      const first = k.resume(opts[0])
+      const before = JSON.stringify(first)
+      const second = k.resume(opts[1])
+      return [first, second, JSON.stringify(first) === before]
+    },
+  }
+  const pick = (x) => (x === 2 ? Fx.perform(Choose, [7, 8]) : x)
+  const cmp = (a, b) => (a + b === 3 ? Fx.perform(Choose, [-1, 1]) * (a - b) : a - b)
+  function* gen() { yield 1; yield Fx.perform(Choose, [7, 8]); yield 3 }
+"#;
+
+/// What a native loop collects while a shot runs (`native::loop_state`) is the shot's own, under `isolate: false` as
+/// under `isolate: true`: a later shot never writes into the array an earlier one returned, and each goes on from the
+/// loop's state at the capture.
+#[test]
+fn case_native_loop_results_stay_each_shots_own() {
+    for isolate in [false, true] {
+        let code = format!(
+            r#"{TWO_SHOTS}
+              const run = (body) => Fx.handle(body, both, {{ isolate: {isolate} }})
+              return {{
+                map: run(() => [1, 2, 3].map((x) => (x === 2 ? Fx.perform(Choose, [7, 8]) : x * 10))),
+                filter: run(() => [1, 2, 3].filter((x) => x !== 2 || Fx.perform(Choose, [true, false]))),
+                flatMap: run(() => [1, 2, 3].flatMap((x) => (x === 2 ? [Fx.perform(Choose, [7, 8]), 0] : [x]))),
+                fromArray: run(() => Array.from([1, 2, 3], pick)),
+                fromSet: run(() => Array.from(new Set([1, 2, 3]), pick)),
+                fromLike: run(() => Array.from({{ length: 3, 0: 1, 1: 2, 2: 3 }}, pick)),
+                sort: run(() => [3, 1, 2].sort(cmp).slice()),
+                toSorted: run(() => [3, 1, 2].toSorted(cmp)),
+                nested: run(() => [1, 2].map((x) => [10, 20].map((y) => (x === 1 && y === 20 ? Fx.perform(Choose, [7, 8]) : x * y)))),
+                mapGroupBy: run(() => {{
+                  const groups = Map.groupBy([1, 2, 3, 4], (x) => (x === 3 ? Fx.perform(Choose, ["odd", "even"]) : x % 2 ? "odd" : "even"))
+                  return [...groups]
+                }}),
+                newSet: run(() => {{ const s = new Set(gen()); return [...s] }}),
+                bytesFrom: run(() => Array.from(Uint8Array.from(gen()))),
+                bytesFilter: run(() => Array.from(new Uint8Array([1, 2, 3]).filter((x) => x !== 2 || Fx.perform(Choose, [true, false])))),
+                forOfArray: run(() => {{ let s = ""; for (const x of [1, 2, 3]) s += pick(x); return s }}),
+              }}
+            "#
+        );
+        case(
+            &format!("native loops isolate {isolate}"),
+            &code,
+            json!({
+                "map": [[10, 7, 30], [10, 8, 30], true],
+                "filter": [[1, 2, 3], [1, 3], true],
+                "flatMap": [[1, 7, 0, 3], [1, 8, 0, 3], true],
+                "fromArray": [[1, 7, 3], [1, 8, 3], true],
+                "fromSet": [[1, 7, 3], [1, 8, 3], true],
+                "fromLike": [[1, 7, 3], [1, 8, 3], true],
+                "sort": [[2, 1, 3], [1, 2, 3], true],
+                "toSorted": [[2, 1, 3], [1, 2, 3], true],
+                "nested": [[[10, 7], [20, 40]], [[10, 8], [20, 40]], true],
+                "mapGroupBy": [[["odd", [1, 3]], ["even", [2, 4]]], [["odd", [1]], ["even", [2, 3, 4]]], true],
+                "newSet": [[1, 7, 3], [1, 8, 3], true],
+                "bytesFrom": [[1, 7, 3], [1, 8, 3], true],
+                "bytesFilter": [[1, 2, 3], [1, 3], true],
+                "forOfArray": ["173", "183", true],
+            }),
+        );
+    }
+}
+
+/// A typed array's `ArrayBuffer`, made the first time `.buffer` is read, belongs to the array's storage's world, not to
+/// the world that read it first: every shot sees one buffer for the array, with a `DataView` over it, whether the array
+/// was made by the run or by an outer handler.
+#[test]
+fn case_lazy_array_buffer_belongs_to_its_storage_world() {
+    for isolate in [true, false] {
+        for nested in [false, true] {
+            let code = format!(
+                r#"
+                  const Choose = Fx.op("Choose")
+                  const all = {{ [Choose](opts, k) {{ return opts.map((o) => k.resume(o)) }} }}
+                  const outer = new Uint8Array(4)
+                  const body = (bytes) => () => {{
+                    const saved = bytes.buffer
+                    const view = new DataView(bytes.buffer)
+                    Fx.perform(Choose, [1, 2, 3])
+                    return [saved === bytes.buffer, view.buffer === bytes.buffer, view.buffer === saved]
+                  }}
+                  return {nested}
+                    ? Fx.handle(() => Fx.handle(body(new Uint8Array(4)), all, {{ isolate: {isolate} }}), {{}}, {{ isolate: {isolate} }})
+                    : Fx.handle(body(outer), all, {{ isolate: {isolate} }})
+                "#
+            );
+            case(
+                &format!("lazy buffer isolate {isolate} nested {nested}"),
+                &code,
+                json!([[true, true, true], [true, true, true], [true, true, true]]),
+            );
+        }
+    }
+}
+
+/// A buffer whose property refers back to its view clones to the one copy of the view in each shot, for a `DataView`,
+/// a `Uint8Array` over a buffer, one whose buffer is made lazily, and a `Buffer`.
+#[test]
+fn case_cyclic_view_buffer_back_references_clone_once() {
+    case(
+        "cyclic views",
+        r#"
+          const Choose = Fx.op("Choose")
+          return Fx.handle(() => {
+            const view = new DataView(new ArrayBuffer(8))
+            view.buffer.owner = view
+            const bytes = new Uint8Array(new ArrayBuffer(4))
+            bytes.buffer.owner = bytes
+            const lazy = new Uint8Array(4)
+            lazy.buffer.owner = lazy
+            const buf = Buffer.alloc(4)
+            buf.buffer.owner = buf
+            const c = Fx.perform(Choose, [1, 2, 3])
+            view.setUint8(0, c)
+            return [view.buffer.owner === view, bytes.buffer.owner === bytes, lazy.buffer.owner === lazy, buf.buffer.owner === buf, view.buffer.owner.getUint8(0)]
+          }, { [Choose](opts, k) { return opts.map((o) => k.resume(o)) } })
+        "#,
+        json!([
+            [true, true, true, true, 1],
+            [true, true, true, true, 2],
+            [true, true, true, true, 3]
+        ]),
+    );
+}
+
+/// A module the run caches, and a host global made the first time a handler's body loads it, belong to the run's root
+/// world: the local a shot copied still is the module `require` gives in every shot.
+#[test]
+fn cached_modules_and_lazy_host_globals_stay_one_across_shots() {
+    let rt = Runtime::make().globals(|_| {
+        [(
+            "lib",
+            HostValue::Object(vec![
+                ("version".into(), HostValue::Number(1.0)),
+                (
+                    "double".into(),
+                    HostValue::from(HostFunction::new(|args, _| match args.first() {
+                        Some(HostValue::Number(n)) => Ok(HostValue::Number(n * 2.0)),
+                        _ => Ok(HostValue::Undefined),
+                    })),
+                ),
+            ]),
+        )]
+    });
+    for isolate in [true, false] {
+        let code = format!(
+            r#"
+              const Choose = Fx.op("Choose")
+              return Fx.handle(() => {{
+                const url = require("url")
+                const util = require("node:util")
+                const lib = require("lib")
+                Fx.perform(Choose, [1, 2])
+                return [url === require("url"), util === require("util"), lib === require("lib"), url.URL === URL, lib.double(21)]
+              }}, {{ [Choose](opts, k) {{ return opts.map((o) => k.resume(o)) }} }}, {{ isolate: {isolate} }})
+            "#
+        );
+        support::check(
+            &rt,
+            &format!("modules isolate {isolate}"),
+            &code,
+            Ok(json!([
+                [true, true, true, true, 42],
+                [true, true, true, true, 42]
+            ])),
+            &[],
+        );
+    }
+}
+
+/// Each call of a `Host.fx` op has a key of its own: the call takes the run's next call id before its continuation is
+/// captured, so the continuation's runs keep the run's id and count on, in one run and across an exported continuation.
+#[test]
+fn host_fx_calls_have_distinct_keys() {
+    use std::sync::{Arc, Mutex};
+    let keys = Arc::new(Mutex::new(Vec::<String>::new()));
+    let exported = Arc::new(Mutex::new(None::<Vec<u8>>));
+    let (k2, e2) = (keys.clone(), exported.clone());
+    let rt = Runtime::make()
+        .continuation_key(b"host-fx-call-keys-32-bytes-long!")
+        .fx(move |_| {
+            let (keys, exported) = (k2.clone(), e2.clone());
+            [(
+                "Gate.ask",
+                HostEffect::new(move |arg, k, call| {
+                    keys.lock().unwrap().push(call.key());
+                    let n = match arg {
+                        HostValue::Number(n) => n,
+                        _ => 0.0,
+                    };
+                    if n == 0.0 {
+                        *exported.lock().unwrap() = Some(k.to_bytes());
+                        return Ok(HostValue::from("exported"));
+                    }
+                    let out = k.resume(n + 1.0);
+                    out.result
+                        .map(|v| v.to_host())
+                        .map_err(|d| HostValue::from(d.message_lossy().to_string()))
+                }),
+            )]
+        });
+    let options = ProgramOptions::new().run_id("r");
+    let code = r#"const a = Fx.perform("Gate.ask", 1); const b = Fx.perform("Gate.ask", a); return Fx.perform("Gate.ask", b)"#;
+    let out = rt.execute_with(code, &options);
+    assert_eq!(out.json().unwrap(), json!(4));
+    assert_eq!(*keys.lock().unwrap(), ["r:0", "r:1", "r:2"]);
+
+    keys.lock().unwrap().clear();
+    let code = r#"const a = Fx.perform("Gate.ask", 0); const b = Fx.perform("Gate.ask", a); return Fx.perform("Gate.ask", b)"#;
+    assert_eq!(
+        rt.execute_with(code, &options).json().unwrap(),
+        json!("exported")
+    );
+    let bytes = exported
+        .lock()
+        .unwrap()
+        .take()
+        .expect("exported continuation");
+    let resumed = rt.resume_continuation(&bytes, 2.0).unwrap();
+    assert_eq!(resumed.json().unwrap(), json!(4));
+    assert_eq!(*keys.lock().unwrap(), ["r:0", "r:1", "r:2"]);
+}
+
+/// The value a `Host.fx` handler answers the run with crosses into the program and is copied out as a returned value,
+/// within `max_value_depth`, from a sync handler and an async one.
+#[test]
+fn host_fx_answers_are_held_to_the_value_depth() {
+    fn deep(levels: usize) -> HostValue {
+        let mut v = HostValue::Number(1.0);
+        for _ in 0..levels {
+            v = HostValue::Object(vec![("a".into(), v)]);
+        }
+        v
+    }
+    let levels = |arg: HostValue| match arg {
+        HostValue::Number(n) => n as usize,
+        _ => 0,
+    };
+    let make = |depth: Option<usize>| {
+        Runtime::make()
+            .limits(forkscript::Limits {
+                max_value_depth: depth,
+                ..forkscript::Limits::default()
+            })
+            .fx(move |_| {
+                [
+                    (
+                        "Deep.sync",
+                        HostEffect::new(move |arg, _k, _call| Ok(deep(levels(arg)))),
+                    ),
+                    (
+                        "Deep.async",
+                        HostEffect::new_async(move |arg, _k, _call| async move {
+                            Ok(deep(levels(arg)))
+                        }),
+                    ),
+                ]
+            })
+    };
+    for op in ["Deep.sync", "Deep.async"] {
+        for (rt, limit) in [(make(None), 32usize), (make(Some(4)), 4)] {
+            let ok = rt.execute(&format!("return Fx.perform({op:?}, {limit})"));
+            assert!(ok.result.is_ok(), "{op} at {limit}: {:?}", ok.result.err());
+            let over = rt.execute(&format!("return Fx.perform({op:?}, {})", limit + 1));
+            let message = over
+                .result
+                .expect_err("over the depth")
+                .message_lossy()
+                .to_string();
+            assert!(
+                message.contains(&format!("exceeds the maximum value depth of {limit}.")),
+                "{op}: {message}"
+            );
+        }
+    }
+}

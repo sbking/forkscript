@@ -1,10 +1,16 @@
-import { parse, type Expression, type MemberExpression, type NewExpression } from "acorn"
+import { parse, type AwaitExpression, type Expression, type MemberExpression, type NewExpression } from "acorn"
 import type { Diagnostic } from "./runtime/model.js"
-import { conversions } from "./runtime/callback.js"
-import { locate, materialize, stackFrame } from "./runtime/errors.js"
+import { conversions, isSupportedCallback } from "./runtime/callback.js"
+import { isHostStackOverflow, locate, materialize, stackFrame, traceFailure } from "./runtime/errors.js"
 import type { Interpreter } from "./runtime/interpreter.js"
 import { type Builtins, isErrorType } from "./runtime/intrinsics.js"
-import { checkArrayLength, checkStringLength } from "./runtime/limits.js"
+import {
+  checkArrayLength,
+  checkStringLength,
+  DEFAULT_VALUE_DEPTH,
+  MAX_ARRAY_LENGTH,
+  MAX_SPARSE_ARRAY_LENGTH,
+} from "./runtime/limits.js"
 import {
   AsyncIteratorSymbol,
   type AstNode,
@@ -41,7 +47,10 @@ import {
   hasOwn,
   HostNamespace,
   IteratorObj,
+  Bytes,
   LazyMembers,
+  MapObj,
+  SetObj,
   Native,
   type NativeResult,
   Obj,
@@ -75,7 +84,7 @@ import {
   writableReference,
 } from "./runtime/operations.js"
 import { capability } from "./runtime/promises.js"
-import { describeValue, isOpaque, typeofValue } from "./runtime/references.js"
+import { describeValue, hasCircularReference, isOpaque, typeofValue } from "./runtime/references.js"
 import {
   abrupt,
   type Completion,
@@ -89,8 +98,9 @@ import {
   Push,
   Resume,
 } from "./runtime/signals.js"
-import { Source } from "./runtime/source.js"
-import type { HostCall, Stop } from "./scheduler.js"
+import { Source, sourceOf } from "./runtime/source.js"
+import { currentEngine } from "./engine.js"
+import type { HostCall, Reaction, Resolving, Stop } from "./scheduler.js"
 import { compiledPrelude } from "./prelude/prelude.js"
 import { constructRegExp } from "./stdlib/regexp.js"
 import { enumerableSource } from "./stdlib/object.js"
@@ -109,6 +119,7 @@ import {
 import type { EffectHandler } from "./runtime/contract.js"
 import { setActiveWorld } from "./world.js"
 import { type CaptureOptions, captureVm, type RestoreOptions, restoreVm } from "./snapshot.js"
+import { SnapshotError } from "./snapshot/codec.js"
 import { compileSource } from "./compiler/compile.js"
 import {
   AsyncFromSyncIterator,
@@ -130,6 +141,7 @@ import {
   internalCode,
   registerVmIntrinsics,
   tryFastBoundaryOrJson,
+  walkDepth,
   VmIntrinsic,
 } from "./prelude/internal.js"
 import {
@@ -139,6 +151,7 @@ import {
   CodeFlags,
   CondKind,
   type ConstValue,
+  Each,
   EMPTY_CELLS,
   type ErrorSite,
   HOLE,
@@ -150,6 +163,7 @@ import {
   PutKind,
   type RegExpSite,
   type TemplateSite,
+  UnaryOp,
 } from "./opcodes.js"
 import { ClassInfo, hidden } from "./runtime/objects.js"
 
@@ -158,6 +172,13 @@ const contiguous = <T>(): Array<T> => {
   a.pop()
   return a as Array<T>
 }
+
+// Register reads in `exec` go through this one function, so JSC types them from one profile that has seen every kind
+// of value, not from one per site that has seen only what the programs so far put there (and leaves the compiled loop
+// when a later program puts something else). The number fast paths of arithmetic arms read directly: their int math
+// needs the types (with `ld` the 1M-iteration loop is ~30% slower). Comparisons make booleans, so they use `ld`, and
+// so does ADD's string path.
+const ld = (r: ReadonlyArray<unknown>, i: number): unknown => r[i]
 
 const INITIAL_FUEL = 10_000
 /**
@@ -230,6 +251,18 @@ export class Frame {
   }
 }
 
+// Async, generator, needing `arguments` or a class constructor: a call that can't just push a plain frame.
+const SLOW_CALL = CodeFlags.ASYNC | CodeFlags.GENERATOR | CodeFlags.CLASS_CONSTRUCTOR | CodeFlags.NEEDS_ARGS
+
+// A field-free default derived constructor only forwards to its parent. Chains stop at another such constructor so
+// one NEW or SUPER_CALL never does an unbounded amount of forwarding.
+const forwardsDefaultConstructor = (fn: Fn): boolean =>
+  (fn.code.flags & CodeFlags.DEFAULT_CONSTRUCTOR) !== 0 && fn.klass!.derived && fn.klass!.fields === undefined
+
+/** Whether `node` overlaps the expression `frame` is at, `site`: a failure located there happened in that frame. */
+const encloses = (frame: Frame, site: AstNode | undefined, node: AstNode): boolean =>
+  site !== undefined && sourceOf(node) === frame.code.sourceObj && node.start < site.end && site.start < node.end
+
 const EXEC_DONE = 0
 const EXEC_FUEL = 1
 
@@ -244,8 +277,9 @@ export const compileCodes = (source: Source): ReadonlyArray<Code> | RangeError =
   try {
     return compileSource(source)
   } catch (error) {
-    if (!(error instanceof RangeError)) throw error
-    return error
+    if (error instanceof RangeError) return error
+    if (isHostStackOverflow(error)) return new RangeError(error.message)
+    throw error
   }
 }
 
@@ -324,6 +358,10 @@ export class Vm {
   outcome: Completion | undefined = undefined
   /** Round-trip test mode (task C): slice after this many fuel ticks, so the run is saved and restored all through. */
   tripEvery = 0
+  /** The runtime's `limits.maxValueDepth`: how deep the result and `JSON.stringify` copy. */
+  valueDepth = DEFAULT_VALUE_DEPTH
+  /** The runtime's `translate: { functions: "mark" }`: a function in the result is `Host.functionMarker`. */
+  markFunctions = false
   /**
    * The reads an iterator op replays while it runs again after a getter (`Mode.REDO`). It never outlives the
    * `exec` turn the getter returned in, so it is never saved.
@@ -461,6 +499,30 @@ export class Vm {
   throwFromHostEffect(error: unknown): void {
     this.pendingHostEffect = undefined
     this.unwind(error)
+  }
+
+  /**
+   * Ends a VM paused at a `hostEffect` stop with `value`, the `Host.fx` handler's own answer, as the program's result:
+   * the paused frames are dropped (the continuation was not resumed), and `value` is copied out as a returned value is
+   * (see `finishProgram`). It gives the result when the copy needs no program code. Otherwise `run` finishes with it
+   * once the copy has run; the calls the program queued and never handed over are dropped first, as they belong to
+   * the run the handler did not resume, so the copy never starts them.
+   */
+  finishFromHostEffect(value: Value): Completion | undefined {
+    this.pendingHostEffect = undefined
+    for (let frame = this.frames.pop(); frame !== undefined; frame = this.frames.pop()) this.release(frame)
+    if (!isThenable(value)) {
+      let fast: ReturnType<typeof tryFastBoundaryOrJson>
+      try {
+        fast = tryFastBoundaryOrJson(this.ctx.builtins, value, true, VISIT_BUDGET, this.valueDepth, this.markFunctions)
+      } catch (error) {
+        return abrupt(error)
+      }
+      if (fast.ok) return normal(fast.json)
+    }
+    this.hosts.queued = []
+    this.pushInternal(internalCode("$vmResult"), [value, walkDepth(this.valueDepth)], undefined, Mode.BOUNDARY_OUT)
+    return undefined
   }
 
   /** Aborts a VM paused at a `hostEffect` stop by unwinding all pending `finally` blocks (skipping `catch`). */
@@ -666,24 +728,64 @@ export class Vm {
     return undefined
   }
 
-  /** The program frames on the stack as `stack` lines, innermost first, at most 10 as V8's `Error.stackTraceLimit`. */
-  stackTrace(): string {
+  /**
+   * The program frames on the stack as `stack` lines, innermost first, at most 10 as V8's `Error.stackTraceLimit`.
+   * `top`, where a failure is located, stands for the innermost frame's site, or is the only line with no frame.
+   * After them, as V8's async stack traces, `at async` lines for the async functions (and the program) awaiting the
+   * one the stack started in, each at its `await`. With `settled`, the promise a failure at `top` settles while the
+   * program is elsewhere, the stack starts at the frame awaiting it instead, when that frame awaits the call at `top`.
+   */
+  stackTrace(top?: AstNode, settled?: PromiseObj): string {
     let trace = ""
     let shown = 0
-    for (let i = this.frames.length - 1; i >= 0 && shown < 10; i--) {
-      const frame = this.frames[i]!
+    const add = (frame: Frame, site: AstNode | undefined, async: boolean) => {
       const code = frame.code
-      if ((code.flags & CodeFlags.INTERNAL) !== 0) continue
-      const site = code.siteAt(frame.pc)
-      if (!site?.loc) continue
+      if (shown >= 10 || (code.flags & CodeFlags.INTERNAL) !== 0 || !site?.loc) return
       const name = frame.fn ? peek(frame.fn, "name") : undefined
       trace += stackFrame(
         site,
         (code.flags & CodeFlags.PROGRAM) !== 0 ? undefined : (typeof name === "string" && name) || "<anonymous>",
+        async,
       )
       shown++
     }
-    return trace
+    // The frame awaiting `promise`; none, ending the walk, for state a forged snapshot left malformed.
+    const awaiter = (promise: unknown) => {
+      if (!(promise instanceof PromiseObj) || !Array.isArray(promise.reactions)) return undefined
+      for (const reaction of promise.reactions as Array<Reaction | undefined>) {
+        if (reaction?.kind !== "await") continue
+        const frame: unknown = Array.isArray(reaction.frames) ? reaction.frames[0] : undefined
+        return frame instanceof Frame ? frame : undefined
+      }
+      return undefined
+    }
+    let root: Frame | undefined
+    if (settled === undefined) {
+      for (let i = this.frames.length - 1; i >= 0 && shown < 10; i--) {
+        const frame = this.frames[i]!
+        const site = frame.code.siteAt(frame.pc)
+        // A failure from elsewhere, such as a promise rejected in another function and awaited here, has only its
+        // own line: the frames on the stack are not where it happened.
+        if (shown === 0 && top?.loc && (frame.code.flags & CodeFlags.INTERNAL) === 0 && !encloses(frame, site, top))
+          return stackFrame(top)
+        add(frame, shown === 0 && top?.loc ? top : site, false)
+      }
+      root = this.frames[0]
+    } else {
+      const frame = awaiter(settled)
+      const node = frame && this.scheduler.parked.get(frame)?.node
+      if (frame !== undefined && node?.type === "AwaitExpression" && (node as AwaitExpression).argument === top) {
+        add(frame, top, false)
+        root = frame
+      }
+    }
+    // Bounded, as a forged snapshot could make the awaiting frames a cycle.
+    const settles = (frame: Frame) => frame.mode === Mode.ASYNC || frame.mode === Mode.REJECT_ONLY
+    for (let hops = 0; shown < 10 && hops < 100 && root !== undefined && settles(root); hops++) {
+      root = awaiter((root.target as Resolving).promise)
+      if (root !== undefined) add(root, this.scheduler.parked.get(root)?.node, true)
+    }
+    return shown === 0 && top?.loc ? stackFrame(top) : trace
   }
 
   private exec(): number {
@@ -694,6 +796,7 @@ export class Vm {
     const ObjCtor = Obj
     const FnCtor = Fn
     const PositionCtor = Position
+    const PromiseCtor = PromiseObj
     const globalScope = this.ctx.globalScope
     const objectProto = this.ctx.builtins.Object
     let frame!: Frame
@@ -741,17 +844,13 @@ export class Vm {
             sp--
             pc++
             continue
-          case 6: // Op.POPN
-            sp -= w >>> 16
-            pc++
-            continue
           case 7: // Op.DUP
-            regs[sp] = regs[sp - 1]
+            regs[sp] = ld(regs, sp - 1)
             sp++
             pc++
             continue
           case 8: // Op.PICK
-            regs[sp] = regs[sp - 1 - ((w >>> 8) & 0xff)]
+            regs[sp] = ld(regs, sp - 1 - ((w >>> 8) & 0xff))
             sp++
             pc++
             continue
@@ -762,7 +861,7 @@ export class Vm {
           case 10: {
             // Op.GET_LOCAL
             const slot = w >>> 16
-            const v = regs[slot]
+            const v = ld(regs, slot)
             if (v === hole) this.failTdz(frame, fcode.localNames[slot]!, pc, sp)
             regs[sp++] = v
             pc++
@@ -772,9 +871,9 @@ export class Vm {
             // Op.PUT_LOCAL
             const slot = w >>> 16
             const kind = (w >>> 8) & 0xff
-            const v = regs[--sp]
-            if (kind !== 1 && (regs[slot] === hole || kind === 2)) {
-              this.failPut(frame, fcode.localNames[slot]!, regs[slot], pc, sp)
+            const v = ld(regs, --sp)
+            if (kind !== 1 && (ld(regs, slot) === hole || kind === 2)) {
+              this.failPut(frame, fcode.localNames[slot]!, ld(regs, slot), pc, sp)
             }
             regs[slot] = v
             pc++
@@ -787,21 +886,21 @@ export class Vm {
           case 13: {
             // Op.NEW_CELL
             const slot = w >>> 16
-            regs[slot] = new CellCtor((w & 0xff00) === 0x0100 ? regs[slot] : hole)
+            regs[slot] = new CellCtor((w & 0xff00) === 0x0100 ? ld(regs, slot) : hole)
             pc++
             continue
           }
           case 14: {
             // Op.COPY_CELL
             const slot = w >>> 16
-            regs[slot] = new CellCtor((regs[slot] as Cell).v)
+            regs[slot] = new CellCtor((ld(regs, slot) as Cell).v)
             pc++
             continue
           }
           case 15: {
             // Op.GET_CELL
             const slot = w >>> 16
-            const v = (regs[slot] as Cell).v
+            const v = (ld(regs, slot) as Cell).v
             if (v === hole) this.failTdz(frame, fcode.localNames[slot]!, pc, sp)
             regs[sp++] = v
             pc++
@@ -811,8 +910,8 @@ export class Vm {
             // Op.PUT_CELL
             const slot = w >>> 16
             const kind = (w >>> 8) & 0xff
-            const v = regs[--sp]
-            const cell = regs[slot] as Cell
+            const v = ld(regs, --sp)
+            const cell = ld(regs, slot) as Cell
             if (kind !== 1 && (cell.v === hole || kind === 2)) {
               this.failPut(frame, fcode.localNames[slot]!, cell.v, pc, sp)
             }
@@ -833,7 +932,7 @@ export class Vm {
             // Op.PUT_UPVAL
             const idx = w >>> 16
             const kind = (w >>> 8) & 0xff
-            const v = regs[--sp]
+            const v = ld(regs, --sp)
             const cell = cells[idx]!
             if (kind !== 1 && (cell.v === hole || kind === 2)) {
               this.failPut(frame, fcode.upvalNames[idx]!, cell.v, pc, sp)
@@ -869,19 +968,9 @@ export class Vm {
             regs[sp++] = this.makeClosure(fcode, w >>> 16, regs, cells)
             pc++
             continue
-          case 23: // Op.SET_NAME
-            this.execSetName(regs, consts, (w >>> 8) & 0xff, w >>> 16, sp)
-            pc++
-            continue
-          case 24: // Op.IMPORT
-            frame.pc = pc
-            frame.sp = sp
-            sp = this.execImport(frame, (w >>> 8) & 0xff, w >>> 16, pc, sp)
-            pc++
-            continue
           case 25: {
             // Op.GET_PROP
-            const o = regs[sp - 1] as Value
+            const o = ld(regs, sp - 1) as Value
             const key = consts[w >>> 16] as string
             const mode = (w >>> 8) & 0xff
             if (key === "length" && mode === 0) {
@@ -908,8 +997,8 @@ export class Vm {
           }
           case 26: {
             // Op.GET_ELEM
-            const keyVal = regs[sp - 1] as Value
-            const o = regs[sp - 2] as Value
+            const keyVal = ld(regs, sp - 1) as Value
+            const o = ld(regs, sp - 2) as Value
             const mode = (w >>> 8) & 0xff
             if (
               mode === 0 &&
@@ -920,7 +1009,7 @@ export class Vm {
               keyVal in o.items
             ) {
               sp--
-              regs[sp - 1] = o.items[keyVal]
+              regs[sp - 1] = ld(o.items, keyVal)
               pc++
               continue
             }
@@ -934,107 +1023,68 @@ export class Vm {
             pc++
             continue
           }
-          case 27: {
-            // Op.PUT_PROP
-            const v = regs[--sp] as Value
-            const o = regs[sp - 1] as Value
-            frame.pc = pc
-            frame.sp = sp
-            if (this.execPutProp(frame, o, consts[w >>> 16] as string, v, pc, sp)) continue outer
-            regs[sp - 1] = v
-            pc++
-            continue
-          }
           case 28: {
             // Op.PUT_ELEM
-            const v = regs[--sp] as Value
-            const keyVal = regs[--sp] as Value
-            const o = regs[sp - 1] as Value
+            const v = ld(regs, sp - 1) as Value
+            const keyVal = ld(regs, sp - 2) as Value
+            const o = ld(regs, sp - 3) as Value
             if (
               typeof keyVal === "number" &&
               keyVal >= 0 &&
               (keyVal | 0) === keyVal &&
-              (typeof v !== "object" || v === null) &&
               o instanceof ArrCtor &&
               o.elements.writable &&
-              o.extensible
+              o.extensible &&
+              (typeof v !== "object" || v === null || !hasCircularReference(o, v))
             ) {
               const items = o.items
               // A hole or a new element looks at the prototypes first, which may hold a program setter there.
               if (keyVal < items.length && (keyVal in items || this.plainArrayChain(o))) {
                 if (keyVal === 0) items[0] = ""
                 items[keyVal] = v
+                sp -= 2
                 regs[sp - 1] = v
                 pc++
                 continue
               }
               if (keyVal === items.length && keyVal < 10_000_000 && this.plainArrayChain(o)) {
                 items.push(v)
+                sp -= 2
                 regs[sp - 1] = v
                 pc++
                 continue
               }
             }
-            frame.pc = pc
-            frame.sp = sp
-            if (this.execPutProp(frame, o, propertyKey(keyVal), v, pc, sp)) continue outer
-            regs[sp - 1] = v
-            pc++
-            continue
+            break
           }
-          case 29: // Op.DELETE_PROP
-            frame.pc = pc
-            frame.sp = sp
-            regs[sp - 1] = this.execDeleteProp(fcode, regs[sp - 1] as Value, consts[w >>> 16] as string, pc)
-            pc++
-            continue
-          case 30: {
-            // Op.DELETE_ELEM
-            const keyVal = regs[--sp] as Value
-            const o = regs[sp - 1] as Value
-            frame.pc = pc
-            frame.sp = sp
-            if (this.execDeleteElem(frame, o, keyVal, pc, sp)) continue outer
-            sp = frame.sp
-            pc++
-            continue
-          }
-          case 31: // Op.CHECK_BASE
-            frame.pc = pc
-            frame.sp = sp
-            this.execCheckBase(fcode, (w >>> 8) & 0xff, w >>> 16, regs, sp, pc)
-            pc++
-            continue
-          case 32: {
-            // Op.TO_KEY
-            const v = regs[sp - 1] as Value
-            if (typeof v === "string" || typeof v === "number" || typeof v === "symbol") {
+          case 31: {
+            // Op.CHECK_BASE: `o[k]` or destructuring of a value that isn't null or undefined, or a write to an object.
+            // Errors, promises and writes to primitives go to `execWide`. Kept here because every `a[i]` runs it.
+            const kind = (w >>> 8) & 0xff
+            const base = ld(regs, kind === 1 || kind === 3 ? sp - 1 : sp - 2)
+            if (
+              kind === 0 || kind === 3
+                ? base !== null && base !== undefined
+                : base instanceof ObjCtor && !(base instanceof PromiseCtor)
+            ) {
               pc++
               continue
             }
-            if (this.execToKey(frame, v, pc, sp)) continue outer
+            break
+          }
+          case 32: {
+            // Op.TO_KEY
+            const v = ld(regs, sp - 1) as Value
+            if (typeof v !== "string" && typeof v !== "number" && typeof v !== "symbol") break
             pc++
             continue
           }
           case 33: {
             // Op.IN
-            const rhs = regs[--sp] as Value
-            const lhs = regs[sp - 1] as Value
-            if (typeof lhs === "number" && lhs >= 0 && (lhs | 0) === lhs && rhs instanceof ArrCtor) {
-              regs[sp - 1] = lhs in rhs.items
-              pc++
-              continue
-            }
-            if (this.execIn(frame, lhs, rhs, pc, sp)) continue outer
-            pc++
-            continue
-          }
-          case 34: {
-            // Op.INSTANCEOF
-            const rhs = regs[--sp] as Value
-            frame.pc = pc
-            frame.sp = sp
-            if (this.execInstanceof(frame, regs[sp - 1] as Value, rhs, pc, sp)) continue outer
+            const rhs = ld(regs, sp - 1)
+            const lhs = ld(regs, sp - 2)
+            if (typeof lhs !== "number" || lhs < 0 || (lhs | 0) !== lhs || !(rhs instanceof ArrCtor)) break
+            regs[--sp - 1] = lhs in rhs.items
             pc++
             continue
           }
@@ -1046,54 +1096,28 @@ export class Vm {
             sp = this.execNewArray(regs, w >>> 16, sp)
             pc++
             continue
-          case 37: // Op.ARRAY_APPEND
-            frame.pc = pc
-            frame.sp = sp
-            sp = this.execArrayAppend(regs, (w >>> 8) & 0xff, sp)
-            pc++
-            continue
           case 38: // Op.DEFINE_FIELD
             sp = this.execDefineField(regs, consts, (w >>> 8) & 0xff, w >>> 16, sp)
             pc++
             continue
-          case 39: // Op.COPY_DATA_PROPS
-            frame.pc = pc
-            frame.sp = --sp
-            if (this.execCopyDataProps(frame, regs[sp - 1] as Obj, regs[sp] as Value, pc, sp)) continue outer
-            pc++
-            continue
-          case 40: // Op.COPY_REST
-            frame.pc = pc
-            frame.sp = sp
-            sp = this.execCopyRest(frame, regs, w >>> 16, pc, sp)
-            if (sp < 0) continue outer
-            pc++
-            continue
-          case 41: // Op.TEMPLATE
-            regs[sp++] = this.getTemplateObject(fcode, consts[w >>> 16] as TemplateSite)
-            pc++
-            continue
-          case 42: // Op.REGEXP
-            frame.pc = pc
-            frame.sp = sp
-            regs[sp++] = this.execRegExp(fcode, consts[w >>> 16] as RegExpSite, pc)
-            pc++
-            continue
           case 43: {
             // Op.ADD
-            const b = regs[--sp] as Value
-            const a = regs[sp - 1] as Value
+            const b = regs[sp - 1]
+            const a = regs[sp - 2]
             if (typeof a === "number" && typeof b === "number") {
-              regs[sp - 1] = a + b
+              regs[--sp - 1] = a + b
               pc++
               continue
             }
+            const sb = ld(regs, sp - 1)
+            const sa = ld(regs, sp - 2)
             if (
-              (typeof a === "string" || typeof b === "string") &&
-              (a === null || (typeof a !== "object" && typeof a !== "symbol")) &&
-              (b === null || (typeof b !== "object" && typeof b !== "symbol"))
+              (typeof sa === "string" || typeof sb === "string") &&
+              (sa === null || (typeof sa !== "object" && typeof sa !== "symbol")) &&
+              (sb === null || (typeof sb !== "object" && typeof sb !== "symbol"))
             ) {
-              const s = (a as string) + (b as string)
+              const s = (sa as string) + (sb as string)
+              sp--
               if (s.length > 16_777_216) {
                 frame.pc = pc
                 frame.sp = sp
@@ -1103,129 +1127,83 @@ export class Vm {
               pc++
               continue
             }
-            frame.pc = pc
-            frame.sp = sp
-            if (this.execBinarySlow(frame, "+", a, b, pc, sp)) continue outer
-            pc++
-            continue
+            break
           }
           case 44: {
             // Op.SUB
-            const b = regs[--sp] as Value
-            const a = regs[sp - 1] as Value
-            if (typeof a === "number" && typeof b === "number") {
-              regs[sp - 1] = a - b
-              pc++
-              continue
-            }
-            frame.pc = pc
-            frame.sp = sp
-            if (this.execBinarySlow(frame, "-", a, b, pc, sp)) continue outer
+            const b = regs[sp - 1]
+            const a = regs[sp - 2]
+            if (typeof a !== "number" || typeof b !== "number") break
+            regs[--sp - 1] = a - b
             pc++
             continue
           }
           case 45: {
             // Op.MUL
-            const b = regs[--sp] as Value
-            const a = regs[sp - 1] as Value
-            if (typeof a === "number" && typeof b === "number") {
-              regs[sp - 1] = a * b
-              pc++
-              continue
-            }
-            frame.pc = pc
-            frame.sp = sp
-            if (this.execBinarySlow(frame, "*", a, b, pc, sp)) continue outer
+            const b = regs[sp - 1]
+            const a = regs[sp - 2]
+            if (typeof a !== "number" || typeof b !== "number") break
+            regs[--sp - 1] = a * b
             pc++
             continue
           }
           case 46: {
             // Op.LT
-            const b = regs[--sp] as Value
-            const a = regs[sp - 1] as Value
-            if (typeof a === "number" && typeof b === "number") {
-              regs[sp - 1] = a < b
-              pc++
-              continue
-            }
-            frame.pc = pc
-            frame.sp = sp
-            if (this.execBinarySlow(frame, "<", a, b, pc, sp)) continue outer
+            const b = ld(regs, sp - 1)
+            const a = ld(regs, sp - 2)
+            if (typeof a !== "number" || typeof b !== "number") break
+            regs[--sp - 1] = a < b
             pc++
             continue
           }
           case 47: {
             // Op.LE
-            const b = regs[--sp] as Value
-            const a = regs[sp - 1] as Value
-            if (typeof a === "number" && typeof b === "number") {
-              regs[sp - 1] = a <= b
-              pc++
-              continue
-            }
-            frame.pc = pc
-            frame.sp = sp
-            if (this.execBinarySlow(frame, "<=", a, b, pc, sp)) continue outer
+            const b = ld(regs, sp - 1)
+            const a = ld(regs, sp - 2)
+            if (typeof a !== "number" || typeof b !== "number") break
+            regs[--sp - 1] = a <= b
             pc++
             continue
           }
           case 48: {
             // Op.GT
-            const b = regs[--sp] as Value
-            const a = regs[sp - 1] as Value
-            if (typeof a === "number" && typeof b === "number") {
-              regs[sp - 1] = a > b
-              pc++
-              continue
-            }
-            frame.pc = pc
-            frame.sp = sp
-            if (this.execBinarySlow(frame, ">", a, b, pc, sp)) continue outer
+            const b = ld(regs, sp - 1)
+            const a = ld(regs, sp - 2)
+            if (typeof a !== "number" || typeof b !== "number") break
+            regs[--sp - 1] = a > b
             pc++
             continue
           }
           case 49: {
             // Op.GE
-            const b = regs[--sp] as Value
-            const a = regs[sp - 1] as Value
-            if (typeof a === "number" && typeof b === "number") {
-              regs[sp - 1] = a >= b
-              pc++
-              continue
-            }
-            frame.pc = pc
-            frame.sp = sp
-            if (this.execBinarySlow(frame, ">=", a, b, pc, sp)) continue outer
+            const b = ld(regs, sp - 1)
+            const a = ld(regs, sp - 2)
+            if (typeof a !== "number" || typeof b !== "number") break
+            regs[--sp - 1] = a >= b
             pc++
             continue
           }
           case 50: {
             // Op.SEQ
-            const b = regs[--sp]
-            regs[sp - 1] = regs[sp - 1] === b
+            const b = ld(regs, --sp)
+            regs[sp - 1] = ld(regs, sp - 1) === b
             pc++
             continue
           }
           case 51: {
             // Op.SNE
-            const b = regs[--sp]
-            regs[sp - 1] = regs[sp - 1] !== b
+            const b = ld(regs, --sp)
+            regs[sp - 1] = ld(regs, sp - 1) !== b
             pc++
             continue
           }
           case 52: {
             // Op.BINOP
-            const b = regs[--sp] as Value
-            const a = regs[sp - 1] as Value
+            const b = regs[sp - 1]
+            const a = regs[sp - 2]
+            if (typeof a !== "number" || typeof b !== "number") break
             const sub = (w >>> 8) & 0xff
-            if (typeof a === "number" && typeof b === "number") {
-              regs[sp - 1] = sub === 1 ? a % b : this.execBinopNum(sub, a, b)
-              pc++
-              continue
-            }
-            frame.pc = pc
-            frame.sp = sp
-            if (this.execBinopSlow(frame, sub, a, b, pc, sp)) continue outer
+            regs[--sp - 1] = sub === 1 ? a % b : this.execBinopNum(sub, a, b)
             pc++
             continue
           }
@@ -1238,24 +1216,28 @@ export class Vm {
               pc++
               continue
             }
-            frame.pc = pc
-            frame.sp = sp
-            if (this.execUnarySlow(frame, sub, v, pc, sp)) continue outer
-            pc++
-            continue
+            break
           }
           case 54: // Op.NOT
-            regs[sp - 1] = !regs[sp - 1]
+            regs[sp - 1] = !ld(regs, sp - 1)
             pc++
             continue
           case 55: {
             // Op.TO_NUMERIC
             const v = regs[sp - 1] as Value
+            if (typeof v !== "number") break
+            pc++
+            continue
+          }
+          case 99: {
+            // Op.INC_LOCAL
+            const slot = w >>> 16
+            const v = regs[slot]
             if (typeof v === "number") {
-              pc++
+              regs[slot] = (w & 0xff00) === 0 ? v + 1 : v - 1
+              pc += 4
               continue
             }
-            if (this.execToNumericSlow(frame, (w >>> 8) & 0xff, v, pc, sp)) continue outer
             pc++
             continue
           }
@@ -1267,13 +1249,11 @@ export class Vm {
               pc++
               continue
             }
-            if (this.execIncSlow(frame, (w >>> 8) & 0xff, v, pc, sp)) continue outer
-            pc++
-            continue
+            break
           }
           case 57: {
             // Op.TO_STRING
-            const v = regs[sp - 1] as Value
+            const v = ld(regs, sp - 1) as Value
             if (typeof v === "string") {
               pc++
               continue
@@ -1283,16 +1263,14 @@ export class Vm {
               pc++
               continue
             }
-            if (this.execToStringSlow(frame, (w >>> 8) & 0xff, v, pc, sp)) continue outer
-            pc++
-            continue
+            break
           }
           case 58: {
             // Op.CONCAT
             const n = w >>> 16
             if (n === 2) {
-              const b = regs[--sp] as string
-              const s = (regs[sp - 1] as string) + b
+              const b = ld(regs, --sp) as string
+              const s = (ld(regs, sp - 1) as string) + b
               if (s.length > 16_777_216) {
                 frame.pc = pc
                 frame.sp = sp
@@ -1302,11 +1280,7 @@ export class Vm {
               pc++
               continue
             }
-            frame.pc = pc
-            frame.sp = sp
-            sp = this.execConcat(regs, n, sp)
-            pc++
-            continue
+            break
           }
           case 59: // Op.JUMP
             pc = w >>> 16
@@ -1319,17 +1293,23 @@ export class Vm {
               return 1
             }
             continue
-          case 61: // Op.JUMP_IF_FALSE
-            if (regs[--sp]) pc++
+          case 61: {
+            // Op.JUMP_IF_FALSE
+            const c = ld(regs, --sp)
+            if (c === true || (c !== false && c)) pc++
             else pc = w >>> 16
             continue
-          case 62: // Op.JUMP_IF_TRUE
-            if (regs[--sp]) pc = w >>> 16
+          }
+          case 62: {
+            // Op.JUMP_IF_TRUE
+            const c = ld(regs, --sp)
+            if (c === true || (c !== false && c)) pc = w >>> 16
             else pc++
             continue
+          }
           case 63: {
             // Op.JUMP_COND
-            const v = regs[sp - 1]
+            const v = ld(regs, sp - 1)
             const sub = (w >>> 8) & 0xff
             if (sub >= 4) {
               if (v === null || v === undefined) {
@@ -1350,17 +1330,10 @@ export class Vm {
             }
             continue
           }
-          case 64: // Op.THROW
-            this.execThrow(frame, regs[--sp] as Value, pc, sp)
-          case 65: // Op.THROW_ERROR
-            this.execThrowError(frame, w >>> 16, pc, sp)
-          case 66: // Op.END_FINALLY
-            pc = this.execEndFinally(frame, w >>> 16, pc, sp)
-            continue
           case 67: // Op.RETURN
           case 87: {
             // Op.END_PROGRAM
-            const v = regs[sp - 1] as Value
+            const v = ld(regs, sp - 1) as Value
             if (frame.mode === 0) {
               frames.pop()
               if (frame.counted) this.depth--
@@ -1373,29 +1346,14 @@ export class Vm {
             if (this.execReturnSlow(frame, v, pc, sp)) continue outer
             return 0
           }
-          case 68: // Op.NOP
-            pc++
-            continue
-          case 69: {
-            // Op.EXTRA
-            const nextPc = this.execExtra(frame, w, pc, sp)
-            if (nextPc < 0) {
-              if (nextPc === -1) continue outer
-              return -2 - nextPc
-            }
-            sp = frame.sp
-            pc = nextPc
-            continue
-          }
           case 70: {
             // Op.CALL
             const n = (w >>> 8) & 0xff
             const base = sp - n
-            const callee = regs[base - 1]
+            const callee = ld(regs, base - 1)
             if (callee instanceof FnCtor) {
               const c = callee.code
-              // Not async, generator, needing arguments, or a class constructor.
-              if ((c.flags & 774) === 0) {
+              if ((c.flags & SLOW_CALL) === 0) {
                 const counted = (c.flags & 64) === 0
                 if (counted && this.depth > 10_000) {
                   this.failCallDepth(frame, fcode, pc, sp)
@@ -1408,14 +1366,14 @@ export class Vm {
                 const r = f.regs
                 const p = c.params
                 if (p === 1) {
-                  r[0] = n > 0 ? regs[base] : undefined
+                  r[0] = n > 0 ? ld(regs, base) : undefined
                 } else if (p === 2) {
-                  r[0] = n > 0 ? regs[base] : undefined
-                  r[1] = n > 1 ? regs[base + 1] : undefined
+                  r[0] = n > 0 ? ld(regs, base) : undefined
+                  r[1] = n > 1 ? ld(regs, base + 1) : undefined
                 } else if (p > 2) {
                   this.copyParams(r, regs, base, n, p)
                 }
-                f.thisValue = regs[base - 2] as Value
+                f.thisValue = ld(regs, base - 2) as Value
                 f.origin = counted ? undefined : (fcode.flags & 64) === 0 ? fcode.siteAt(pc) : frame.origin
                 frame.pc = pc
                 frame.sp = base - 2
@@ -1441,33 +1399,13 @@ export class Vm {
             if (this.fuel <= 0) return 1
             continue
           }
-          case 71: {
-            // Op.CALL_SPREAD
-            const called = this.execCallSpread(frame, pc, sp)
-            if (called === 1) {
-              if (this.fuel <= 0) return 1
-              continue outer
-            }
-            if (called === 2) return 2
-            sp = frame.sp
-            pc++
-            frame.pc = pc
-            if (this.fuel <= 0) return 1
-            continue
-          }
           case 72: {
             // Op.NEW
             const made = this.execNew(frame, (w >>> 8) & 0xff, pc, sp)
-            if (made === 1) continue outer
-            if (made === 2) return 2
-            sp = frame.sp
-            pc++
-            continue
-          }
-          case 73: {
-            // Op.NEW_SPREAD
-            const made = this.execNewSpread(frame, pc, sp)
-            if (made === 1) continue outer
+            if (made === 1) {
+              if (this.fuel <= 0) return 1
+              continue outer
+            }
             if (made === 2) return 2
             sp = frame.sp
             pc++
@@ -1488,11 +1426,11 @@ export class Vm {
             continue
           case 76: {
             // Op.ITER_STEP
-            const rec = regs[(w >>> 8) & 0xff]
+            const rec = ld(regs, (w >>> 8) & 0xff)
             if (rec instanceof PositionCtor) {
-              const step = rec.step()
-              if (!step.done) {
-                regs[sp++] = step.value
+              const value = rec.next()
+              if (!rec.done) {
+                regs[sp++] = value
                 pc += 2
               } else {
                 pc = w >>> 16
@@ -1514,15 +1452,6 @@ export class Vm {
             if (pc < 0) continue outer
             sp = frame.sp
             continue
-          case 79: // Op.ITER_APPEND_ALL
-            pc = this.execIterAppendAll(frame, (w >>> 8) & 0xff, w >>> 16, pc, sp)
-            continue
-          case 80: // Op.FOR_IN
-            frame.pc = pc
-            frame.sp = sp
-            regs[sp - 1] = this.execForIn(fcode, regs[sp - 1] as Value, pc)
-            pc++
-            continue
           case 81: // Op.GENERATOR_START
             this.onGeneratorStart(frame, pc, sp)
             continue outer
@@ -1532,7 +1461,7 @@ export class Vm {
             pc = frame.pc
             continue
           case 83: // Op.RESUME
-            if (regs[sp - 1] === 0) {
+            if (ld(regs, sp - 1) === 0) {
               sp--
               pc = w >>> 16
               continue
@@ -1557,58 +1486,297 @@ export class Vm {
             if (pc < 0) continue outer
             sp = frame.sp
             continue
-          case 88: // Op.DEFINE_ACCESSOR
-            sp = this.execDefineAccessor(regs, consts, (w >>> 8) & 0xff, w >>> 16, sp)
-            pc++
-            continue
-          case 89: // Op.CLASS
-            sp = this.execClass(frame, (w >>> 8) & 0xff, pc, sp)
-            pc++
-            continue
-          case 90: // Op.DEFINE_METHOD
-            sp = this.execDefineMethod(regs, consts, (w >>> 8) & 0xff, w >>> 16, sp)
-            pc++
-            continue
-          case 91: // Op.SET_FIELDS
-            sp = this.execSetFields(regs, sp)
-            pc++
-            continue
-          case 92: {
-            // Op.INIT_FIELDS
-            frame.pc = pc
-            const called = this.execInitFields(frame, (w >>> 8) & 0xff, pc, sp)
-            if (called === 1) {
-              if (this.fuel <= 0) return 1
-              continue outer
-            }
-            if (called === 2) return 2
-            sp = frame.sp
-            pc++
-            frame.pc = pc
-            continue
+        }
+        // Rare instructions and the slow paths of the others (an arm `break`s with the stack as the instruction found it)
+        // share this one call. JSC compiles `exec` from the arms it has seen run, and leaves the compiled loop for the
+        // rest of the slice at one it has not; one shared site is seen run by the first program that needs any of them.
+        frame.pc = pc
+        frame.sp = sp
+        const nextPc = this.execWide(frame, w & 0xff, (w >>> 8) & 0xff, w >>> 16, pc)
+        if (nextPc < 0) {
+          if (nextPc === -1) continue outer
+          return -2 - nextPc
+        }
+        sp = frame.sp
+        pc = nextPc
+      }
+    }
+  }
+
+  /**
+   * One step of a native callback loop over an array (`Op.EACH` at `pc`, its window from `b` to `sp`; sort's merges and
+   * Map and Set forEach are `eachMerge` and `eachTable`): it takes the result of the call it made last, if any, and
+   * runs until it calls program code again (whose result the `LOOP` after `pc` brings back) or ends. Program code runs
+   * only as frames it pushes, so every call is fuel-counted and can stop for a slice, the host, or a suspend. Returns
+   * the next pc, or `execWide`'s negative codes.
+   */
+  private execEach(frame: Frame, kind: number, b: number, pc: number, sp: number): number {
+    const regs = frame.regs
+    // [array, callback, thisArg, length, index, step, acc, item, pending, result]: `index` is the element last visited,
+    // `acc` the result array so far, reduce's accumulator, every's flag for some and every, or what find ends with.
+    const array = regs[b] as Value
+    const thisArg = regs[b + 2] as Value
+    const length = regs[b + 3] as number
+    const step = regs[b + 5] as number
+    const pending = regs[b + PENDING] as number
+    const result = regs[sp - 1] as Value
+    let index = regs[b + INDEX] as number
+    let acc = regs[b + ACC] as Value
+    // Array.from reads the length live, as the array iterator does. Sparse arrays can be up to 2^32 - 1 long even
+    // though dense built-in allocations stay under MAX_ARRAY_LENGTH.
+    const end = kind === Each.from ? MAX_SPARSE_ARRAY_LENGTH : length
+    if (
+      !(array instanceof Arr || (array instanceof Bytes && kind !== Each.from)) ||
+      !Number.isSafeInteger(length) ||
+      length < 0 ||
+      length > MAX_SPARSE_ARRAY_LENGTH ||
+      (step !== 1 && (step !== -1 || (kind !== Each.reduce && kind !== Each.find))) ||
+      !Number.isSafeInteger(index) ||
+      index < -1 ||
+      index > end ||
+      (pending !== IDLE && (index < 0 || index >= end)) ||
+      (pending !== IDLE &&
+        pending !== CALLED &&
+        !(pending === COPYING && kind === Each.flatMap) &&
+        !(pending === READING && kind === Each.find)) ||
+      (kind === Each.test && typeof acc !== "boolean") ||
+      (kind === Each.find && acc !== -1 && acc !== undefined) ||
+      ((kind === Each.filter || kind === Each.map || kind === Each.flatMap || kind === Each.from) &&
+        !(acc instanceof Arr)) ||
+      (kind === Each.map && (acc as Arr).items.length !== length)
+    )
+      throw corruptEach()
+    if (pending === READING) {
+      regs[b + ITEM] = result
+      regs[b + PENDING] = CALLED
+      return this.callEach(frame, sp, regs[b + 1] as Value, thisArg, 3, result, index, array, undefined, pc)
+    }
+    if (pending !== IDLE) {
+      switch (kind) {
+        case Each.filter: {
+          if (!result) break
+          const items = (acc as Arr).items
+          if (items.length > index) throw corruptEach()
+          appendItem(items, regs[b + ITEM] as Value)
+          break
+        }
+        case Each.map: {
+          const items = (acc as Arr).items
+          if (index === 0) items[0] = ""
+          items[index] = result
+          break
+        }
+        case Each.reduce:
+          regs[b + ACC] = acc = result
+          break
+        case Each.test:
+          if (!result === acc) return this.endEach(frame, b, !acc, pc)
+          break
+        case Each.find:
+          if (result) return this.endEach(frame, b, acc === -1 ? index : (regs[b + ITEM] as Value), pc)
+          break
+        case Each.flatMap: {
+          const items = (acc as Arr).items
+          if (pending === CALLED && !(result instanceof Arr)) {
+            appendItem(items, result)
+            break
           }
-          case 93: // Op.SUPER_CALL
-          case 94: // Op.SUPER_BIND
-          case 96: // Op.GET_SUPER
-          case 98: // Op.SET_HOME
-          case 97: {
-            // Op.PUT_SUPER
-            frame.pc = pc
-            frame.sp = sp
-            const nextPc = this.execWide(frame, w & 0xff, (w >>> 8) & 0xff, w >>> 16, pc)
-            if (nextPc < 0) {
-              if (nextPc === -1) continue outer
-              return -2 - nextPc
-            }
-            sp = frame.sp
-            pc = nextPc
-            continue
-          }
-          default:
-            this.failOpcode(w & 0xff)
+          // An array result is copied in parts, each a step of its own, its holes skipped and its length read live.
+          const at = pending === COPYING ? (regs[b + ITEM] as number) : 0
+          if (!(result instanceof Arr) || result.items === items) throw corruptEach()
+          const inner = result.items
+          if (!Number.isSafeInteger(at) || at < 0 || at > inner.length) throw corruptEach()
+          const stop = Math.min(inner.length, at + EACH_CHUNK)
+          for (let from = at; from < stop; from++) if (from in inner) appendItem(items, inner[from]!)
+          this.fuel -= (stop - at) >> 3
+          if (stop === inner.length) break
+          regs[b + ITEM] = stop
+          regs[b + PENDING] = COPYING
+          return pc + 1
+        }
+        case Each.from: {
+          const items = (acc as Arr).items
+          if (items.length !== index) throw corruptEach()
+          appendItem(items, result)
         }
       }
     }
+    index += step
+    const items = array instanceof Arr ? array.items : (array as Bytes).bytes
+    const stop = kind === Each.from ? items.length : length
+    let holes = 0
+    // Holes are skipped; Array.from reads one as undefined.
+    while (
+      kind !== Each.from &&
+      index >= 0 &&
+      index < stop &&
+      items[index] === undefined &&
+      !(index < items.length && index in items)
+    ) {
+      // A find visits a hole as `array[index]` reads it, which a prototype may answer: in a frame.
+      if (kind === Each.find) {
+        regs[b + INDEX] = index
+        regs[b + PENDING] = READING
+        frame.sp = sp - 1
+        this.pushInternalCall("$vmGetElem", [array, index], frame.origin)
+        return -1
+      }
+      // A long run of holes pauses at the LOOP after this like any loop, as it would cost fuel in bytecode.
+      if (++holes === EACH_HOLES) {
+        regs[b + INDEX] = index
+        regs[b + PENDING] = IDLE
+        this.fuel -= EACH_HOLES >> 3
+        return pc + 1
+      }
+      index += step
+    }
+    if (index < 0 || index >= stop) return this.endEach(frame, b, acc, pc)
+    const item = items[index] as Value
+    regs[b + INDEX] = index
+    regs[b + ITEM] = item
+    regs[b + PENDING] = CALLED
+    const callback = regs[b + 1] as Value
+    if (kind === Each.reduce) return this.callEach(frame, sp, callback, undefined, 4, acc, item, index, array, pc)
+    if (kind === Each.from) return this.callEach(frame, sp, callback, thisArg, 2, item, index, undefined, undefined, pc)
+    return this.callEach(frame, sp, callback, thisArg, 3, item, index, array, undefined, pc)
+  }
+
+  // sort's merges: [work, comparator, merges, merge, left, right, merged, pending, result]. `merges` holds each merge's
+  // (low, middle, high), `merge` the position of the one under way, `left` and `right` the next values of its two runs,
+  // and `merged` what they have given so far.
+  private eachMerge(frame: Frame, b: number, pc: number, sp: number): number {
+    const regs = frame.regs
+    if (!(regs[b] instanceof Arr) || !(regs[b + 2] instanceof Arr) || !(regs[b + 6] instanceof Arr)) throw corruptEach()
+    const work = (regs[b] as Arr).items
+    const merges = (regs[b + 2] as Arr).items
+    const merged = (regs[b + 6] as Arr).items
+    if (work === merges || work === merged || merges === merged) throw corruptEach()
+    let merge = regs[b + 3] as number
+    let left = regs[b + 4] as number
+    let right = regs[b + 5] as number
+    const pending = regs[b + 7] as number
+    // A sort starts at merge -3 (the prelude reads nothing from `merges` itself, which keeps `exec`'s profile as JSC
+    // compiles it) and goes to its first merge, if it has one.
+    if (merge === -3 && pending === IDLE) {
+      if (merges.length === 0) return this.endEach(frame, b, undefined, pc)
+      merge = 0
+      left = merges[0] as number
+      right = merges[1] as number
+      regs[b + 3] = merge
+    }
+    checkMerge(work, merges, merged, merge, left, right, pending)
+    if (pending === CALLED) {
+      let order = regs[sp - 1] as Value
+      if (typeof order !== "number") {
+        if (isOpaque(order)) throw invalidData("Unary operators require data values.", frame.origin)
+        // An object's number comes from its valueOf or Symbol.toPrimitive: program code, so it runs as a frame.
+        if (order instanceof Obj) {
+          frame.sp = sp - 1
+          this.pushInternalCall("$vmUnary", [UnaryOp.PLUS, order], frame.origin)
+          return -1
+        }
+        order = applyUnaryOperator(UnaryOp.PLUS, order) as number
+      }
+      // A NaN result counts as equal, which keeps the order stable.
+      merged.push(order <= 0 || order !== order ? work[left++]! : work[right++]!)
+    }
+    const middle = merges[merge + 1] as number
+    const high = merges[merge + 2] as number
+    // Both runs of every merge are non-empty, so a step finishes at most one merge before it compares again.
+    if (left === middle || right === high) {
+      const low = merges[merge] as number
+      while (left < middle) merged.push(work[left++]!)
+      while (right < high) merged.push(work[right++]!)
+      for (let at = 0; at < merged.length; at++) work[low + at] = merged[at]!
+      this.fuel -= 1 + ((high - low) >> 6)
+      merged.length = 0
+      merge += 3
+      if (merge >= merges.length) return this.endEach(frame, b, undefined, pc)
+      left = merges[merge] as number
+      right = merges[merge + 1] as number
+      checkMerge(work, merges, merged, merge, left, right, IDLE)
+      regs[b + 3] = merge
+    }
+    regs[b + 4] = left
+    regs[b + 5] = right
+    regs[b + 7] = CALLED
+    const comparator = regs[b + 1] as Value
+    return this.callEach(frame, sp, comparator, undefined, 2, work[left]!, work[right]!, undefined, undefined, pc)
+  }
+
+  // Map and Set forEach: [target, callback, thisArg, cursor, result], `cursor` an iterator over the target's entries,
+  // which keeps its place as the table changes. The snapshot decoder checks a cursor's own fields (see `Position`).
+  private eachTable(frame: Frame, b: number, pc: number, sp: number): number {
+    const regs = frame.regs
+    const target = regs[b] as Value
+    const cursor = regs[b + 3] as Value
+    const table = target instanceof MapObj ? target.map : target instanceof SetObj ? target.set : undefined
+    const position = cursor instanceof IteratorObj ? cursor.cursor : undefined
+    if (
+      table === undefined ||
+      !(position instanceof Position) ||
+      position.source !== target ||
+      position.index > table.keys.length
+    )
+      throw corruptEach()
+    const at = table.advance(position)
+    if (at < 0) return this.endEach(frame, b, undefined, pc)
+    const key = table.keys[at] as Value
+    const value = target instanceof MapObj ? table.values[at] : key
+    return this.callEach(frame, sp, regs[b + 1] as Value, regs[b + 2] as Value, 3, value, key, target, undefined, pc)
+  }
+
+  // Calls a native loop's callback with its first `count` arguments; the result lands in the window's last slot.
+  private callEach(
+    frame: Frame,
+    sp: number,
+    callee: Value,
+    thisValue: Value,
+    count: number,
+    a0: Value,
+    a1: Value,
+    a2: Value,
+    a3: Value,
+    pc: number,
+  ): number {
+    frame.sp = sp - 1
+    if (callee instanceof Fn && (callee.code.flags & SLOW_CALL) === 0) {
+      const c = callee.code
+      const counted = (c.flags & CodeFlags.INTERNAL) === 0
+      if (counted && this.depth > MAX_CALL_DEPTH) throw rangeError("Maximum call stack size exceeded", frame.origin)
+      if (counted) this.depth++
+      const f = this.acquire(c)
+      f.fn = callee
+      f.cells = callee.cells
+      f.counted = counted
+      const r = f.regs
+      const p = c.params
+      if (p > 0) r[0] = a0
+      if (p > 1) r[1] = a1
+      if (p > 2) r[2] = count > 2 ? a2 : undefined
+      if (p > 3) r[3] = count > 3 ? a3 : undefined
+      for (let i = 4; i < p; i++) r[i] = undefined
+      f.thisValue = thisValue
+      f.origin = counted ? undefined : frame.origin
+      f.pc = 0
+      f.sp = c.locals
+      f.mode = Mode.CALLER
+      this.frames.push(f)
+      return --this.fuel <= 0 ? -3 : -1
+    }
+    // Anything else (a built-in, a bound or async function, a host function) goes the way a CALL's slow path does.
+    const args = count === 2 ? [a0, a1] : count === 3 ? [a0, a1, a2] : [a0, a1, a2, a3]
+    const called = this.invokeCallable(frame, callee, thisValue, args, frame.origin, pc)
+    if (called === 1) return this.fuel <= 0 ? -3 : -1
+    if (called === 2) return -4
+    return pc + 1
+  }
+
+  // Ends a native loop: its window becomes `value`, and it continues past the `LOOP` after `pc`.
+  private endEach(frame: Frame, b: number, value: Value, pc: number): number {
+    frame.regs[b] = value
+    frame.sp = b + 1
+    return skipJump(frame.code.code, pc)
   }
 
   private copyParams(r: Array<unknown>, regs: Array<unknown>, base: number, n: number, p: number): void {
@@ -1670,20 +1838,20 @@ export class Vm {
     return execYield(this, frame, pc, sp)
   }
 
-  private onResume(frame: Frame, bx: number, pc: number, sp: number): number {
-    return execResume(frame, bx, pc, sp)
-  }
-
-  private onAwait(frame: Frame, flag: number, pc: number, sp: number): void {
-    execAwait(this, frame, flag, pc, sp)
-  }
-
   private onYstar(frame: Frame, slot: number, bx: number, pc: number, sp: number): number {
     return execYstar(this, frame, slot, bx, pc, sp)
   }
 
   private onYstarResult(frame: Frame, slot: number, bx: number, pc: number, sp: number): number {
     return execYstarResult(this, frame, slot, bx, pc, sp)
+  }
+
+  private onResume(frame: Frame, bx: number, pc: number, sp: number): number {
+    return execResume(frame, bx, pc, sp)
+  }
+
+  private onAwait(frame: Frame, flag: number, pc: number, sp: number): void {
+    execAwait(this, frame, flag, pc, sp)
   }
 
   private failOpcode(op: number): never {
@@ -1819,8 +1987,14 @@ export class Vm {
     sp: number,
   ): number {
     if (computed === 0) {
+      // An object literal's own key: the literal is a fresh ordinary object, so this adds or replaces a data slot.
       const v = regs[--sp] as Value
-      define(regs[sp - 1] as Obj, consts[bx] as string, v)
+      ;(regs[sp - 1] as Obj).props.set(consts[bx] as string, {
+        value: v,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      })
       return sp
     }
     const v = regs[--sp] as Value
@@ -1831,8 +2005,20 @@ export class Vm {
     }
     // A class field (a bit 1): CreateDataPropertyOrThrow, which fails on a frozen or non-configurable target.
     const k = (computed & 1) !== 0 ? (regs[--sp] as PropertyKey) : (consts[bx] as string)
+    const target = regs[sp - 1] as Obj
+    if (
+      typeof k === "string" &&
+      target.constructor === Obj &&
+      target.extensible &&
+      target.intrinsic === 0 &&
+      target.guard === undefined &&
+      !target.props.has(k)
+    ) {
+      target.props.set(k, { value: v, writable: true, enumerable: true, configurable: true })
+      return sp
+    }
     const desc = { value: v, writable: true, enumerable: true, configurable: true }
-    if (!defineOwnProperty(regs[sp - 1] as Obj, k, desc)) throw typeError(`Cannot define property ${String(k)}.`)
+    if (!defineOwnProperty(target, k, desc)) throw typeError(`Cannot define property ${String(k)}.`)
     return sp
   }
 
@@ -2287,8 +2473,22 @@ export class Vm {
     newTarget: Fn = ctor,
   ): number {
     if (this.depth > MAX_CALL_DEPTH) throw rangeError("Maximum call stack size exceeded", site ?? this.currentSite())
-    const proto = get(newTarget, "prototype")
-    const self = ctor.klass!.derived ? newTarget : new Obj(proto instanceof Obj ? proto : this.ctx.builtins.Object)
+    const klass = ctor.klass!
+    if ((ctor.code.flags & CodeFlags.DEFAULT_CONSTRUCTOR) !== 0 && klass.fields === undefined) {
+      if (klass.derived) {
+        const parent = ctor.proto
+        if (parent instanceof Fn && parent.klass !== undefined && !forwardsDefaultConstructor(parent)) {
+          return this.constructClass(callerFrame, parent, args, site, newTarget)
+        }
+      } else {
+        const proto = get(newTarget, "prototype")
+        callerFrame.regs[callerFrame.sp++] = new Obj(proto instanceof Obj ? proto : this.ctx.builtins.Object)
+        callerFrame.pc++
+        return 0
+      }
+    }
+    const proto = klass.derived ? undefined : get(newTarget, "prototype")
+    const self = klass.derived ? newTarget : new Obj(proto instanceof Obj ? proto : this.ctx.builtins.Object)
     // A derived constructor's frame holds its new target until `super()` binds `this`.
     this.pushFn(
       ctor,
@@ -2296,7 +2496,7 @@ export class Vm {
       args,
       site ?? callerFrame.origin,
       Mode.CONSTRUCT,
-      ctor.klass!.derived ? newTarget : undefined,
+      klass.derived ? newTarget : undefined,
     )
     this.fuel--
     return 1
@@ -2375,9 +2575,11 @@ export class Vm {
     const arr = frame.regs[sp - 1] as Arr
     frame.pc = pc
     frame.sp = sp
-    for (let step = rec.step(); !step.done; step = rec.step()) {
+    while (true) {
+      const value = rec.next()
+      if (rec.done) break
       checkArrayLength(arr.items.length + 1)
-      arr.items.push(step.value)
+      arr.items.push(value)
     }
     return pc + 1
   }
@@ -2472,13 +2674,17 @@ export class Vm {
   }
 
   unwind(rawError: unknown): boolean {
+    // State a forged snapshot left that a built-in found malformed: the run can't go on, and no handler may see it.
+    if (rawError instanceof SnapshotError) throw rawError
     // An interruption skips every handler, but still completes each frame by its mode: a frame that settles a
     // promise rejects it, so whatever awaits that promise is interrupted in turn.
     // A `ContinuationAbort` skips user `catch` handlers while executing every pending `finally` handler until it
     // reaches `Mode.ABORT_BARRIER`.
     const interrupted = rawError instanceof Interruption
+    // A continuation abort is not an error of the program: it unwinds as it is, unlocated and untraced.
     const aborting = rawError instanceof ContinuationAbort
     const error = interrupted || aborting ? rawError : locate(rawError, this.currentSite())
+    if (!interrupted && !aborting) traceFailure(error, (node) => this.stackTrace(node))
     this.redo = undefined
 
     if (this.frames.length === 0) {
@@ -2566,7 +2772,14 @@ export class Vm {
     if (!isThenable(value)) {
       let fast: ReturnType<typeof tryFastBoundaryOrJson>
       try {
-        fast = tryFastBoundaryOrJson(this.ctx.builtins, value, true, VISIT_BUDGET)
+        fast = tryFastBoundaryOrJson(
+          this.ctx.builtins,
+          value,
+          true,
+          VISIT_BUDGET,
+          this.valueDepth,
+          this.markFunctions,
+        )
       } catch (error) {
         this.frames.pop()
         this.release(frame)
@@ -2582,7 +2795,7 @@ export class Vm {
     }
     this.frames.pop()
     this.release(frame)
-    this.pushInternal(internalCode("$vmResult"), [value], undefined, Mode.BOUNDARY_OUT)
+    this.pushInternal(internalCode("$vmResult"), [value, walkDepth(this.valueDepth)], undefined, Mode.BOUNDARY_OUT)
     return true
   }
 
@@ -2881,7 +3094,7 @@ export class Vm {
               : (regs.slice(base, sp) as Array<Value>)
       frame.pc = pc
       frame.sp = base - 2
-      const site = callee.callback && callee.call.length < 3 ? undefined : callSiteOf(frame, pc)
+      const site = callee.wantsSite ? callSiteOf(frame, pc) : undefined
       const res = callee.call(thisVal, args, site)
       if (this.tripEvery === 0) this.fuel -= NATIVE_FUEL
       if (
@@ -3063,7 +3276,7 @@ export class Vm {
           string | number | undefined,
         ]
         if (replacer === undefined && properties === undefined) {
-          const fast = tryFastBoundaryOrJson(builtins, value, false, VISIT_BUDGET)
+          const fast = tryFastBoundaryOrJson(builtins, value, false, VISIT_BUDGET, this.valueDepth)
           if (fast.ok) {
             const text = JSON.stringify(fast.json, null, indent)
             if (text !== undefined) checkStringLength(text.length)
@@ -3073,7 +3286,13 @@ export class Vm {
         }
         this.pushInternalCall(
           "$vmJsonWalk",
-          [replacer, value, properties !== undefined ? new Arr(builtins.Array, properties) : null, indent],
+          [
+            replacer,
+            value,
+            properties !== undefined ? new Arr(builtins.Array, properties) : null,
+            indent,
+            walkDepth(this.valueDepth),
+          ],
           site ?? callerFrame.origin,
         )
         return 1
@@ -3321,6 +3540,8 @@ export class Vm {
     const cells = frame.cells
     let sp = frame.sp
     switch (op) {
+      case Op.EXTRA:
+        return this.execExtra(frame, fcode.code[pc]!, pc, sp)
       case Op.PUSH_UNDEF:
         regs[sp++] = undefined
         frame.sp = sp
@@ -3670,13 +3891,13 @@ export class Vm {
       }
       case Op.NEW: {
         const made = this.execNew(frame, a, pc, sp)
-        if (made === 1) return -1
+        if (made === 1) return this.fuel <= 0 ? -3 : -1
         if (made === 2) return -4
         return pc + 1
       }
       case Op.NEW_SPREAD: {
         const made = this.execNewSpread(frame, pc, sp)
-        if (made === 1) return -1
+        if (made === 1) return this.fuel <= 0 ? -3 : -1
         if (made === 2) return -4
         return pc + 1
       }
@@ -3688,9 +3909,9 @@ export class Vm {
       case Op.ITER_STEP: {
         const rec = regs[a]
         if (rec instanceof Position) {
-          const step = rec.step()
-          if (!step.done) {
-            regs[sp++] = step.value
+          const value = rec.next()
+          if (!rec.done) {
+            regs[sp++] = value
             frame.sp = sp
             return skipJump(fcode.code, pc)
           }
@@ -3705,6 +3926,12 @@ export class Vm {
         return this.execIterClose(frame, a, bx, pc, sp)
       case Op.ITER_APPEND_ALL:
         return this.execIterAppendAll(frame, a, bx, pc, sp)
+      case Op.EACH: {
+        const b = eachWindow(frame, bx, sp)
+        if (a === Each.sort) return this.eachMerge(frame, b, pc, sp)
+        if (a === Each.table) return this.eachTable(frame, b, pc, sp)
+        return this.execEach(frame, a, b, pc, sp)
+      }
       case Op.FOR_IN:
         regs[sp - 1] = this.execForIn(fcode, regs[sp - 1] as Value, pc)
         return pc + 1
@@ -3731,7 +3958,7 @@ export class Vm {
         return pc + 1
       case Op.SUPER_CALL: {
         const made = this.execSuperCall(frame, a, bx, pc)
-        if (made === 1) return -1
+        if (made === 1) return this.fuel <= 0 ? -3 : -1
         if (made === 2) return -4
         return pc + 1
       }
@@ -3763,7 +3990,7 @@ export class Vm {
         return pc + 1
       }
       default:
-        throw new Error(`Unexpected wide op ${op}`)
+        this.failOpcode(op)
     }
   }
 }
@@ -3819,7 +4046,158 @@ const instructionStart = (code: Int32Array, pc: number): number => {
   return pc
 }
 
-// Skips the `JUMP slow` instruction following a test-and-skip `ITER_OPEN` or `ITER_STEP`.
+// Slots of an array loop's window (see `execEach`), and what its pending slot says it waits on when it comes back to
+// `Op.EACH`: nothing, its callback's result, the rest of an array flatMap's callback returned (from the item slot), or
+// a hole a find visits, read by `$vmGetElem`.
+const INDEX = 4
+const ACC = 6
+const ITEM = 7
+const PENDING = 8
+const IDLE = 0
+const CALLED = 1
+const COPYING = 2
+const READING = 3
+// The most holes a loop skips, and values flatMap copies from one array its callback returned, in one step.
+const EACH_HOLES = 1024
+const EACH_CHUNK = 4096
+
+// Appends to a loop's result array within the length cap, keeping the first item's element kind as the VM's arrays
+// have it (see `normalizeItems`).
+const appendItem = (items: Array<Value>, value: Value) => {
+  if (items.length >= MAX_ARRAY_LENGTH) checkArrayLength(items.length + 1)
+  if (items.length > 0) {
+    items.push(value)
+    return
+  }
+  items.push("")
+  items[0] = value
+}
+
+// Where a native loop's window of `n` values below `sp` starts: above the frame's locals, its callback second. A
+// restored window comes from snapshot bytes, so every part of it is checked before it steers any native work.
+const eachWindow = (frame: Frame, n: number, sp: number) => {
+  const b = sp - n
+  if (b < frame.code.locals || !isSupportedCallback(frame.regs[b + 1] as Value)) throw corruptEach()
+  return b
+}
+
+/**
+ * The locals in which prelude functions collect what they make while program code runs (a callback, an iterator, a
+ * getter), by function: the result of `Array.from` over an iterable or an array-like, the collection `new Map`, `Set`,
+ * `WeakMap` or `WeakSet` fills, `Object.fromEntries`'s object, the groups of `groupBy` (with each group's array),
+ * `Iterator.prototype.toArray`'s array, and the values `Math.sumPrecise`, `AggregateError`, a `Uint8Array`'s `from` and
+ * `Headers` or `URLSearchParams` collect. The Rust VM keeps the same state in its native frames' slots
+ * (`native::loop_state`).
+ */
+const PRELUDE_LOOP_LOCALS: ReadonlyMap<string, ReadonlyArray<string>> = new Map([
+  ["arrayFromIterable", ["result"]],
+  ["arrayFromLike", ["result"]],
+  ["fillCollection", ["target"]],
+  ["groupBy", ["groups"]],
+  ["Object$fromEntries", ["result"]],
+  ["Math$sumPrecise", ["numbers"]],
+  ["aggregateError", ["list"]],
+  ["collectBytes", ["values"]],
+  ["readPairs", ["pairs", "strings"]],
+  ["Iterator$prototype$toArray", ["result"]],
+])
+
+// Each prelude function's registers that `PRELUDE_LOOP_LOCALS` names.
+const preludeLoopSlots = new WeakMap<Code, ReadonlyArray<number>>()
+
+// The working state a prelude function's frame holds in its locals (see `PRELUDE_LOOP_LOCALS`).
+const preludeLoopState = (frame: Frame): Array<Obj> => {
+  const code = frame.code
+  let slots = preludeLoopSlots.get(code)
+  if (slots === undefined) {
+    const names = code.source.id === "@prelude" ? PRELUDE_LOOP_LOCALS.get(code.name) : undefined
+    slots = names === undefined ? [] : code.localNames.flatMap((name, slot) => (names.includes(name) ? [slot] : []))
+    preludeLoopSlots.set(code, slots)
+  }
+  const own: Array<Obj> = []
+  for (const slot of slots) {
+    const value = frame.regs[slot]
+    if (!(value instanceof Obj)) continue
+    own.push(value)
+    // A group's array is filled in place as the loop goes on (`$Table("group")`).
+    if (code.name !== "groupBy") continue
+    if (value instanceof MapObj) {
+      for (const group of value.map.values) if (group instanceof Arr) own.push(group)
+    } else {
+      for (const prop of value.props.values()) if ("value" in prop && prop.value instanceof Arr) own.push(prop.value)
+    }
+  }
+  return own
+}
+
+/**
+ * The objects a frame keeps as its own working state, which no program code reaches until its loop ends: for a native
+ * loop (`Op.EACH` at `frame.pc`, waiting on a call it made), filter's, map's, flatMap's and Array.from's result so far,
+ * sort's working copy, merges and merged run, and Map and Set forEach's cursor; for a prelude function, what it collects
+ * in its locals (see `PRELUDE_LOOP_LOCALS`). A continuation shot copies them even when it shares the program's objects
+ * (`isolate: false`), so each shot's loop goes on from the state it was captured in.
+ */
+export const eachLoopState = (frame: Frame): ReadonlyArray<Obj> => {
+  const prelude = preludeLoopState(frame)
+  const w = frame.code.code[frame.pc]
+  if (w === undefined || (w & 0xff) !== Op.EACH) return prelude
+  const b = frame.sp + 1 - (w >>> 16)
+  if (b < frame.code.locals) return prelude
+  const kind = (w >>> 8) & 0xff
+  const regs = frame.regs
+  const own =
+    kind === Each.sort
+      ? [regs[b], regs[b + 2], regs[b + 6]]
+      : kind === Each.table
+        ? [regs[b + 3]]
+        : kind === Each.filter || kind === Each.map || kind === Each.flatMap || kind === Each.from
+          ? [regs[b + ACC]]
+          : []
+  return [...prelude, ...own.filter((value): value is Obj => value instanceof Obj)]
+}
+
+// A native loop's window that no run of this build makes: only snapshot bytes can hold one.
+const corruptEach = () => new SnapshotError("Invalid snapshot: a built-in loop's saved state is out of range.")
+
+// One merge of sort's window: (low, middle, high) in order within the working copy, both runs non-empty as the planner
+// makes them, the positions in its two runs, and as many values merged as the runs have given.
+const checkMerge = (
+  work: Array<Value>,
+  merges: Array<Value>,
+  merged: Array<Value>,
+  merge: number,
+  left: number,
+  right: number,
+  pending: number,
+) => {
+  const low = merges[merge] as number
+  const middle = merges[merge + 1] as number
+  const high = merges[merge + 2] as number
+  if (
+    !Number.isSafeInteger(merge) ||
+    merge < 0 ||
+    merge % 3 !== 0 ||
+    !Number.isSafeInteger(low) ||
+    !Number.isSafeInteger(middle) ||
+    !Number.isSafeInteger(high) ||
+    low < 0 ||
+    middle <= low ||
+    high <= middle ||
+    high > work.length ||
+    !Number.isSafeInteger(left) ||
+    !Number.isSafeInteger(right) ||
+    left < low ||
+    left > middle ||
+    right < middle ||
+    right > high ||
+    merged.length !== left - low + right - middle ||
+    (pending !== IDLE && (pending !== CALLED || left === middle || right === high))
+  )
+    throw corruptEach()
+}
+
+// Skips the `JUMP slow` instruction following a test-and-skip `ITER_OPEN` or `ITER_STEP`, or the `LOOP` after an
+// `EACH`.
 const skipJump = (code: Int32Array, pc: number): number => ((code[pc + 1]! & 0xff) === Op.EXTRA ? pc + 3 : pc + 2)
 
 // A member read's result replaces its base at `at`; a method read (mode 1) keeps the receiver under the value.
@@ -3849,53 +4227,111 @@ const normalizeItems = (value: unknown) => {
 
 let warmed = false
 
-const WARMUP_SOURCE = [
-  "return (async () => {",
-  "  let totalSum = 0",
-  "  const fib = (n) => (n < 2 ? n : fib(n - 1) + fib(n - 2))",
-  "  const restFn = (a, b, ...r) => r.length",
-  "  const fiveFn = (a, b, c, d, e) => (a === b ? c : d) !== e ? 1 : 0",
-  "  const work = async (i) => { await null; return i * 2 }",
-  "  function* range(n) { for (let i = 0; i < n; i++) yield i }",
-  "  for (let r = 0; r < 12; r++) {",
-  "    let sum = 0",
-  "    for (let i = 0; i < 6; i++) sum = (sum + i * 3 + (i === 2 ? 1 : 0)) % 1000003",
-  "    sum += fib(3) + restFn(1, 2, 3) + fiveFn(r & 1, 1, 2, work, fib)",
-  "    for (const x of range(3)) sum += x",
-  '    let out = ""',
-  "    for (let i = 0; i < 3; i++) out += String.fromCharCode(97 + (i % 26))",
-  "    const parts = []",
-  "    for (let i = 0; i < 3; i++) parts.push(`item-${i}`)",
-  "    const map = new Map(), set = new Set()",
-  '    for (let i = 0; i < 4; i++) { map.set("k" + (i % 2), i); set.add(i % 2) }',
-  "    for (const [k, v] of map) sum += v",
-  "    for (const v of set) sum += v",
-  '    map.delete("k0"); set.delete(0)',
-  "    const items = Array.from({ length: 4 }, (_, i) => (i * 7919) % 4)",
-  "    const mapped = items.map((x) => x * 2).filter((x) => x % 3 !== 0)",
-  "    const total = mapped.reduce((a, b) => a + b, 0)",
-  "    const sorted = mapped.slice(0, 4).sort((a, b) => a - b)",
-  '    const obj = { a: 1, b: "two", c: [1, r], d: null, e: sorted }',
-  "    if (r >= 2) sum += JSON.stringify(JSON.parse(JSON.stringify(obj))).length",
-  "    const pres = await Promise.all(Array.from({ length: 2 }, (_, i) => work(i)))",
-  '    totalSum += sum + total + sorted.length + pres.length + out.length + parts.join(",").length + map.size + set.size',
-  "  }",
-  "  return totalSum",
-  "})()",
-].join("\n")
+// The first run in a process starts with this program, so the VM's main loop is first compiled from most of its
+// instructions and kinds of values, not only from what the first program happens to run.
+export const warmupSource = (wide: boolean) =>
+  [
+    "return (async () => {",
+    "  let totalSum = 0",
+    "  const fib = (n) => (n < 2 ? n : fib(n - 1) + fib(n - 2))",
+    "  const restFn = (a, b, ...r) => r.length",
+    "  const fiveFn = (a, b, c, d, e) => (a === b ? c : d) !== e ? 1 : 0",
+    "  const work = async (i) => { await null; return i * 2 }",
+    "  function* range(n) { for (let i = 0; i < n; i++) yield i }",
+    // The callback built-ins loop natively (Op.EACH); this runs the loop their bytecode did, which the compile of `exec`
+    // the rest of the warm-up gets is tuned to: reads, `in` tests, comparisons, callback calls and appends.
+    "  const each = (array, cb) => { const out = []; let count = 0; let index = 0; while (index < array.length) { if (index in array) { const v = cb(array[index], index, array); if (v) out[count++] = v } index++ } return out }",
+    ...(wide ? WIDE_SETUP : []),
+    "  for (let r = 0; r < 12; r++) {",
+    "    let sum = 0",
+    ...(wide ? WIDE_ROUND : []),
+    "    for (let i = 0; i < 6; i++) sum = (sum + i * 3 + (i === 2 ? 1 : 0)) % 1000003",
+    "    sum += fib(3) + restFn(1, 2, 3) + fiveFn(r & 1, 1, 2, work, fib)",
+    "    for (const x of range(3)) sum += x",
+    '    let out = ""',
+    "    for (let i = 0; i < 3; i++) out += String.fromCharCode(97 + (i % 26))",
+    "    const parts = []",
+    "    for (let i = 0; i < 3; i++) parts.push(`item-${i}`)",
+    "    const map = new Map(), set = new Set()",
+    '    for (let i = 0; i < 4; i++) { map.set("k" + (i % 2), i); set.add(i % 2) }',
+    "    for (const [k, v] of map) sum += v",
+    "    for (const v of set) sum += v",
+    '    map.delete("k0"); set.delete(0)',
+    "    const items = Array.from({ length: 4 }, (_, i) => (i * 7919) % 4)",
+    "    const mapped = items.map((x) => x * 2).filter((x) => x % 3 !== 0)",
+    "    const total = mapped.reduce((a, b) => a + b, 0)",
+    "    const sorted = mapped.slice(0, 4).sort((a, b) => a - b)",
+    "    const grown = each(items, (x, i) => (+(x - i) <= 0 || x !== x ? x + 1 : 0))",
+    '    const obj = { a: 1, b: "two", c: [1, r], d: null, e: sorted }',
+    "    if (r >= 2) sum += JSON.stringify(JSON.parse(JSON.stringify(obj))).length",
+    "    const pres = await Promise.all(Array.from({ length: 2 }, (_, i) => work(i)))",
+    '    totalSum += sum + total + sorted.length + grown.length + pres.length + out.length + parts.join(",").length + map.size + set.size',
+    "  }",
+    "  return totalSum",
+    "})()",
+  ].join("\n")
+
+// JavaScriptCore compiles `exec` from the arms and kinds of values it has seen run, and leaves the compiled loop for
+// the rest of a slice at the first instruction that does something else; it recompiles less often each time, so in a
+// process running many programs those slices stay slow. There the warm-up also runs method calls with an object
+// `this`, writes, getters, classes (a subclass too), destructuring and a mix of value types, first in each round: JSC
+// records kinds of values only while `exec` runs in its baseline tier, about the first 500 to 6,000 instructions, inside
+// round one. Little arithmetic on fractions: with it in every arithmetic arm JSC compiles them all for fractions, and
+// integer code (most programs) runs ~25% slower. Only ADD and `%` get one: the mix loop turns `sum` into a string,
+// and the rounds' `% 1000003` then into NaN. Without that, a later program's fraction can leave the compiled loop at
+// every slice. V8 has no such problem, and on V8 these cost ~15% on tight loops and ~15 ms at startup.
+// `test/warmup-coverage.test.ts` checks they cover `exec`.
+const WIDE_SETUP = [
+  "  class Point { constructor(x) { this.x = x } get() { return this.x } }",
+  "  class Point3 extends Point { get() { return super.get() + 1 } }",
+  "  const pass = (v) => v",
+  '  const mix = [1, 1.5, "s", { a: 1 }, [1], null, undefined, true, 2147483647]',
+]
+
+const WIDE_ROUND = [
+  "    const pt = { n: r, m() { return this.n } }",
+  "    pt.n += pt.m() + new Point(r).get() + new Point3(r).get()",
+  "    let count = 0",
+  "    const bump = () => { count += 1 }",
+  "    const fns = []",
+  "    for (let i = 0; i < 2; i++) { bump(); fns.push(() => i) }",
+  "    const list = [3, 1, 2]",
+  "    list[0] = count + fns[1]()",
+  "    list[0] += 1",
+  "    const sparse = new Array(2)",
+  "    sparse[1] = r",
+  "    const [first = 0, ...others] = list",
+  '    sum += first + others.length + (pt?.n ?? 0) + (pt.missing?.x ?? 1) + (typeof undeclaredWarmupName === "undefined" ? 1 : 0)',
+  '    for (const v of mix) { const o = { v }; if (!v) sum++; sum += (pass(v) === v ? 1 : 0) + (o.v === [v][0] ? 1 : 0) + (v ? 1 : 0) + typeof v }',
+  "    for (const x of range(3)) if (x === 1) break",
+  "    const custom = { [Symbol.iterator]() { let n = 0; return { next: () => ({ done: n >= 2, value: n++ }) } } }",
+  "    const both = function* () { yield* range(2); yield* custom }",
+  "    for (const x of both()) sum += x",
+  "    const agen = async function* () { yield 1; yield 2 }",
+  "    for await (const x of agen()) sum += x",
+  "    const ag = agen()",
+  "    await Promise.all([ag.next(), ag.next()])",
+  '    const byKey = { get g() { return r } }; byKey["k" + (r % 2)] = byKey.g + byKey["g"]',
+  "    pt.n++; list[0]++; pt.m?.(); pt.n ||= 1; sum += `<${typeof r}>`.length",
+  "    const firstOver = (xs) => { for (const x of xs) if (x > 0) return x; return 0 }",
+  '    switch (r % 3) { case 0: sum += firstOver(list); break; case 1: sum += 2; break; default: sum += 3 }',
+  "    sum += ([r] + 1).length + `${[r]}`.length",
+  '    try { const s = "s"; s.x = r } catch {}',
+]
 
 const warmupVm = (vm: Vm): void => {
   warmed = true
+  const source = warmupSource(currentEngine() !== "v8")
   const savedTripEvery = vm.tripEvery
   vm.tripEvery = 0
   try {
-    const ast = parse(WARMUP_SOURCE, {
+    const ast = parse(source, {
       ecmaVersion: "latest",
       sourceType: "script",
       allowReturnOutsideFunction: true,
     })
-    const source = new Source("<warmup>", WARMUP_SOURCE, ast)
-    vm.start(source)
+    const warmup = new Source("<warmup>", source, ast)
+    vm.start(warmup)
     for (;;) {
       const stop = vm.run()
       if (stop.kind === "done" || stop.kind === "stuck") break
@@ -3903,8 +4339,8 @@ const warmupVm = (vm: Vm): void => {
         for (const call of stop.calls) vm.complete(call.id, normal(1))
       }
     }
-    vm.sourceCodes.delete(source.id)
-    vm.ctx.sources.delete(source.id)
+    vm.sourceCodes.delete(warmup.id)
+    vm.ctx.sources.delete(warmup.id)
   } catch {
   } finally {
     vm.frames.length = 0

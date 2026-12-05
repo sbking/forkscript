@@ -14,10 +14,57 @@ export type Call = {
   readonly signal: AbortSignal
   /** The run's opaque context, as given to `execute`, `run` or `resume`. */
   readonly context: unknown
+  /**
+   * Where the driver keeps the object an observed durable call's `before` saw (see `ObservedSlot`); absent when no
+   * driver made the call. `start` puts it, and `wait` or `cancel` take it, so `after` sees the same object.
+   */
+  readonly observed?: ObservedSlot | undefined
+}
+
+/**
+ * The object an observed durable call's `before` saw, kept by the driver by call id, not in a wrapper: a
+ * round-tripped run rebuilds host functions mid-run, and a namespace builds fresh wrappers per lookup. A resumed run
+ * in a fresh runtime has none, because no `start` ran there; `wait` or `cancel` then builds a fresh object, so the
+ * identity holds within a run but not across a resume.
+ */
+export type ObservedSlot = {
+  /** The object this call's `start` gave `before` in this runtime, if a `start` ran. */
+  readonly get: () => ObservedCall | undefined
+  /** Keeps the object `before` saw, so `wait` or `cancel` gives `after` the same one. */
+  readonly set: (call: ObservedCall) => void
+}
+
+/**
+ * Whether a durable call's `wait` already reported its end to an observer's `after` (see `Host.observe`). The driver
+ * keeps it by call id, not in a wrapper: a round-tripped run rebuilds host functions mid-run, and a namespace builds
+ * fresh wrappers per lookup. `cancel` reports `interrupted` only when `wait` did not.
+ */
+export type Reported = {
+  /** Whether `wait` has ended and reported this call's end. */
+  readonly get: () => boolean
+  /** Records that `wait` has ended and reported this call's end. */
+  readonly set: () => void
 }
 
 /** What every call of a durable function gets: also the arguments it was called with, as they crossed. */
-export type DurableCall = Call & { readonly args: ReadonlyArray<unknown> }
+export type DurableCall = Call & {
+  readonly args: ReadonlyArray<unknown>
+  /** Whether `wait` already reported the call's end; see `Reported`. */
+  readonly reported: Reported
+}
+
+/** A call an observed host function makes, with its arguments and where it was called from. */
+export type ObservedCall = Call & {
+  readonly args: ReadonlyArray<unknown>
+  /** `[]` for a direct call; a namespace's path and a property's key come later. */
+  readonly path: ReadonlyArray<string>
+}
+
+/** How an observed call ended. */
+export type CallResult =
+  | { readonly status: "success"; readonly value: unknown }
+  | { readonly status: "failure"; readonly error: unknown }
+  | { readonly status: "interrupted" }
 
 /**
  * Lets a saved run keep the functions inside values a host function returned: `encode` gets such a value and gives
@@ -69,18 +116,34 @@ export class Interrupted extends Error {
   }
 }
 
+/**
+ * What a program function in a host call's argument or in the run's result crosses as under
+ * `translate: { functions: "mark" }`: one symbol for every function, with nothing to call, so a host sees where the
+ * functions were (`value === Host.functionMarker`). It cannot be passed back to the program.
+ */
+export const functionMarker: unique symbol = Symbol("forkscript.function")
+
+/**
+ * Whether a host function is safe to run twice: always, never, or decided per call from the arguments it was called
+ * with. A predicate is called once, when the call is queued, and its answer is saved with the call. It must be
+ * synchronous, fast and pure, and must not mutate the arguments: they are the call's own.
+ */
+export type Idempotent = boolean | ((args: ReadonlyArray<unknown>) => boolean)
+
 /** A host function; see `Host.fn`. */
 export class Fn<R = never> {
   declare readonly requirements?: (_: never) => R
   constructor(
     readonly run: (args: ReadonlyArray<unknown>, call: Call) => unknown,
     readonly type: Type,
-    readonly idempotent: boolean,
+    readonly idempotent: Idempotent,
     readonly snapshot: Snapshot | undefined,
     readonly constructible = false,
     readonly takesFunctions = false,
     /** The function the program sees the name and length of, when `run` wraps it. */
     readonly source?: Function,
+    /** Own properties attached to the function in the program (methods, nested objects, constants). */
+    readonly properties?: Readonly<Record<string, unknown>>,
   ) {}
 }
 
@@ -91,6 +154,8 @@ export class DurableFn<R = never> {
     readonly start: (args: ReadonlyArray<unknown>, call: Call) => unknown,
     readonly wait: (data: unknown, call: DurableCall) => unknown,
     readonly cancel: (data: unknown, call: DurableCall) => unknown,
+    /** Own properties attached to the function in the program (methods, nested objects, constants). */
+    readonly properties?: Readonly<Record<string, unknown>>,
   ) {}
 }
 

@@ -7,6 +7,7 @@ import { IntrinsicNames } from "./intrinsic-names.js"
 import { type AstNode, type Binding, IteratorSymbol, PendingThrow } from "./model.js"
 import { isRuntimeModule, moduleName, resolveModule } from "./modules.js"
 import { Callable, define, type HostNamespace, keys, peek, makingIntrinsics, nativeRule, Obj, Protector, type Value } from "./objects.js"
+import { setActiveWorld } from "../world.js"
 import type { HostResult } from "../host.js"
 import { Prelude } from "../prelude/prelude.js"
 import type { ConsoleState } from "../stdlib/console.js"
@@ -21,92 +22,139 @@ export type NamespaceHandler = {
   readonly call: (path: ReadonlyArray<string>, args: Array<Value>, site: AstNode | undefined) => HostResult
 }
 
-/** One program execution: the VM that runs it, captured logs, and the global scope built once. */
+/**
+ * One program execution: the VM that runs it, captured logs, and the global scope built once.
+ *
+ * Its state is in two parts. The built-ins (`builtins`, the prelude, the protector and every intrinsic object) are made
+ * once; a run that leaves them as made (`clean`) hands them to the next run of the same Runtime (see `reset` and
+ * `attach`). Everything else belongs to one run and is made again for each: the VM, the logs, the global scope, the
+ * host globals and what the program loaded. A new field must take a side (see `test/reuse.test.ts`).
+ */
 export class Interpreter<R> {
   readonly builtins: Builtins
-  readonly logs: Array<string>
+  logs!: Array<string>
   /** Runs program code, and keeps the job queue, promises, and host calls the program waits on. */
-  readonly vm: Vm
+  vm!: Vm
   /** Names for this runtime's intrinsics, taken before any program code can change a built-in. */
-  readonly intrinsics: IntrinsicNames
-  /** The built-ins written in psychoscript, and the scope they close over. */
+  intrinsics!: IntrinsicNames
+  /** The built-ins written in forkscript, and the scope they close over. */
   readonly prelude: Prelude
   /** How the program meets its host globals: calls, values crossing, and saving what they return; see `hostGlobals`. */
   hosts: HostBridge | undefined
   /** The host namespaces among the globals, by the global they are under. */
-  readonly hostNamespaces = new Map<string, NamespaceHandler>()
+  hostNamespaces!: Map<string, NamespaceHandler>
   /** Host effect comodels registered via `Runtime.make({ effects })`, keyed by effect op name. */
-  readonly hostEffects = new Map<string, Value>()
+  hostEffects!: Map<string, Value>
   /** Full host algebraic effect handlers (`Host.fx((arg, k, call) => ...)`), keyed by effect op name. */
-  readonly hostEffectHandlers = new Map<string, EffectHandler<unknown>>()
-  /** The secret that seals and authenticates this runtime's continuation bytes (see `Options.continuationKey`). */
-  readonly continuationKey: Uint8Array
+  hostEffectHandlers!: Map<string, EffectHandler<unknown>>
+  /**
+   * The secret that seals and authenticates this runtime's continuation bytes (see `Options.continuationKey`). Set by
+   * `attach`, so a reused runtime always seals with the key of the run it serves.
+   */
+  continuationKey!: Uint8Array
   /**
    * Every registered host global, by name, sorted: `"name":kind`, or `"name"="other"` for a global that is the same
    * object as an earlier one. Part of a snapshot's host fingerprint (see `hostsId`) apart from the intrinsic walk,
    * which names objects only, once each, so it can't see primitive globals or a second name for one object.
    */
-  readonly hostGlobalShape: ReadonlyArray<string>
+  hostGlobalShape!: ReadonlyArray<string>
   /** The parsed sources this execution runs, by id, so a `NodeId` resolves to its node. */
-  readonly sources = new Map<string, Source>()
+  sources!: Map<string, Source>
   /** The global bindings: the intrinsics, the host's globals, and the program's bindings. */
-  readonly globalScope: Map<string, Binding>
-  private readonly modules = new Map<string, Value>()
-  private readonly moduleGlobals: Readonly<Record<string, string>>
-  private readonly namespaces = new Map<string, Obj>()
+  globalScope!: Map<string, Binding>
+  private modules!: Map<string, Value>
+  private moduleGlobals!: Readonly<Record<string, string>>
+  private namespaces!: Map<string, Obj>
   /** Whether arrays may still be iterated directly; see `Protector`. Saved with the run. */
   readonly protector = new Protector()
   /** What `console.count`, `group` and `time` remember between calls. Saved with the run. */
-  readonly consoleState: ConsoleState = { counts: new Map(), timers: new Map(), indent: "" }
+  consoleState!: ConsoleState
+  /** Every object made with the intrinsics, by id. */
+  private readonly made: ReadonlyArray<Obj>
+  /** The intrinsic globals, by name, as made. */
+  private readonly intrinsicGlobals: ReadonlyArray<readonly [string, Value]>
 
-  constructor(options: {
-    readonly builtins: Builtins
-    readonly logs?: Array<string>
-    /** Module names that load a global, beyond its own name; see `Runtime.Options`. */
-    readonly modules?: Readonly<Record<string, string>> | undefined
-    /** The host's globals (extensions, a test harness): made again, the same way, when a saved run is restored. */
-    readonly globals?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
-    /** Host effect comodels (keyed by effect op name) invoked when guest code performs an unhandled named op. */
-    readonly effects?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
-    /** Full host algebraic effect handlers (`Host.fx((arg, k, call) => ...)`) keyed by effect op name. */
-    readonly effectHandlers?: ReadonlyArray<readonly [string, EffectHandler<unknown>]>
-    /** Data bound for this program, part of its saved state; host globals of the same name win. */
-    readonly bindings?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
-    /**
-     * `runtime.run`'s own names (its input, and the guest built-ins as the VM made them), part of the saved state like
-     * the bindings; installed last, so no binding or host global shadows them.
-     */
-    readonly privateBindings?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
-    /** The continuation key (see `Options.continuationKey`); a random one when absent. */
-    readonly continuationKey?: Uint8Array | undefined
-  }) {
+  constructor(options: AttachOptions<R> & { readonly builtins: Builtins }) {
     this.builtins = options.builtins
-    this.continuationKey = options.continuationKey ?? continuationKeyBytes(undefined)
-    this.logs = options.logs ?? []
-    this.moduleGlobals = options.modules ?? {}
-    // Program code has no receiver: top-level `this` is undefined, as in a module.
-    this.globalScope = new Map<string, Binding>([["this", { value: undefined }]])
     // Everything made from here to the host globals is an intrinsic, with a static id (see `IntrinsicNames`).
     const [[intrinsics, prelude], made] = makingIntrinsics(Object.values(this.builtins), this.builtins.Function, () => {
       const intrinsics = globals(this)
       return [intrinsics, new Prelude(this as Interpreter<unknown>, intrinsics)] as const
     })
     this.prelude = prelude
+    this.made = made
+    this.intrinsicGlobals = intrinsics
     this.builtins.Array.guard = { key: IteratorSymbol, protector: this.protector }
     this.builtins.Iterator.guard = { key: "next", protector: this.protector }
+    this.reset()
+    this.attach(options)
+    nativeRule.sealed.add(this.builtins.Function)
+  }
+
+  /**
+   * Whether every built-in is still as made: no intrinsic changed (see `changed`) and the protector is intact. Only
+   * then may the next run use them.
+   */
+  get clean(): boolean {
+    if (!this.protector.intact) return false
+    const made = this.made
+    for (let i = 0; i < made.length; i++) if (made[i]!.intrinsic <= 0) return false
+    return true
+  }
+
+  /**
+   * Drops everything of the run it served and keeps only the built-ins: a new VM, logs, global scope, console state and
+   * module caches, and no host globals. Called on a clean runtime only, before `attach` binds it to another run.
+   */
+  reset(): void {
+    this.logs = []
+    this.hosts = undefined
+    this.hostNamespaces = new Map()
+    this.hostEffects = new Map()
+    this.hostEffectHandlers = new Map()
+    this.continuationKey = EMPTY_KEY
+    this.hostGlobalShape = []
+    this.sources = new Map()
+    this.modules = new Map()
+    this.moduleGlobals = {}
+    this.namespaces = new Map()
+    this.consoleState = { counts: new Map(), timers: new Map(), indent: "" }
+    // Program code has no receiver: top-level `this` is undefined, as in a module.
+    this.globalScope = new Map<string, Binding>([["this", { value: undefined }]])
+    this.intrinsics = this.names([])
+    // The VM never runs host work itself, so it does not need the services that work runs with.
+    this.vm = new Vm(this as Interpreter<unknown>)
+  }
+
+  /** Binds the runtime, fresh or `reset`, to a run: its logs, module names, host globals and bindings. */
+  attach(options: AttachOptions<R>): void {
+    if (options.logs !== undefined) this.logs = options.logs
+    this.continuationKey = options.continuationKey ?? continuationKeyBytes(undefined)
+    this.moduleGlobals = options.modules ?? {}
     const hosts = options.globals?.(this) ?? []
     this.hostGlobalShape = describeHostGlobals(hosts)
     const effectEntries = options.effects?.(this) ?? []
-    for (const [name, value] of effectEntries) {
-      this.hostEffects.set(name, value)
+    for (const [name, value] of effectEntries) this.hostEffects.set(name, value)
+    for (const [name, handler] of options.effectHandlers ?? []) this.hostEffectHandlers.set(name, handler)
+    if (hosts.length > 0 || effectEntries.length > 0) this.intrinsics = this.names(hosts, effectEntries)
+    for (const [name, value] of [
+      ...this.intrinsicGlobals,
+      ...(options.bindings?.(this) ?? []),
+      ...hosts,
+      ...(options.privateBindings?.(this) ?? []),
+    ]) {
+      this.globalScope.set(name, { value })
     }
-    for (const [name, handler] of options.effectHandlers ?? []) {
-      this.hostEffectHandlers.set(name, handler)
-    }
-    this.intrinsics = new IntrinsicNames(
-      made,
+  }
+
+  private names(
+    hosts: ReadonlyArray<readonly [string, Value]>,
+    effectEntries: ReadonlyArray<readonly [string, Value]> = [],
+  ): IntrinsicNames {
+    return new IntrinsicNames(
+      this.made,
       {
-        globals: intrinsics,
+        globals: this.intrinsicGlobals,
         builtins: this.builtins,
         internals: [
           ["Prelude", this.prelude.functions],
@@ -118,25 +166,24 @@ export class Interpreter<R> {
       // so a snapshot's host-globals fingerprint covers every real host global whatever its name.
       effectEntries,
     )
-    for (const [name, value] of [
-      ...intrinsics,
-      ...(options.bindings?.(this) ?? []),
-      ...hosts,
-      ...(options.privateBindings?.(this) ?? []),
-    ]) {
-      this.globalScope.set(name, { value })
-    }
-    nativeRule.sealed.add(this.builtins.Function)
-    // The VM never runs host work itself, so it does not need the services that work runs with.
-    this.vm = new Vm(this as Interpreter<unknown>)
   }
 
-  /** A module, as `require` returns it and a default import binds it: a global, by its Node module name. */
+  /**
+   * A module, as `require` returns it and a default import binds it: a global, by its Node module name. The run caches
+   * it, so what it makes (the object an alias like `url` collects) belongs to the run's root world, not to the effect
+   * world that first asks: every continuation shot gets the one module the run has.
+   */
   module(specifier: string, site?: AstNode): Value {
     const name = moduleName(specifier)
     const cached = this.modules.get(name)
     if (cached !== undefined) return cached
-    const module = resolveModule(name, (global) => this.globalScope.get(global)?.value, this.moduleGlobals)
+    const previous = setActiveWorld(0)
+    let module: Value
+    try {
+      module = resolveModule(name, (global) => this.globalScope.get(global)?.value, this.moduleGlobals)
+    } finally {
+      setActiveWorld(previous)
+    }
     if (module === undefined) throw new PendingThrow("Error", cannotImport(specifier), site)
     this.modules.set(name, module)
     return module
@@ -151,7 +198,14 @@ export class Interpreter<R> {
     const name = moduleName(specifier)
     const cached = this.namespaces.get(name)
     if (cached) return cached
-    const namespace = new Obj(null)
+    // Cached for the run, like the module (see `module`).
+    const previous = setActiveWorld(0)
+    let namespace: Obj
+    try {
+      namespace = new Obj(null)
+    } finally {
+      setActiveWorld(previous)
+    }
     // Data only: making a namespace runs no program getter.
     if (module instanceof Obj) for (const key of keys(module)) define(namespace, key, peek(module, key))
     define(namespace, "default", module)
@@ -180,6 +234,31 @@ export class Interpreter<R> {
     return this.sources.get(id.source)?.node(id)
   }
 }
+
+/** What binds a runtime, fresh or reset, to one run; see `Interpreter.attach`. */
+export type AttachOptions<R> = {
+  readonly logs?: Array<string>
+  /** Module names that load a global, beyond its own name; see `Runtime.Options`. */
+  readonly modules?: Readonly<Record<string, string>> | undefined
+  /** The host's globals (extensions, a test harness): made again, the same way, when a saved run is restored. */
+  readonly globals?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
+  /** Host effect comodels (keyed by effect op name) invoked when guest code performs an unhandled named op. */
+  readonly effects?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
+  /** Full host algebraic effect handlers (`Host.fx((arg, k, call) => ...)`) keyed by effect op name. */
+  readonly effectHandlers?: ReadonlyArray<readonly [string, EffectHandler<unknown>]>
+  /** Data bound for this program, part of its saved state; host globals of the same name win. */
+  readonly bindings?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
+  /**
+   * `runtime.run`'s own names (its input, and the guest built-ins as the VM made them), part of the saved state like
+   * the bindings; installed last, so no binding or host global shadows them.
+   */
+  readonly privateBindings?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
+  /** The continuation key (see `Options.continuationKey`); a random one when absent. */
+  readonly continuationKey?: Uint8Array | undefined
+}
+
+/** A reset runtime's placeholder key: `attach` always replaces it before a run can seal anything. */
+const EMPTY_KEY = new Uint8Array(0)
 
 /** Why `specifier` can't be loaded, split so the error names the kind of import that failed. */
 function cannotImport(specifier: string): string {

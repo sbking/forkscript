@@ -8,35 +8,33 @@ import { guestFunctionProgram, type PrivateBindings, privatePrefix } from "../ru
 import type { ForkProgram, GuestContext, Jsonify } from "../sdk.js"
 import type { Diagnostic } from "../runtime/model.js"
 import {
-  abortHostContinuation,
   checkMaxBytes,
-  Compiled,
   compileProgram,
   finishExecution,
   makeProgram,
   type Outcome,
   type Result,
-  resumeHostContinuation,
   resumeProgram,
   type Run,
+  Script,
   startProgram,
   SuspendError,
   type Suspended,
-  throwHostContinuation,
 } from "../runtime/execute.js"
+import { abortHostContinuation, resumeHostContinuation, throwHostContinuation } from "../runtime/host-continuations.js"
 import { type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "../runtime/options.js"
 import type { SnapshotError } from "../snapshot/snapshot.js"
 
-export { Compiled, SuspendError }
+export { Script, SuspendError }
 export type { Outcome, Result, Run, Suspended }
 export type { Globals, Limits, Options, ProgramOptions, SuspendOptions, Translate } from "../runtime/options.js"
 
 /** A reusable confined runtime over host globals. */
 export type Runtime<R = never> = {
-  /** Runs a program, from its source or compiled, to its end. A `ForkProgram<T>` gives a `Result<T>`. */
+  /** Runs a program, from its source or a `Script`, to its end. A `ForkProgram<T>` gives a `Result<T>`. */
   readonly execute: {
     <T>(code: ForkProgram<T>, options?: ProgramOptions): Effect.Effect<Result<T>, never, R>
-    (code: string | Compiled, options?: ProgramOptions): Effect.Effect<Result, never, R>
+    (code: string | Script, options?: ProgramOptions): Effect.Effect<Result, never, R>
   }
   /**
    * Runs a function written in the host's own source file inside the VM: its source (`fn.toString()`) becomes the
@@ -52,15 +50,15 @@ export type Runtime<R = never> = {
    * defect (a `TypeError`).
    */
   readonly run: RunFunction<R>
-  /** A program, from its source or compiled, ready to run once; nothing runs until `program.run()`. */
-  readonly program: (code: string | Compiled, options?: ProgramOptions) => Program<R>
+  /** A program, from its source or a `Script`, ready to run once; nothing runs until `program.run()`. */
+  readonly program: (code: string | Script, options?: ProgramOptions) => Program<R>
   /**
-   * Parses and compiles a program once, for `program` and `execute` to run many times without doing it again; or the
-   * diagnostic a run of it would fail with first (an empty program, a syntax error).
+   * Parses and compiles a program once into a `Script`, for `program` and `execute` to run many times without doing it
+   * again; or the diagnostic a run of it would fail with first (an empty program, a syntax error).
    */
   readonly compile: (
     code: string,
-  ) => { readonly ok: true; readonly compiled: Compiled } | { readonly ok: false; readonly error: Diagnostic }
+  ) => { readonly ok: true; readonly value: Script } | { readonly ok: false; readonly error: Diagnostic }
   /**
    * A suspended run (its `state`, or that state as bytes) as a program to continue in this runtime, which must be the
    * same build with the same host globals. The state is checked when it runs: `run()` fails with a `SnapshotError`
@@ -115,16 +113,20 @@ export type Program<R = never, E = never> = {
 /** The Effect environment the host functions among `G` need, at any depth. */
 export type Services<G> = ServicesOf<G, []>
 
+type EffectServices<A> = 0 extends 1 & A ? never : A extends Effect.Effect<infer _A, infer _E, infer R> ? R : never
+
 // A host function is recognized at any depth up to the cap before it is looked into further; past the cap the
 // runtime needs `GlobalsNestedTooDeep`, which nothing provides, rather than silently needing no service.
 type ServicesOf<T, Depth extends ReadonlyArray<unknown>> =
   T extends Fn<infer R> | DurableFn<infer R> | Namespace<infer R> | EffectHandler<infer R>
     ? R
-    : T extends object
-      ? Depth["length"] extends 8
-        ? GlobalsNestedTooDeep
-        : ServicesOf<T[keyof T], [...Depth, unknown]>
-      : never
+    : T extends (...args: never) => infer Out
+      ? EffectServices<Out> | (Depth["length"] extends 8 ? never : ServicesOf<T[keyof T], [...Depth, unknown]>)
+      : T extends object
+        ? Depth["length"] extends 8
+          ? GlobalsNestedTooDeep
+          : ServicesOf<T[keyof T], [...Depth, unknown]>
+        : never
 
 /**
  * What a runtime needs when its host globals nest objects more than 8 deep, where `Services` stops looking for the
@@ -145,9 +147,9 @@ export const make = <const G extends Globals = {}, const E extends Globals = {}>
   type R = Services<G> | Services<E>
   const setup = { ...makeSetup<R>(options), adapt }
   const prefix = privatePrefix()
-  const program = (code: string | Compiled, programOptions?: ProgramOptions): Program<R> =>
+  const program = (code: string | Script, programOptions?: ProgramOptions): Program<R> =>
     wrap(makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId)))
-  const finish = (code: string | Compiled, programOptions?: ProgramOptions, privates?: PrivateBindings) =>
+  const finish = (code: string | Script, programOptions?: ProgramOptions, privates?: PrivateBindings) =>
     Effect.flatMap(Effect.context<R>(), (services) =>
       fromPromise((signal) =>
         finishExecution(
@@ -159,7 +161,7 @@ export const make = <const G extends Globals = {}, const E extends Globals = {}>
       ),
     ) as Effect.Effect<Result, never, R>
   // The overloads differ only in types: a ForkProgram is its source string.
-  const execute = ((code: string | Compiled, programOptions?: ProgramOptions) =>
+  const execute = ((code: string | Script, programOptions?: ProgramOptions) =>
     finish(code, programOptions)) as Runtime<R>["execute"]
   const run = (fn: unknown, input?: unknown, programOptions?: ProgramOptions): Effect.Effect<Result, never, R> =>
     Effect.suspend(() => {

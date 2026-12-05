@@ -276,7 +276,7 @@ impl Vm {
             .props
             .prop(key)
             .filter(|p| p.flags & ACCESSOR != 0)
-            .map(|p| self.pair(p.value));
+            .map(|p| self.pair(p.value()));
         let mut a = current.unwrap_or(Accessor {
             get: Value::Undef,
             set: Value::Undef,
@@ -292,7 +292,7 @@ impl Vm {
         o.flags |= ACCESSORS;
         match o.props.find(key) {
             Some(i) => {
-                o.props.items[i].value = pair;
+                o.props.items[i].set_value(pair);
                 o.props.items[i].flags = flags;
             }
             None => o.props.push_new(key, pair, flags),
@@ -319,7 +319,7 @@ impl Vm {
         while let Some(c) = cur {
             let o = &self.heap[c as usize];
             if let Some(p) = o.props.prop(key) {
-                return (p.flags & ACCESSOR != 0).then(|| self.pair(p.value));
+                return (p.flags & ACCESSOR != 0).then(|| self.pair(p.value()));
             }
             if self.has_own(c, key) {
                 return None;
@@ -361,7 +361,7 @@ impl Vm {
                     .props
                     .prop(k)
                     .filter(|p| p.flags & ACCESSOR != 0)
-                    .map(|p| p.value)
+                    .map(|p| p.value())
                     .filter(|pair| self.is_program_accessor(*pair))
                     .map(|pair| self.accessor_label(pair));
                 match label {
@@ -377,8 +377,8 @@ impl Vm {
         let mut cur = Some(id);
         while let Some(c) = cur {
             if let Some(p) = self.heap[c as usize].props.prop(key) {
-                if p.flags & ACCESSOR != 0 && self.is_program_accessor(p.value) {
-                    return Err(self.accessor_label(p.value));
+                if p.flags & ACCESSOR != 0 && self.is_program_accessor(p.value()) {
+                    return Err(self.accessor_label(p.value()));
                 }
                 break;
             }
@@ -413,6 +413,7 @@ impl Vm {
 pub(crate) const SUB_GETTER_METHOD: u16 = 8;
 /// A write that met a program setter: its slots are the setter, the receiver and the value, which the write gives.
 pub(crate) const SUB_SETTER: u16 = 9;
+pub(crate) const SUB_SETTER_DROP: u16 = 11;
 
 pub(crate) fn getter_method_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
     match input {
@@ -438,6 +439,18 @@ pub(crate) fn setter_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
         Input::Returned(_) => Ok(Step::Done(fr.get(vm, 2))),
         Input::Threw(e) => Err(e),
         Input::Finished(_) => Ok(Step::Done(Value::Undef)),
+    }
+}
+
+pub(crate) fn setter_drop_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
+    match input {
+        Input::Start => {
+            let (s, o, v) = (fr.slot(vm, 0), fr.slot(vm, 1), fr.slot(vm, 2));
+            fr.call_slots(vm, s, o, [v])
+        }
+        Input::Returned(_) => Ok(Step::DoneEmpty),
+        Input::Threw(e) => Err(e),
+        Input::Finished(_) => Ok(Step::DoneEmpty),
     }
 }
 
@@ -560,6 +573,7 @@ fn copy_value(vm: &mut Vm, fr: Frame, v: Value) -> Result<Option<Step>, Value> {
             };
             if let Kind::Array(items) = &mut vm.heap[t as usize].kind {
                 items.push(item);
+                vm.heap.mark_contained(item);
             }
         }
         COPY_ASSIGN => {
@@ -699,6 +713,24 @@ impl Vm {
         r.map(|_| ())
     }
 
+    /// Like `enter_setter`, for statement-position writes whose result is discarded.
+    pub(crate) fn enter_setter_drop(
+        &mut self,
+        s: Value,
+        receiver: Value,
+        v: Value,
+    ) -> Result<(), Value> {
+        let r = self.enter_native_with(
+            crate::native::NativeOp::Callbacks,
+            SUB_SETTER_DROP,
+            Value::Undef,
+            Value::Undef,
+            &[s, receiver, v],
+        );
+        self.entered = false;
+        r.map(|_| ())
+    }
+
     /// An instruction's property read: the value, or `None` once it called a program getter (`pushed` says whether
     /// that left a frame to run, else the getter's value is on the stack already).
     #[inline]
@@ -789,7 +821,7 @@ impl Vm {
         while let Some(c) = cur {
             let o = &self.heap[c as usize];
             if let Some(p) = o.props.prop(key) {
-                return p.flags & ACCESSOR != 0 && self.is_program_half(&self.pair(p.value).get);
+                return p.flags & ACCESSOR != 0 && self.is_program_half(&self.pair(p.value()).get);
             }
             if self.has_own(c, key) {
                 return false;
@@ -1015,12 +1047,12 @@ impl Vm {
             self.fix_stack(id, key);
         }
         let p = self.heap[id as usize].props.items[i].clone();
-        if let Value::Uninit = p.value {
+        if let Value::Uninit = p.value() {
             // A built-in accessor: from now on its halves are its companions.
             let (get, set) = self.companions(id, key);
             let pair = self.new_pair(get, set);
             let o = &mut self.heap[id as usize];
-            o.props.items[i].value = pair;
+            o.props.items[i].set_value(pair);
             o.props.items[i].flags = ACCESSOR;
             return Some(OwnSlot {
                 value: SlotValue::Accessor(get, set),
@@ -1032,7 +1064,7 @@ impl Vm {
         let configurable = p.flags & FIXED == 0 && !fixed_all;
         let enumerable = p.flags & ENUMERABLE != 0;
         if p.flags & ACCESSOR != 0 {
-            let a = self.pair(p.value);
+            let a = self.pair(p.value());
             return Some(OwnSlot {
                 value: SlotValue::Accessor(a.get, a.set),
                 writable: false,
@@ -1043,7 +1075,7 @@ impl Vm {
         // A sparse array's far element shares the array's attributes; its length is the array's.
         let writable = p.flags & WRITABLE != 0 && !frozen;
         Some(OwnSlot {
-            value: SlotValue::Data(p.value),
+            value: SlotValue::Data(p.value()),
             writable,
             enumerable,
             configurable,
@@ -1066,6 +1098,7 @@ impl Vm {
                     name: n,
                     length,
                     ctor: false,
+                    fast: FastMath::None,
                 },
             )))
         };
@@ -1321,6 +1354,7 @@ impl Vm {
                     && let Kind::Arguments(items) = &mut self.heap[id as usize].kind
                 {
                     items[i] = v;
+                    self.heap.mark_contained(v);
                     return Ok(true);
                 }
                 if let Kind::Arguments(items) = &mut self.heap[id as usize].kind {
@@ -1441,10 +1475,13 @@ impl Vm {
                 self.new_pair(g, s)
             }
         };
+        if flags & ACCESSOR == 0 {
+            self.heap.mark_contained(value);
+        }
         let o = &mut self.heap[id as usize];
         match o.props.find(key) {
             Some(i) => {
-                o.props.items[i].value = value;
+                o.props.items[i].set_value(value);
                 o.props.items[i].flags = flags;
             }
             None => o.props.push_new(key, value, flags),

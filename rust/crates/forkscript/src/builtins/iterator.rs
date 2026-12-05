@@ -1157,10 +1157,10 @@ fn closed(vm: &mut Vm, fr: Frame, outcome: Result<(), Value>) -> Result<Step, Va
 // The consumers of an iterator run on the for-of driver (see `native::ForOf`), from its record: the slots after the
 // loop's are what they do, the callback, the next index, the accumulator (or `toArray`'s result) and whether it is
 // set, and the item being decided on.
-const USE_MODE: usize = FOR_OF_SLOTS;
+pub(crate) const USE_MODE: usize = FOR_OF_SLOTS;
 const USE_F: usize = FOR_OF_SLOTS + 1;
 const USE_INDEX: usize = FOR_OF_SLOTS + 2;
-const USE_ACC: usize = FOR_OF_SLOTS + 3;
+pub(crate) const USE_ACC: usize = FOR_OF_SLOTS + 3;
 const USE_HAS_ACC: usize = FOR_OF_SLOTS + 4;
 const USE_ITEM: usize = FOR_OF_SLOTS + 5;
 
@@ -1168,7 +1168,7 @@ const FOR_EACH: usize = 0;
 const SOME: usize = 1;
 const EVERY: usize = 2;
 const FIND: usize = 3;
-const TO_ARRAY: usize = 4;
+pub(crate) const TO_ARRAY: usize = 4;
 const REDUCE: usize = 5;
 
 /// `forEach`, `some`, `every`, `find`, `toArray` and `reduce` of `Iterator.prototype`, as the prelude's
@@ -1186,6 +1186,7 @@ impl ForOf for Consume {
                         return Err(vm.range_error("Invalid array length"));
                     }
                     items.push(x);
+                    vm.heap.mark_contained(x);
                 }
                 Ok(Flow::Next)
             }

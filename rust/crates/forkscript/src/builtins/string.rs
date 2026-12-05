@@ -2,6 +2,7 @@
 
 use super::fuel::{self, Conversions};
 use super::{arg, regexp, to_index};
+use crate::HostString;
 use crate::object::*;
 use crate::ops::{Hint, MAX_STRING_LEN};
 use crate::strings::{StrId, StrRef};
@@ -117,48 +118,47 @@ pub fn setup(vm: &mut Vm) {
     ] {
         vm.constant(math, name, Value::Num(v));
     }
-    vm.methods(
-        math,
-        &[
-            ("random", 0, m_random),
-            ("max", 2, m_max),
-            ("min", 2, m_min),
-            ("hypot", 2, m_hypot),
-            ("abs", 1, m_abs),
-            ("acos", 1, m_acos),
-            ("acosh", 1, m_acosh),
-            ("asin", 1, m_asin),
-            ("asinh", 1, m_asinh),
-            ("atan", 1, m_atan),
-            ("atan2", 2, m_atan2),
-            ("atanh", 1, m_atanh),
-            ("floor", 1, m_floor),
-            ("ceil", 1, m_ceil),
-            ("round", 1, m_round),
-            ("trunc", 1, m_trunc),
-            ("sign", 1, m_sign),
-            ("sqrt", 1, m_sqrt),
-            ("cbrt", 1, m_cbrt),
-            ("pow", 2, m_pow),
-            ("cos", 1, m_cos),
-            ("cosh", 1, m_cosh),
-            ("sin", 1, m_sin),
-            ("sinh", 1, m_sinh),
-            ("tan", 1, m_tan),
-            ("tanh", 1, m_tanh),
-            ("log", 1, m_log),
-            ("log2", 1, m_log2),
-            ("log10", 1, m_log10),
-            ("log1p", 1, m_log1p),
-            ("exp", 1, m_exp),
-            ("expm1", 1, m_expm1),
-            ("f16round", 1, m_f16round),
-            ("fround", 1, m_fround),
-            ("clz32", 1, m_clz32),
-            ("imul", 2, m_imul),
-            ("sumPrecise", 1, m_sum_precise),
-        ],
-    );
+    for &(name, len, f) in &[
+        ("random", 0, m_random as crate::vm::NativeFn),
+        ("max", 2, m_max),
+        ("min", 2, m_min),
+        ("hypot", 2, m_hypot),
+        ("abs", 1, m_abs),
+        ("acos", 1, m_acos),
+        ("acosh", 1, m_acosh),
+        ("asin", 1, m_asin),
+        ("asinh", 1, m_asinh),
+        ("atan", 1, m_atan),
+        ("atan2", 2, m_atan2),
+        ("atanh", 1, m_atanh),
+        ("floor", 1, m_floor),
+        ("ceil", 1, m_ceil),
+        ("round", 1, m_round),
+        ("trunc", 1, m_trunc),
+        ("sign", 1, m_sign),
+        ("sqrt", 1, m_sqrt),
+        ("cbrt", 1, m_cbrt),
+        ("pow", 2, m_pow),
+        ("cos", 1, m_cos),
+        ("cosh", 1, m_cosh),
+        ("sin", 1, m_sin),
+        ("sinh", 1, m_sinh),
+        ("tan", 1, m_tan),
+        ("tanh", 1, m_tanh),
+        ("log", 1, m_log),
+        ("log2", 1, m_log2),
+        ("log10", 1, m_log10),
+        ("log1p", 1, m_log1p),
+        ("exp", 1, m_exp),
+        ("expm1", 1, m_expm1),
+        ("f16round", 1, m_f16round),
+        ("fround", 1, m_fround),
+        ("clz32", 1, m_clz32),
+        ("imul", 2, m_imul),
+        ("sumPrecise", 1, m_sum_precise),
+    ] {
+        vm.fast_method(math, name, len, f, fast_math_of(f));
+    }
     vm.global("Math", Value::Obj(math));
 }
 
@@ -414,13 +414,20 @@ fn s_at(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     })
 }
 
+/// Where `needle` first is in `hay`, in bytes. The standard library's search sets up a two-way searcher for each
+/// call, which costs more than the search itself for the short needles programs look for.
+#[inline]
+fn find_text(hay: &str, needle: &str) -> Option<usize> {
+    memchr::memmem::find(hay.as_bytes(), needle.as_bytes())
+}
+
 /// Finds `needle` in `hay` at or after code unit `from`, in code units.
 fn find16(hay: StrRef, needle: StrRef, from: usize) -> Option<usize> {
     if hay.ascii && needle.ascii {
         if from > hay.s.len() {
             return None;
         }
-        return hay.s[from..].find(needle.s).map(|i| i + from);
+        return find_text(&hay.s[from..], needle.s).map(|i| i + from);
     }
     let h = hay.utf16();
     let n = needle.utf16();
@@ -767,13 +774,20 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
                     .map(|p| Value::Str(vm.atoms.alloc_units(p)))
                     .collect()
             } else {
-                let pieces: Vec<String> = vm
-                    .text(s)
-                    .split(vm.text(sep))
-                    .take(limit)
-                    .map(str::to_owned)
-                    .collect();
-                pieces.into_iter().map(|p| vm.string_val(p)).collect()
+                // One copy of the text and one searcher for the separator, then each piece is a short string.
+                let (text, sep) = (vm.text(s).to_owned(), vm.text(sep).to_owned());
+                let finder = memchr::memmem::Finder::new(sep.as_bytes());
+                let mut pieces = Vec::new();
+                let mut from = 0;
+                while pieces.len() < limit {
+                    let at = finder.find(&text.as_bytes()[from..]).map(|i| from + i);
+                    pieces.push(vm.string_of_str(&text[from..at.unwrap_or(text.len())]));
+                    match at {
+                        Some(at) => from = at + sep.len(),
+                        None => break,
+                    }
+                }
+                pieces
             }
         }
     };
@@ -875,7 +889,7 @@ fn replace_in(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value], all: b
         }
     } else {
         let mut from = 0;
-        while let Some(i) = subject[from..].find(&needle) {
+        while let Some(i) = find_text(&subject[from..], &needle) {
             positions.push(from + i);
             from += i + needle.len();
             if !all {
@@ -1160,45 +1174,77 @@ fn s_to_string(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     simple(vm, callee, this, args, &[], |_, _, s, _| Ok(Value::Str(s)))
 }
 
+// Through the run's locale provider, as the reference's host `Intl.Collator`; without one (no `locale` feature, none of
+// the host's), the locales and options are ignored.
 fn s_locale_compare(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    use icu_collator::options::{CollatorOptions, Strength};
-    use icu_collator::{Collator, CollatorBorrowed};
-    // The root collation the reference's host uses for its default locale (en-US), built once per process.
-    static COLLATOR: std::sync::LazyLock<Option<CollatorBorrowed<'static>>> =
-        std::sync::LazyLock::new(|| {
-            Collator::try_new(Default::default(), CollatorOptions::default()).ok()
-        });
-    static PRIMARY: std::sync::LazyLock<Option<CollatorBorrowed<'static>>> =
-        std::sync::LazyLock::new(|| {
-            let mut options = CollatorOptions::default();
-            options.strength = Some(Strength::Primary);
-            Collator::try_new(Default::default(), options).ok()
-        });
     simple(vm, callee, this, args, &[Hint::String], |vm, c, s, args| {
         let o = arg_str(vm, "localeCompare", args, 0)?;
-        if !matches!(arg(args, 1), Value::Undef) || !matches!(arg(args, 2), Value::Undef) {
-            return locale_compare_with(vm, c, s, o, arg(args, 1), arg(args, 2));
-        }
-        let (a, b) = (vm.atoms.sref(s), vm.atoms.sref(o));
-        let order = match (COLLATOR.as_ref(), PRIMARY.as_ref()) {
-            (Some(c), Some(p)) if a.units.is_some() || b.units.is_some() => {
-                compare_lone(c, p, &a.utf16(), &b.utf16())
-            }
-            (Some(c), _) => c.compare(a.s, b.s),
-            _ => a.cmp16(b),
+        // The default compares the run's own text, uncopied; a host's provider gets copies.
+        let Some(provider) = vm.locale.clone() else {
+            #[cfg(feature = "locale")]
+            let order = {
+                let (tags, options) = collator_args(vm, c, args)?;
+                collate(vm.atoms.sref(s), vm.atoms.sref(o), &tags, options.as_ref())
+            };
+            #[cfg(not(feature = "locale"))]
+            let order = nfc_order(vm.text(s), vm.text(o));
+            return Ok(order_value(order));
         };
-        Ok(Value::Num(match order {
-            std::cmp::Ordering::Less => -1.0,
-            std::cmp::Ordering::Equal => 0.0,
-            std::cmp::Ordering::Greater => 1.0,
-        }))
+        let (tags, options) = collator_args(vm, c, args)?;
+        let a = HostString::from_run_text(vm.text(s));
+        let b = HostString::from_run_text(vm.text(o));
+        match provider.compare(&a, &b, &tags, options.as_ref()) {
+            Ok(order) => Ok(order_value(order)),
+            Err(message) => Err(vm.range_error(&message)),
+        }
     })
+}
+
+/// The locale tags and resolved collator options of a `localeCompare` call; `None` without locales and options.
+fn collator_args(
+    vm: &mut Vm,
+    c: &mut Conversions,
+    args: &[Value],
+) -> Result<(Vec<String>, Option<crate::locale::CollatorOptions>), Value> {
+    let (locales, options) = (arg(args, 1), arg(args, 2));
+    if matches!(locales, Value::Undef) && matches!(options, Value::Undef) {
+        return Ok((Vec::new(), None));
+    }
+    let (tags, options) = collator_options(vm, c, locales, options)?;
+    Ok((tags, Some(options)))
+}
+
+fn order_value(order: std::cmp::Ordering) -> Value {
+    Value::Num(match order {
+        std::cmp::Ordering::Less => -1.0,
+        std::cmp::Ordering::Equal => 0.0,
+        std::cmp::Ordering::Greater => 1.0,
+    })
+}
+
+/// `localeCompare` without locale data (`FallbackLocale`): the NFC forms' UTF-16 code units, of two run texts.
+pub(crate) fn nfc_order(a: &str, b: &str) -> std::cmp::Ordering {
+    use unicode_normalization::UnicodeNormalization;
+    if a.is_ascii() && b.is_ascii() {
+        a.cmp(b)
+    } else if !crate::strings::has_mark(a) && !crate::strings::has_mark(b) {
+        let na: String = a.nfc().collect();
+        let nb: String = b.nfc().collect();
+        na.encode_utf16().cmp(nb.encode_utf16())
+    } else {
+        // Carrier escapes for lone surrogates use starter code points that NFC leaves intact;
+        // decode them back to UTF-16 code units after normalization.
+        let na: String = a.nfc().collect();
+        let nb: String = b.nfc().collect();
+        crate::strings::units_of(&na).cmp(&crate::strings::units_of(&nb))
+    }
 }
 
 /// Collates strings with lone surrogates as the reference's ICU does, where each weighs like an unassigned code
 /// point of its own value: above every assigned character, below private use and U+FFFD. ICU4X weighs them as
 /// U+FFFD, so they stand in as U+D7FF, the unassigned code point just below them, and strings equal at the primary
 /// level then order by their lone surrogates, which ICU tells apart at that level.
+#[cfg(feature = "locale")]
 fn compare_lone(
     full: &icu_collator::CollatorBorrowed,
     primary: &icu_collator::CollatorBorrowed,
@@ -1339,7 +1385,7 @@ fn number_ctor(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     }
     fuel::with_primitives(vm, &[Hint::Number], [args[0]], false, |vm, [v]| {
         if let Value::Big(id) = v {
-            return Ok(Value::Num(super::bigint::big_to_f64(vm.big(id))));
+            return Ok(Value::Num(super::bigint::big_to_f64(&vm.big(id))));
         }
         Ok(Value::Num(vm.number_of(&v)?))
     })
@@ -1462,12 +1508,12 @@ fn n_value_of(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     Ok(Value::Num(this_num(vm, &this, "valueOf")?))
 }
 
-// Through ICU4X, as the reference's host `Intl.NumberFormat` (see `number_locale`).
+// Through the run's locale provider, as the reference's host `Intl.NumberFormat` (see `number_locale`).
 fn n_to_locale_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let x = this_num(vm, &this, "toLocaleString")?;
     super::number_locale::to_locale_string(
         vm,
-        super::number_locale::Input::Number(x),
+        crate::locale::Numeric::Number(x),
         args,
         "Number.prototype.toLocaleString",
     )
@@ -1494,7 +1540,7 @@ fn n1(vm: &mut Vm, args: &[Value]) -> Result<f64, Value> {
 macro_rules! math1 {
     ($name:ident, $f:expr) => {
         fn $name(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
-            let f: fn(f64) -> f64 = $f;
+            let f = $f;
             if let Some(Value::Obj(_)) = args.first() {
                 return math(vm, &args[..1], |xs| f(xs[0]));
             }
@@ -1545,22 +1591,90 @@ math1!(m_tanh, f64::tanh);
 math1!(m_asinh, f64::asinh);
 math1!(m_acosh, f64::acosh);
 math1!(m_atanh, f64::atanh);
-math1!(m_fround, |x| x as f32 as f64);
+math1!(m_fround, |x: f64| x as f32 as f64);
 math1!(m_f16round, super::numfmt::f16_round);
-math1!(m_clz32, |x| to_uint32(x).leading_zeros() as f64);
-math1!(m_sign, |x| if x.is_nan() || x == 0.0 {
+math1!(m_clz32, |x: f64| to_uint32(x).leading_zeros() as f64);
+math1!(m_sign, |x: f64| if x.is_nan() || x == 0.0 {
     x
 } else {
     x.signum()
 });
-math1!(m_round, |x| {
+/// ECMA-262 `Math.round(x)`: rounds ties toward `+Infinity`, preserving `-0.0` for `[-0.5, -0.0]`.
+#[inline(always)]
+pub(crate) fn math_round(x: f64) -> f64 {
     if !x.is_finite() || x == 0.0 {
         return x;
     }
     let r = x.floor();
     let v = if x - r >= 0.5 { r + 1.0 } else { r };
     if v == 0.0 && x < 0.0 { -0.0 } else { v }
-});
+}
+
+/// ECMA-262 2-argument `Math.min(x, y)`: propagates `NaN` and prefers `-0.0` over `+0.0`.
+#[inline(always)]
+pub(crate) fn math_min2(x: f64, y: f64) -> f64 {
+    if x < y {
+        x
+    } else if y < x {
+        y
+    } else if x == y {
+        if x.is_sign_negative() { x } else { y }
+    } else {
+        f64::NAN
+    }
+}
+
+/// ECMA-262 2-argument `Math.max(x, y)`: propagates `NaN` and prefers `+0.0` over `-0.0`.
+#[inline(always)]
+pub(crate) fn math_max2(x: f64, y: f64) -> f64 {
+    if x > y {
+        x
+    } else if y > x {
+        y
+    } else if x == y {
+        if x.is_sign_positive() { x } else { y }
+    } else {
+        f64::NAN
+    }
+}
+
+/// Maps a built-in `Math.*` function pointer to its inline fast-path tag (called at built-in setup and snapshot restore).
+pub(crate) fn fast_math_of(f: crate::vm::NativeFn) -> FastMath {
+    use crate::vm::NativeFn;
+    if std::ptr::fn_addr_eq(f, super::collections::gen_next as NativeFn) {
+        FastMath::GeneratorNext
+    } else if std::ptr::fn_addr_eq(f, m_floor as NativeFn) {
+        FastMath::Floor
+    } else if std::ptr::fn_addr_eq(f, m_ceil as NativeFn) {
+        FastMath::Ceil
+    } else if std::ptr::fn_addr_eq(f, m_trunc as NativeFn) {
+        FastMath::Trunc
+    } else if std::ptr::fn_addr_eq(f, m_round as NativeFn) {
+        FastMath::Round
+    } else if std::ptr::fn_addr_eq(f, m_abs as NativeFn) {
+        FastMath::Abs
+    } else if std::ptr::fn_addr_eq(f, m_sqrt as NativeFn) {
+        FastMath::Sqrt
+    } else if std::ptr::fn_addr_eq(f, m_sin as NativeFn) {
+        FastMath::Sin
+    } else if std::ptr::fn_addr_eq(f, m_cos as NativeFn) {
+        FastMath::Cos
+    } else if std::ptr::fn_addr_eq(f, m_log as NativeFn) {
+        FastMath::Log
+    } else if std::ptr::fn_addr_eq(f, m_fround as NativeFn) {
+        FastMath::Fround
+    } else if std::ptr::fn_addr_eq(f, m_min as NativeFn) {
+        FastMath::Min
+    } else if std::ptr::fn_addr_eq(f, m_max as NativeFn) {
+        FastMath::Max
+    } else if std::ptr::fn_addr_eq(f, m_imul as NativeFn) {
+        FastMath::Imul
+    } else {
+        FastMath::None
+    }
+}
+
+math1!(m_round, math_round);
 
 fn m_sum_precise(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
     // The reference's prelude `Math$sumPrecise`: a back-edge per value, then `$SumPrecise`.
@@ -1634,7 +1748,8 @@ fn m_pow(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     Ok(Value::Num(crate::vm::js_pow(x, y)))
 }
 
-fn imul(x: f64, y: f64) -> f64 {
+#[inline(always)]
+pub(crate) fn imul(x: f64, y: f64) -> f64 {
     (to_uint32(x) as i32).wrapping_mul(to_uint32(y) as i32) as f64
 }
 
@@ -1741,17 +1856,16 @@ const COLLATOR_OPTIONS: [&str; 7] = [
     "ignorePunctuation",
 ];
 
-/// `localeCompare` with locales or options, as the reference hands them to the host's Intl.Collator: the locale list
-/// and the options are read through their getters, objects among them converted to strings, then the collator is
-/// made from them; what it refuses fails as the host's message, named for `String.localeCompare`.
-fn locale_compare_with(
+/// The locale tags and collator options of `localeCompare` with locales or options, as the reference hands them to
+/// the host's Intl.Collator: the locale list and the options are read through their getters, objects among them
+/// converted to strings, then resolved; what the collator refuses fails as the host's message, named for
+/// `String.localeCompare`.
+fn collator_options(
     vm: &mut Vm,
     c: &mut Conversions,
-    s: StrId,
-    o: StrId,
     locales: Value,
     options: Value,
-) -> Res {
+) -> Result<(Vec<String>, crate::locale::CollatorOptions), Value> {
     if matches!(locales, Value::Null) || matches!(options, Value::Null) {
         return Err(vm.type_error(
             "String.localeCompare cannot take null locales or options; pass undefined for the defaults.",
@@ -1806,27 +1920,18 @@ fn locale_compare_with(
         Some(_) => values[n..].to_vec(),
         None => vec![Value::Undef; 7],
     };
-    let order = collate(vm, &tags, &opts, s, o)?;
-    Ok(Value::Num(match order {
-        std::cmp::Ordering::Less => -1.0,
-        std::cmp::Ordering::Equal => 0.0,
-        std::cmp::Ordering::Greater => 1.0,
-    }))
+    resolve_collator(vm, &tags, &opts)
 }
 
-/// Makes the host's collator from its locale tags and options, and compares.
-fn collate(
+/// Validates the host collator's locale tags and resolves its options.
+fn resolve_collator(
     vm: &mut Vm,
     tags: &[Value],
     opts: &[Value],
-    s: StrId,
-    o: StrId,
-) -> Result<std::cmp::Ordering, Value> {
-    use icu_collator::options::{AlternateHandling, CaseLevel, CollatorOptions, Strength};
-    use icu_collator::preferences::{CollationCaseFirst, CollationNumericOrdering, CollationType};
-    use icu_collator::{Collator, CollatorPreferences};
+) -> Result<(Vec<String>, crate::locale::CollatorOptions), Value> {
+    use crate::locale::{CaseFirst, CollatorOptions, Sensitivity, Usage};
     let range = |vm: &mut Vm, m: String| vm.range_error(&format!("String.localeCompare: {m}"));
-    let mut locale = None;
+    let mut texts = Vec::with_capacity(tags.len());
     for t in tags {
         let Value::Str(t) = t else {
             return Err(
@@ -1834,15 +1939,10 @@ fn collate(
             );
         };
         let text = vm.text(*t).to_owned();
-        let parsed = (!text.contains('_'))
-            .then(|| icu_locale_core::Locale::try_from_str(&text).ok())
-            .flatten();
-        match parsed {
-            Some(l) => {
-                locale.get_or_insert(l);
-            }
-            None => return Err(range(vm, format!("invalid language tag: {text}"))),
+        if text.contains('_') || icu_locale_core::Locale::try_from_str(&text).is_err() {
+            return Err(range(vm, format!("invalid language tag: {text}")));
         }
+        texts.push(text);
     }
     // An option's string, by ToString; `None` when it is undefined.
     let text = |vm: &mut Vm, v: &Value| -> Result<Option<String>, Value> {
@@ -1916,22 +2016,81 @@ fn collate(
         Value::Undef => false,
         v => vm.truthy(v),
     };
-    // The host's default locale is en-US.
-    let locale = locale.unwrap_or(icu_locale_core::locale!("en-US"));
+    let options = CollatorOptions {
+        usage: match usage.as_deref() {
+            Some("search") => Usage::Search,
+            _ => Usage::Sort,
+        },
+        collation,
+        numeric,
+        case_first: case_first.map(|cf| match cf.as_str() {
+            "upper" => CaseFirst::Upper,
+            "lower" => CaseFirst::Lower,
+            _ => CaseFirst::False,
+        }),
+        sensitivity: sensitivity.map(|s| match s.as_str() {
+            "base" => Sensitivity::Base,
+            "accent" => Sensitivity::Accent,
+            "case" => Sensitivity::Case,
+            _ => Sensitivity::Variant,
+        }),
+        ignore_punctuation,
+    };
+    Ok((texts, options))
+}
+
+/// Compares with ICU4X (`IcuLocale`): with the reference host's default collation when the call passed neither locales
+/// nor options, else with the collator its locale tags and resolved options make.
+#[cfg(feature = "locale")]
+pub(crate) fn collate(
+    a: StrRef,
+    b: StrRef,
+    tags: &[String],
+    options: Option<&crate::locale::CollatorOptions>,
+) -> std::cmp::Ordering {
+    use crate::locale::{CaseFirst, Sensitivity, Usage};
+    use icu_collator::options::{AlternateHandling, CaseLevel, CollatorOptions, Strength};
+    use icu_collator::preferences::{CollationCaseFirst, CollationNumericOrdering, CollationType};
+    use icu_collator::{Collator, CollatorBorrowed, CollatorPreferences};
+    let Some(resolved) = options else {
+        // The root collation the reference's host uses for its default locale (en-US), built once per process.
+        static COLLATOR: std::sync::LazyLock<Option<CollatorBorrowed<'static>>> =
+            std::sync::LazyLock::new(|| {
+                Collator::try_new(Default::default(), CollatorOptions::default()).ok()
+            });
+        static PRIMARY: std::sync::LazyLock<Option<CollatorBorrowed<'static>>> =
+            std::sync::LazyLock::new(|| {
+                let mut options = CollatorOptions::default();
+                options.strength = Some(Strength::Primary);
+                Collator::try_new(Default::default(), options).ok()
+            });
+        return match (COLLATOR.as_ref(), PRIMARY.as_ref()) {
+            (Some(c), Some(p)) if a.units.is_some() || b.units.is_some() => {
+                compare_lone(c, p, &a.utf16(), &b.utf16())
+            }
+            (Some(c), _) => c.compare(a.s, b.s),
+            _ => a.cmp16(b),
+        };
+    };
+    // The first tag, else the host's default locale, en-US.
+    let locale = tags
+        .first()
+        .and_then(|t| icu_locale_core::Locale::try_from_str(t).ok())
+        .unwrap_or(icu_locale_core::locale!("en-US"));
     let mut prefs = CollatorPreferences::from(&locale);
     // An option overrides the locale's own extension keyword.
-    if let Some(n) = numeric {
+    if let Some(n) = resolved.numeric {
         prefs.numeric_ordering = Some(if n {
             CollationNumericOrdering::True
         } else {
             CollationNumericOrdering::False
         });
     }
-    if let Some(cf) = case_first {
-        prefs.case_first = Some(match cf.as_str() {
-            "upper" => CollationCaseFirst::Upper,
-            "lower" => CollationCaseFirst::Lower,
-            _ => CollationCaseFirst::False,
+    if let Some(cf) = resolved.case_first {
+        prefs.case_first = Some(match cf {
+            CaseFirst::Upper => CollationCaseFirst::Upper,
+            CaseFirst::Lower => CollationCaseFirst::Lower,
+            CaseFirst::False => CollationCaseFirst::False,
         });
     }
     let named = |co: &str| {
@@ -1952,28 +2111,27 @@ fn collate(
             _ => return None,
         })
     };
-    if let Some(t) = collation.as_deref().and_then(named) {
+    if let Some(t) = resolved.collation.as_deref().and_then(named) {
         prefs.collation_type = Some(t);
     }
-    if usage.as_deref() == Some("search") {
+    if resolved.usage == Usage::Search {
         prefs.collation_type = Some(CollationType::Search);
     }
     let mut options = CollatorOptions::default();
-    match sensitivity.as_deref() {
-        Some("base") => options.strength = Some(Strength::Primary),
-        Some("accent") => options.strength = Some(Strength::Secondary),
-        Some("case") => {
+    match resolved.sensitivity {
+        Some(Sensitivity::Base) => options.strength = Some(Strength::Primary),
+        Some(Sensitivity::Accent) => options.strength = Some(Strength::Secondary),
+        Some(Sensitivity::Case) => {
             options.strength = Some(Strength::Primary);
             options.case_level = Some(CaseLevel::On);
         }
         _ => options.strength = Some(Strength::Tertiary),
     }
-    if ignore_punctuation {
+    if resolved.ignore_punctuation {
         options.alternate_handling = Some(AlternateHandling::Shifted);
     }
     let Ok(collator) = Collator::try_new(prefs, options) else {
-        return Ok(vm.atoms.sref(s).cmp16(vm.atoms.sref(o)));
+        return a.cmp16(b);
     };
-    let (a, b) = (vm.atoms.sref(s).utf16(), vm.atoms.sref(o).utf16());
-    Ok(collator.compare_utf16(&a, &b))
+    collator.compare_utf16(&a.utf16(), &b.utf16())
 }

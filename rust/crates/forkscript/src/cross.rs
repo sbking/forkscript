@@ -137,7 +137,7 @@ fn flat(vm: &Vm, v: &Value) -> Option<Json> {
         if k == "__proto__" {
             continue;
         }
-        let j = match p.value {
+        let j = match p.value() {
             Value::Undef | Value::Uninit => continue,
             Value::Null => Json::Null,
             Value::Bool(b) => Json::Bool(b),
@@ -385,7 +385,7 @@ fn plain_json(vm: &Vm, v: &Value) -> Option<Json> {
                 if p.flags & ENUMERABLE == 0 || p.key <= SYM_LAST {
                     continue;
                 }
-                if let Some(j) = plain_json(vm, &p.value) {
+                if let Some(j) = plain_json(vm, &p.value()) {
                     out.insert(vm.atoms.text(p.key).to_owned(), j);
                 }
             }
@@ -412,6 +412,14 @@ fn plain_scalar(vm: &Vm, v: &Value) -> Option<Json> {
 /// The program returned `v`: its result once it has crossed.
 pub fn program_result(vm: &mut Vm, v: Value) -> Result<(), Value> {
     if !thenable(vm, &v) {
+        // A session's top level returns what its calls call, which stays in the run uncrossed (`session.rs`).
+        if let Some(s) = vm.session.as_deref_mut()
+            && s.exports.is_none()
+        {
+            s.exports = Some(v);
+            vm.outcome = Some(Ok(Value::Undef));
+            return Ok(());
+        }
         match fast(vm, &v) {
             Ok(Fast::Json(j)) => {
                 vm.result_json = Some(j.unwrap_or(Json::Null));
@@ -715,6 +723,13 @@ fn run(vm: &mut Vm, c: &mut Cross, mut act: Act, mut root_awaited: bool) -> Resu
                     c.waiting = Waiting::Root;
                     return Ok(Pause::Await(root));
                 }
+                if let Some(s) = vm.session.as_deref_mut()
+                    && s.exports.is_none()
+                {
+                    s.exports = Some(root);
+                    c.crossed.push(Value::Undef);
+                    return Ok(Pause::Done);
+                }
                 root_awaited = false;
                 // `$vmJsonVisitor(...)`, the root `visit` generator, and the first `next`.
                 vm.fuel(1);
@@ -894,6 +909,7 @@ fn returned(vm: &mut Vm, c: &mut Cross, v: Value) -> Result<Act, Value> {
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
                 items.resize(at, Value::Null);
                 items.push(v);
+                vm.heap.mark_contained(v);
             }
             *i += 1;
             *i < *len

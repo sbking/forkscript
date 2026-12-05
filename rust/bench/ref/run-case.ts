@@ -3,9 +3,9 @@
 import { resolve } from "node:path"
 import { reference, toolsGlobal } from "../../conformance/reference.js"
 
-// The reference: the package from PSYCHOSCRIPT_REF, or by default the repository root. The programs reach one host
+// The reference: the package from FORKSCRIPT_REF, or by default the repository root. The programs reach one host
 // global, `tools`, the namespace of conformance/reference.ts (`tools.echo`, `tools.git.status`, ... all async).
-const ref = await reference(process.env.PSYCHOSCRIPT_REF)
+const ref = await reference(process.env.FORKSCRIPT_REF)
 const Effect = ref.Effect
 const tools = toolsGlobal(ref)
 const runtime = ref.Language.Runtime.make({ globals: () => ({ tools }) })

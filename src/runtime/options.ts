@@ -1,5 +1,7 @@
 import type { Json } from "../data.js"
+import { type Engine, engines, preferEngine } from "../engine.js"
 import type { Run, Setup } from "./execute.js"
+import { MAX_VALUE_DEPTH_LIMIT } from "./limits.js"
 import { continuationKeyBytes } from "./seal.js"
 
 /** Budgets enforced on each run. Time counts active time only, across every resume of a run. */
@@ -11,18 +13,26 @@ export type Limits = {
    * are additional.
    */
   readonly maxOutputBytes?: number
+  /**
+   * The deepest nesting a value may have where it crosses between the program and the host: the result, a host call's
+   * arguments and what it returns. `JSON.stringify` copies to the same depth. 32 by default; from 1 to 256, as the
+   * copies recurse once a level. A value nested deeper fails with a `TypeError` (a `RangeError` for the result and
+   * `JSON.stringify`).
+   */
+  readonly maxValueDepth?: number
 }
 
 /**
  * How a host call's arguments carry program values the host can't hold. Every host function in the runtime gets its
- * arguments this way; results are not affected.
+ * arguments this way; the run's result only takes `functions: "mark"`.
  */
 export type Translate = {
   /**
    * A program function inside an argument: `"error"` (the default) fails the call; `"drop"` leaves it out, as
-   * `JSON.stringify` does: an object's key is left out, an array's item is `null`, and an argument is `undefined`.
+   * `JSON.stringify` does: an object's key is left out, an array's item is `null`, and an argument is `undefined`;
+   * `"mark"` puts `Host.functionMarker` in its place, and in the run's result where a function would be left out.
    */
-  readonly functions?: "error" | "drop" | undefined
+  readonly functions?: "error" | "drop" | "mark" | undefined
   /**
    * A program promise inside an argument: `"error"` (the default) fails the call; `"await"` makes the call wait for it
    * to settle and use its value. A rejection fails the call with its reason.
@@ -53,6 +63,20 @@ export type Options<G extends Globals = Globals, E extends Globals = Globals> = 
   readonly limits?: Limits | undefined
   /** How host calls receive program functions and promises inside arguments; both fail the call by default. */
   readonly translate?: Translate | undefined
+  /**
+   * The JavaScript engine running forkscript: `"jsc"` (Bun, Safari), `"v8"` (Node, Chrome) or `"spidermonkey"`
+   * (Firefox). Only a speed hint: it picks the program that warms the VM up when the process's first run starts, so
+   * the first runtime made with it decides. Without one: `"jsc"` on Bun, `"v8"` on Node and Deno, and elsewhere a
+   * guess from `Error.stack`'s layout.
+   */
+  readonly engine?: Engine | undefined
+  /**
+   * Whether a run may start from the built-ins an earlier run of this runtime used, instead of making them again (most
+   * of a short run's cost). Only built-ins no program changed are handed on, and only by a run that returned with no
+   * host work left running; the next run sees nothing of the earlier one. `false` makes them for every run. Default
+   * `true`.
+   */
+  readonly reuse?: boolean | undefined
   /** When true, strip TypeScript type annotations from guest source code before compiling to bytecode. */
   readonly typescript?: boolean | undefined
   /**
@@ -83,25 +107,38 @@ export type SuspendOptions = {
   readonly maxBytes?: number
 }
 
-/** A runtime's setup from its options. Throws a `RangeError` for invalid limits. */
-export const makeSetup = <R>(options: Options<Globals, Globals>): Setup<R> => ({
-  limits: {
-    timeoutMs: validateLimit("timeoutMs", options.limits?.timeoutMs, 1),
-    maxOutputBytes: validateLimit("maxOutputBytes", options.limits?.maxOutputBytes, 0),
-  },
-  globals: options.globals,
-  fx: options.fx,
-  modules: options.modules,
-  translate: {
-    functions: options.translate?.functions ?? "error",
-    promises: options.translate?.promises ?? "error",
-  },
-  typescript: options.typescript === true,
-  continuationKey: continuationKeyBytes(options.continuationKey),
-})
+/** A runtime's setup from its options. Throws a `RangeError` for invalid limits or an unknown engine. */
+export const makeSetup = <R>(options: Options<Globals, Globals>): Setup<R> => {
+  const setup: Setup<R> = {
+    limits: {
+      timeoutMs: validateLimit("timeoutMs", options.limits?.timeoutMs, 1),
+      maxOutputBytes: validateLimit("maxOutputBytes", options.limits?.maxOutputBytes, 0),
+      maxValueDepth: validateLimit("maxValueDepth", options.limits?.maxValueDepth, 1, MAX_VALUE_DEPTH_LIMIT),
+    },
+    globals: options.globals,
+    fx: options.fx,
+    modules: options.modules,
+    translate: {
+      functions: options.translate?.functions ?? "error",
+      promises: options.translate?.promises ?? "error",
+    },
+    idle: options.reuse === false ? undefined : [],
+    typescript: options.typescript === true,
+    continuationKey: continuationKeyBytes(options.continuationKey),
+  }
+  if (options.engine !== undefined) {
+    if (!engines.includes(options.engine)) throw new RangeError(`engine must be one of ${engines.join(", ")}.`)
+    preferEngine(options.engine)
+  }
+  return setup
+}
 
-const validateLimit = (name: string, value: number | undefined, minimum: number): number | undefined => {
-  if (value !== undefined && (!Number.isSafeInteger(value) || value < minimum)) {
+const validateLimit = (name: string, value: number | undefined, minimum: number, maximum?: number): number | undefined => {
+  if (value === undefined) return value
+  if (maximum !== undefined && (!Number.isSafeInteger(value) || value < minimum || value > maximum)) {
+    throw new RangeError(`${name} must be an integer from ${minimum} to ${maximum}.`)
+  }
+  if (!Number.isSafeInteger(value) || value < minimum) {
     throw new RangeError(`${name} must be a safe integer greater than or equal to ${minimum}.`)
   }
   return value

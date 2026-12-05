@@ -9,7 +9,7 @@ use crate::bytecode::FuncProto;
 pub use crate::strings::{
     Atom, SYM_ASYNC_ITERATOR, SYM_ITERATOR, SYM_LAST, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG,
 };
-use crate::value::{Id, Value};
+use crate::value::{Id, Slot, Value};
 use crate::vm::{NativeFn, SavedFrame};
 
 pub const ENUMERABLE: u8 = 1;
@@ -25,17 +25,113 @@ pub const ACCESSOR: u8 = 8;
 /// `stack.rs`).
 pub const PENDING_STACK: u8 = 16;
 
+/// One property: 16 bytes, its value packed in a word as on the stack.
 #[derive(Clone)]
 pub struct Prop {
+    value: Slot,
     pub key: Atom,
-    pub value: Value,
     pub flags: u8,
+}
+
+impl Prop {
+    #[inline(always)]
+    pub fn new(key: Atom, value: Value, flags: u8) -> Prop {
+        Prop {
+            value: Slot::pack(value),
+            key,
+            flags,
+        }
+    }
+
+    #[inline(always)]
+    pub fn value(&self) -> Value {
+        self.value.get()
+    }
+
+    #[inline(always)]
+    pub fn slot(&self) -> Slot {
+        self.value
+    }
+
+    #[inline(always)]
+    pub fn set_value(&mut self, value: Value) {
+        self.value = Slot::pack(value);
+    }
+
+    #[inline(always)]
+    pub fn set_slot(&mut self, value: Slot) {
+        self.value = value;
+    }
+}
+
+/// An object's properties in insertion order: its own vector, or for a built-in of the fresh runtime that the run
+/// has not changed, the image's (`builtins::image`), which every run reads in place. The first write through it
+/// (`DerefMut`, `own`) copies them, so a run pays for the built-ins it changes and no others.
+#[derive(Clone)]
+pub enum Items {
+    Shared(&'static [Prop]),
+    Own(Vec<Prop>),
+}
+
+impl Default for Items {
+    fn default() -> Self {
+        Items::Own(Vec::new())
+    }
+}
+
+impl Items {
+    /// The properties as the object's own vector, copied from the image's first if they are still its.
+    #[inline]
+    pub fn own(&mut self) -> &mut Vec<Prop> {
+        if let Items::Shared(shared) = *self {
+            *self = Items::Own(shared.to_vec());
+        }
+        match self {
+            Items::Own(items) => items,
+            Items::Shared(_) => unreachable!("made its own above"),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        match self {
+            Items::Own(items) => items.capacity(),
+            Items::Shared(_) => 0,
+        }
+    }
+}
+
+impl std::ops::Deref for Items {
+    type Target = [Prop];
+
+    #[inline(always)]
+    fn deref(&self) -> &[Prop] {
+        match self {
+            Items::Own(items) => items,
+            Items::Shared(items) => items,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Items {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [Prop] {
+        self.own()
+    }
+}
+
+impl<'a> IntoIterator for &'a Items {
+    type Item = &'a Prop;
+    type IntoIter = std::slice::Iter<'a, Prop>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
 }
 
 /// Insertion-ordered properties; small objects scan linearly, larger ones keep a hash index.
 #[derive(Default, Clone)]
 pub struct Props {
-    pub items: Vec<Prop>,
+    pub items: Items,
     index: Option<Box<FxHashMap<Atom, u32>>>,
 }
 
@@ -45,9 +141,51 @@ impl Props {
     pub fn from_items(items: Vec<Prop>) -> Self {
         let mut props = Props::default();
         for p in items {
-            props.push_new(p.key, p.value, p.flags);
+            props.push_new(p.key, p.value(), p.flags);
         }
         props
+    }
+
+    /// Room for exactly `n` properties, for an object whose count is known as it is made.
+    #[inline]
+    pub fn reserve_exact(&mut self, n: usize) {
+        self.items.own().reserve_exact(n);
+    }
+
+    /// Fast path for defining a default-flags property on small pre-sized objects.
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn define_field(&mut self, key: Atom, value: Value) {
+        if self.index.is_none()
+            && let Items::Own(items) = &mut self.items
+            && items.len() < INDEX_THRESHOLD
+            && items.len() < items.capacity()
+        {
+            for p in items.iter_mut() {
+                if p.key == key {
+                    p.set_value(value);
+                    p.flags = DEFAULT_FLAGS;
+                    return;
+                }
+            }
+            items.push(Prop::new(key, value, DEFAULT_FLAGS));
+            return;
+        }
+        match self.find(key) {
+            Some(i) => {
+                self.items[i].set_value(value);
+                self.items[i].flags = DEFAULT_FLAGS;
+            }
+            None => self.push_new(key, value, DEFAULT_FLAGS),
+        }
+    }
+
+    /// These properties, read in place from the image's object they are of.
+    pub(crate) fn shared(&'static self) -> Props {
+        Props {
+            items: Items::Shared(&self.items),
+            index: self.index.clone(),
+        }
     }
 
     #[inline]
@@ -59,13 +197,13 @@ impl Props {
     }
 
     #[inline]
-    pub fn get(&self, key: Atom) -> Option<&Value> {
-        self.find(key).map(|i| &self.items[i].value)
+    pub fn get(&self, key: Atom) -> Option<Value> {
+        self.find(key).map(|i| self.items[i].value())
     }
 
     pub fn insert(&mut self, key: Atom, value: Value, flags: u8) {
         if let Some(i) = self.find(key) {
-            self.items[i].value = value;
+            self.items[i].set_value(value);
             return;
         }
         self.push_new(key, value, flags);
@@ -74,7 +212,12 @@ impl Props {
     /// Appends a key known to be absent.
     pub fn push_new(&mut self, key: Atom, value: Value, flags: u8) {
         let i = self.items.len();
-        self.items.push(Prop { key, value, flags });
+        // The first allocation holds two properties, not the four a vector starts with: most objects are small.
+        if self.items.capacity() == 0 {
+            let n = self.items.len();
+            self.items.own().reserve_exact(n.max(2));
+        }
+        self.items.own().push(Prop::new(key, value, flags));
         if let Some(idx) = &mut self.index {
             idx.insert(key, i as u32);
         } else if self.items.len() > INDEX_THRESHOLD {
@@ -93,7 +236,7 @@ impl Props {
         let Some(i) = self.find(before) else {
             return self.push_new(key, value, flags);
         };
-        self.items.insert(i, Prop { key, value, flags });
+        self.items.own().insert(i, Prop::new(key, value, flags));
         if self.index.is_some() || self.items.len() > INDEX_THRESHOLD {
             let map = self
                 .items
@@ -109,7 +252,7 @@ impl Props {
         let Some(i) = self.find(key) else {
             return false;
         };
-        self.items.remove(i);
+        self.items.own().remove(i);
         if self.index.is_some() {
             let map = self
                 .items
@@ -197,11 +340,24 @@ pub struct Failure {
     pub message: String,
     /// Source offset of the instruction that raised it, filled in when first thrown.
     pub offset: Option<u32>,
+    /// Loaded module source index `offset` belongs to (`0` = `Vm::code`).
+    pub source: u32,
     /// The part of the raising member expression the offset is taken from when it is filled in.
     pub site: crate::bytecode::Site,
-    /// A host's failure (`Failure`, the reference's `HostFailure`): whatever its kind's name, it is not located, and
-    /// uncaught it fails with its message as it is.
+    /// A host's failure (`Failure`, the reference's `HostFailure`): whatever its kind's name, uncaught it fails as an
+    /// `Error` with its message, its kind kept.
     pub host: bool,
+    /// The program's stack where it was first thrown, as `stack` lines; its first line is `offset`.
+    pub trace: Option<String>,
+}
+
+/// Where the run first saw a value thrown, and the program's stack there as `stack` lines (the reference's `Throw`
+/// node and trace): a value that is not an Error has no `stack` of its own to say it.
+#[derive(Clone, Debug, Default)]
+pub struct Thrown {
+    pub offset: Option<u32>,
+    pub source: u32,
+    pub trace: Option<String>,
 }
 
 #[derive(Clone)]
@@ -227,6 +383,11 @@ pub enum PromiseState {
 pub struct PromiseData {
     pub state: PromiseState,
     pub reactions: Vec<crate::vm::ScheduledReaction>,
+    /// Where the program made it (the call of the built-in, the `new Promise`): a reason it rejects with, not located
+    /// yet, is thrown there (the reference's `Resolving.site`).
+    pub site: Option<crate::bytecode::CallSite>,
+    /// Where its rejection reason was thrown, once it is rejected.
+    pub thrown: Option<Box<Thrown>>,
 }
 
 /// Key for Map and Set under SameValueZero; strings compare by their interned atom.
@@ -369,11 +530,13 @@ impl OrderedMap {
         }
     }
 
+    #[inline]
     pub fn get(&self, key: MapKey) -> Option<Value> {
         let i = self.index.get(&key)?.wrapping_sub(self.shift);
         self.entries[i as usize].as_ref().map(|e| e.1)
     }
 
+    #[inline]
     pub fn has(&self, key: MapKey) -> bool {
         self.index.contains_key(&key)
     }
@@ -413,6 +576,72 @@ impl OrderedMap {
             self.compact();
         }
         true
+    }
+
+    /// The index in the storage of the first slot at logical position `at` or after.
+    fn slot_at(&self, at: u64) -> usize {
+        match &self.sparse {
+            Some(s) => s.positions.partition_point(|&q| q < at),
+            None => usize::try_from(at.saturating_sub(self.base)).unwrap_or(usize::MAX),
+        }
+        .min(self.entries.len())
+    }
+
+    /// Up to `max` storage slots from logical position `*at` on, each live entry passed to `f`; moves `*at` past
+    /// them. Returns how many slots it looked at, 0 at the end. Logical positions survive deletes and compaction, so
+    /// the collector scans a `WeakMap` a part at a time while the program changes it.
+    pub fn scan(&self, at: &mut u64, max: usize, mut f: impl FnMut(Value, Value)) -> usize {
+        let from = self.slot_at(*at);
+        let to = from.saturating_add(max).min(self.entries.len());
+        for (k, v) in self.entries[from..to].iter().flatten() {
+            f(*k, *v);
+        }
+        if to > from {
+            *at = self.position(to - 1) + 1;
+        }
+        to - from
+    }
+
+    /// `scan` for the collector's weak sweep: deletes each entry whose object key is not `live`, and leaves the
+    /// tombstones to `compact_within`, or to a later insert (`compact_before_growing`) or delete. Returns how many
+    /// slots it looked at, 0 at the end.
+    pub fn sweep_weak(&mut self, at: &mut u64, max: usize, live: impl Fn(Id) -> bool) -> usize {
+        let from = self.slot_at(*at);
+        let to = from.saturating_add(max).min(self.entries.len());
+        for e in &mut self.entries[from..to] {
+            if let Some((Value::Obj(id), _)) = *e
+                && !live(id)
+            {
+                self.index.remove(&MapKey::Obj(id));
+                *e = None;
+                self.live -= 1;
+            }
+        }
+        if to > from {
+            *at = self.position(to - 1) + 1;
+        }
+        to - from
+    }
+
+    /// Before an insert into a weak table: if the storage is full and tombstones the collector left are most of it,
+    /// compacts it rather than let it grow.
+    pub fn compact_before_growing(&mut self) {
+        if self.entries.len() == self.entries.capacity()
+            && self.entries.len() - self.live > self.live.max(32)
+        {
+            self.compact();
+        }
+    }
+
+    /// Compacts the storage if tombstones are most of it, as a delete would, when that touches at most `max` slots;
+    /// returns how many it touched.
+    pub fn compact_within(&mut self, max: usize) -> usize {
+        let len = self.entries.len();
+        if len - self.live <= self.live.max(32) || len > max {
+            return 0;
+        }
+        self.compact();
+        len
     }
 
     /// Entries added after a `clear()` follow every position handed out before it, so iterators continue with them.
@@ -530,6 +759,29 @@ pub struct AsyncRequest {
     pub promise: Id,
 }
 
+/// Pure-numeric `Math.*` built-ins that `Op::Call` can evaluate directly on `Slot`s without leaving `run_frames`.
+/// Fits in the padding byte of `Kind::Native`, keeping `size_of::<Kind>() == 32`.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum FastMath {
+    #[default]
+    None = 0,
+    GeneratorNext,
+    Floor,
+    Ceil,
+    Trunc,
+    Round,
+    Abs,
+    Sqrt,
+    Sin,
+    Cos,
+    Log,
+    Fround,
+    Min,
+    Max,
+    Imul,
+}
+
 #[derive(Clone)]
 pub enum Kind {
     Ordinary,
@@ -542,6 +794,7 @@ pub enum Kind {
         name: Atom,
         length: u8,
         ctor: bool,
+        fast: FastMath,
     },
     Bound(Box<(Value, Value, Vec<Value>)>),
     Error(Option<Box<Failure>>),
@@ -608,8 +861,8 @@ pub enum Kind {
     /// An object with accessors the host answers, such as a streaming response.
     /// The getter and setter of an accessor property (see `ACCESSOR`), never reachable as a value.
     Accessor(Box<Accessor>),
-    /// The integer of a `Value::Big`, immutable and never reachable as an object; boxed, so `Kind` stays small.
-    BigInt(Box<num_bigint::BigInt>),
+    /// The integer of a `Value::Big`, immutable and never reachable as an object: in place up to 128 bits, boxed beyond (`BigNum`).
+    BigInt(crate::builtins::bigint::BigNum),
     /// An algebraic effect operation (`Fx.op`, `Fx.named`); see `effects.rs`.
     EffectOp(Box<crate::effects::EffectOp>),
     /// An `Fx.define` namespace, whose operations are made as they are read; see `effects.rs`.
@@ -669,6 +922,9 @@ pub struct Obj {
     pub props: Props,
     pub kind: Kind,
     pub flags: u8,
+    /// Set once a reference to this object has been stored in a data container (array, arguments, or object property).
+    /// An uncontained object can only form a cycle with itself.
+    pub contained: bool,
     /// The native `JSON.stringify` walk that last visited it (`Vm::json_walk`); it fits in the padding.
     pub visit: u32,
 }
@@ -680,6 +936,55 @@ impl Obj {
             props: Props::default(),
             kind,
             flags: 0,
+            contained: false,
+            visit: 0,
+        }
+    }
+
+    pub fn new_contained(proto: Option<Id>, kind: Kind, contained: bool) -> Obj {
+        Obj {
+            proto,
+            props: Props::default(),
+            kind,
+            flags: 0,
+            contained,
+            visit: 0,
+        }
+    }
+
+    /// A run's copy of an object of the image, whose kinds are the few with nothing a run owns alone. Its properties
+    /// stay the image's until the run writes one.
+    pub(crate) fn clone_base(&'static self) -> Obj {
+        let kind = match &self.kind {
+            Kind::Ordinary => Kind::Ordinary,
+            Kind::Array(items) => Kind::Array(items.clone()),
+            Kind::Native {
+                f,
+                data,
+                name,
+                length,
+                ctor,
+                fast,
+            } => Kind::Native {
+                f: *f,
+                data: *data,
+                name: *name,
+                length: *length,
+                ctor: *ctor,
+                fast: *fast,
+            },
+            Kind::Accessor(a) => Kind::Accessor(a.clone()),
+            Kind::Namespace(n) => Kind::Namespace(*n),
+            Kind::Error(None) => Kind::Error(None),
+            Kind::Date(t) => Kind::Date(*t),
+            _ => unreachable!("a fresh runtime makes no object of this kind"),
+        };
+        Obj {
+            proto: self.proto,
+            props: self.props.shared(),
+            kind,
+            flags: self.flags,
+            contained: true,
             visit: 0,
         }
     }
@@ -783,6 +1088,82 @@ mod tests {
         let mut at = 0;
         assert_eq!(m.next_entry(&mut at).map(|e| num(e.0)), Some(num(v)));
         assert_eq!(m.get(key(399_999).0).map(num), Some(399_999.0));
+    }
+
+    /// The collector's weak scan and sweep go a few slots at a time while deletes compact the map and inserts follow:
+    /// the scan sees each entry there throughout exactly once, and the sweep leaves exactly the live keys.
+    #[test]
+    fn weak_scan_and_sweep_resume_through_compaction() {
+        fn obj(n: u32) -> (MapKey, Value) {
+            (MapKey::Obj(n), Value::Obj(n))
+        }
+        fn id(v: &Value) -> u32 {
+            match v {
+                Value::Obj(n) => *n,
+                _ => unreachable!(),
+            }
+        }
+        /// A few deletes and inserts, as the program makes between two steps.
+        fn churn(m: &mut OrderedMap, present: &mut Vec<u32>, next: &mut u32, rng: &mut u64) {
+            for _ in 0..lcg(rng) % 8 {
+                if !lcg(rng).is_multiple_of(4) && !present.is_empty() {
+                    // The sweep may have deleted it first.
+                    let gone = present.swap_remove(lcg(rng) as usize % present.len());
+                    m.delete(obj(gone).0);
+                } else {
+                    let (k, v) = obj(*next);
+                    m.set(k, v, v);
+                    present.push(*next);
+                    *next += 1;
+                }
+            }
+        }
+        let mut rng = 5;
+        for _ in 0..50 {
+            let mut m = OrderedMap::default();
+            let mut present: Vec<u32> = (0..500).collect();
+            for &n in &present {
+                let (k, v) = obj(n);
+                m.set(k, v, v);
+            }
+            let mut next = 500;
+            let start = present.clone();
+            let (mut seen, mut at) = (Vec::new(), 0);
+            let mut compactions = 0;
+            while m.scan(&mut at, 3, |k, _| seen.push(id(&k))) > 0 {
+                let slots = m.entries.len();
+                churn(&mut m, &mut present, &mut next, &mut rng);
+                compactions += usize::from(m.entries.len() < slots);
+            }
+            assert!(compactions > 0);
+            let mut counts = std::collections::HashMap::new();
+            for n in seen {
+                *counts.entry(n).or_insert(0) += 1;
+            }
+            assert!(counts.values().all(|&c| c == 1));
+            for n in start.iter().filter(|n| present.contains(n)) {
+                assert_eq!(counts.get(n), Some(&1), "{n} stayed but was not scanned");
+            }
+            // Keys made during the sweep are black, as the program's are.
+            let born = next;
+            let mut at = 0;
+            while m.sweep_weak(&mut at, 3, |n| n % 2 == 0 || n >= born) > 0 {
+                churn(&mut m, &mut present, &mut next, &mut rng);
+            }
+            let mut left: Vec<u32> = m.iter().map(|(k, _)| id(k)).collect();
+            left.sort_unstable();
+            let mut want: Vec<u32> = present
+                .iter()
+                .copied()
+                .filter(|&n| n % 2 == 0 || n >= born)
+                .collect();
+            want.sort_unstable();
+            assert_eq!(left, want);
+            assert_eq!(m.live, left.len());
+            for &n in &left {
+                assert!(m.get(obj(n).0).is_some_and(|v| id(&v) == n));
+            }
+        }
     }
 
     /// Cursors over a compacting map step exactly as over a list that only ever gains tombstones.

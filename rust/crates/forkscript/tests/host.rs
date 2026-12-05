@@ -179,6 +179,132 @@ fn an_async_function_hands_the_program_a_promise() {
     );
 }
 
+// A host tag gets the cooked strings, then the substitutions, and the raw strings from its call (as dev's #156).
+#[test]
+fn a_host_tag_gets_the_raw_strings() {
+    let tagged = |args: Vec<HostValue>, call: &forkscript::Call| {
+        let raw = call
+            .raw_strings()
+            .map(|r| HostValue::array(r.into_iter().map(HostValue::String)))
+            .unwrap_or(HostValue::Null);
+        HostValue::array([HostValue::array(args), raw])
+    };
+    let rt = Runtime::make().globals(move |_| {
+        [
+            ("tag", HostFunction::new(tagged)),
+            (
+                "later",
+                HostFunction::new_async(move |args, call| async move { Ok(tagged(args, &call)) }),
+            ),
+        ]
+    });
+    assert_eq!(
+        value(
+            &rt,
+            r#"const n = 1; const fake = Object.assign(["a"], { raw: ["a"] }); return [tag`a\n${n}b\x`, await later`c${n}`, tag("a", n), tag(fake)]"#
+        ),
+        json!([
+            [[["a\n", null], 1], ["a\\n", "b\\x"]],
+            [[["c", ""], 1], ["c", ""]],
+            [["a", 1], null],
+            [[["a"]], null]
+        ])
+    );
+}
+
+// A host tag's idempotent call that runs again on resume gets the same raw strings; a plain call still has none, and
+// its saved state is as before.
+#[test]
+fn an_idempotent_host_tag_keeps_its_raw_strings_across_a_suspend() {
+    let gate = Latch::default();
+    let seen: Arc<Mutex<Vec<Option<Vec<HostString>>>>> = Arc::default();
+    let (g, s) = (gate.clone(), seen.clone());
+    let rt = Runtime::make().globals(move |_| {
+        let (g, s) = (g.clone(), s.clone());
+        [(
+            "wait",
+            HostFunction::new_async(move |_, call| {
+                s.lock().unwrap().push(call.raw_strings());
+                let wait = g.wait();
+                async move { Ok(wait.await) }
+            })
+            .idempotent(),
+        )]
+    });
+    let (answer, ran) = std::thread::scope(|s| {
+        let program = rt.program(
+            r"const n = 1; return await Promise.all([wait`a\n${n}b\x`, wait(n)])",
+            &ProgramOptions::new(),
+        );
+        let suspender = program.suspender();
+        let running = s.spawn(move || program.run_resumable().unwrap());
+        while gate.0.0.lock().unwrap().reached < 2 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (suspender.suspend(None), running.join().unwrap())
+    });
+    answer.unwrap();
+    let state = suspended(ran).state;
+    let calls = &state.0["state"]["host"]["calls"];
+    assert_eq!(calls[0][8], json!(["a\\n", "b\\x"]));
+    assert_eq!(calls[1].as_array().unwrap().len(), 8);
+    gate.open(HostValue::Number(1.0));
+    let outcome = done(
+        rt.resume_bytes(&to_bytes(&state))
+            .unwrap()
+            .run_resumable()
+            .unwrap(),
+    );
+    assert_eq!(outcome.result.unwrap(), json!([1, 1]));
+    let raw = Some(vec![HostString::from("a\\n"), HostString::from("b\\x")]);
+    assert_eq!(*seen.lock().unwrap(), vec![raw.clone(), None, raw, None]);
+}
+
+// A host tag's durable call that waits on its data again on resume gets the same raw strings.
+#[test]
+fn a_durable_host_tag_keeps_its_raw_strings_across_a_suspend() {
+    let gate = Latch::default();
+    let seen: Arc<Mutex<Vec<Option<Vec<HostString>>>>> = Arc::default();
+    let (g, s) = (gate.clone(), seen.clone());
+    let rt = Runtime::make().globals(move |_| {
+        let (g, s, started) = (g.clone(), s.clone(), s.clone());
+        [(
+            "job",
+            DurableFunction::new(
+                move |_, call| {
+                    started.lock().unwrap().push(call.raw_strings());
+                    async { Ok(forkscript::Data::Null) }
+                },
+                move |_, call| {
+                    s.lock().unwrap().push(call.raw_strings());
+                    let wait = g.wait();
+                    async move { Ok(wait.await) }
+                },
+                |_, _| async {},
+            ),
+        )]
+    });
+    let (answer, ran) = suspend_at(
+        &rt,
+        r"return await job`c${1}\x`",
+        &ProgramOptions::new(),
+        &gate,
+        || {},
+    );
+    answer.unwrap();
+    let state = suspended(ran).state;
+    gate.open(HostValue::Number(2.0));
+    let outcome = done(
+        rt.resume_bytes(&to_bytes(&state))
+            .unwrap()
+            .run_resumable()
+            .unwrap(),
+    );
+    assert_eq!(outcome.result.unwrap(), json!(2));
+    let raw = Some(vec![HostString::from("c"), HostString::from("\\x")]);
+    assert_eq!(*seen.lock().unwrap(), vec![raw; 3]);
+}
+
 #[test]
 fn a_sync_thenable_result_can_be_used_directly_awaited_or_chained() {
     let rt = Runtime::make().globals(|_| {
@@ -395,12 +521,23 @@ fn api_runtime() -> Runtime {
 
 #[test]
 fn a_namespace_is_a_lazy_path_addressed_object_of_functions() {
+    let rt = api_runtime();
     assert_eq!(
         value(
-            &api_runtime(),
+            &rt,
             "return [await api.issues.list(), Object.keys(api), Object.keys(api.issues), typeof api.x]"
         ),
         json!([["#1"], ["issues"], ["list"], "function"])
+    );
+    // Numeric-key rejection on fused `ns[idx + 1]` (including custom `valueOf`) must match `ns[1]`.
+    let plain = error(&rt, "return api[1]");
+    let fused = error(
+        &rt,
+        "const ns = api; const idx = { valueOf() { return 0; } }; return ns[idx + 1]",
+    );
+    assert_eq!(
+        (fused.kind.name(), fused.message_lossy().lines().next()),
+        (plain.kind.name(), plain.message_lossy().lines().next())
     );
 }
 
@@ -412,7 +549,7 @@ fn a_missing_function_and_a_host_failure_keep_their_kind_and_suggestions() {
         (e.kind.name(), e.message_lossy(), e.suggestions_lossy()),
         (
             "NotFound",
-            "No api.issues.nope".to_owned(),
+            "Error: No api.issues.nope\n    at <program>:1:8".to_owned(),
             vec!["Try api.issues.list.".to_owned()]
         )
     );
@@ -421,10 +558,107 @@ fn a_missing_function_and_a_host_failure_keep_their_kind_and_suggestions() {
         (e.kind.name(), e.message_lossy(), e.suggestions_lossy()),
         (
             "Refused",
-            "Not today".to_owned(),
+            "Error: Not today\n    at <program>:1:1".to_owned(),
             vec!["Ask again.".to_owned()]
         )
     );
+}
+
+// Own properties on callable host functions (as dev's #147): one value both called and with members.
+#[test]
+fn host_functions_have_their_own_properties() {
+    let rt = Runtime::make().globals(|_| {
+        let made = HostFunction::new(|args, _| args.into_iter().next().unwrap_or_default())
+            .properties([("id", HostValue::from(7.0))]);
+        [
+            (
+                "agent",
+                HostValue::from(
+                    HostFunction::new(|args, _| HostValue::from(num(&args[0]) + 1.0)).properties([
+                        (
+                            "start",
+                            HostValue::from(HostFunction::new_async(|_, _| async {
+                                Ok(HostValue::from("started"))
+                            })),
+                        ),
+                        ("version", HostValue::from(2.0)),
+                        (
+                            "nested",
+                            HostValue::object([("make", HostValue::from(made))]),
+                        ),
+                    ]),
+                ),
+            ),
+            (
+                "job",
+                HostValue::from(
+                    DurableFunction::new(
+                        |_, _| async { Ok("k".into()) },
+                        |_, _| async { Ok(HostValue::from("done")) },
+                        |_, _| async {},
+                    )
+                    .properties([("kind", HostValue::from("durable"))]),
+                ),
+            ),
+        ]
+    });
+    assert_eq!(
+        value(
+            &rt,
+            "const m = agent.nested.make; return [agent(1), await agent.start(), agent.version, agent.start.name, \
+             m(3), m.id, typeof agent, Object.keys(agent), await job(), job.kind]"
+        ),
+        json!([
+            2,
+            "started",
+            2,
+            "start",
+            3,
+            7,
+            "function",
+            ["start", "version", "nested"],
+            "done",
+            "durable"
+        ])
+    );
+}
+
+#[test]
+fn a_host_function_property_is_found_again_on_resume() {
+    let gate = Latch::default();
+    let g = gate.clone();
+    let rt = Runtime::make().globals(move |_| {
+        let g = g.clone();
+        [(
+            "agent",
+            HostFunction::new(|_, _| HostValue::from("called")).properties([(
+                "wait",
+                HostValue::from(
+                    HostFunction::new_async(move |_, _| {
+                        let wait = g.wait();
+                        async move { Ok(wait.await) }
+                    })
+                    .idempotent(),
+                ),
+            )]),
+        )]
+    });
+    let (_, ran) = suspend_at(
+        &rt,
+        "const w = await agent.wait(); return [w, agent()]",
+        &ProgramOptions::new().run_id("p"),
+        &gate,
+        || {},
+    );
+    let suspended = suspended(ran);
+    gate.open(HostValue::from("waited"));
+    let outcome = done(
+        rt.resume_bytes(&to_bytes(&suspended.state))
+            .unwrap()
+            .run_resumable()
+            .unwrap(),
+    );
+    assert_eq!(outcome.result.unwrap(), json!(["waited", "called"]));
 }
 
 // ---------- per-run state ----------
@@ -1040,7 +1274,7 @@ fn a_located_host_error_is_caught_as_its_class_and_located_at_the_call() {
             (e.kind.name(), e.message_lossy(), e.location),
             (
                 "ExecutionFailure",
-                "TypeError: bad arg (line 2, col 7)".into(),
+                "TypeError: bad arg\n    at <program>:2:7".into(),
                 Some((2, 7))
             )
         );
@@ -1060,5 +1294,413 @@ fn a_located_host_error_is_caught_as_its_class_and_located_at_the_call() {
             "const e = f(); return [e instanceof TypeError, e.message, e.stack]"
         ),
         json!([true, "bad arg", "TypeError: bad arg"])
+    );
+}
+
+#[test]
+fn register_arith_and_elem_local_to_namespace_and_suspend_resume() {
+    // 1. Namespace numeric-key rejection on GetElemLocalTo (off == 0 and off > 0).
+    let ns_rt = Runtime::make().globals(|_| {
+        [(
+            "tools",
+            HostValue::from(Namespace::new(
+                |_| Ok(vec!["ping".into()]),
+                |path| -> forkscript::Resolved {
+                    if path.len() == 1 && path[0] == "ping" {
+                        HostFunction::new(|_, _| Ok(HostValue::from("pong"))).into()
+                    } else {
+                        Failure::missing("not found").into()
+                    }
+                },
+            )),
+        )]
+    });
+    let e0 = error(
+        &ns_rt,
+        "const i = 0;
+const v = tools[i];
+return v;",
+    );
+    assert!(
+        e0.message_lossy().contains("TypeError"),
+        "{}",
+        e0.message_lossy()
+    );
+    let e1 = error(
+        &ns_rt,
+        "const i = 0;
+const v = tools[i + 1];
+return v;",
+    );
+    assert!(
+        e1.message_lossy().contains("TypeError"),
+        "{}",
+        e1.message_lossy()
+    );
+    assert_eq!(
+        value(
+            &ns_rt,
+            r#"const k = "ping"; const fn = tools[k]; return fn();"#,
+        ),
+        json!("pong")
+    );
+
+    // Helper: issues a suspend before starting so the first back-edge inside valueOf() or a getter
+    // suspends cleanly, saves via to_bytes(), and resumes in a brand-new Runtime.
+    let roundtrip_suspend = |code: &str, expected: Json| {
+        let rt = Runtime::make();
+        let program = rt.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let (outcome, answer) = std::thread::scope(|s| {
+            let h = s.spawn(move || suspender.suspend(None));
+            std::thread::sleep(Duration::from_millis(25));
+            (program.run_resumable().unwrap(), h.join().unwrap())
+        });
+        let saved = suspended(outcome).state;
+        assert_eq!(suspended(answer.unwrap()).state, saved);
+        let resumed = done(
+            Runtime::make()
+                .resume_bytes(&to_bytes(&saved))
+                .unwrap()
+                .run_resumable()
+                .unwrap(),
+        );
+        assert_eq!(resumed.result.unwrap(), expected);
+    };
+
+    // 2. Suspend + snapshot round-trip inside valueOf() during AddLocal3 and MulLocal3.
+    roundtrip_suspend(
+        r#"
+        function run() {
+            const a = { valueOf() { let n = 0; for (let i = 0; i < 200000; i++) n += 1; return n - 199997; } };
+            const b = 7;
+            let c = a + b;
+            let d = 10;
+            d = c * b;
+            return [c, d];
+        }
+        return run();
+        "#,
+        json!([10, 70]),
+    );
+
+    // 3a. Suspend + snapshot round-trip inside a getter reached via GetElemLocalTo (off > 0 and off == 0).
+    roundtrip_suspend(
+        r#"
+        function run() {
+            const obj = {
+                base: 100,
+                get 2() { let n = 0; for (let i = 0; i < 200000; i++) n += 1; return this.base + (n - 199977); },
+            };
+            const idx = 1;
+            const res = obj[idx + 1];
+            const idx2 = 2;
+            const res2 = obj[idx2];
+            const extra = 5;
+            const total = res + extra;
+            return [res, res2, total];
+        }
+        return run();
+        "#,
+        json!([123, 123, 128]),
+    );
+
+    // 3b. Suspend + snapshot round-trip inside key.valueOf() during GetElemLocalTo with a getter target.
+    roundtrip_suspend(
+        r#"
+        function run() {
+            const obj = {
+                base: 50,
+                get 4() { return this.base + 7; },
+            };
+            const k = { valueOf() { let n = 0; for (let i = 0; i < 200000; i++) n += 1; return n - 199997; } };
+            const v = obj[k + 1];
+            const one = 1;
+            const v2 = v + one;
+            return [v, v2];
+        }
+        return run();
+        "#,
+        json!([57, 58]),
+    );
+
+    // 4. Throwing valueOf() mid-op leaves dst unchanged / in TDZ.
+    let err_out = value(
+        &ns_rt,
+        r#"
+        function run() {
+            const boom = { valueOf() { throw new RangeError("boom"); } };
+            const b = 1;
+            let keep = 99;
+            let caught1 = false;
+            try { keep = boom + b; } catch (e) { caught1 = e instanceof RangeError; }
+            let caught2 = false;
+            try {
+                let fresh = boom + b;
+                return fresh;
+            } catch (e) {
+                caught2 = e instanceof RangeError;
+            }
+            const arr = [1, 2];
+            let keep2 = 55;
+            let caught3 = false;
+            try { keep2 = arr[boom + 1]; } catch (e) { caught3 = e instanceof RangeError; }
+            return [keep, caught1, caught2, keep2, caught3];
+        }
+        return run();
+        "#,
+    );
+    assert_eq!(err_out, json!([99, true, true, 55, true]));
+}
+
+#[test]
+fn direct_host_ctx_primitives_array_push_with_str_freeze_and_call() {
+    let rt = Runtime::make().globals(|_| {
+        [(
+            "exercise",
+            HostFunction::direct(|ctx, args| {
+                let arr = args.get(0);
+                let label = args.get(1);
+                let cb = args.get(2);
+
+                let text = ctx
+                    .with_str(label, |s| format!("{s}:ok"))
+                    .ok_or_else(|| ctx.type_error("expected string"))?;
+                let text_val = ctx.string(&text);
+                let pushed = ctx.array_push(arr, text_val)?;
+                if !pushed {
+                    return Err(ctx.type_error("expected array"));
+                }
+
+                // Invoke callback with 0, 1, 8, and 12 args.
+                let r0 = ctx.call(cb, forkscript::Val::undefined(), &[])?;
+                let r1 = ctx.call(
+                    cb,
+                    forkscript::Val::undefined(),
+                    &[forkscript::Val::num(1.0)],
+                )?;
+                let args8: Vec<_> = (1..=8).map(|i| forkscript::Val::num(i as f64)).collect();
+                let r8 = ctx.call(cb, forkscript::Val::undefined(), &args8)?;
+                let args12: Vec<_> = (1..=12).map(|i| forkscript::Val::num(i as f64)).collect();
+                let r12 = ctx.call(cb, forkscript::Val::undefined(), &args12)?;
+
+                let out = ctx.object();
+                ctx.set(out, "r0", r0)?;
+                ctx.set(out, "r1", r1)?;
+                ctx.set(out, "r8", r8)?;
+                ctx.set(out, "r12", r12)?;
+                ctx.freeze(out);
+                Ok(out)
+            }),
+        )]
+    });
+
+    let out = value(
+        &rt,
+        r#"
+        "use strict";
+        const a = ["first"];
+        const sum = (...xs) => xs.reduce((p, c) => p + c, 0);
+        const res = exercise(a, "héllo", sum);
+        let frozenThrew = false;
+        try { res.r0 = 999; } catch (e) { frozenThrew = e instanceof TypeError; }
+        return {
+            a,
+            r0: res.r0,
+            r1: res.r1,
+            r8: res.r8,
+            r12: res.r12,
+            isFrozen: Object.isFrozen(res),
+            frozenThrew,
+        };
+        "#,
+    );
+    assert_eq!(
+        out,
+        json!({
+            "a": ["first", "héllo:ok"],
+            "r0": 0,
+            "r1": 1,
+            "r8": 36,
+            "r12": 78,
+            "isFrozen": true,
+            "frozenThrew": true,
+        })
+    );
+}
+
+#[test]
+fn for_loop_and_local_imm_survive_suspend_and_snapshot_roundtrip() {
+    // 1. Mid-loop suspend + snapshot round-trip at ForLoopLt/ForLoopLe back-edges must not
+    //    skip or double-increment the loop index.
+    let gate = Latch::default();
+    let g = gate.clone();
+    let rt = Runtime::make().globals(move |_| {
+        let g = g.clone();
+        [(
+            "ready",
+            HostValue::from(HostFunction::new(move |_, _| {
+                drop(g.wait());
+                HostValue::Undefined
+            })),
+        )]
+    });
+    let code = r#"
+        const n = 20000;
+        let sum = 0;
+        let iters = 0;
+        for (let i = 0; i < n; i++) {
+            if (i === 10) ready();
+            sum += i;
+            iters++;
+        }
+        const m = 500;
+        let leSum = 0;
+        for (let j = 0; j <= m; j++) {
+            leSum += j;
+        }
+        return [sum, iters, leSum];
+    "#;
+    let program = compiled(&rt, code);
+    let options = ProgramOptions::new().run_id("forloop-backedge-rt");
+    let (answer, ran) = suspend_at(&rt, &program, &options, &gate, || {});
+    // Even if the loop finished before suspend landed, either outcome must produce exact totals;
+    // when suspended, snapshot round-trip via to_bytes/resume_bytes must produce exact totals.
+    let outcome = match (answer, ran) {
+        (Ok(_), RunOutcome::Suspended(s)) => done(
+            rt.resume_bytes(&to_bytes(&s.state))
+                .unwrap()
+                .run_resumable()
+                .unwrap(),
+        ),
+        (_, RunOutcome::Done(o)) => o,
+        (Err(e), RunOutcome::Suspended(_)) => panic!("suspend err with suspended run: {e:?}"),
+    };
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([199_990_000, 20_000, 125_250])
+    );
+
+    // 2. Deterministic back-edge suspend via await inside a ForLoopLt body + snapshot round-trip.
+    let gate_await = Latch::default();
+    let ga = gate_await.clone();
+    let rt_await = Runtime::make().globals(move |_| {
+        let ga = ga.clone();
+        [(
+            "wait",
+            HostValue::from(
+                HostFunction::new_async(move |_, _| {
+                    let w = ga.wait();
+                    async move { Ok(w.await) }
+                })
+                .idempotent(),
+            ),
+        )]
+    });
+    let code_await = r#"
+        const n = 5;
+        const trace = [];
+        for (let i = 0; i < n; i++) {
+            trace.push(i);
+            if (i === 2) await wait();
+        }
+        return trace.join(",");
+    "#;
+    let prog_await = compiled(&rt_await, code_await);
+    let (ans_a, ran_a) = suspend_at(
+        &rt_await,
+        &prog_await,
+        &ProgramOptions::new().run_id("forloop-await-rt"),
+        &gate_await,
+        || {},
+    );
+    ans_a.unwrap();
+    let state_a = suspended(ran_a).state;
+    gate_await.open(HostValue::Undefined);
+    let out_a = done(
+        rt_await
+            .resume_bytes(&to_bytes(&state_a))
+            .unwrap()
+            .run_resumable()
+            .unwrap(),
+    );
+    assert_eq!(out_a.result.unwrap(), json!("0,1,2,3,4"));
+
+    // 3. Suspend + snapshot round-trip inside valueOf() of SubImmLocalTo and ForLoopLt/Le slow paths.
+    let gate2 = Latch::default();
+    let g2 = gate2.clone();
+    let rt2 = Runtime::make().globals(move |_| {
+        let g2 = g2.clone();
+        [(
+            "spinReady",
+            HostValue::from(HostFunction::new(move |_, _| {
+                drop(g2.wait());
+                HostValue::Undefined
+            })),
+        )]
+    });
+    let code2 = r#"
+        let calls = 0;
+        const src = {
+            valueOf() {
+                calls++;
+                if (calls === 1) {
+                    spinReady();
+                    let spin = 0;
+                    const s = 50000;
+                    for (let k = 0; k < s; k++) spin += k;
+                    void spin;
+                }
+                return 10;
+            }
+        };
+        const a = 1 - src;
+        const b = src + 5;
+        const c = src - 3;
+        const d = src * 4;
+        const e = src / 2;
+        let limHits = 0;
+        const lim = {
+            valueOf() {
+                limHits++;
+                return 3;
+            }
+        };
+        let total = 0;
+        for (let i = 0; i < lim; i++) {
+            total += i;
+        }
+        let bothLimVal = 2;
+        const bothLim = { valueOf() { return bothLimVal; } };
+        let bothSum = 0;
+        for (let i = 0; i <= bothLim; i++) {
+            bothSum += Number(i);
+            if (i === 0) {
+                i = { valueOf() { bothLimVal = 4; return 2; } };
+            }
+        }
+        return [a, b, c, d, e, total, calls, limHits, bothSum];
+    "#;
+    let program2 = compiled(&rt2, code2);
+    let (ans2, ran2) = suspend_at(
+        &rt2,
+        &program2,
+        &ProgramOptions::new().run_id("localimm-valueof-rt"),
+        &gate2,
+        || {},
+    );
+    let outcome2 = match (ans2, ran2) {
+        (Ok(_), RunOutcome::Suspended(s)) => done(
+            rt2.resume_bytes(&to_bytes(&s.state))
+                .unwrap()
+                .run_resumable()
+                .unwrap(),
+        ),
+        (_, RunOutcome::Done(o)) => o,
+        (Err(e), RunOutcome::Suspended(_)) => panic!("suspend err with suspended run: {e:?}"),
+    };
+    assert_eq!(
+        outcome2.result.unwrap(),
+        json!([-9, 15, 7, 40, 5, 3, 5, 4, 7])
     );
 }

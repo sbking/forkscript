@@ -45,6 +45,9 @@ export class Code {
   readonly sites: Int32Array
   readonly localNames: ReadonlyArray<string>
   readonly upvalNames: ReadonlyArray<string>
+  /** Where the function's source text starts and ends in its source, for `Function.prototype.toString`; -1 for none. */
+  readonly textStart: number
+  readonly textEnd: number
   readonly sourceObj: Source | undefined
 
   constructor(init: {
@@ -66,6 +69,8 @@ export class Code {
     readonly sites: Int32Array
     readonly localNames: ReadonlyArray<string>
     readonly upvalNames?: ReadonlyArray<string> | undefined
+    readonly textStart?: number | undefined
+    readonly textEnd?: number | undefined
     readonly sourceObj?: Source | undefined
   }) {
     this.source = init.source
@@ -89,7 +94,15 @@ export class Code {
     this.sites = init.sites
     this.localNames = init.localNames
     this.upvalNames = init.upvalNames ?? []
+    this.textStart = init.textStart ?? -1
+    this.textEnd = init.textEnd ?? -1
     this.sourceObj = init.sourceObj
+  }
+
+  /** The function's source text, as it was written; undefined when it has none, such as compiler-made code. */
+  get text(): string | undefined {
+    if (this.textStart < 0 || this.sourceObj === undefined) return undefined
+    return this.sourceObj.code.slice(this.textStart, this.textEnd)
   }
 
   /** Whether exception-handler entry `entry` (its offset in `handlers` divided by 4) is a cleanup handler. */
@@ -124,11 +137,6 @@ export class Code {
   siteAt(pc: number): AstNode | undefined {
     const index = this.nodeIndexAt(pc)
     return index >= 0 ? this.sourceObj?.nodes[index] : undefined
-  }
-
-  /** The same code over another parse of its source, so its sites resolve to that tree's nodes. */
-  withSource(sourceObj: Source): Code {
-    return new Code({ ...this, sourceObj })
   }
 
   private _contentHash: string | undefined
@@ -251,6 +259,8 @@ export const validateCodeUnit = (codes: ReadonlyArray<Code>, fail: (msg: string)
         const kIdx = (prev & 0xff) === Op.EXTRA ? ((prev >>> 16) << 16) | (w >>> 16) : w >>> 16
         if (kIdx < 0 || kIdx >= c.consts.length) fail(`constant index ${kIdx} out of bounds.`)
       }
+      // `i++` on a local: its slot is one of the function's locals, and the three words it skips when it can follow it.
+      if (op === Op.INC_LOCAL && (w >>> 16 >= c.locals || pc + 3 >= c.code.length)) fail(`INC_LOCAL at pc ${pc} is out of range.`)
     }
     if (c.handlers.length % 4 !== 0) fail("malformed handlers table.")
     for (let h = 0; h < c.handlers.length; h += 4) {
@@ -323,6 +333,8 @@ export class CodeBuilder {
   maxStack = 0
   wideJumps = false
   forceExtra = false
+  textStart = -1
+  textEnd = -1
 
   constructor(
     readonly source: SourceRef,
@@ -530,6 +542,8 @@ export class CodeBuilder {
       sites: new Int32Array(this.sitePairs),
       localNames: this.localNames,
       upvalNames: this.upvalNames,
+      textStart: this.textStart,
+      textEnd: this.textEnd,
       sourceObj: this.sourceObj,
     })
   }

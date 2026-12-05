@@ -7,7 +7,7 @@
  *
  * Copyright © web-platform-tests contributors. Governed by the 3-Clause BSD license in LICENSE.wpt.
  *
- * `assert_throws_dom("InvalidCharacterError", …)` becomes a check for a TypeError: psychoscript has no DOMException.
+ * `assert_throws_dom("InvalidCharacterError", …)` becomes a check for a TypeError: forkscript has no DOMException.
  * `checkIteratorProperties` (prototype chain and property descriptors) and the custom iterator on a Headers
  * instance are left out.
  */

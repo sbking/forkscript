@@ -421,7 +421,7 @@ export class TextDecoderObj extends Obj {
   }
 }
 
-// The WHATWG labels for UTF-8, the only encoding psychoscript decodes.
+// The WHATWG labels for UTF-8, the only encoding forkscript decodes.
 const utf8Labels = new Set(["unicode-1-1-utf-8", "unicode11utf8", "unicode20utf8", "utf-8", "utf8", "x-unicode20utf8"])
 
 export const textDecoderGlobal = <R>(ctx: Interpreter<R>) => {

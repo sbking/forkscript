@@ -58,6 +58,7 @@ pub fn setup(vm: &mut Vm) {
     vm.methods(
         fp,
         &[
+            ("toString", 0, function_to_string),
             ("call", 1, function_call),
             ("apply", 2, function_apply),
             ("bind", 1, function_bind),
@@ -534,8 +535,18 @@ fn has_flags(vm: &mut Vm, args: &[Value], flags: u8, primitive: bool) -> Res {
     }))
 }
 
+/// Freezes object `id` in place with exact `Object.freeze` semantics.
+#[inline]
+pub(crate) fn freeze_object(vm: &mut Vm, id: Id) {
+    vm.heap[id as usize].flags |= FROZEN | SEALED | NON_EXTENSIBLE;
+}
+
 fn object_freeze(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
-    set_flags(vm, args, FROZEN | SEALED | NON_EXTENSIBLE)
+    let v = arg(args, 0);
+    if let Value::Obj(id) = v {
+        freeze_object(vm, id);
+    }
+    Ok(v)
 }
 fn object_is_frozen(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     has_flags(vm, args, FROZEN, true)
@@ -1046,6 +1057,31 @@ fn function_receiver(vm: &mut Vm, this: &Value, method: &str) -> Result<(), Valu
     )))
 }
 
+// A program function's source text as written; a built-in, host or bound function has none, so it gets the spec's
+// NativeFunction form. Conversions such as `String(fn)` don't use it.
+fn function_to_string(vm: &mut Vm, this: Value, _: &[Value], _: Id) -> Res {
+    function_receiver(vm, &this, "toString")?;
+    let Some(id) = this.as_obj() else {
+        return Err(vm.type_error("Function.prototype.toString called on incompatible receiver."));
+    };
+    let (span, source) = match &vm.heap[id as usize].kind {
+        Kind::Closure(c) => (c.proto.text, c.proto.source()),
+        _ => (None, 0),
+    };
+    if let Some(text) =
+        span.and_then(|[start, end]| vm.source_code(source).get(start as usize..end as usize))
+    {
+        let text = text.to_owned();
+        return Ok(vm.string_val(text));
+    }
+    let nk = vm.names.name;
+    let name = match vm.get_obj(id, nk) {
+        Value::Str(s) => vm.text(s).to_owned(),
+        _ => String::new(),
+    };
+    Ok(vm.string_val(format!("function {name}() {{ [native code] }}")))
+}
+
 fn function_call(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     function_receiver(vm, &this, "call")?;
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
@@ -1192,7 +1228,7 @@ fn error_proto(vm: &mut Vm, callee: Id, fallback: Id) -> Id {
         return proto;
     };
     match vm.heap[nt as usize].props.prop(vm.names.prototype) {
-        Some(p) if p.flags & ACCESSOR == 0 => p.value.as_obj().unwrap_or(proto),
+        Some(p) if p.flags & ACCESSOR == 0 => p.value().as_obj().unwrap_or(proto),
         _ => proto,
     }
 }
@@ -1261,6 +1297,7 @@ impl crate::native::ForOf for Aggregate {
             && let Kind::Array(items) = &mut vm.heap[errors as usize].kind
         {
             items.push(x);
+            vm.heap.mark_contained(x);
         }
         Ok(crate::native::Flow::Next)
     }
@@ -1384,9 +1421,7 @@ pub(crate) fn setup_symbols(vm: &mut Vm) {
     super::accessors(vm, sp, &["description"]);
     // Read-only, configurable: the reference's `readonly`.
     let to_primitive = vm.native_fn("[Symbol.toPrimitive]", 1, symbol_to_primitive, Value::Undef);
-    vm.heap[sp as usize]
-        .props
-        .insert(SYM_TO_PRIMITIVE, to_primitive, 0);
+    vm.define_flags(sp, SYM_TO_PRIMITIVE, to_primitive, 0);
     let tag = vm.static_str("Symbol");
     vm.heap[sp as usize].props.insert(SYM_TO_STRING_TAG, tag, 0);
     // `Object.getOwnPropertySymbols` in its place, before `getOwnPropertyNames`, as the reference orders them.
@@ -1593,11 +1628,7 @@ pub(crate) fn revive_step(
             let child = match snapshot {
                 Value::Obj(children) => {
                     let a = vm.key_of(&k)?;
-                    vm.heap[children as usize]
-                        .props
-                        .get(a)
-                        .copied()
-                        .unwrap_or_default()
+                    vm.heap[children as usize].props.get(a).unwrap_or_default()
                 }
                 _ => Value::Undef,
             };
@@ -1704,13 +1735,43 @@ fn push_log(vm: &mut Vm, prefix: &str, message: &str) -> Res {
     Ok(Value::Undef)
 }
 
-fn format_args(vm: &mut Vm, args: &[Value]) -> String {
-    let parts: Vec<String> = args.iter().map(|a| convert::format_value(vm, a)).collect();
-    parts.join(" ")
+/// The values as `console.log` shows them, refused past the string limit: the parts of one message count toward it as
+/// they are made, as the reference's `limited`.
+fn format_args(vm: &mut Vm, args: &[Value]) -> Result<String, Value> {
+    let mut limit = Limited::default();
+    let mut parts = Vec::with_capacity(args.len());
+    for a in args {
+        parts.push(limit.format(vm, a)?);
+    }
+    Ok(parts.join(" "))
+}
+
+/// Texts made for one message, counted toward the string limit as they are made.
+#[derive(Default)]
+struct Limited(usize);
+
+impl Limited {
+    fn format(&mut self, vm: &mut Vm, v: &Value) -> Result<String, Value> {
+        let text = convert::format_value_bounded(vm, v)?;
+        self.add(vm, text.encode_utf16().count())?;
+        Ok(text)
+    }
+
+    fn add(&mut self, vm: &mut Vm, n: usize) -> Result<(), Value> {
+        self.0 = self.0.saturating_add(n);
+        check_length(vm, self.0)
+    }
+}
+
+fn check_length(vm: &mut Vm, n: usize) -> Result<(), Value> {
+    if n > crate::ops::MAX_STRING_LEN {
+        return Err(vm.range_error("Invalid string length"));
+    }
+    Ok(())
 }
 
 fn log_line(vm: &mut Vm, prefix: &str, args: &[Value]) -> Res {
-    let message = format_args(vm, args);
+    let message = format_args(vm, args)?;
     push_log(vm, prefix, &message)
 }
 
@@ -1735,7 +1796,7 @@ fn console_assert(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     } else {
         " "
     };
-    let message = format!("Assertion failed{separator}{}", format_args(vm, rest));
+    let message = format!("Assertion failed{separator}{}", format_args(vm, rest)?);
     push_log(vm, "[error] ", &message)
 }
 
@@ -1790,7 +1851,7 @@ fn console_trace(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     if args.is_empty() {
         return push_log(vm, "[error] ", "Trace");
     }
-    let message = format!("Trace: {}", format_args(vm, args));
+    let message = format!("Trace: {}", format_args(vm, args)?);
     push_log(vm, "[error] ", &message)
 }
 
@@ -1834,10 +1895,12 @@ fn console_time_log(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let Some(time) = console_elapsed(vm, &name, "timeLog")? else {
         return Ok(Value::Undef);
     };
+    let mut limit = Limited::default();
     let mut message = format!("{name}: {time}");
+    limit.add(vm, message.encode_utf16().count())?;
     for a in args.iter().skip(1) {
         message.push(' ');
-        message.push_str(&convert::format_value(vm, a));
+        message.push_str(&limit.format(vm, a)?);
     }
     push_log(vm, "", &message)
 }
@@ -1944,6 +2007,14 @@ fn record_keys(keys: Vec<String>) -> Vec<String> {
     ints.into_iter().map(|(_, k)| k).chain(rest).collect()
 }
 
+/// A table has a cell per row and column, each at least a tab: refused before that many are made.
+fn table_size(vm: &mut Vm, rows: usize, columns: &Option<Vec<String>>) -> Result<(), Value> {
+    match columns {
+        Some(c) => check_length(vm, rows.saturating_mul(c.len())),
+        None => Ok(()),
+    }
+}
+
 fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let data = arg(args, 0);
     if let Value::Undef = data {
@@ -1978,6 +2049,7 @@ fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         Value::Obj(id) => match &vm.heap[id as usize].kind {
             Kind::Array(items) => {
                 let items = items.clone();
+                table_size(vm, items.len(), &columns)?;
                 items
                     .iter()
                     .enumerate()
@@ -1993,6 +2065,7 @@ fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
                         Err(label) => (k, vm.str_val(label)),
                     })
                     .collect();
+                table_size(vm, entries.len(), &columns)?;
                 entries
                     .into_iter()
                     .map(|(k, item)| {
@@ -2002,7 +2075,10 @@ fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
                     .collect()
             }
         },
-        v => vec![("0".to_owned(), vec![("Value".to_owned(), v)])],
+        v => {
+            table_size(vm, 1, &columns)?;
+            vec![("0".to_owned(), vec![("Value".to_owned(), v)])]
+        }
     };
     // Each row's cells read like an object record: later duplicates win, indexes sort first.
     let rows: Vec<(String, Vec<(String, Value)>)> = rows
@@ -2033,6 +2109,8 @@ fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
             keys
         }
     };
+    check_length(vm, rows.len().saturating_mul(keys.len()))?;
+    let mut limit = Limited::default();
     let mut lines = vec![
         std::iter::once("(index)".to_owned())
             .chain(keys.iter().cloned())
@@ -2045,8 +2123,9 @@ fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
             let cell = match cells.iter().find(|(c, _)| c == k) {
                 None | Some((_, Value::Undef)) => String::new(),
                 Some((_, Value::Str(s))) => vm.text(*s).to_owned(),
-                Some((_, v)) => convert::format_value(vm, v),
+                Some((_, v)) => convert::format_value_bounded(vm, v)?,
             };
+            limit.add(vm, cell.encode_utf16().count())?;
             line.push(cell);
         }
         lines.push(line.join("\t"));
@@ -2156,6 +2235,7 @@ pub(crate) fn family_step(
         SUB_HOST_WAIT => crate::cross::wait_step(vm, fr, input),
         crate::accessors::SUB_GETTER_METHOD => crate::accessors::getter_method_step(vm, fr, input),
         crate::accessors::SUB_SETTER => crate::accessors::setter_step(vm, fr, input),
+        crate::accessors::SUB_SETTER_DROP => crate::accessors::setter_drop_step(vm, fr, input),
         crate::accessors::SUB_COPY => crate::accessors::copy_step(vm, fr, input),
         _ => Ok(crate::native::Step::Done(Value::Undef)),
     }

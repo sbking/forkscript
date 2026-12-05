@@ -165,8 +165,8 @@ fn options(run_id: &str) -> ProgramOptions {
 }
 
 /// Runs `program` on this thread while `during` runs on another with its suspender.
-fn background<'a, T: Send>(
-    program: Program<'a>,
+fn background<T: Send>(
+    program: Program,
     during: impl FnOnce(Suspender) -> T + Send,
 ) -> (RunOutcome, T) {
     let suspender = program.suspender();
@@ -496,6 +496,30 @@ fn a_suspended_run_keeps_its_typed_arrays_and_the_buffers_their_views_share() {
     assert_eq!(
         o.result.unwrap(),
         json!([[1.5, 2], [0, 0, 0, 64], true, true, 8])
+    );
+}
+
+#[test]
+fn a_suspended_run_keeps_the_crypto_group_it_loaded() {
+    // `require` loads the group during the run: its `crypto` tags only what inherits from it after the resume too.
+    let code = format!(
+        r#"const c = require('crypto')
+        await step(1)
+        {BUSY}
+        return [Object.prototype.toString.call({{}}), Object.prototype.toString.call(c), c.randomUUID().length]"#
+    );
+    let gate = Gate::default();
+    let state = suspend_mid_loop(&stepping(&gate), &gate, &code);
+    let o = done(
+        fresh()
+            .resume_bytes(&forkscript::to_bytes(&state))
+            .unwrap()
+            .run_resumable()
+            .unwrap(),
+    );
+    assert_eq!(
+        o.result.unwrap(),
+        json!(["[object Object]", "[object Crypto]", 36])
     );
 }
 
@@ -1076,4 +1100,126 @@ fn a_suspend_fails_when_an_encode_hook_fails_and_the_run_goes_on() {
         "The run's state couldn't be saved: The host function make couldn't save a value it returned: no"
     );
     assert_eq!(done(outcome).result.unwrap(), json!(1));
+}
+
+/// A runtime with `step`, `held` and `heap()`, the run's [`Run::heap_bytes`](forkscript::Run::heap_bytes), measuring
+/// it at its waits.
+fn measuring(gate: Option<&Gate>) -> Runtime {
+    let gate = gate.cloned();
+    Runtime::make().measure_heap(true).globals(move |run| {
+        let run = run.clone();
+        let heap = HostFunction::new(move |_, _| {
+            run.heap_bytes()
+                .map_or(HostValue::Null, |b| HostValue::Number(b as f64))
+        });
+        [
+            ("step", step(gate.as_ref())),
+            ("held", held(gate.as_ref())),
+            ("heap", heap),
+        ]
+    })
+}
+
+#[test]
+fn a_run_measuring_its_heap_measures_again_at_its_first_wait_once_resumed() {
+    let code = format!(
+        r#"const kept = new Array(1000).fill(0)
+        await step(1)
+        const before = heap()
+        await step(1)
+        {BUSY}
+        const mid = heap()
+        await step(1)
+        return [before > 0, mid, heap() > 0, kept.length]"#
+    );
+    let gate = Gate::default();
+    let rt = measuring(Some(&gate));
+    let (outcome, _) = background(rt.program(&code, &ProgramOptions::new()), |s| {
+        gate.entered(2);
+        suspend_soon(&s, &gate, None)
+    });
+    let state = suspended(outcome).state;
+    let o = done(
+        measuring(None)
+            .resume(&state)
+            .unwrap()
+            .run_resumable()
+            .unwrap(),
+    );
+    assert_eq!(o.result.unwrap(), json!([true, null, true, 1000]));
+}
+
+#[test]
+fn a_state_saved_without_measuring_measures_as_a_run_that_measured_throughout() {
+    // The regular expression literal sets up its lazy group as the run goes; `pad` makes the last wait measure.
+    let code = format!(
+        r#"await step(1)
+        const m = /a+/.exec("caaab")[0]
+        await step(1)
+        {BUSY}
+        const pad = new Array(100000).fill(0)
+        await step(1)
+        return [heap(), m, pad.length]"#
+    );
+    let throughout = measuring(None).execute(&code).json().unwrap();
+    let gate = Gate::default();
+    let rt = measuring(Some(&gate)).measure_heap(false);
+    let (outcome, _) = background(rt.program(&code, &ProgramOptions::new()), |s| {
+        gate.entered(2);
+        suspend_soon(&s, &gate, None)
+    });
+    let state = suspended(outcome).state;
+    let resumed = done(
+        measuring(None)
+            .resume(&state)
+            .unwrap()
+            .run_resumable()
+            .unwrap(),
+    );
+    assert_eq!(resumed.json().unwrap(), throughout);
+    assert!(
+        throughout[0].as_u64().is_some_and(|b| b > 0),
+        "{throughout}"
+    );
+}
+
+// A host global's value is made anew for the run that resumes, and the restored state may hold it inside a value.
+#[test]
+fn a_resumed_run_still_refuses_a_cycle_through_a_host_global() {
+    let globals = |gate: Option<Gate>| {
+        Runtime::make().globals(move |_| {
+            [
+                ("step", HostValue::from(step(gate.as_ref()))),
+                ("held", HostValue::from(held(gate.as_ref()))),
+                (
+                    "config",
+                    HostValue::object([("mode", HostValue::Number(1.0))]),
+                ),
+            ]
+        })
+    };
+    let code = format!(
+        r#"const holder = [config]
+        await step(1)
+        {BUSY}
+        try {{ config.back = holder; return "accepted" }} catch (e) {{ return e.message }}"#
+    );
+    let gate = Gate::default();
+    let rt = globals(Some(gate.clone()));
+    let (outcome, _) = background(rt.program(&code, &ProgramOptions::new()), |s| {
+        gate.entered(1);
+        suspend_soon(&s, &gate, None)
+    });
+    let state = suspended(outcome).state;
+    let o = done(
+        globals(None)
+            .resume(&state)
+            .unwrap()
+            .run_resumable()
+            .unwrap(),
+    );
+    assert_eq!(
+        o.result.unwrap(),
+        json!("Object assignment result contains a circular value.")
+    );
 }

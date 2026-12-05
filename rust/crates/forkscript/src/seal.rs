@@ -20,9 +20,9 @@ pub const TAG_AT: usize = NONCE_AT + NONCE_BYTES;
 pub const HEADER_BYTES: usize = TAG_AT + TAG_BYTES;
 
 /// Domain tag for guest continuations (`k.toBytes()` / `Continuation.fromBytes()`).
-pub const GUEST_CONTINUATION_DOMAIN: &str = "forkscript-continuation-v1";
+pub const GUEST_CONTINUATION_DOMAIN: &str = "forkscript-continuation-v2";
 /// Domain tag for host continuations (`HostContinuation::to_bytes()` / `Runtime::resume_continuation()`).
-pub const HOST_CONTINUATION_DOMAIN: &str = "forkscript-host-continuation-v1";
+pub const HOST_CONTINUATION_DOMAIN: &str = "forkscript-host-continuation-v2";
 
 const ENC_LABEL: &[u8] = b"forkscript-seal-v1 encryption\0";
 const MAC_LABEL: &[u8] = b"forkscript-seal-v1 authentication\0";
@@ -165,30 +165,33 @@ pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     sha256(&[&outer, &inner_hash])
 }
 
-/// Fills a `Vec<u8>` of length `n` with cryptographically secure random bytes from the OS CSPRNG.
-/// Fails closed rather than falling back to predictable entropy so default continuation keys and CTR nonces are
-/// never silently weakened.
-pub fn random_bytes(n: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; n];
+/// `n` cryptographically secure random bytes from the OS CSPRNG, which this reads only on Unix (`/dev/urandom`).
+/// Fails closed rather than falling back to predictable entropy, so default continuation keys and CTR nonces are never
+/// silently weakened: on any other target (`wasm32-unknown-unknown`, Windows) it is an error, so every seal fails there
+/// whatever key the runtime has, and the fallible sealing APIs report it instead of panicking.
+pub fn random_bytes(n: usize) -> Result<Vec<u8>, String> {
     if n == 0 {
-        return buf;
+        return Ok(Vec::new());
     }
     #[cfg(unix)]
     {
         use std::io::Read;
+        let mut buf = vec![0u8; n];
         let mut f = std::fs::File::open("/dev/urandom")
-            .expect("OS CSPRNG (/dev/urandom) is unavailable for continuation sealing");
-        f.read_exact(&mut buf)
-            .expect("OS CSPRNG (/dev/urandom) failed to provide entropy");
-        buf
+            .map_err(|e| format!("the OS CSPRNG (/dev/urandom) is unavailable ({e})."))?;
+        f.read_exact(&mut buf).map_err(|e| {
+            format!("the OS CSPRNG (/dev/urandom) failed to provide entropy ({e}).")
+        })?;
+        Ok(buf)
     }
     #[cfg(not(unix))]
     {
-        panic!(
-            "OS CSPRNG is unavailable on this target; configure a platform CSPRNG before sealing continuations"
-        );
+        Err("this target has no OS CSPRNG the runtime can read.".to_owned())
     }
 }
+
+/// Why a runtime without its own key can't seal or open a continuation.
+const NO_KEY: &str = "no continuation key: this target has no OS CSPRNG to make one, so set one with Runtime::continuation_key.";
 
 fn derive_keys(key: &[u8]) -> ([u8; 32], [u8; 32]) {
     (
@@ -234,11 +237,16 @@ fn tag_of(
     )
 }
 
-/// Encrypts and authenticates `payload` for `domain` with a fresh random 16-byte nonce.
-pub fn seal(key: &[u8], domain: &str, payload: &[u8]) -> Vec<u8> {
-    let nonce_vec = random_bytes(NONCE_BYTES);
-    let nonce: [u8; NONCE_BYTES] = nonce_vec.try_into().unwrap();
-    seal_with_nonce(key, domain, payload, &nonce)
+/// Encrypts and authenticates `payload` for `domain` with a fresh random 16-byte nonce. Fails with an empty key (a
+/// runtime that could not make one) or without a CSPRNG for the nonce.
+pub fn seal(key: &[u8], domain: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+    if key.is_empty() {
+        return Err(NO_KEY.to_owned());
+    }
+    let nonce: [u8; NONCE_BYTES] = random_bytes(NONCE_BYTES)?
+        .try_into()
+        .map_err(|_| "the nonce is the wrong size.".to_owned())?;
+    Ok(seal_with_nonce(key, domain, payload, &nonce))
 }
 
 /// Deterministic `FRKSEAL1` seal with an explicit 16-byte nonce (for wire-format conformance vectors).
@@ -261,6 +269,9 @@ pub fn seal_with_nonce(
 
 /// Authenticates (in constant time over a private copy) and decrypts a continuation envelope for `domain`.
 pub fn open_sealed(key: &[u8], domain: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if key.is_empty() {
+        return Err(NO_KEY.to_owned());
+    }
     let own = bytes.to_vec();
     if own.len() < HEADER_BYTES || &own[..MAGIC.len()] != MAGIC {
         return Err("not a sealed continuation envelope.".to_owned());
@@ -324,7 +335,10 @@ mod tests {
     fn frkseal1_wire_conformance_vector_matches_typescript_byte_for_byte() {
         let key: Vec<u8> = (0u8..32).collect();
         let nonce: [u8; 16] = std::array::from_fn(|i| 0xa0 + i as u8);
-        let domain = GUEST_CONTINUATION_DOMAIN;
+        // A fixed vector of the seal construction, shared with `test/effects-security.test.ts`:
+        // its domain is the v1 string the vector was computed with, whatever the continuation
+        // format is now.
+        let domain = "forkscript-continuation-v1";
         let plaintext =
             br#"{"format":"forkscript-continuation-v1","vector":"FRKSEAL1 wire conformance"}"#;
         let expected = concat!(
@@ -344,6 +358,7 @@ mod tests {
 
         // Domain separation, wrong key, 1-bit tamper, truncation must all fail.
         assert!(open_sealed(&key, HOST_CONTINUATION_DOMAIN, &sealed).is_err());
+        assert!(open_sealed(&key, GUEST_CONTINUATION_DOMAIN, &sealed).is_err());
         let mut wrong_key = key.clone();
         wrong_key[0] ^= 1;
         assert!(open_sealed(&wrong_key, domain, &sealed).is_err());

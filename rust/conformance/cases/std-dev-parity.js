@@ -1,4 +1,4 @@
-// Behaviours where the reference keeps PsychoScript's own rules: repeat's count, inherited holes, locales passed to
+// Behaviours where the reference keeps ForkScript's own rules: repeat's count, inherited holes, locales passed to
 // every element, a default sort's keys.
 const t = (f) => { try { return f() } catch (e) { return [e.name, e.message] } }
 const repeat = [t(() => "ab".repeat(NaN)), t(() => "ab".repeat(undefined)), t(() => "ab".repeat()), t(() => "ab".repeat(null)), t(() => "ab".repeat("2")), t(() => "ab".repeat(2.7)), t(() => "ab".repeat(-1)), t(() => "ab".repeat(Infinity)), t(() => "ab".repeat(0))]

@@ -12,7 +12,7 @@ median over Rust's.
 | Plugin event: `bench/plugin/reducer.js`, µs per `execute`, median of 2,000 | 77.0 µs | 23.0 µs | 3.3x |
 | Peak RSS: the 9 bench programs, each in a fresh process | 83–119 MiB | 4.3–20 MiB | |
 
-- Startup, bench programs, plugin event and RSS: `PSYCHOSCRIPT_REF=<dev checkout> bash bench/compare.sh`, in full
+- Startup, bench programs, plugin event and RSS: `FORKSCRIPT_REF=<dev checkout> bash bench/compare.sh`, in full
   in [`RESULTS.md`](RESULTS.md). Its typed-array cases have no TypeScript column, as `dev` has no typed arrays.
 - Corpus: the differential corpus (436 programs: the test suite's, targeted probes, and agent sessions; kept outside
   the repository) through the same host on both sides, each program timed 7 times after its recorded run, in 3

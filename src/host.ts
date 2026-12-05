@@ -3,6 +3,7 @@ import { DurableFn, Fn } from "./runtime/contract.js"
 import type { Interpreter } from "./runtime/interpreter.js"
 import { type AstNode, type Diagnostic, typeError } from "./runtime/model.js"
 import { internalCode } from "./prelude/internal.js"
+import { locate, traceFailure } from "./runtime/errors.js"
 import { Arr, type PromiseObj, reads, type Value } from "./runtime/objects.js"
 import { promiseLike } from "./runtime/promises.js"
 import { type Completion, Prefetch } from "./runtime/signals.js"
@@ -114,7 +115,7 @@ export class HostCalls {
         return resolving.promise
       }
       if (waiting.length > 0) return this.wait(waiting, callee, values, site, resolving)
-      const policy = fn instanceof DurableFn ? "durable" : fn.idempotent ? "idempotent" : "async"
+      const policy = fn instanceof DurableFn ? "durable" : idempotentCall(fn, crossed.args) ? "idempotent" : "async"
       const call = this.queue(target, policy, crossed.args, false, resolving, site)
       call.fn = fn
       call.holdsFunctions = back !== undefined && back.length > 0
@@ -264,7 +265,7 @@ export class HostCalls {
     const call = input.call
     const completion = input.completion
     const hosts = this.ctx.hosts!
-    if (!completion.ok) throw hosts.failure(completion.error, call.label)
+    if (!completion.ok) throw locate(hosts.failure(completion.error, call.label), call.site)
     if (hosts.isPending(completion.value)) return this.pending(call, completion.value, call.site)
     const value = hosts.fromHost(completion.value, call.label, call.owner)
     return call.policy === "sync-thenable" ? promiseLike(this.ctx, value) : value
@@ -307,7 +308,9 @@ export class HostCalls {
     const resolving = call.resolving!
     const hosts = this.ctx.hosts!
     if (!completion.ok) {
-      resolving.reject(hosts.failure(completion.error, call.label))
+      const failure = locate(hosts.failure(completion.error, call.label), call.site)
+      traceFailure(failure, (node) => this.ctx.vm.stackTrace(node, resolving.promise))
+      resolving.reject(failure)
       return true
     }
     let value: Value
@@ -319,5 +322,16 @@ export class HostCalls {
     }
     resolving.resolve(value)
     return true
+  }
+}
+
+// Whether a call of `fn` is safe to run twice, decided once when the call is queued. A predicate gets the arguments as
+// they crossed to the host; a throwing predicate, or one that gives something other than `true`, is not idempotent.
+const idempotentCall = (fn: Fn<unknown>, args: ReadonlyArray<unknown>): boolean => {
+  if (typeof fn.idempotent !== "function") return fn.idempotent === true
+  try {
+    return fn.idempotent(args) === true
+  } catch {
+    return false
   }
 }

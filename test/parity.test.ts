@@ -60,7 +60,7 @@ describe("H3: array property access reads as undefined (not a throw)", () => {
     expect(await value(`return [1,2,3]?.foo ?? "fb"`)).toBe("fb")
   })
 
-  test("unknown property reads stay undefined for methods psychoscript does not implement", async () => {
+  test("unknown property reads stay undefined for methods forkscript does not implement", async () => {
     expect(await value(`return [1,2,3].unknownMethod === undefined`)).toBe(true)
   })
 
@@ -139,7 +139,7 @@ describe("H4: typeof on an undeclared identifier is 'undefined'", () => {
   })
 })
 
-describe("psychoscript lexical scope integration", () => {
+describe("forkscript lexical scope integration", () => {
   test("keeps self, cross, and destructuring defaults in the TDZ", async () => {
     expect(
       await value(`
@@ -294,7 +294,7 @@ describe("H1: NaN/Infinity flow as intermediates and normalize to null at the bo
     expect(await value(`const a = []; return a.length ? a.reduce((s,x)=>s+x,0)/a.length : 0`)).toBe(0)
   })
 
-  test("a non-finite value becomes null when it leaves psychoscript", async () => {
+  test("a non-finite value becomes null when it leaves forkscript", async () => {
     expect(await value(`return 5/0`)).toBeNull()
     expect(await value(`return 0/0`)).toBeNull()
     expect(await value(`return Math.max()`)).toBeNull()
@@ -307,7 +307,7 @@ describe("H1: NaN/Infinity flow as intermediates and normalize to null at the bo
     expect(await value(`return Infinity > 1e9`)).toBe(true)
     expect(await value(`return Number.isFinite(1/0)`)).toBe(false)
     expect(await value(`return [3,1,2].reduce((a,b)=>Math.max(a,b), -Infinity)`)).toBe(3)
-    // JSON.stringify inside psychoscript matches JS: non-finite serializes to null
+    // JSON.stringify inside forkscript matches JS: non-finite serializes to null
     expect(await value(`return JSON.stringify({ x: Number("z") })`)).toBe('{"x":null}')
   })
 
@@ -488,7 +488,7 @@ describe("Error values and instanceof", () => {
   })
 })
 
-describe("psychoscript-specific array behavior", () => {
+describe("forkscript-specific array behavior", () => {
   test("sort with a comparator mutates and returns the receiver", async () => {
     expect(
       await value(`
@@ -533,7 +533,7 @@ describe("psychoscript-specific array behavior", () => {
   })
 })
 
-describe("psychoscript-specific string behavior", () => {
+describe("forkscript-specific string behavior", () => {
   test("localeCompare orders strings for sorting", async () => {
     expect(await value(`return ["b","a","c"].sort((x, y) => x.localeCompare(y))`)).toEqual(["a", "b", "c"])
   })
@@ -589,12 +589,12 @@ describe("compound assignment matches its binary operator", () => {
     return a
   }
 
-  test("psychoscript Date += concatenates its string form, like d = d + 1", async () => {
+  test("forkscript Date += concatenates its string form, like d = d + 1", async () => {
     const result = await pair(`let d = new Date(1000); d += 1; return d`, `let d = new Date(1000); d = d + 1; return d`)
     expect(result).toBe("1970-01-01T00:00:01.000Z1")
   })
 
-  test("psychoscript Date numeric compound ops use its time value", async () => {
+  test("forkscript Date numeric compound ops use its time value", async () => {
     expect(
       await pair(`let d = new Date(1000); d -= 400; return d`, `let d = new Date(1000); d = d - 400; return d`),
     ).toBe(600)
@@ -967,7 +967,7 @@ describe("coercion parity: match() and search() with no argument", () => {
   })
 })
 
-describe("coercion parity: ++ and -- use psychoscript numeric coercion", () => {
+describe("coercion parity: ++ and -- use forkscript numeric coercion", () => {
   test("numeric strings increment like native JS", async () => {
     expect(await value(`let x = "5"; x++; return x`)).toBe(6)
     expect(await value(`let x = "5"; return ++x`)).toBe(6)

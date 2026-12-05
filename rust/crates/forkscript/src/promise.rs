@@ -14,6 +14,8 @@ pub(crate) const TRY: usize = 4;
 /// A thenable whose `then` is a program getter: the getter runs in this job, then `then` as a `THENABLE` would,
 /// as the reference's `$vmThenableGet`.
 pub(crate) const THENABLE_GET: usize = 5;
+/// A session call whose export is a getter: the getter runs first in this frame, then what it returns as a `TRY` would.
+pub(crate) const SESSION_GET: usize = 6;
 
 // The slots of a `Settle` frame: its kind; the promise it settles (for a thenable job, the resolve function); for a
 // thenable job or an executor the reject function, for a `finally` the outcome it restores (its kind, then its value),
@@ -73,8 +75,32 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
                 fr.index(vm, SETTLE_ARGC),
             );
             let at = fr.base() + SETTLE_ARGS;
-            let args: Vec<_> = vm.stack[at..at + argc].to_vec();
+            let args: Vec<_> = if kind == SESSION_GET {
+                Vec::new()
+            } else {
+                vm.stack[at..at + argc].to_vec()
+            };
             return Ok(fr.catching_list(vm, f, this, &args, Step::CallSettling));
+        }
+        Input::Returned(r) if kind == SESSION_GET => {
+            let f = r.get();
+            if vm.is_callable(&f) {
+                fr.set_index(vm, SETTLE_KIND, TRY);
+                let (this, argc) = (fr.slot(vm, SETTLE_THIS), fr.index(vm, SETTLE_ARGC));
+                let at = fr.base() + SETTLE_ARGS;
+                let args: Vec<_> = vm.stack[at..at + argc].to_vec();
+                return Ok(fr.catching_list(vm, Slot::pack(f), this, &args, Step::CallSettling));
+            }
+            let name = match fr.get(vm, SETTLE_A) {
+                Value::Str(s) => vm.text(s).to_owned(),
+                _ => String::new(),
+            };
+            let message = format!("The session has no function {name}.");
+            let e = vm.type_error(&message);
+            if let Some(p) = target.as_obj() {
+                vm.reject(p, e);
+            }
+            return Ok(Step::Done(Value::Undef));
         }
         Input::Returned(r) if kind == THENABLE_GET => {
             let then = r.get();
@@ -104,7 +130,9 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
     let p = target.as_obj().unwrap_or(0);
     match (kind, outcome) {
         (THEN, Ok(r)) | (TRY, Ok(r)) => vm.resolve_promise(p, r),
-        (THEN, Err(e)) | (TRY, Err(e)) | (FINALLY, Err(e)) => vm.reject(p, e),
+        (THEN, Err(e)) | (TRY, Err(e)) | (FINALLY, Err(e)) | (SESSION_GET, Err(e)) => {
+            vm.reject(p, e)
+        }
         (FINALLY, Ok(r)) => {
             // As the spec chains `then(valueThunk)` onto the cleanup's promise, the reference passes its outcome
             // through one more promise, a job later.
@@ -150,11 +178,14 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
 impl Vm {
     pub fn new_promise(&mut self) -> Id {
         let proto = self.realm.promise_proto;
+        let site = self.call_location();
         self.alloc(Obj::new(
             Some(proto),
             Kind::Promise(Box::new(PromiseData {
                 state: PromiseState::Pending,
                 reactions: Vec::new(),
+                site,
+                thrown: None,
             })),
         ))
     }
@@ -225,13 +256,24 @@ impl Vm {
             Err(e) => PromiseState::Rejected(*e),
         };
         let reactions = std::mem::take(&mut d.reactions);
+        let site = d.site;
+        let thrown = match &outcome {
+            Ok(_) => None,
+            Err(e) => Some(Box::new(self.rejected_at(p, e, site))),
+        };
+        if let Kind::Promise(d) = &mut self.heap[p as usize].kind {
+            d.thrown = thrown.clone();
+        }
         if let Err(e) = outcome
             && reactions.is_empty()
         {
             crate::host::unhandled(self, p, e);
         }
         for sr in reactions {
-            self.enqueue_job(Job::Reaction(sr.reaction, outcome), sr.sched);
+            self.enqueue_job(
+                Job::Reaction(sr.reaction, outcome, thrown.clone()),
+                sr.sched,
+            );
         }
     }
 
@@ -257,10 +299,11 @@ impl Vm {
             PromiseState::Fulfilled(v) => Ok(*v),
             PromiseState::Rejected(e) => Err(*e),
         };
+        let thrown = d.thrown.clone();
         if outcome.is_err() {
             crate::host::handled(self, p);
         }
-        self.enqueue_job(Job::Reaction(reaction, outcome), sched);
+        self.enqueue_job(Job::Reaction(reaction, outcome, thrown), sched);
     }
 
     /// A promise's resolve function: adopts thenables through a job, fulfills with anything else.
@@ -444,7 +487,13 @@ impl Vm {
                 }
                 self.run_job_frame_with(wake.is_some())
             }
-            Job::Reaction(reaction, outcome) => self.run_reaction(reaction, outcome),
+            Job::Reaction(reaction, outcome, thrown) => {
+                // A rejection goes on as thrown where it was first thrown.
+                if let (Err(e), Some(t)) = (&outcome, thrown) {
+                    self.thrown = Some(Box::new((*e, *t)));
+                }
+                self.run_reaction(reaction, outcome)
+            }
         }
     }
 
@@ -505,7 +554,23 @@ impl Vm {
                 )?;
                 Ok(true)
             }
-            Job::Reaction(reaction, outcome) => match reaction {
+            Job::Reaction(reaction, outcome, thrown) => {
+                // A rejection goes on as thrown where it was first thrown.
+                if let (Err(e), Some(t)) = (&outcome, thrown) {
+                    self.thrown = Some(Box::new((*e, *t)));
+                }
+                self.begin_reaction_inline(reaction, outcome)
+            }
+        }
+    }
+
+    fn begin_reaction_inline(
+        &mut self,
+        reaction: Reaction,
+        outcome: Result<Value, Value>,
+    ) -> Result<bool, Value> {
+        {
+            match reaction {
                 Reaction::Then {
                     on_ful,
                     on_rej,
@@ -667,7 +732,7 @@ impl Vm {
                     }
                     Ok(false)
                 }
-            },
+            }
         }
     }
 
@@ -845,9 +910,15 @@ impl Vm {
                         self.define(o, reason, *e);
                     }
                 }
+                self.heap.mark_contained_id(o);
                 Some(Value::Obj(o))
             }
-            _ => None,
+            _ => {
+                match outcome {
+                    Ok(v) | Err(v) => self.heap.mark_contained(v),
+                }
+                None
+            }
         };
         let Kind::Combinator(c) = &mut self.heap[comb as usize].kind else {
             return;
@@ -883,7 +954,7 @@ impl Vm {
         }
         let kind = c.kind;
         let values = std::mem::take(&mut c.values);
-        let arr = self.new_array(values);
+        let arr = self.new_array_marked(values);
         if kind == CombKind::Any {
             let proto = self.realm.aggregate_error_proto;
             let e = self.make_error(proto, "All promises were rejected");
@@ -899,8 +970,11 @@ impl Vm {
 }
 
 /// Natives promises make at run time, which a snapshot names like the built-ins'.
-pub fn snapshot_natives() -> [crate::vm::NativeFn; 2] {
-    [resolver_resolve, resolver_reject]
+pub fn snapshot_natives() -> [(&'static str, crate::vm::NativeFn); 2] {
+    [
+        ("resolver_resolve", resolver_resolve),
+        ("resolver_reject", resolver_reject),
+    ]
 }
 
 fn resolver_resolve(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Result<Value, Value> {
@@ -912,6 +986,8 @@ fn resolver_resolve(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Re
 
 fn resolver_reject(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Result<Value, Value> {
     if let Some(p) = vm.take_resolver(callee) {
+        // A new throw, where the promise was made.
+        vm.thrown = None;
         vm.reject(p, args.first().cloned().unwrap_or_default());
     }
     Ok(Value::Undef)

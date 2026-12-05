@@ -1,12 +1,12 @@
 // Plugin-event benchmark, reference side: the conformance reducer handling a `git.status` command event.
-// Counterpart of `psychoscript-bench --plugin`. Prints one JSON line per source: median, min and mean µs per execute,
+// Counterpart of `forkscript-bench --plugin`. Prints one JSON line per source: median, min and mean µs per execute,
 // from the source and from the program `runtime.compile` made of it once (`compiled_*`).
 // Usage: bun bench/ref/plugin.ts [--runs N] <source>...
 import { reference, toolsGlobal } from "../../conformance/reference.js"
 
-// The reference: the package from PSYCHOSCRIPT_REF, or by default the repository root. The programs reach one host
+// The reference: the package from FORKSCRIPT_REF, or by default the repository root. The programs reach one host
 // global, `tools`, the namespace of conformance/reference.ts (`tools.echo`, `tools.git.status`, ... all async).
-const ref = await reference(process.env.PSYCHOSCRIPT_REF)
+const ref = await reference(process.env.FORKSCRIPT_REF)
 const Effect = ref.Effect
 const tools = toolsGlobal(ref)
 const runtime = ref.Language.Runtime.make({ globals: () => ({ tools }) })
@@ -38,7 +38,7 @@ for (const source of sources) {
   const compiled = runtime.compile(code)
   if (!compiled.ok) throw new Error(`${source}: ${compiled.error.message}`)
   const fromSource = await timed(source, () => Effect.runPromise(runtime.execute(code, { bindings })))
-  const fromCompiled = await timed(source, () => Effect.runPromise(runtime.execute(compiled.compiled, { bindings })))
+  const fromCompiled = await timed(source, () => Effect.runPromise(runtime.execute(compiled.value, { bindings })))
   console.log(
     JSON.stringify({
       source,

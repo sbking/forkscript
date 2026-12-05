@@ -71,7 +71,7 @@ describe("synchronous host calls", () => {
   }
 
   // Round-trip mode also yields at every host stop, where a suspend lands mid-call and is rightly refused.
-  test.skipIf(process.env.FORKSCRIPT_ROUNDTRIP === "1" || process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")(
+  test.skipIf(process.env.FORKSCRIPT_ROUNDTRIP === "1")(
     "a loop of sync host calls can be suspended and resumed",
     async () => {
       const draw = counter()
@@ -224,7 +224,7 @@ describe("resume", () => {
     await step.called()
     await Bun.sleep(10)
     const suspended = suspendedOf(await Effect.runPromise(run.suspend))
-    const file = path.join(tmpdir(), `psychoscript-${crypto.randomUUID()}.state`)
+    const file = path.join(tmpdir(), `forkscript-${crypto.randomUUID()}.state`)
     await Bun.write(file, toBytes(suspended.state))
     try {
       const child = Bun.spawn(["bun", path.join(import.meta.dir, "fixtures/resume-process.ts"), file], {

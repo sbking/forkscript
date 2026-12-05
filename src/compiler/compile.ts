@@ -42,7 +42,6 @@ import type {
   YieldExpression,
 } from "acorn"
 import { type AstNode, supportedSyntaxMessage } from "../runtime/model.js"
-import { fitsBigIntSize } from "../runtime/limits.js"
 import { nodeId, type Source } from "../runtime/source.js"
 import { Code, CodeBuilder, CodeSizeOverflow, hashOf, type Label } from "../code.js"
 import {
@@ -50,6 +49,7 @@ import {
   CheckBaseKind,
   CodeFlags,
   CondKind,
+  Each,
   type ErrorSite,
   ImportKind,
   IterContext,
@@ -153,10 +153,11 @@ type ControlEntry =
 const idx = (node: AstNode | undefined | null): number => (node ? (nodeId(node)?.index ?? -1) : -1)
 
 /** Bump when the compiler emits different bytecode for the same source; it is part of the snapshot build id. */
-export const COMPILER_VERSION = 6
+export const COMPILER_VERSION = 8
 
-const compileCache = new Map<string, ReadonlyArray<Code>>()
-const MAX_CACHE_SIZE = 64
+// Each program source's bytecode, kept as long as the source is: compiling a source again (a restore checks its
+// bytecode) gives the same codes. Which sources are kept is `compileProgram`'s cache's choice, not this one's.
+const compiled = new WeakMap<Source, ReadonlyArray<Code>>()
 
 export type CompileOptions = {
   readonly internal?: boolean
@@ -171,21 +172,17 @@ export const compileSource = (source: Source, options?: CompileOptions): Readonl
   const internal = options?.internal ?? false
   const forceExtra = options?.forceExtra ?? false
   const cacheable = !internal && !forceExtra && !options?.noCache && source.id === "main"
-  const cached = cacheable ? compileCache.get(source.code) : undefined
-  // Sites resolve against this Source's nodes.
-  if (cached !== undefined) return cached.map((code) => code.withSource(source))
+  const cached = cacheable ? compiled.get(source) : undefined
+  if (cached !== undefined) return cached
 
   const analysis = analyzeScopes(source, internal)
-  const preliminary = analysis.functions.map((fnInfo) =>
-    compileFunction(source, { id: source.id, hash: "" }, analysis, fnInfo, forceExtra),
-  )
-  const finalRef = { id: source.id, hash: hashOf(preliminary) }
-  const codes = preliminary.map((code) => new Code({ ...code, source: finalRef }))
+  // Every function shares its final source reference. Fill in its hash after hashing the otherwise final code, rather
+  // than allocating a second Code and copying every constant pool just to replace that reference.
+  const sourceRef = { id: source.id, hash: "" }
+  const codes = analysis.functions.map((fnInfo) => compileFunction(source, sourceRef, analysis, fnInfo, forceExtra))
+  sourceRef.hash = hashOf(codes)
 
-  if (cacheable) {
-    if (compileCache.size >= MAX_CACHE_SIZE) compileCache.delete(compileCache.keys().next().value!)
-    compileCache.set(source.code, codes)
-  }
+  if (cacheable) compiled.set(source, codes)
   return codes
 }
 
@@ -231,6 +228,8 @@ const compileFunctionBody = (
   )
   builder.forceExtra = forceExtra
   builder.wideJumps = wideJumps
+  builder.textStart = fnInfo.text.start
+  builder.textEnd = fnInfo.text.end
 
   const controlStack: Array<ControlEntry> = []
   let pendingLabels: Set<string> | undefined
@@ -1043,6 +1042,9 @@ const compileFunctionBody = (
     }
     if (expr.type === "UpdateExpression" && expr.argument.type === "Identifier") {
       const ref = analysis.refs.get(expr.argument)!
+      if (ref.kind === "local" && !ref.decl.captured && ref.decl.mutable && ref.decl.slot <= 0xffff && !builder.forceExtra) {
+        builder.emit(Op.INC_LOCAL, expr.operator === "++" ? 0 : 1, ref.decl.slot, idx(expr), 0)
+      }
       emitLoadRef(ref, expr.argument)
       builder.emit(Op.INC, expr.operator === "++" ? 0 : 1, 0, idx(expr), 0)
       emitStoreRef(ref, false, expr.argument)
@@ -1069,9 +1071,7 @@ const compileFunctionBody = (
     if (node.regex) {
       const k = builder.constant({ pattern: node.regex.pattern, flags: node.regex.flags })
       builder.emit(Op.REGEXP, 0, k, idx(node), 1)
-    } else if (typeof v === "bigint" && !fitsBigIntSize(v))
-      emitThrowError({ type: "RangeError", message: "Maximum BigInt size exceeded" }, node)
-    else if (typeof v === "bigint") builder.emit(Op.PUSH_CONST, 0, builder.constant(v), idx(node), 1)
+    } else if (typeof v === "bigint") builder.emit(Op.PUSH_CONST, 0, builder.constant(v), idx(node), 1)
     else if (v === null) builder.emit(Op.PUSH_NULL, 0, 0, idx(node), 1)
     else if (typeof v === "boolean") builder.emit(Op.PUSH_BOOL, v ? 1 : 0, 0, idx(node), 1)
     else if (typeof v === "number") builder.emitNumber(v, idx(node))
@@ -1513,6 +1513,18 @@ const compileFunctionBody = (
     ) {
       for (const arg of [args[1]!, args[0]!, ...args.slice(2)]) compileExpression(arg as Expression)
       builder.emit(Op.CALL, args.length - 2, 0, idx(node), -(args.length - 1))
+      return
+    }
+    // `$Each("map", ...window)` in internal code: a native loop that calls program code (`Op.EACH`).
+    if (internal && node.callee.type === "Identifier" && node.callee.name === "$Each") {
+      const window = args.slice(1) as Array<Expression>
+      for (const arg of window) compileExpression(arg)
+      const depth = builder.depth
+      const loop = builder.newLabel(depth)
+      builder.mark(loop)
+      builder.emit(Op.EACH, Each[(args[0] as Literal).value as keyof typeof Each], window.length, idx(node), 0)
+      builder.emitJump(Op.LOOP, 0, loop, idx(node), 0, null)
+      builder.setDepth(depth - window.length + 1)
       return
     }
     const shortLabel = chainShortCircuit ?? (node.optional ? builder.newLabel(builder.depth + 1) : undefined)

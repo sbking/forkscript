@@ -7,7 +7,7 @@
 // namespaces (keys, resolve), `run.metadata` across a suspend and in the result, globals made again on resume,
 // `translate` (default "error" and its modes) and `limits`. The Rust tests replay this recording.
 // Usage: bun conformance/host.ts [reference] — the reference package directory, from the argument,
-// PSYCHOSCRIPT_REF, or by default the repository root.
+// FORKSCRIPT_REF, or by default the repository root.
 //
 // Every entry runs in its own runtime: `Runtime.make({ globals, translate?, limits? })` with the entry's `translate` and
 // `limits` (absent: the reference's defaults, both translations "error" and no limits),
@@ -38,7 +38,8 @@
 //   "list"])` is an async function giving `["#1"]`, any other path `Host.missing("No api.<path>", ["Try
 //   api.issues.list."], "NotFound")`.
 // - `count()`: sync; sets `run.metadata` to `{ count: 0 }` when it is null, then increments and gives `count`.
-// - `wait()`: async, `idempotent: true`; logs `["wait", call.key]`; never settles until the entry resumed, then gives 7.
+// - `wait()`: async, `idempotent: true`; logs `["wait", call.key]`, and as a tag also `describe(strings.raw)`; never
+//   settles until the entry resumed, then gives 7.
 // - `job()`: `Host.durableFn`. `start(args, call)` logs `["job.start", call.key, args.map(describe)]` and gives
 //   `call.key` as its data; `wait(data, call)` logs `["job.wait", data, call.key, call.args.map(describe)]`, never
 //   settles until the entry resumed, then gives 41; `cancel(data, call)` logs `["job.cancel", data, call.key]`.
@@ -63,7 +64,7 @@ import { join } from "node:path"
 import { writeRecording } from "./recording.js"
 import { describe, reference } from "./reference.js"
 
-const ref = await reference(process.argv[2] ?? process.env.PSYCHOSCRIPT_REF)
+const ref = await reference(process.argv[2] ?? process.env.FORKSCRIPT_REF)
 const Effect = ref.Effect
 const Fiber = ref.Fiber
 const Host = ref.Language.Host
@@ -132,9 +133,10 @@ const make = (entry: Entry) => {
           return ++counted.count
         }),
         wait: Host.fn(
-          (_: ReadonlyArray<unknown>, call: { key: string }) =>
+          ([strings]: ReadonlyArray<unknown>, call: { key: string }) =>
             Effect.suspend(() => {
-              log.push(["wait", call.key])
+              const tag = Array.isArray(strings) && Object.hasOwn(strings, "raw")
+              log.push(["wait", call.key, ...(tag ? [describe(Reflect.get(strings, "raw"))] : [])])
               return state.resumed ? Effect.succeed(7) : pending()
             }),
           { type: "async", idempotent: true },
@@ -173,17 +175,17 @@ const execute = async (entry: Entry) => {
     const result = await Effect.runPromise(made.runtime.execute(entry.code, options))
     return { ...named(entry), compile: compiled, outcome: result, log: made.log }
   }
-  const outcome = await Effect.runPromise(made.runtime.execute(compiled.compiled, options))
-  const again = await Effect.runPromise(made.runtime.execute(compiled.compiled, options))
+  const outcome = await Effect.runPromise(made.runtime.execute(compiled.value, options))
+  const again = await Effect.runPromise(made.runtime.execute(compiled.value, options))
   return { ...named(entry), compile: { ok: true }, outcome, again, log: made.log }
 }
 
 // The program an entry runs: its source, or with `compiled`, what `runtime.compile` made of it.
-const code = (runtime: { compile: (code: string) => { ok: boolean; compiled?: unknown } }, entry: Entry) => {
+const code = (runtime: { compile: (code: string) => { ok: boolean; value?: unknown } }, entry: Entry) => {
   if (entry.compiled !== true) return entry.code
   const compiled = runtime.compile(entry.code)
   if (!compiled.ok) throw new Error(`${entry.code} doesn't compile`)
-  return compiled.compiled
+  return compiled.value
 }
 
 const suspend = async (entry: Entry) => {
@@ -314,6 +316,10 @@ return [thrown instanceof RangeError, thrown.message, sent instanceof Promise, a
   { code: `console.log("1"); console.log("2"); console.log("3"); return 1`, limits: { maxOutputBytes: 4 } },
   { code: `count(); console.log("x".repeat(30)); throw new Error("y".repeat(30))`, limits: { maxOutputBytes: 8 } },
   { code: `for (let i = 0; i < 5; i++) Promise.reject(new Error("e" + i)); return 1`, limits: { maxOutputBytes: 100 } },
+  {
+    code: `const deep = (n) => { let v = 0; for (let i = 0; i < n; i++) v = i % 2 ? [v] : { c: v }; return v }; note(deep(4)); try { note(deep(5)) } catch (e) { return [e.name, e.message] }`,
+    limits: { maxValueDepth: 4 },
+  },
   // A result that holds a promise takes a walk, which allows at least 100 levels.
   { code: `const deep = (n) => { let v = 0; for (let i = 0; i < n; i++) v = i % 2 ? [v] : { c: v }; return v }; return [Promise.resolve(1), deep(101)]` },
   // Warnings: rejections nothing handled.
@@ -403,6 +409,8 @@ const suspensions: Array<Entry> = [
   // An idempotent call in progress runs again on resume, under the same key.
   { code: `note(1); const a = await wait(); note(2); return [a, await wait()]`, runId: "i" },
   { code: `const ps = [wait(), load(1), wait()]; return await Promise.all(ps)`, runId: "i" },
+  // A tag's call runs again with its raw strings.
+  { code: "const n = 1; return [await wait`a\\n${n}b`, await wait()]", runId: "i" },
   // A suspend fails while a call that isn't idempotent, or one that holds a host function, runs.
   { code: `await never()`, runId: "s" },
   { code: `const p = never(); await wait(); return 1`, runId: "s" },
@@ -412,6 +420,8 @@ const suspensions: Array<Entry> = [
   { code: `return (await job()) + 1`, runId: "d" },
   { code: `return (await job()) + 1`, runId: "d", compiled: true },
   { code: `const a = job(1, { b: [2] }); const b = job(); return [await a, await b, count()]`, runId: "d" },
+  // functions: "mark" keeps a call's function markers across a suspend.
+  { code: `return (await job({ on() {} }, [() => 1, 2])) + 1`, runId: "d", translate: { functions: "mark" } },
   // promises: "await" keeps waiting across a suspend.
   { code: `return [note({ n: wait() }), await wait()]`, runId: "t", translate: wait },
   // Accessors and their halves are saved with the run.

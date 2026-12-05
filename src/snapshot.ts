@@ -77,6 +77,8 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
         "sliceStart",
         "tripEvery",
         "redo",
+        "valueDepth",
+        "markFunctions",
         "pendingHostEffect",
       ],
       reset: restoreStack,
@@ -129,6 +131,7 @@ export const frameClassSpecs = (): ReadonlyArray<ClassSpec> =>
         "counted",
         "pending",
       ],
+      skip: ["cells"],
       view: (frame: Frame) => [
         frame.fn,
         frame.code,
@@ -257,9 +260,10 @@ export const captureVm = (
       budget: { activeMs: options.activeMs ?? 0 },
       metadata: options.metadata ?? null,
     },
-    units,
     roots: encoded.roots,
     records: encoded.records,
+    // Last, so a snapshot's bytes keep upstream's layout up to its records.
+    units,
   }
   return { snapshot, lost }
 }
@@ -422,6 +426,8 @@ function restoreFrame(frame: Frame): void {
   const newTarget =
     frame.mode === Mode.CONSTRUCT && frame.target instanceof Fn && frame.target.klass !== undefined
   if (!settles && frame.target !== undefined && !newTarget) invalid("a frame that settles nothing has a target.")
+  if ((frame.mode === Mode.ASYNC || frame.mode === Mode.REJECT_ONLY) && !(frame.target instanceof Resolving))
+    invalid("an async frame does not settle a promise.")
   if (frame.mode === Mode.REDO) {
     const target = frame.target
     if (!(target instanceof Arr) || !Number.isSafeInteger(target.items[0]) || (target.items[0] as number) < 0)

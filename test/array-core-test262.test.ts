@@ -64,7 +64,7 @@
  * Copyright 2015 Microsoft Corporation. All rights reserved.
  * Copyright 2016 The V8 project authors. All rights reserved.
  * Test262 portions are governed by the BSD license in LICENSE.test262.
- * The toSpliced hole case omits the source test's inherited Array.prototype element because psychoscript does not expose
+ * The toSpliced hole case omits the source test's inherited Array.prototype element because forkscript does not expose
  * prototype mutation; it retains the source test's hole-densification assertions.
  */
 import { describe, expect, test } from "bun:test"

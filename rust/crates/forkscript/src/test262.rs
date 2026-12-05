@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use crate::builtins::arg;
-use crate::object::{Closure, Kind, Obj};
+use crate::object::{Closure, FastMath, Kind, Obj};
 use crate::strings::Strings;
 use crate::value::{Id, Value};
 use crate::vm::{NativeFn, Res, Vm};
@@ -58,7 +58,7 @@ fn diagnostic(kind: DiagnosticKind, message: String) -> Diagnostic {
 fn run_here(code: &str, timeout_ms: u64) -> Run {
     let probe = 0u8;
     DONE.with(|d| *d.borrow_mut() = None);
-    let mut atoms = Strings::new();
+    let mut atoms = Strings::fresh();
     let program = match compiler::compile(code, &mut atoms) {
         Ok(p) => p,
         Err(e) => {
@@ -156,6 +156,7 @@ fn harness(vm: &mut Vm) {
             name: name_atom,
             length: 1,
             ctor: true,
+            fast: FastMath::None,
         },
     ));
     vm.heap[ctor as usize]

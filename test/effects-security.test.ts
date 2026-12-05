@@ -13,14 +13,30 @@ import { parseProgram } from "../src/runtime/execute.js"
 import { HostWork } from "../src/runtime/contract.js"
 import { deserializeContinuation } from "../src/effects.js"
 import { hostsId } from "../src/snapshot/snapshot.js"
+import { buildId } from "../src/snapshot.js"
 
-const CONTINUATION_FORMAT = "forkscript-continuation-v1"
+const CONTINUATION_FORMAT = "forkscript-continuation-v2"
 const SHARED_KEY = "shared-continuation-test-key"
 const sharedKeyBytes = new TextEncoder().encode(SHARED_KEY)
 
-/** Seals an arbitrary continuation payload with `SHARED_KEY`, as a runtime holding that key would. */
+/**
+ * Seals an arbitrary continuation payload with `SHARED_KEY`, as a runtime holding that key would, stamped with this
+ * build's id unless the payload names one (a payload without one is refused for that before anything else is read).
+ */
 const sealPayload = (payload: unknown): Array<number> =>
-  Array.from(seal(sharedKeyBytes, CONTINUATION_FORMAT, new TextEncoder().encode(JSON.stringify(payload))))
+  Array.from(
+    seal(
+      sharedKeyBytes,
+      CONTINUATION_FORMAT,
+      new TextEncoder().encode(
+        JSON.stringify(
+          typeof payload === "object" && payload !== null && !Array.isArray(payload) && !("build" in payload)
+            ? { build: buildId(), ...payload }
+            : payload,
+        ),
+      ),
+    ),
+  )
 
 /** The JSON payload inside continuation bytes sealed with `SHARED_KEY`. */
 const openPayload = (bytes: ReadonlyArray<number>): any => {
@@ -107,7 +123,7 @@ describe("Continuation deserialization, transactional worlds, guards, and SDK in
       for (const name of Object.keys(forged)) out[name] = testReject(forged[name])
 
       // Unauthenticated bytes (plain unsealed JSON) are refused before anything is parsed
-      out.unsealed = testReject(Array.from(new TextEncoder().encode(JSON.stringify({ format: "forkscript-continuation-v1" }))))
+      out.unsealed = testReject(Array.from(new TextEncoder().encode(JSON.stringify({ format: "forkscript-continuation-v2" }))))
 
       // Verify live Array.prototype and Promise scheduler are 100% unharmed!
       const mapped = [1, 2, 3].map((x) => x * 10)
@@ -1969,7 +1985,9 @@ describe("Guard ownership, failed resume cleanup, deep cloning, and wire conform
   it("FRKSEAL1 full-envelope conformance vector: fixed key, nonce and plaintext give these exact bytes", () => {
     const key = Uint8Array.from({ length: 32 }, (_, i) => i)
     const nonce = Uint8Array.from({ length: 16 }, (_, i) => 0xa0 + i)
-    const domain = CONTINUATION_FORMAT
+    // A fixed vector of the seal construction, shared with the Rust port's `seal.rs`: its domain is the v1 string the
+    // vector was computed with, whatever the continuation format is now.
+    const domain = "forkscript-continuation-v1"
     const plaintext = ascii('{"format":"forkscript-continuation-v1","vector":"FRKSEAL1 wire conformance"}')
     // Computed independently (Python hashlib/hmac) from the format in seal.ts; a Rust port must produce these bytes.
     const expected =
@@ -2006,7 +2024,7 @@ describe("Guard ownership, failed resume cleanup, deep cloning, and wire conform
     const opened = openSealed(key, domain, Uint8Array.from(Buffer.from(expected, "hex")))
     expect(opened.ok).toBe(true)
     if (opened.ok) expect(hex(opened.payload)).toBe(hex(plaintext))
-    expect(openSealed(key, "forkscript-host-continuation-v1", sealed).ok).toBe(false)
+    expect(openSealed(key, "forkscript-host-continuation-v2", sealed).ok).toBe(false)
     expect(() => sealWithNonce(key, domain, plaintext, nonce.subarray(1))).toThrow("16 bytes")
   })
 })

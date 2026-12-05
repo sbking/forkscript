@@ -30,6 +30,9 @@ mod heap;
 mod host;
 mod host_function;
 mod iteration;
+mod live_session;
+pub mod locale;
+mod module_bytes;
 mod native;
 mod nesting;
 mod object;
@@ -42,6 +45,7 @@ mod relocate;
 mod run;
 mod runtime;
 mod seal;
+mod session;
 mod snapshot;
 mod stack;
 mod streaming;
@@ -56,6 +60,7 @@ mod value;
 mod vm;
 mod worlds;
 
+pub use compiler::DEFAULT_MAX_SOURCE_BYTES;
 pub use convert::MAX_VALUE_DEPTH_LIMIT;
 pub use data::Data;
 pub use diagnostic::{Clock, Diagnostic, DiagnosticKind, Interrupted, Limits};
@@ -68,12 +73,15 @@ pub use host_function::{
     HostFunction, HostResult, HostString, HostValue, Namespace, Resolved, Returned, SnapshotHooks,
     TypedArray, TypedKind,
 };
+pub use live_session::{LiveSession, Root};
+pub use module_bytes::DecodeError;
 pub use program::{Program, RunOutcome, RunningCall, SuspendError, Suspended, Suspender};
-pub use run::{Code, Compiled};
+pub use run::{Code, Compiled, CompiledModule};
 pub use runtime::{
     Outcome, ProgramOptions, Run, Runtime, Translate, TranslateFunctions, TranslatePromises,
 };
 pub use serde_json::Value as Json;
+pub use session::{Args, HostCtx, Session, Val};
 pub use snapshot::{Snapshot, SnapshotError, from_bytes, to_bytes};
 pub use streaming::{HttpBody, StreamingResponse};
 

@@ -1,4 +1,13 @@
-import { type Call, DurableFn, Fn, HostWork, Namespace, promiseControllers, type Snapshot } from "./contract.js"
+import {
+  type Call,
+  DurableFn,
+  Fn,
+  functionMarker,
+  HostWork,
+  Namespace,
+  promiseControllers,
+  type Snapshot,
+} from "./contract.js"
 import type { HostTarget } from "../host.js"
 import { BufferObj } from "../stdlib/buffer.js"
 import { StreamingResponse } from "../streaming-response.js"
@@ -6,7 +15,7 @@ import { errorMessage, errorType } from "./errors.js"
 import type { Interpreter } from "./interpreter.js"
 import { createErrorValue } from "./intrinsics.js"
 import { member } from "./intrinsic-names.js"
-import { MAX_ARRAY_LENGTH, MAX_VALUE_DEPTH } from "./limits.js"
+import { DEFAULT_VALUE_DEPTH, MAX_ARRAY_LENGTH } from "./limits.js"
 import { AsyncIteratorSymbol, HostFailure, PendingThrow, rangeError, Throw, typeError } from "./model.js"
 import { native } from "./native.js"
 import {
@@ -88,6 +97,9 @@ export const hostGlobals = <R>(
   globals: Readonly<Record<string, unknown>>,
   translate: Required<Translate> = { functions: "error", promises: "error" },
   adapt?: (value: unknown, call: Call) => unknown,
+  // The runtime's `limits.maxValueDepth`.
+  maxDepth = DEFAULT_VALUE_DEPTH,
+  // The `fx` handlers, by name (`Host.fx`), crossed into the program alongside the globals.
   effects: Readonly<Record<string, unknown>> = {},
 ): HostGlobals => {
   // A plain host function is called like a `sync` host function that takes functions.
@@ -122,14 +134,16 @@ export const hostGlobals = <R>(
     waiting: Array<PromiseObj> | undefined,
     back: Array<Function> | undefined,
   ): unknown => {
-    if (depth > MAX_VALUE_DEPTH) throw typeError(`${label} exceeds the maximum value depth of ${MAX_VALUE_DEPTH}.`)
+    if (depth > maxDepth) throw typeError(`${label} exceeds the maximum value depth of ${maxDepth}.`)
     if (isPrimitive(value)) return value
     const host = value instanceof Obj ? hosted.get(value) : undefined
     if (back !== undefined && host !== undefined) {
       back.push(host)
       return host
     }
-    if (translate.functions === "drop" && typeofValue(value) === "function") return OMITTED
+    if (translate.functions !== "error" && typeofValue(value) === "function") {
+      return translate.functions === "drop" ? OMITTED : functionMarker
+    }
     if (seen.has(value as object)) throw typeError(`${label} contains a circular value.`)
     if (waiting !== undefined && value instanceof PromiseObj) {
       if (value.state !== "fulfilled") {
@@ -170,6 +184,10 @@ export const hostGlobals = <R>(
       return copied
     }
     const copied = value.toHost(next)
+    if (value instanceof Arr && Array.isArray(copied)) {
+      const raw = get(value, "raw")
+      if (raw instanceof Arr) Object.defineProperty(copied, "raw", { value: raw.toHost(next) })
+    }
     seen.delete(value)
     return copied
   }
@@ -178,9 +196,75 @@ export const hostGlobals = <R>(
   const hostGetter = (name: string, read: () => boolean) =>
     native(builtins, { runtime: "host", name: `get ${name}`, call: () => read() })
 
+  // Plain arrays and records, the usual tool result, copied without the checks for the host kinds that need them.
+  const copyPlain = (value: unknown, label: string, depth: number, seen: Set<object>): Value | typeof NOT_PLAIN => {
+    // A primitive one level down is taken as is unless it is past the depth limit, which `fromHost` reports.
+    const shallow = depth < maxDepth
+    if (Array.isArray(value)) {
+      if (Object.getPrototypeOf(value) !== Array.prototype) return NOT_PLAIN
+      const length = value.length
+      if (length > MAX_ARRAY_LENGTH) {
+        throw rangeError(`${label} produced an array of ${length} items; at most ${MAX_ARRAY_LENGTH} can cross.`)
+      }
+      if (seen.has(value)) throw typeError(`${label} produced a circular value.`)
+      seen.add(value)
+      const items: Array<Value> = []
+      for (let index = 0; index < length; index += 1) {
+        if (!(index in value)) continue
+        const item = value[index]
+        items[index] = shallow && isPrimitive(item) ? item : fromHost(item, `${label}[${index}]`, depth + 1, seen)
+      }
+      items.length = length
+      seen.delete(value)
+      return new Arr(builtins.Array, items)
+    }
+    const prototype = Object.getPrototypeOf(value)
+    if (prototype !== Object.prototype && prototype !== null) return NOT_PLAIN
+    if (seen.has(value as object)) throw typeError(`${label} produced a circular value.`)
+    seen.add(value as object)
+    const copied = new Obj(builtins.Object)
+    for (const key in value as object) {
+      if (!Object.hasOwn(value as object, key)) continue
+      const item = (value as Record<string, unknown>)[key]
+      // A fresh ordinary object: defining a key is adding its default data slot.
+      copied.props.set(key, {
+        value: shallow && isPrimitive(item) ? item : fromHost(item, `${label}.${key}`, depth + 1, seen),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      })
+    }
+    seen.delete(value as object)
+    return copied
+  }
+
   const fromHost = (value: unknown, label: string, depth = 0, seen = new Set<object>(), place: Place = {}): Value => {
-    if (depth > MAX_VALUE_DEPTH) throw typeError(`${label} exceeds the maximum value depth of ${MAX_VALUE_DEPTH}.`)
+    if (depth > maxDepth) throw typeError(`${label} exceeds the maximum value depth of ${maxDepth}.`)
     if (isPrimitive(value)) return value
+    const next = (item: unknown, path: string, key?: string | number) =>
+      fromHost(item, path, depth + 1, seen, {
+        global: place.global !== undefined && typeof key === "string" ? [...place.global, key] : undefined,
+        within: place.within && {
+          ...place.within,
+          path: key === undefined || place.within.path === undefined ? undefined : [...place.within.path, key],
+        },
+        installed: place.installed,
+      })
+    const attachProperties = (target: Obj, source: object, properties: Readonly<Record<string, unknown>>) => {
+      const entries = Object.entries(properties)
+      if (entries.length === 0) return
+      if (seen.has(source) || (properties !== source && seen.has(properties))) {
+        throw typeError(`${label} produced a circular value.`)
+      }
+      seen.add(source)
+      if (properties !== source) seen.add(properties)
+      try {
+        for (const [key, item] of entries) define(target, key, next(item, `${label}.${key}`, key))
+      } finally {
+        seen.delete(source)
+        if (properties !== source) seen.delete(properties)
+      }
+    }
     if (place.global !== undefined) {
       if (value instanceof Namespace) return namespace(value, label, place.global)
       if (value instanceof Fn && value.snapshot !== undefined) {
@@ -189,9 +273,15 @@ export const hostGlobals = <R>(
       }
     }
     if (value instanceof Fn || value instanceof DurableFn) {
+      const within = place.within
       const owner =
-        value instanceof Fn && value.snapshot !== undefined && place.global !== undefined ? label : undefined
-      return wrap(value, label, { label, path: place.global, owner })
+        value instanceof Fn && value.snapshot !== undefined && place.global !== undefined ? label : within?.owner
+      const made = wrap(value, label, { label, path: place.global, owner })
+      if (within !== undefined && within.path !== undefined) {
+        origins.set(made, { owner: within.owner, root: within.root, path: within.path, label })
+      }
+      if (value.properties !== undefined) attachProperties(made, value, value.properties)
+      return made
     }
     if (typeof value === "function") {
       const within = place.within
@@ -200,18 +290,14 @@ export const hostGlobals = <R>(
       if (within !== undefined && within.path !== undefined) {
         origins.set(made, { owner: within.owner, root: within.root, path: within.path, label })
       }
+      attachProperties(made, value, value as unknown as Readonly<Record<string, unknown>>)
       return made
     }
+    if (place.global === undefined && place.within === undefined && place.installed === undefined) {
+      const plainCopy = copyPlain(value, label, depth, seen)
+      if (plainCopy !== NOT_PLAIN) return plainCopy
+    }
     if (value !== null && typeof value === "object") {
-      const next = (item: unknown, path: string, key?: string | number) =>
-        fromHost(item, path, depth + 1, seen, {
-          global: place.global !== undefined && typeof key === "string" ? [...place.global, key] : undefined,
-          within: place.within && {
-            ...place.within,
-            path: key === undefined || place.within.path === undefined ? undefined : [...place.within.path, key],
-          },
-          installed: place.installed,
-        })
       // Nothing a host value hands back is kept: results are read as primitives or copied. Where the value's own
       // method could hand back host storage or an object (`getTime`, `slice`, `map`), its internal data is read.
       if (value instanceof Date) return new DateObj(builtins.Date, Date.prototype.getTime.call(value))
@@ -527,8 +613,19 @@ export const hostGlobals = <R>(
           const found = at.resolve(path.slice(index))
           return found instanceof HostFailure ? undefined : found
         }
-        if (typeof at !== "object" || at === null || !Object.hasOwn(at, path[index]!)) return undefined
-        at = (at as { readonly [key: string]: unknown })[path[index]!]
+        const key = path[index]!
+        if (at instanceof Fn || at instanceof DurableFn) {
+          if (at.properties === undefined || !Object.hasOwn(at.properties, key)) return undefined
+          at = at.properties[key]
+          continue
+        }
+        if (typeof at === "function") {
+          if (!Object.prototype.propertyIsEnumerable.call(at, key)) return undefined
+          at = (at as unknown as { readonly [key: string]: unknown })[key]
+          continue
+        }
+        if (typeof at !== "object" || at === null || !Object.hasOwn(at, key)) return undefined
+        at = (at as { readonly [key: string]: unknown })[key]
       }
       return at instanceof Fn || at instanceof DurableFn ? at : undefined
     },
@@ -544,29 +641,38 @@ export const hostGlobals = <R>(
       return root
     },
     rewrap: (target, origin) => {
-      const host = origin.path.reduce<unknown>(
-        (at, key) =>
-          (typeof at === "object" && at !== null) || typeof at === "function"
-            ? (at as { readonly [key: string | number]: unknown })[key]
-            : undefined,
-        origin.root,
-      )
-      if (typeof host !== "function") {
+      const host = origin.path.reduce<unknown>((at, key) => {
+        if (at instanceof Fn || at instanceof DurableFn) {
+          return typeof key === "string" && at.properties !== undefined && Object.hasOwn(at.properties, key)
+            ? at.properties[key]
+            : undefined
+        }
+        return (typeof at === "object" && at !== null) || typeof at === "function"
+          ? (at as { readonly [key: string | number]: unknown })[key]
+          : undefined
+      }, origin.root)
+      if (typeof host !== "function" && !(host instanceof Fn) && !(host instanceof DurableFn)) {
         throw new SnapshotError(
           `The host function ${origin.owner} restored a value with no function at ${origin.label}, so this state can't resume.`,
         )
       }
       const made = wrap(
-        plain(host),
+        typeof host === "function" ? plain(host) : host,
         origin.label,
         { label: origin.label, path: undefined, owner: origin.owner },
-        host,
+        typeof host === "function" ? host : undefined,
         target,
       )
       // The restored function keeps its own properties; only what calling it does comes from the new one.
-      Object.assign(target, { tag: made.tag, call: made.call, construct: made.construct, callback: made.callback })
+      Object.assign(target, {
+        tag: made.tag,
+        call: made.call,
+        construct: made.construct,
+        callback: made.callback,
+        wantsSite: made.wantsSite,
+      })
       origins.set(target, origin)
-      hosted.set(target, host)
+      if (typeof host === "function") hosted.set(target, host)
     },
   }
 
@@ -604,6 +710,7 @@ const hostStep = <A>(owner: string, what: "save" | "restore", step: () => A): A 
  */
 const uncrossed = new Set(["stack", "message", "constructor", "toString", "__proto__"])
 const left = Symbol("left behind")
+const NOT_PLAIN = Symbol("not plain")
 const crossing = <T>(convert: () => T): T | typeof left => {
   try {
     return convert()
@@ -631,6 +738,7 @@ const isPrimitive = (value: unknown): value is string | number | boolean | null 
   typeof value === "boolean"
 
 const describeHost = (value: unknown): string => {
+  if (value === functionMarker) return "a function marker"
   if (typeof value !== "object" || value === null) return `a ${typeof value}`
   const name = (value as { constructor?: { name?: string } }).constructor?.name
   if (name === undefined || name === "") return "an object"
