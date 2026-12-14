@@ -1,5 +1,6 @@
 import { Parser, type Program } from "acorn"
 import { fromJson, type Json } from "../data.js"
+import type { CaptureOptions } from "../snapshot.js"
 import {
   type Call,
   DurableFn,
@@ -8,22 +9,22 @@ import {
   HostWork,
   Interrupted,
 } from "./contract.js"
-import { fromBytes, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
+import { fromBytes, type Header, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
 import { normalizeError } from "./errors.js"
+import { globalObjectNameProblem } from "./options.js"
 import { hostGlobals } from "./extensions.js"
 import { createBuiltins } from "./intrinsics.js"
 import { type AttachOptions, Interpreter } from "./interpreter.js"
-import type { Value } from "./objects.js"
-import { type Diagnostic, formatLocation, sourceLocation } from "./model.js"
-import { CANCELLED, Driver, FINISHING, SUSPENDED } from "./driver.js"
+import { isPlainObject, type Value } from "./objects.js"
+import { type Diagnostic, formatLocation, sourceLocation, typeError } from "./model.js"
+import { blockingCalls, CANCELLED, Driver, FINISHING, SUSPENDED } from "./driver.js"
 import { DEFAULT_VALUE_DEPTH, fitsBigIntSize } from "./limits.js"
 import { abrupt, type Completion, Interruption } from "./signals.js"
 import { Source } from "./source.js"
 import { compileCodes, type Vm } from "../vm.js"
-import type { PrivateBindings } from "./guest-function.js"
+import { Op } from "../opcodes.js"
 import type { Code } from "../code.js"
-import type { Translate } from "../runtime.js"
-import { stripTypeScript } from "../typescript.js"
+import type { CompileOptions, ProgramOptions, Translate } from "./options.js"
 import { continuationKeyBytes } from "./seal.js"
 import {
   continuationShots,
@@ -32,6 +33,8 @@ import {
   runRestoredHostContinuation,
   wrapHostEffect,
 } from "./host-continuations.js"
+import type { PrivateBindings } from "./guest-function.js"
+import { parseTypeScriptProgram, tsPlugin } from "../compiler/typescript.js"
 
 /**
  * A suspend that failed, leaving the run running: `running` names each host call that blocked it by its key and its
@@ -178,12 +181,16 @@ export type Setup<R> = {
   /** Globals made as program values (a test harness), made again the same way for a restored run. */
   readonly programGlobals?: Globals<R> | undefined
   /**
-   * Runtimes whose built-ins no run changed, waiting for this runtime's next runs (see `Options.reuse`); absent when
-   * every run makes its own.
+   * Runtimes whose built-ins no run changed, waiting for the next run of this runtime (see
+   * `Options.reuse`); absent when every run makes its own.
    */
   readonly idle?: Array<Interpreter<unknown>> | undefined
-  /** Strip TypeScript type annotations before parsing guest code. */
-  readonly typescript?: boolean | undefined
+  /** The runtime's global object (see `Options.globalObject`): its name, what it starts with, and `"create"`. */
+  readonly globalObject?:
+    | { readonly name: string; readonly properties: Readonly<Record<string, Json>>; readonly create: boolean }
+    | undefined
+  /** Default erasable TypeScript mode for programs and sessions created from this runtime. */
+  readonly typescript: boolean
   /** The secret sealing this runtime's continuation bytes (see `Options.continuationKey`); random when absent. */
   readonly continuationKey?: Uint8Array | undefined
 }
@@ -211,8 +218,7 @@ export const finishExecution = async (outcome: Promise<Outcome>): Promise<Result
 
 /**
  * A program compiled once to run many times, in any runtime: its parse and its bytecode, which no run changes. A run
- * of it is the same as a run of its source, and so is a state saved from one. A TypeScript program (`typescript: true`)
- * is the JavaScript left once its types are stripped: `code`, `ast` and every position in them are that text's.
+ * of it is the same as a run of its source, and so is a state saved from one.
  */
 export class Script {
   /** @internal */
@@ -232,6 +238,36 @@ export class Script {
   get ast(): Program {
     return this.source.program
   }
+
+  /** Whether this script was compiled in erasable TypeScript mode. */
+  get typescript(): boolean {
+    return this.source.typescript
+  }
+
+  #globals: ReadonlyArray<string> | undefined
+
+  /**
+   * The global names the program reads or assigns, sorted: every name it uses without declaring it anywhere, such as a
+   * host global, a built-in (`console`, `undefined`) or a name no run will have. A name only read by `typeof` is
+   * left out, since that never fails. Worked out from the bytecode the first time it is read.
+   */
+  get globals(): ReadonlyArray<string> {
+    if (this.#globals !== undefined) return this.#globals
+    if (this.codes instanceof RangeError) throw this.codes
+    const names = new Set<string>()
+    for (const code of this.codes) {
+      const words = code.code
+      for (let pc = 0; pc < words.length; pc++) {
+        const w = words[pc]!
+        // Operand a: 0 reads, 1 is `typeof`, 2 assigns.
+        if ((w & 0xff) !== Op.GET_GLOBAL || ((w >>> 8) & 0xff) === 1) continue
+        const prefix = pc > 0 && (words[pc - 1]! & 0xff) === Op.EXTRA ? words[pc - 1]! : 0
+        names.add(code.consts[((prefix >>> 16) << 16) | (w >>> 16)] as string)
+      }
+    }
+    this.#globals = [...names].sort()
+    return this.#globals
+  }
 }
 
 /**
@@ -240,37 +276,25 @@ export class Script {
  */
 export const compileProgram = (
   code: string,
-  options?: { readonly typescript?: boolean | undefined },
+  options?: CompileOptions,
 ): { readonly ok: true; readonly value: Script } | { readonly ok: false; readonly error: Diagnostic } => {
   if (code.trim().length === 0) return { ok: false, error: { kind: "ParseError", message: "Code cannot be empty." } }
-  if (options?.typescript === true) {
-    // A TypeScript program is the JavaScript left once its types are stripped, compiled (and cached) as that text: a
-    // `typescript: false` runtime given that JavaScript shares its Script, and no runtime sees TypeScript as JavaScript.
-    const known = recall(strippedTexts, code)
-    if (known !== undefined) return { ok: true, value: known }
-    let stripped: string
-    try {
-      stripped = stripTypeScript(code)
-    } catch (error) {
-      return { ok: false, error: { kind: "ParseError", message: error instanceof Error ? error.message : String(error) } }
-    }
-    const compiled = compileText(stripped)
-    if (compiled.ok) remember(strippedTexts, code, compiled.value)
-    return compiled
+  const typescript = options?.typescript === true
+  const key = (typescript ? "ts:" : "js:") + code
+  const known = compiledTexts.get(key)
+  if (known !== undefined) {
+    compiledTexts.delete(key)
+    compiledTexts.set(key, known)
+    return { ok: true, value: known }
   }
-  return compileText(code)
-}
-
-// Compiles JavaScript text through the cache (see `compiledTexts`).
-const compileText = (
-  code: string,
-): { readonly ok: true; readonly value: Script } | { readonly ok: false; readonly error: Diagnostic } => {
-  const known = recall(compiledTexts, code)
-  if (known !== undefined) return { ok: true, value: known }
-  const parsed = parseProgram(code)
+  const parsed = parseSource(code, "main", typescript)
   if (!parsed.ok) return parsed
   const script = new Script(code, parsed.source, compileCodes(parsed.source))
-  remember(compiledTexts, code, script)
+  // A RangeError (a program nested deeper than the host stack allowed this time) is never kept: another try may compile.
+  if (code.length <= MAX_COMPILED_TEXT && !(script.codes instanceof RangeError)) {
+    if (compiledTexts.size >= MAX_COMPILED_TEXTS) compiledTexts.delete(compiledTexts.keys().next().value!)
+    compiledTexts.set(key, script)
+  }
   return { ok: true, value: script }
 }
 
@@ -278,42 +302,32 @@ const compileText = (
 // A `Script` is never changed, so runs of the same text share its parse and bytecode, as runs of one
 // `runtime.compile` result do.
 const compiledTexts = new Map<string, Script>()
-// TypeScript programs compiled recently, by their TypeScript text: the Script of the JavaScript stripping left.
-const strippedTexts = new Map<string, Script>()
 const MAX_COMPILED_TEXTS = 64
 const MAX_COMPILED_TEXT = 100_000
 
-// A cached Script, moved to most recent.
-const recall = (cache: Map<string, Script>, code: string): Script | undefined => {
-  const known = cache.get(code)
-  if (known !== undefined) {
-    cache.delete(code)
-    cache.set(code, known)
-  }
-  return known
-}
+// Only the guest-function wrapper can supply private bindings. Never forward caller-owned option bags here.
+type StartProgramOptions = ProgramOptions & { readonly privates?: PrivateBindings | undefined }
 
-// A RangeError (a program nested deeper than the host stack allowed this time) is never kept: another try may compile.
-const remember = (cache: Map<string, Script>, code: string, script: Script): void => {
-  if (code.length > MAX_COMPILED_TEXT || script.codes instanceof RangeError) return
-  if (cache.size >= MAX_COMPILED_TEXTS) cache.delete(cache.keys().next().value!)
-  cache.set(code, script)
-}
+/** Project the public keys even for plain JavaScript callers and structurally wider option types. */
+export const publicProgramOptions = ({ bindings, runId, typescript }: ProgramOptions = {}): ProgramOptions =>
+  ({ bindings, runId, typescript })
 
 /** A program ready to run on the VM: nothing runs until `run`. */
 export const startProgram = <R>(
   setup: Setup<R>,
   code: string | Script,
-  bindings?: Readonly<Record<string, Json>>,
-  runId: string = crypto.randomUUID(),
-  privates?: PrivateBindings,
+  options: StartProgramOptions = {},
 ): Running<R> =>
   new Running(setup, 0, () => {
+    const { bindings, runId = crypto.randomUUID(), typescript, privates } = options
     const compiled =
-      typeof code === "string" ? compileProgram(code, { typescript: setup.typescript }) : { ok: true as const, value: code }
+      typeof code === "string"
+        ? compileProgram(code, { typescript: typescript ?? setup.typescript ?? false })
+        : { ok: true as const, value: code }
     if (!compiled.ok) return { ok: false, error: compiled.error, metadata: null }
     const run: Run = { id: runId, metadata: null }
-    const runtime = acquire(setup, run, bindings, privates)
+    const runtime = acquire(setup, run, { bindings, privates })
+    if (setup.globalObject !== undefined) bindGlobalObject(runtime, setup.globalObject)
     runtime.vm.hosts.runId = runId
     runtime.vm.start(compiled.value.source, compiled.value.codes)
     return [runtime, run] as const
@@ -331,6 +345,13 @@ export const resumeProgram = <R>(
   try {
       const state = saved instanceof Uint8Array ? fromBytes(saved) : saved
       const saw = header(state)
+      if (saw.session !== undefined) {
+        throw new SnapshotError(
+          saw.session.suspended
+            ? "This state is a suspended session cell; resume it with runtime.experimental.resume()."
+            : "This state is a session snapshot; restore it with runtime.experimental.restore().",
+        )
+      }
       const resumed: Setup<R> = {
         ...setup,
         continuationKey: keyOf(setup),
@@ -339,17 +360,15 @@ export const resumeProgram = <R>(
           maxOutputBytes: saw.limits.maxOutputBytes ?? undefined,
           maxValueDepth: saw.limits.maxValueDepth,
         },
+        globalObject: savedGlobalObject(setup, saw),
       }
       const run: Run = { id: saw.runId, metadata: saw.metadata }
-      const fresh = instantiate(resumed, run)
+      const hostNames = new Set<string>()
+      const fresh = instantiate(resumed, run, { hostNames })
       const snapshot = restoreInto(state, fresh.vm)
-      for (const call of fresh.vm.calls()) {
-        if (call.status !== "started") continue
-        if (call.path === undefined || !(fresh.hosts?.resolve(call.path) instanceof DurableFn)) {
-          throw new SnapshotError(
-            `The pending durable call ${call.key} (${call.label}) cannot resume because that function is no longer a durable function in this runtime.`,
-          )
-        }
+      checkDurableCalls(fresh)
+      if (resumed.globalObject !== undefined) {
+        resumeGlobalObject(fresh, resumed.globalObject, hostNames, saw.globalObject !== undefined)
       }
       return new Running(resumed, snapshot.header.budget.activeMs, () => [fresh, run] as const, true)
   } catch (error) {
@@ -357,32 +376,98 @@ export const resumeProgram = <R>(
   }
 }
 
+/**
+ * The global object a restored state runs with: the one it was saved with, which the restoring runtime's own option
+ * must match in name and `undeclaredAssignment`, or the runtime's own when it was saved without one.
+ */
+export const savedGlobalObject = <R>(setup: Setup<R>, saw: Header): Setup<R>["globalObject"] => {
+  const saved = saw.globalObject
+  const option = setup.globalObject
+  if (saved === undefined) return option
+  const problem = globalObjectNameProblem(saved.name)
+  if (problem !== undefined) throw new SnapshotError(`This state's ${problem}`)
+  if (option === undefined) return { name: saved.name, properties: {}, create: saved.undeclaredAssignment === "create" }
+  const assignment = option.create ? "create" : "throw"
+  if (option.name !== saved.name || assignment !== saved.undeclaredAssignment) {
+    throw new SnapshotError(
+      `This state was saved with globalObject { name: '${saved.name}', undeclaredAssignment: '${saved.undeclaredAssignment}' }, ` +
+        `but this runtime's is { name: '${option.name}', undeclaredAssignment: '${assignment}' }.`,
+    )
+  }
+  return option
+}
+
+/** Verifies every in-flight `started` durable call still resolves to a durable function on `ctx`. */
+export const checkDurableCalls = (ctx: Interpreter<unknown>): void => {
+  for (const call of ctx.vm.calls()) {
+    if (call.status !== "started") continue
+    if (call.path === undefined || !(ctx.hosts?.resolve(call.path) instanceof DurableFn)) {
+      throw new SnapshotError(
+        `The pending durable call ${call.key} (${call.label}) cannot resume because that function is no longer a durable function in this runtime.`,
+      )
+    }
+  }
+}
+
 // A saved source comes from the same cache as a program's, so runs restored from the same program share its parse.
-/** @internal */
 export const restoreInto = (saved: unknown, vm: Vm): Snapshot =>
   vm.restore(saved, {
-    parse: (code) => {
-      const compiled = compileProgram(code)
+    parse: (code, _id, typescript) => {
+      const compiled = compileProgram(code, { typescript })
       if (!compiled.ok) throw new SnapshotError(`A saved source no longer parses: ${compiled.error.message}`)
       return compiled.value.source
     },
     interruption: () => new Interruption(),
   })
 
-// A new runtime for a run: intrinsics, the host globals, host effects, the program's bindings, `runtime.run`'s private
-// bindings, and its VM.
-/** @internal */
-export const instantiate = <R>(
-  setup: Setup<R>,
-  run: Run,
-  bindings?: Readonly<Record<string, Json>>,
-  privates?: PrivateBindings,
-): Interpreter<R> => {
-  const ctx = new Interpreter<R>({ builtins: createBuiltins(), ...runOptions(setup, run, bindings, privates) })
-  if (roundTrip) ctx.vm.tripEvery = ROUND_TRIP_TICKS
+type InstanceOptions = Pick<StartProgramOptions, "bindings" | "privates"> & {
+  readonly cell?: boolean
+  readonly hostNames?: Set<string>
+}
+
+// A new runtime for a run: intrinsics, the host globals, the program's bindings, and its VM.
+export const instantiate = <R>(setup: Setup<R>, run: Run, options: InstanceOptions = {}): Interpreter<R> => {
+  const ctx = new Interpreter<R>({ builtins: createBuiltins(), ...runOptions(setup, run, options) })
+  if (roundTrip && !options.cell) ctx.vm.tripEvery = ROUND_TRIP_TICKS
   ctx.vm.valueDepth = setup.limits.maxValueDepth ?? DEFAULT_VALUE_DEPTH
   ctx.vm.markFunctions = setup.translate?.functions === "mark"
+  ctx.vm.globalObject = setup.globalObject
   return ctx
+}
+
+/**
+ * A resumed run's global object: the one it was saved with, which must still be a plain object no host global shadows,
+ * or a new one when it was saved without one (by a runtime without `globalObject`, or a version before it), as a new
+ * run would get. The program never saw one then, so it can't depend on its contents. A state whose header names the
+ * global object (`inHeader`) must have that binding.
+ */
+export const resumeGlobalObject = <R>(
+  ctx: Interpreter<R>,
+  option: NonNullable<Setup<R>["globalObject"]>,
+  hostNames: ReadonlySet<string>,
+  inHeader: boolean,
+): void => {
+  if (hostNames.has(option.name)) {
+    throw new SnapshotError(`globalObject.name '${option.name}' is already a global: a host global.`)
+  }
+  const saved = ctx.globalScope.get(option.name)
+  if (saved === undefined && inHeader) throw missingGlobalObject(option.name)
+  if (saved === undefined) return bindGlobalObject(ctx, option)
+  if (!isPlainObject(saved.value)) {
+    throw new SnapshotError(`The run's '${option.name}' binding can't be the global object: it isn't a plain object.`)
+  }
+}
+
+/** A state whose header names a global object it has no binding for. */
+export const missingGlobalObject = (name: string) =>
+  new SnapshotError(`This state was saved with the global object '${name}', but has no binding of that name.`)
+
+/** A new run's global object, bound beside its host globals, which it may not shadow. */
+const bindGlobalObject = <R>(ctx: Interpreter<R>, option: NonNullable<Setup<R>["globalObject"]>): void => {
+  if (ctx.globalScope.has(option.name)) {
+    throw new RangeError(`globalObject.name '${option.name}' is already a global: a host global or a binding.`)
+  }
+  ctx.globalScope.set(option.name, { value: fromJson(ctx, option.properties) })
 }
 
 // What binds a runtime to one run: the host globals and host effects made for it, its module names, its bindings,
@@ -390,8 +475,7 @@ export const instantiate = <R>(
 const runOptions = <R>(
   setup: Setup<R>,
   run: Run,
-  bindings: Readonly<Record<string, Json>> | undefined,
-  privates?: PrivateBindings,
+  { bindings, privates, hostNames }: InstanceOptions,
 ): AttachOptions<R> => {
   // Filled while the globals are made (`attach` reads both after `globals`).
   const effectValues: Array<readonly [string, Value]> = []
@@ -402,10 +486,11 @@ const runOptions = <R>(
       const programGlobals = setup.programGlobals?.(ctx) ?? []
       const userGlobals = setup.globals?.(run)
       const userEffects = setup.fx?.(run)
+      if (hostNames !== undefined) for (const [name] of programGlobals) hostNames.add(name)
       if (userGlobals === undefined && userEffects === undefined) return [...programGlobals]
       // Full `Host.fx` handlers stop the VM with their continuation; every other effect is a tail-resumptive
       // comodel, a blocking host call converted along with the globals (and kept apart from them).
-      const tailEffects: Record<string, unknown> = {}
+      const tailEffects: Record<string, unknown> = Object.create(null)
       for (const [name, handler] of Object.entries(userEffects ?? {})) {
         if (handler instanceof EffectHandler) effectHandlers.push([name, handler])
         else tailEffects[name] = wrapHostEffect(handler, setup.adapt)
@@ -419,6 +504,7 @@ const runOptions = <R>(
         tailEffects,
       )
       effectValues.push(...converted.effects)
+      if (hostNames !== undefined) for (const [name] of converted) hostNames.add(name)
       return [...programGlobals, ...converted]
     },
     effects: () => effectValues,
@@ -442,22 +528,18 @@ const runOptions = <R>(
  * A runtime for a new run: one an earlier run of this runtime left clean (see `release`), bound to this run, or a new
  * one. Nothing of the earlier run is left in it: `reset` dropped its state, and its built-ins are as made.
  */
-const acquire = <R>(
-  setup: Setup<R>,
-  run: Run,
-  bindings?: Readonly<Record<string, Json>>,
-  privates?: PrivateBindings,
-): Interpreter<R> => {
+const acquire = <R>(setup: Setup<R>, run: Run, options: InstanceOptions): Interpreter<R> => {
   const ctx = idleOf(setup)?.pop() as Interpreter<R> | undefined
-  if (ctx === undefined) return instantiate(setup, run, bindings, privates)
-  ctx.attach(runOptions(setup, run, bindings, privates))
+  if (ctx === undefined) return instantiate(setup, run, options)
+  ctx.attach(runOptions(setup, run, options))
   if (roundTrip) ctx.vm.tripEvery = ROUND_TRIP_TICKS
   ctx.vm.valueDepth = setup.limits.maxValueDepth ?? DEFAULT_VALUE_DEPTH
   ctx.vm.markFunctions = setup.translate?.functions === "mark"
+  ctx.vm.globalObject = setup.globalObject
   return ctx
 }
 
-// Idle runtimes a Runtime keeps; runs in flight past this many make their own and drop them after.
+// Idle interpreters a runtime keeps; runs in flight past this many make their own and drop them after.
 const MAX_IDLE = 8
 
 /**
@@ -505,7 +587,7 @@ export class Running<R> {
   private finished = false
   private suspended: Suspended | undefined
   private trips = 0
-  // Set once the body returned with no host call in flight: only then may the run hand its runtime on.
+  // Set once the body returned or failed with no host call in flight: only then may the run hand its runtime on.
   private settled = false
   // Checkpoints to let pass before the next round trip, so a large state is not saved at every one.
   private skip = 0
@@ -573,7 +655,7 @@ export class Running<R> {
     let snapshot: Snapshot
     try {
       const limits = this.setup.limits
-      snapshot = this.ctx.vm.capture({
+      const captured = this.ctx.vm.capture({
         limits: {
           timeoutMs: limits.timeoutMs ?? null,
           maxOutputBytes: limits.maxOutputBytes ?? null,
@@ -582,7 +664,17 @@ export class Running<R> {
         activeMs: this.activeBefore + (Date.now() - this.startedAt),
         metadata: this.run_.metadata,
         strict: false,
-      }).snapshot
+      })
+      if (captured.blocking.length > 0) {
+        // The handler never acquired this continuation. Throw at the original perform so guest cleanup
+        // and catches still run, and the original driver keeps every durable call it started.
+        const labels = [...new Set(captured.blocking)].join(", ")
+        this.ctx.vm.throwFromHost(
+          typeError(`Cannot capture continuation for '${stop.opName}' while it holds a response from ${labels} whose body is still live.`),
+        )
+        return FINISHING
+      }
+      snapshot = captured.snapshot
     } finally {
       for (const c of replayed) c.status = "running"
     }
@@ -739,15 +831,15 @@ export class Running<R> {
         if (outcome === CANCELLED) return CANCELLED
         if (outcome === SUSPENDED) return this.suspended!
         this.finished = true
+        // Read before the run's host work is interrupted below.
+        this.settled = driver.idle
         if (!outcome.ok) return failed(normalizeError(outcome.error))
-        const settled = driver.idle
         const result = (outcome.value as Json | undefined) ?? null
         const vm = this.ctx.vm
         returned = { value: result, warnings: () => vm.diagnostics() }
         // Host work the program left running is interrupted, not awaited.
         await driver.interrupt()
         const warnings = vm.diagnostics()
-        this.settled = settled
         return {
           ok: true,
           value: result,
@@ -811,8 +903,10 @@ export class Running<R> {
     }
     // Only a cancelled run gives CANCELLED, and that is the other branch.
     const outcome = first.outcome as Outcome
-    // A run that failed, was stopped, suspended or restored, or left host work running keeps its runtime to itself.
-    if (outcome.ok === true && this.settled && !this.resuming && this.trips === 0) release(this.setup, this.ctx)
+    // A run that was stopped, suspended, restored, is a session cell, or left host work running keeps its runtime.
+    if (outcome.ok !== "suspended" && this.settled && !this.resuming && this.trips === 0) {
+      release(this.setup, this.ctx)
+    }
     return this.bound(outcome)
   }
 
@@ -828,58 +922,14 @@ export class Running<R> {
     this.driver.detach()
   }
 
-  /**
-   * Saves the run's state, with no effect on the run: the calls that block a suspend, or the state as it is now. The
-   * program shares this thread with the caller, so it is at a step boundary.
-   */
   private save(maxBytes: number | undefined): Suspended | SuspendError {
-    const vm = this.ctx.vm
-    const running = this.driver.blocking()
-    if (running.length > 0) {
-      return new SuspendError({
-        message: `The run can't be suspended while ${running.map((call) => call.path).join(", ")} ${running.length === 1 ? "is" : "are"} running.`,
-        running,
-      })
-    }
-    // Idempotent calls in flight are saved as queued so they run again on resume under the same key.
-    const idempotent = vm.calls().filter((call) => call.status === "running")
-    for (const call of idempotent) call.status = "queued"
-    const restoreRunning = () => {
-      for (const call of idempotent) call.status = "running"
-    }
-    const limits = this.setup.limits
-    const saved = attempt(() =>
-      vm.capture({
-        limits: {
-          timeoutMs: limits.timeoutMs ?? null,
-          maxOutputBytes: limits.maxOutputBytes ?? null,
-          ...(limits.maxValueDepth === undefined ? {} : { maxValueDepth: limits.maxValueDepth }),
-        },
-        activeMs: this.activeBefore + Date.now() - this.startedAt,
-        metadata: this.run_.metadata,
-        strict: false,
-      }),
-    )
-    if (!saved.ok) {
-      restoreRunning()
-      const error = saved.error
-      return new SuspendError({
-        message: `The run's state couldn't be saved: ${error instanceof Error ? error.message : String(error)}`,
-        running: [],
-      })
-    }
-    const snapshot = saved.value.snapshot
-    if (maxBytes !== undefined) {
-      const size = toBytes(snapshot).byteLength
-      if (size > maxBytes) {
-        restoreRunning()
-        return new SuspendError({
-          message: `The run's state takes ${size} bytes, more than the ${maxBytes}-byte limit, so it couldn't be suspended.`,
-          running: [],
-        })
-      }
-    }
-    return { ok: "suspended", state: snapshot }
+    return captureSuspended(this.ctx.vm, this.setup.limits, {
+      label: "run",
+      running: this.driver.blocking(),
+      activeMs: this.activeBefore + Date.now() - this.startedAt,
+      metadata: this.run_.metadata,
+      maxBytes,
+    })
   }
 
   // The round-trip test mode's checkpoint: saves the state to bytes and continues in a brand-new runtime, made with
@@ -929,17 +979,34 @@ const attempt = <A>(run: () => A): { ok: true; value: A } | { ok: false; error: 
 
 export const parseProgram = (
   code: string,
+  options?: CompileOptions,
+): { ok: true; program: Program; source: Source } | { ok: false; error: Diagnostic } =>
+  parseSource(code, "main", options?.typescript === true)
+
+/** @internal Parses a program or session cell source under `sourceId`. */
+export const parseSource = (
+  code: string,
+  sourceId = "main",
+  typescript = false,
 ): { ok: true; program: Program; source: Source } | { ok: false; error: Diagnostic } => {
+  const parseOptions = {
+    ecmaVersion: "latest" as const,
+    sourceType: "script" as const,
+    allowReturnOutsideFunction: true,
+    allowAwaitOutsideFunction: true,
+    // Imports bind globals by module name; scripts keep sloppy-mode semantics, which module source would make strict.
+    allowImportExportEverywhere: true,
+    locations: true,
+  }
   try {
-    const program = BigIntLimitParser.parse(code, {
-      ecmaVersion: "latest",
-      sourceType: "script",
-      allowReturnOutsideFunction: true,
-      allowAwaitOutsideFunction: true,
-      // Imports bind globals by module name; scripts keep sloppy-mode semantics, which module source would make strict.
-      allowImportExportEverywhere: true,
-      locations: true,
-    })
+    let program: Program
+    if (typescript) {
+      const parsed = parseTypeScriptProgram(code, parseOptions, getTsBigIntLimitParser())
+      if (!parsed.ok) return parsed
+      program = parsed.program
+    } else {
+      program = BigIntLimitParser.parse(code, parseOptions)
+    }
     const exported = program.body.find((statement) => statement.type.startsWith("Export"))
     if (exported) {
       const location = sourceLocation(exported)
@@ -947,16 +1014,16 @@ export const parseProgram = (
         ok: false,
         error: {
           kind: "ParseError",
-          message: `SyntaxError: Exports aren't available. Return the result instead.${formatLocation(location)}`,
+          message: `SyntaxError: Exports aren't available. Return the result instead.${formatLocation(location)}${codeFrame(code, location)}`,
           location,
         },
       }
     }
-    return { ok: true, program, source: new Source("main", code, program) }
+    return { ok: true, program, source: new Source(sourceId, code, program, typescript) }
   } catch (error) {
     // Only acorn's own syntax errors become a located ParseError; anything else keeps the generic failure path.
     if (!(error instanceof SyntaxError) || !isAcornError(error)) throw error
-    return { ok: false, error: parseDiagnostic(error) }
+    return { ok: false, error: parseDiagnostic(error, code) }
   }
 }
 
@@ -985,8 +1052,16 @@ const BigIntLimitParser = Parser.extend((Base) => {
   return Limited
 })
 
-// Acorn appends ` (line:column)` to its messages; its lines are 1-based and its columns 0-based.
-type AcornError = { readonly message: string; readonly loc: { readonly line: number; readonly column: number } }
+let tsBigIntLimitParser: typeof Parser | undefined
+const getTsBigIntLimitParser = (): typeof Parser => (tsBigIntLimitParser ??= BigIntLimitParser.extend(tsPlugin))
+
+// Acorn appends ` (line:column)` to its messages; its lines are 1-based and its columns 0-based. `pos` is the offset, in
+// UTF-16 units, it stopped at.
+type AcornError = {
+  readonly message: string
+  readonly pos: number
+  readonly loc: { readonly line: number; readonly column: number }
+}
 
 const isAcornError = (error: SyntaxError): error is SyntaxError & AcornError => {
   const loc: unknown = (error as { loc?: unknown }).loc
@@ -998,18 +1073,86 @@ const isAcornError = (error: SyntaxError): error is SyntaxError & AcornError => 
   )
 }
 
-const parseDiagnostic = (error: AcornError): Diagnostic => {
+const parseDiagnostic = (error: AcornError, code: string): Diagnostic => {
   const location = { line: error.loc.line, column: error.loc.column + 1 }
-  const reason = error.message.replace(/ \(\d+:\d+\)$/, "")
-  if (reason === BIGINT_TOO_LARGE) return { kind: "ParseError", message: `RangeError: ${reason}${formatLocation(location)}`, location }
+  const where = `${formatLocation(location)}${codeFrame(code, location)}`
+  const acornReason = error.message.replace(/ \(\d+:\d+\)$/, "")
+  if (acornReason === BIGINT_TOO_LARGE) return { kind: "ParseError", message: `RangeError: ${acornReason}${where}`, location }
+  const reason = acornReason === "Unexpected token" ? unexpectedToken(code, error.pos) : acornReason
   const feature = reason === "Unexpected character '@'"
     ? "Decorators are not supported."
     : /^Private field '#/.test(reason)
       ? "Private class members (#name) are not supported. Use a regular property instead."
       : undefined
   const text = feature ?? `${reason.endsWith(".") ? reason : `${reason}.`} Code must be plain JavaScript written as a program body.`
-  return { kind: "ParseError", message: `SyntaxError: ${text}${formatLocation(location)}`, location }
+  return { kind: "ParseError", message: `SyntaxError: ${text}${where}`, location }
 }
+
+// Names what acorn found unexpected at `pos` the way V8 does, so a reader can tell which token it means.
+const unexpectedToken = (code: string, pos: number): string => {
+  if (pos >= code.length) return "Unexpected end of input"
+  const char = code[pos]!
+  if (char === '"' || char === "'") return "Unexpected string"
+  if (char === "`") return "Unexpected template string"
+  if (/[0-9]|\.[0-9]/y.test(code.slice(pos, pos + 2))) return "Unexpected number"
+  const word = /[\p{Alphabetic}$_][\p{Alphabetic}\p{N}$_]*/uy
+  word.lastIndex = pos
+  const name = word.exec(code)?.[0]
+  if (name !== undefined) return KEYWORDS.has(name) ? `Unexpected token '${name}'` : `Unexpected identifier '${name}'`
+  const punctuator = PUNCTUATORS.find((candidate) => code.startsWith(candidate, pos))
+  return punctuator === undefined ? "Unexpected token" : `Unexpected token '${punctuator}'`
+}
+
+const KEYWORDS = new Set(
+  (
+    "break case catch class const continue debugger default delete do else export extends false finally for function if " +
+    "import in instanceof new null return super switch this throw true try typeof var void while with"
+  ).split(" "),
+)
+
+// Longest first, so the first match is the longest.
+const PUNCTUATORS = [
+  ">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=", "<=", ">=", "&&",
+  "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**", "<<", ">>",
+  ..."{}()[];,<>+-*/%&|^!~?:=.#",
+]
+
+const FRAME_WIDTH = 120
+
+// The source around a parse error, as Babel shows it: the line before, the error's line and a caret under its column.
+// A long line shows the 120 UTF-16 units around the column, and the line before only when it starts at its start.
+const codeFrame = (code: string, location: { readonly line: number; readonly column: number }): string => {
+  const lines = code.split(/\r\n?|[\n\u2028\u2029]/)
+  const text = lines[location.line - 1] ?? ""
+  const window = text.length > FRAME_WIDTH ? frameWindow(text, location.column - 1) : { start: 0, end: text.length }
+  const shown = `${window.start > 0 ? "…" : ""}${text.slice(window.start, window.end)}${window.end < text.length ? "…" : ""}`
+  const caret = Math.min(location.column - 1 - window.start + (window.start > 0 ? 1 : 0), shown.length)
+  const width = String(location.line).length
+  const gutter = (line: number) => String(line).padStart(width)
+  const previous =
+    location.line > 1 && window.start === 0 ? `  ${gutter(location.line - 1)} | ${clip(lines[location.line - 2]!)}\n` : ""
+  return `\n\n${previous}> ${gutter(location.line)} | ${shown}\n  ${" ".repeat(width)} | ${shown.slice(0, caret).replace(/[^\t]/g, " ")}^`
+}
+
+// The 120 units of a long line around `column` (0-based), never splitting a surrogate pair.
+const frameWindow = (text: string, column: number): { readonly start: number; readonly end: number } => {
+  const from = Math.max(0, Math.min(column - FRAME_WIDTH / 2, text.length - FRAME_WIDTH))
+  const to = from + FRAME_WIDTH
+  return {
+    start: isLowSurrogate(text.charCodeAt(from)) ? from + 1 : from,
+    end: isHighSurrogate(text.charCodeAt(to - 1)) ? to - 1 : to,
+  }
+}
+
+// A long line before the error's line, cut to its first 120 units.
+const clip = (text: string): string => {
+  if (text.length <= FRAME_WIDTH) return text
+  const end = isHighSurrogate(text.charCodeAt(FRAME_WIDTH - 1)) ? FRAME_WIDTH - 1 : FRAME_WIDTH
+  return `${text.slice(0, end)}…`
+}
+
+const isHighSurrogate = (unit: number) => unit >= 0xd800 && unit <= 0xdbff
+const isLowSurrogate = (unit: number) => unit >= 0xdc00 && unit <= 0xdfff
 
 const utf8ByteLength = (value: string): number => new TextEncoder().encode(value).byteLength
 
@@ -1034,7 +1177,75 @@ const fitting = <T>(items: ReadonlyArray<T>, budget: number, size: (item: T) => 
 }
 
 // Warnings have a separate budget so result data cannot starve diagnostics.
-const boundOutput = (result: Result, maxOutputBytes: number): Result => {
+/** Shared suspend snapshot capture for single-run programs and concurrent sessions; leaves `vm` unchanged on error. */
+export const captureSuspended = (
+  vm: Vm,
+  limits: Limits,
+  options: {
+    readonly label: "run" | "session"
+    readonly running?: ReturnType<typeof blockingCalls>
+    readonly activeMs: number
+    readonly metadata: Json
+    readonly maxBytes: number | undefined
+    readonly session?: CaptureOptions["session"]
+  },
+): Suspended | SuspendError => {
+  const running = options.running ?? blockingCalls(vm)
+  if (running.length > 0) {
+    return new SuspendError({
+      message: `The ${options.label} can't be suspended while ${running.map((call) => call.path).join(", ")} ${running.length === 1 ? "is" : "are"} running.`,
+      running,
+    })
+  }
+  // Idempotent calls in flight are saved as queued so they run again on resume under the same key.
+  const idempotent = vm.calls().filter((call) => call.status === "running")
+  for (const call of idempotent) call.status = "queued"
+  const restoreRunning = () => {
+    for (const call of idempotent) call.status = "running"
+  }
+  const saved = attempt(() =>
+    vm.capture({
+      limits: {
+        timeoutMs: limits.timeoutMs ?? null,
+        maxOutputBytes: limits.maxOutputBytes ?? null,
+        ...(limits.maxValueDepth === undefined ? {} : { maxValueDepth: limits.maxValueDepth }),
+      },
+      activeMs: options.activeMs,
+      metadata: options.metadata,
+      strict: false,
+      ...(options.session === undefined ? {} : { session: options.session }),
+    }),
+  )
+  if (!saved.ok) {
+    restoreRunning()
+    return new SuspendError({
+      message: `The ${options.label}'s state couldn't be saved: ${saved.error instanceof Error ? saved.error.message : String(saved.error)}`,
+      running: [],
+    })
+  }
+  const blocking = saved.value.blocking
+  if (blocking.length > 0) {
+    restoreRunning()
+    return new SuspendError({
+      message: `The ${options.label} can't be suspended while it holds a response from ${[...new Set(blocking)].join(", ")} whose body is still live.`,
+      running: [],
+    })
+  }
+  const snapshot = saved.value.snapshot
+  if (options.maxBytes !== undefined) {
+    const size = toBytes(snapshot).byteLength
+    if (size > options.maxBytes) {
+      restoreRunning()
+      return new SuspendError({
+        message: `The ${options.label}'s state takes ${size} bytes, more than the ${options.maxBytes}-byte limit, so it couldn't be suspended.`,
+        running: [],
+      })
+    }
+  }
+  return { ok: "suspended", state: snapshot }
+}
+
+export const boundOutput = (result: Result, maxOutputBytes: number): Result => {
   const serialized = result.ok ? (JSON.stringify(result.value) ?? "null") : ""
   const valueBytes = result.ok ? utf8ByteLength(serialized) : 0
   const valueTruncated = valueBytes > maxOutputBytes

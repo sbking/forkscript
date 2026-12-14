@@ -29,7 +29,11 @@ export const defaultSuperCalls = new WeakSet<CallExpression>()
 
 type FunctionNode = Program | FunctionDeclaration | FunctionExpression | ArrowFunctionExpression
 
-type DeclKind = "var" | "let" | "const" | "function" | "param" | "catch" | "import" | "self" | "this" | "arguments" | "home" | "newTarget"
+export type CellBindingKind = "var" | "let" | "const" | "function" | "class"
+
+export type OuterBindings = ReadonlyMap<string, { readonly kind: CellBindingKind }>
+
+type DeclKind = CellBindingKind | "param" | "catch" | "import" | "self" | "this" | "arguments" | "home" | "newTarget"
 
 export type Decl = {
   readonly name: string
@@ -39,6 +43,7 @@ export type Decl = {
   captured: boolean
   used: boolean
   slot: number
+  persistent?: boolean
   /** When a body `var` shares a name with a parameter or `arguments` in a separate `paramScope`. */
   copyFromParam?: Decl | undefined
 }
@@ -122,14 +127,56 @@ const plainKey = (key: Expression | PrivateIdentifier): boolean =>
  * Pass 1: walks the AST to build lexical/var scopes, assign pre-order function indices,
  * resolve all identifier and `this` references, mark captured bindings, and assign local/upvalue slots.
  */
-// The offset of the first token after a class element's leading `static`.
-const skipStatic = (code: string, start: number): number => {
-  let at = start + "static".length
-  while (at < code.length && /\s/.test(code[at]!)) at++
+const METHOD_MODIFIERS = new Set(["static", "public", "private", "protected", "override", "readonly", "abstract", "declare"])
+
+// The offset of the first token after a class element's leading modifiers (`static`, TS access/override modifiers).
+// TypeScript sources also skip comments between them; JavaScript keeps its existing text.
+const skipMethodModifiers = (code: string, start: number, keyStart: number, comments: boolean): number => {
+  let at = start
+  while (at < keyStart) {
+    at = skipTrivia(code, at, keyStart, comments)
+    const wordStart = at
+    while (at < keyStart && /[a-z]/.test(code[at]!)) at++
+    if (at === wordStart || (at < code.length && /[\w$]/.test(code[at]!))) return wordStart
+    if (!METHOD_MODIFIERS.has(code.slice(wordStart, at))) return wordStart
+    at = skipTrivia(code, at, keyStart, comments)
+  }
   return at
 }
 
-export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis => {
+const skipTrivia = (code: string, start: number, end: number, comments: boolean): number => {
+  let at = start
+  while (at < end) {
+    if (/\s/.test(code[at]!)) {
+      at++
+      continue
+    }
+    if (!comments || code[at] !== "/") return at
+    if (code[at + 1] === "*") {
+      const close = code.indexOf("*/", at + 2)
+      at = close < 0 || close + 2 > end ? end : close + 2
+      continue
+    }
+    if (code[at + 1] !== "/") return at
+    while (at < end && !/[\n\r\u2028\u2029]/.test(code[at]!)) at++
+  }
+  return at
+}
+
+export const analyzeScopes = (source: Source, internal = false, outerBindings?: OuterBindings): ScopeAnalysis => {
+  const outer = outerBindings === undefined ? undefined : new Scope(undefined)
+  for (const [name, binding] of outerBindings ?? []) {
+    outer!.decls.set(name, {
+      name,
+      kind: binding.kind,
+      fnIndex: -1,
+      mutable: binding.kind !== "const",
+      captured: false,
+      used: false,
+      slot: -1,
+      persistent: true,
+    })
+  }
   const functions: Array<FunctionInfo> = []
   const nodeToFunction = new Map<FunctionNode, FunctionInfo>()
   const scopeOfNode = new Map<AnyNode, Scope>()
@@ -226,6 +273,12 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
       if (node.type !== "Program") scopeOfNode.set(node.body, bodyScope)
       const stmts = node.type === "Program" ? node.body : (node.body as BlockStatement).body
       hoistStatementList(stmts, bodyScope, bodyScope, fnInfo, isProgram)
+      if (isProgram && outerBindings !== undefined) {
+        for (const decl of bodyScope.decls.values()) {
+          if (decl.kind === "import" || decl.kind === "this") continue
+          decl.persistent = true
+        }
+      }
       for (const stmt of stmts) visitStatement(stmt, bodyScope, bodyScope, fnInfo)
     }
 
@@ -255,8 +308,10 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
       }
     }
     for (const stmt of stmts) if (stmt.type === "VariableDeclaration") declareLexical(stmt, lexicalScope, fnInfo)
-    for (const stmt of stmts)
-      if (stmt.type === "ClassDeclaration" && stmt.id) addDecl(lexicalScope, fnInfo, stmt.id.name, "let", true)
+    for (const stmt of stmts) {
+      if (stmt.type !== "ClassDeclaration" || !stmt.id) continue
+      addDecl(lexicalScope, fnInfo, stmt.id.name, isProgram && outerBindings !== undefined ? "class" : "let", true)
+    }
     for (const stmt of stmts) {
       if (stmt.type !== "FunctionDeclaration" || !stmt.id || (internal && isProgram)) continue
       const decl = addDecl(lexicalScope, fnInfo, stmt.id.name, "function", true)
@@ -572,8 +627,12 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
       if (m.kind === "constructor") continue
       const method = visitFunction(m.value, classScope, fnInfo.index)
       method.flags |= CodeFlags.METHOD
-      // `static` belongs to the class element, not the method, so the text starts after it.
-      method.text = { start: m.static ? skipStatic(source.code, m.start) : m.start, end: m.end }
+      // `static` and TypeScript modifiers belong to the class element, not the method, so the text starts after them.
+      method.text = {
+        start:
+          m.static || source.typescript ? skipMethodModifiers(source.code, m.start, m.key.start, source.typescript) : m.start,
+        end: m.end,
+      }
     }
     const fields = node.body.body.filter((m) => m.type === "PropertyDefinition")
     const instance = fieldInit(
@@ -657,18 +716,22 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
     return fn
   }
 
-  visitFunction(source.program, undefined, -1)
+  const program = visitFunction(source.program, outer, -1)
 
   const ensureUpvalue = (fnIndex: number, decl: Decl): number => {
     const fnInfo = functions[fnIndex]!
     const existing = fnInfo.upvalueMap.get(decl)
     if (existing !== undefined) return existing
     const upvalIndex = fnInfo.upvalues.length
-    if (fnInfo.parentIndex === decl.fnIndex) fnInfo.upvalues.push({ from: 0, index: -1, decl })
+    if (fnIndex === 0 && decl.persistent) fnInfo.upvalues.push({ from: 1, index: upvalIndex, decl })
+    else if (!decl.persistent && fnInfo.parentIndex === decl.fnIndex) fnInfo.upvalues.push({ from: 0, index: -1, decl })
     else fnInfo.upvalues.push({ from: 1, index: ensureUpvalue(fnInfo.parentIndex, decl), decl })
     fnInfo.upvalueMap.set(decl, upvalIndex)
     return upvalIndex
   }
+
+  // Program upvalues are supplied by the session environment, including declarations with no use sites.
+  for (const decl of program.bodyScope.decls.values()) if (decl.persistent) ensureUpvalue(0, decl)
 
   const lookupDecl = (scope: Scope | undefined, name: string): Decl | undefined =>
     scope === undefined ? undefined : (scope.decls.get(name) ?? lookupDecl(scope.parent, name))
@@ -680,6 +743,7 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
     const decl = lookupDecl(item.scope, item.name)
     if (decl === undefined) return { kind: "global", name: item.name }
     decl.used = true
+    if (decl.persistent) return { kind: "upval", upvalIndex: ensureUpvalue(item.fnIndex, decl), decl }
     const owner = functions[decl.fnIndex]!
     if (decl.kind === "arguments") owner.flags |= CodeFlags.USES_ARGUMENTS | CodeFlags.NEEDS_ARGS
     if (decl.kind === "this") owner.flags |= CodeFlags.USES_THIS
@@ -720,7 +784,7 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
       })
     } else fnInfo.flags |= CodeFlags.NEEDS_ARGS
     for (const decl of fnInfo.allDecls) {
-      if ((decl.kind === "this" || decl.kind === "arguments") && !decl.used) continue
+      if (decl.persistent || ((decl.kind === "this" || decl.kind === "arguments") && !decl.used)) continue
       assignSlot(decl)
     }
     fnInfo.locals = fnInfo.localNames.length

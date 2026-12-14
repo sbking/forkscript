@@ -1,8 +1,6 @@
-# ForkScript Interpreter Support
+# ForkScript interpreter support
 
-> **Note:** ForkScript builds on this confined JavaScript interpreter matrix with first-class algebraic effects (`Fx`), delimited continuations, multi-shot transactional worlds, delimited Promise sub-schedulers (including bounded search with `Fx.explorePromisesReport`), resource guards, optional TypeScript type stripping, and portable continuations. See [README.md](README.md) and [rust/README.md](rust/README.md) for ForkScript's additions.
-
-This is the checkable support matrix for ForkScript's confined JavaScript interpreter. It tracks the language and
+This is the checkable support matrix for forkscript's confined JavaScript interpreter. It tracks the language and
 standard-library surface that programs can use today, plus concrete gaps that may be implemented later.
 
 - `[x]` means the feature is implemented at the scope described here.
@@ -14,29 +12,58 @@ Check off items as support lands and add unchecked items for significant gaps. T
 the ultimate source of truth. Upstream test262 files run verbatim from `test/test262`; a failing file is listed in
 `test/test262/skipped.txt` and its gap is an unchecked item here (see `test/test262/README.md`).
 
+At test262 revision `250f204f23a9249ff204be2baec29600faae7b75`, the full sync selects 23,814 files.
+The TypeScript and Rust runners pass the same 20,720 files and skip 3,094 in the reference.
+The default sparse Rust checkout omits 1,017 files that need source harnesses.
+
+## ForkScript extensions
+
+- [x] Lexical and named effect operations, guest and host handlers, multi-shot continuations, shared cells,
+      abort and resource guards. The two engines run the same 49 frozen effects cases.
+- [x] Typed arrays and overlapping `DataView` slices retain one backing store per isolated shot.
+      `Array.fromAsync` resumes a suspended mapper on iterable and array-like inputs in both isolation modes.
+- [x] Persistent cells in the TypeScript runtime retain declarations and closures across evaluations,
+      unloading and same-build restoration. A session refuses full host continuation capture.
+- [x] Rust supports durable callable sessions and a separate thread-local `LiveSession`. The bytecode-only
+      profile can load compiled modules without a source compiler.
+
 ## Source and execution model
 
 - [x] JavaScript parsed with the latest syntax accepted by Acorn, then restricted by the interpreter allowlist.
-      TypeScript-only syntax is rejected rather than stripped before execution, unless the runtime is made with
-      `typescript: true` (the default for `ForkScript.make()`), which strips types first.
+- [x] Optional erasable TypeScript (`{ typescript: true }` on `Runtime.make`, `execute`, `program`, `compile`,
+      `parseProgram`, `experimental.session` and `session.eval`/`session.program`) in the TypeScript engine.
+      The Rust compiler accepts JavaScript only. In TypeScript mode, type-only syntax (annotations, `interface`, `type`, `as`,
+      `satisfies`, `!`, generics, `import type`/`export type`, `declare`, type-only `namespace`, overload
+      signatures, and class member modifiers) is erased at compile time; non-erasable syntax with runtime meaning
+      (`enum`, `namespace` with values, constructor parameter properties, decorators, `import =`, `export =`, and
+      `<T>expr` assertions) fails at compile time with `UnsupportedSyntax` at its line. Snapshots and unloaded
+      session islands record `typescript: true` on saved sources so TypeScript runs and sessions suspend, restore,
+      and reload cleanly.
 - [x] Top-level `await` and `return` through the program's implicit async-function scope.
 - [x] Explicit `return`, final top-level expression as a REPL-style result, and `null` when no value is produced.
 - [x] The result boundary is `JSON.stringify` plus a short table. The program result crosses as
-      what `JSON.stringify` would serialize: `toJSON` is honored (a `Buffer` crosses as `{ type: "Buffer", data }`),
-      functions and `undefined` properties vanish, `undefined` (or function) array elements, non-finite numbers and an
-      invalid `Date` become `null`, a symbol is written as `{}`, a cyclic value throws the same `TypeError`,
+      what `JSON.stringify` would serialize: `toJSON` is honored, functions and `undefined` properties vanish,
+      `undefined` array elements and non-finite numbers become `null`, a cyclic value throws the same `TypeError`,
       and Map, RegExp, and generators serialize as `{}`. A bare `undefined` result is `null`.
       The table, where a value cannot be JSON but what the program meant is clear: a promise is awaited (a rejection
       fails the program), a Set crosses as an array, a URLSearchParams as its query string, an Error as
       `{ name, message, ...own enumerable }`, and own `__proto__` keys are dropped so merging results cannot replace a
-      prototype. An ArrayBuffer, Uint8Array or DataView in the result is rejected with a hint to encode it as text. Host function arguments
+      prototype. An ArrayBuffer, typed array or DataView in the result is rejected with a hint to encode it as text. Host function arguments
       cross as copies (see Host functions); a promise or function inside an argument fails the call unless the runtime's
-      `translate` option awaits promises or drops or marks functions (`functions: "mark"`: `Host.functionMarker` in
-      their place, in arguments and in the result, where the host can see but not call them). In-program `JSON.stringify` keeps JS behavior except for the Error form and a
+      `translate` option awaits promises or drops, marks or stringifies functions (`functions: "mark"`: `Host.functionMarker` in
+      their place, in arguments and in the result, where the host can see but not call them; `functions: "source"`: the
+      text `fn.toString()` gives, in arguments only). In-program `JSON.stringify` keeps JS behavior except for the Error form and a
       promise, which is a `TypeError` with an await hint rather than a silent `{}`.
-- [x] Live Date, RegExp, Map, Set, URL, URLSearchParams, Headers, ArrayBuffer, DataView, and Uint8Array values inside
-      ForkScript.
+- [x] Live Date, RegExp, Map, Set, URL, URLSearchParams, Headers, ArrayBuffer, DataView, and typed array values inside
+      forkscript.
 - [x] Host access only through the globals a host provides with `Runtime.make`.
+- [x] No global object by default. The `globalObject` runtime option binds an ordinary object to a name (such as
+      `globalThis`); a name no scope declares and no host global, built-in or session binding has reads, `typeof`s and
+      assigns its own data properties (`undeclaredAssignment: "create"` adds a missing one). Accessor properties aren't
+      reached by bare names. Runs save it with their state; sessions keep it as a `const` binding and adopt a restored
+      plain-object binding of the same name. A name an unloaded session global object doesn't have resolves without
+      loading it. Snapshots record its name and `undeclaredAssignment`, which a restoring runtime takes or must match.
+- [ ] The Rust engine doesn't support `globalObject` yet: `Runtime::global_object` panics.
 - [x] Imports of globals by Node module name: `import x from "m"`, `import { a, b as c } from "m"`,
       `import * as m from "m"`, `import "m"`, `require("m")`, and `await import("m")`, with `node:fs` naming the
       same module as `fs` and `fs/promises`, `url`, `util`, and `buffer` mapped to their globals. Imports load before
@@ -136,7 +163,7 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
 - [x] `if`/`else` and conditional expressions.
 - [x] `switch`, including default clauses and fallthrough.
 - [x] `for`, `while`, and `do...while`.
-- [x] `for...of` over arrays, strings, Maps, Sets, URLSearchParams, Headers, Uint8Arrays, built-in iterators, custom
+- [x] `for...of` over arrays, strings, Maps, Sets, URLSearchParams, Headers, typed arrays, built-in iterators, custom
       synchronous iterators, and confined synchronous generators. Abrupt completion invokes the iterator's optional `return()`.
 - [x] `for...in` over own keys of plain objects, arrays, strings, and host namespaces. `null`, `undefined`, and other
       non-objects iterate nothing. An un-awaited promise throws rather than iterating.
@@ -201,7 +228,7 @@ Math.floor)` is `"3"`). A detached method loses its receiver, as in JS: `values.
 - [x] `Function.prototype.toString` gives a program function's source text as written: an arrow or `function` as is,
       a method or accessor from its name (`get g() {}`, `async *gen() {}`, without a class element's `static`), and
       a class its whole `class … {}`. The text survives a suspend and resume. Built-in, bound and host functions give
-      `function name() { [native code] }`. Conversions don't call it: `String(fn)` stays `"[object Function]"`.
+      `function name() { [native code] }`. `String(fn)` and `` `${fn}` `` give the same text.
 - [x] `JSON.parse` revivers and `JSON.stringify` function replacers see the holder object as `this`. A reviver's third
       argument is `{ source }` for a primitive it has not changed (`JSON.parse("1.0", (k, v, c) => c.source)` is
       `"1.0"`) and `{}` otherwise.
@@ -261,7 +288,7 @@ Math.floor)` is `"3"`). A detached method loses its receiver, as in JS: `values.
 - [x] Optional property access and optional calls.
 - [x] Function and host calls and spread arguments.
 - [x] Sequence expressions (the comma operator).
-- [x] `await` for ForkScript promises and callable thenables; a plain value passes through unchanged, though every
+- [x] `await` for forkscript promises and callable thenables; a plain value passes through unchanged, though every
       `await` still defers its continuation one reaction turn.
 - [x] `new` for Array, Object, Error types, Date, RegExp, Map, Set, URL, URLSearchParams, Headers, and Promise. `new`
       on any other value throws a catchable `TypeError` naming the callee: other built-in functions such as `Number`
@@ -282,14 +309,14 @@ Math.floor)` is `"3"`). A detached method loses its receiver, as in JS: `values.
       assigning a read-only one (`Math.PI`, `fn.name`) throws a `TypeError`, as in strict mode. `delete` of a
       non-reference (`delete 0`, `delete f()`) evaluates the operand and is `true`; `delete x` on a variable throws.
 - [x] Coercion helpers and template interpolation accept functions and namespaces: `String(fn)` and `${fn}` give
-      `"[object Function]"` rather than the source text (`fn.toString()` gives the text), `isNaN(fn)` is `true`.
+      the same text as `fn.toString()` (a program-installed `fn.toString` is not called), `isNaN(fn)` is `true`.
 - [x] `==` and `!=` follow IsLooselyEqual: objects (including functions and host references) compare by identity, a
       nullish operand never coerces the other side, and a data object facing a primitive converts through its own
       `valueOf`/`toString` (default hint) (`fn == null` is `false`, `fn == fn` is `true`, `[1] == 1` and `[1, 2] == "1,2"` are `true`).
       `switch` matches cases with `===`, so `switch (fn) { case fn: }` selects, and `Object.is` compares any two
       values. Operators inspect only their direct operands, so `rows == null` on a large array costs the same as
       `rows === null`, and an object merely holding a function inside (`[fn] + ""`, `-[fn]`) coerces like any other
-      data object (`"[object Function]"`, `NaN`).
+      data object (`[fn] + ""` is the function's text, `-[fn]` is `NaN`).
 - [ ] Coercing a function, promise, generator, or host reference itself: `fn + ""`, `-fn`, `fn++`, and `fn == 1`
       throw `TypeError: Binary operators require data values.` (or the unary/update form) where JavaScript would use
       the source text or `NaN`.
@@ -305,8 +332,8 @@ Math.floor)` is `"3"`). A detached method loses its receiver, as in JS: `values.
       hint (`"abc".indexOf({ toString() { return "b" } })` is `1`, `(255).toString({ valueOf() { return 16 } })` is
       `"ff"`, `String.prototype.trim.call({ toString() { return " a " } })` is `"a"`). Only consumed positions
       convert; a RegExp pattern is used as is, and `includes`/`startsWith`/`endsWith` reject one before converting.
-- [ ] ToPrimitive elsewhere: `Error.prototype.toString` on an object `message` and numeric arguments of the Array and
-      Uint8Array methods (`at`, `indexOf` start, `slice`) still use the built-in form (`NaN`, `"[object Object]"`) and
+- [ ] ToPrimitive elsewhere: `Error.prototype.toString` on an object `message` and numeric arguments of the Array
+      and typed array methods (`at`, `indexOf` start, `slice`) still use the built-in form (`NaN`, `"[object Object]"`) and
       ignore own methods.
 - [x] Property keys follow ToPropertyKey: `x[null]` and `x[true]` become string keys, and a data object key
       converts through its own `toString`/`valueOf` (string hint) exactly once per access, in reads, writes,
@@ -316,7 +343,7 @@ Math.floor)` is `"3"`). A detached method loses its receiver, as in JS: `values.
 
 ## Promises and host calls
 
-- [x] Host calls start eagerly and return supervised, run-once ForkScript promises.
+- [x] Host calls start eagerly and return supervised, run-once forkscript promises.
 - [x] Direct `await`, repeated awaits, and recursive thenable assimilation when a promise or thenable is returned from
       a function/program.
 - [x] `Promise.resolve` and `Promise.reject`.
@@ -381,7 +408,7 @@ reject }` object. The resolvers are anonymous (`name` is `""`) with `length` 1, 
       accept primitive receivers (`Object.prototype.hasOwnProperty.call("abc", "0")` is `true`). `Object.assign`
       accepts array targets for index keys only; a primitive target is a `TypeError` rather than a boxed object.
 - [x] `Object.keys` over arrays and host namespaces.
-- [x] Object identity is preserved by in-ForkScript Object helpers.
+- [x] Object identity is preserved by in-forkscript Object helpers.
 - [x] Every value has a real prototype chain, as made, for each run: `Object.prototype`, `Array.prototype`,
       `String.prototype`, `Error.prototype` → `TypeError.prototype`, and so on hold the built-in methods as
       non-enumerable properties, and each constructor's `prototype` points at it (`[].constructor === Array`,
@@ -515,7 +542,7 @@ reject }` object. The resolvers are anonymous (`name` is `""`) with `length` 1, 
       `tan`, `tanh`, `log`, `log2`, `log10`, `log1p`, `exp`, `expm1`, `f16round`, `fround`, `clz32`, and `imul`.
 - [x] Native zero-argument behavior for `Number()` and `String()`: they produce `0` and `""`, while
       `Number(undefined)` stays `NaN` and `String(undefined)` stays `"undefined"`.
-- [x] `++` and `--` use ForkScript numeric coercion (numeric strings increment, plain data objects become `NaN`, Dates
+- [x] `++` and `--` use forkscript numeric coercion (numeric strings increment, plain data objects become `NaN`, Dates
       use their epoch time) and reject opaque runtime references as data errors.
 - [x] Unknown static members on global namespaces and on `Number`/`String`/the coercion functions read as `undefined`
       for feature detection. Calling any undefined value reports a native-style `TypeError` naming the callee, for
@@ -588,7 +615,7 @@ reject }` object. The resolvers are anonymous (`name` is `""`) with `length` 1, 
 - [x] Native one-argument Date coercion for supported values, including booleans, null, arrays, and plain objects.
 - [x] Date setters, construction, and `Date.UTC` coerce object arguments through their own `valueOf`/`toString` in
       argument order and surface their throws; only the first seven components are converted.
-- [x] Native Date loose-equality and default primitive-coercion semantics, using ForkScript's deterministic ISO string
+- [x] Native Date loose-equality and default primitive-coercion semantics, using forkscript's deterministic ISO string
       representation for the string primitive.
 - [x] Native `RangeError` branding for invalid `toISOString()` calls.
 
@@ -656,7 +683,7 @@ reject }` object. The resolvers are anonymous (`name` is `""`) with `length` 1, 
 - [x] URL values are their href in `JSON.stringify` and at the host boundary. URLSearchParams are `{}` in
       `JSON.stringify` and their query string at the host boundary.
 
-## ArrayBuffer, DataView and Uint8Array
+## ArrayBuffer, DataView and typed arrays
 
 The binary types. Bytes stay inside the program or cross to host functions as copies; the result boundary rejects them
 with a hint to encode as text first (`TextDecoder`, `toBase64`, `toHex`).
@@ -668,35 +695,50 @@ with a hint to encode as text first (`TextDecoder`, `toBase64`, `toHex`).
       `RangeError` for an invalid size, and `Buffer.concat` or `Buffer.from` past it a `RangeError`.
 - [ ] Resizable buffers (`maxByteLength` in the options is a `TypeError`), `resize`, `transfer` and
       `transferToFixedLength` (no buffer is ever detached), `SharedArrayBuffer`, and `Atomics`.
-- [x] `new Uint8Array(length | array | iterable | array-like | Uint8Array | ArrayBuffer)`, `Uint8Array.from`, `Uint8Array.of`, `fromBase64`
-      (with the `alphabet` and `lastChunkHandling` options), and `fromHex`. Lengths are capped like arrays. The
-      `Uint8Array.from` mapper and `thisArg` see the original values, so
-      `Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))` decodes base64. `BYTES_PER_ELEMENT` is 1 on the
-      constructor, its instances, and `Buffer`. A fractional length truncates and `NaN` is 0, as `ToIndex` gives.
-- [x] Index reads and writes with JS byte semantics: values wrap modulo 256, out-of-range writes are ignored, indexes
-      cannot be deleted. `buffer`, `length`, `byteLength` and `byteOffset` are prototype accessors, so `Object.keys` lists
+- [x] `Int8Array`, `Uint8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`,
+      `Float16Array`, `Float32Array`, `Float64Array`, `BigInt64Array` and `BigUint64Array`, each with its own
+      constructor and prototype holding the same methods; `BYTES_PER_ELEMENT` is on each constructor and prototype.
+- [x] `new Int16Array(length | array | iterable | array-like | typed array | ArrayBuffer)`, `from` and `of`, and
+      Uint8Array's own `fromBase64` (with the `alphabet` and `lastChunkHandling` options) and `fromHex`. A buffer's
+      offset and length must line up with the element size. Mixing BigInt and number typed arrays is a `TypeError`.
+      A typed array holds at most 10,000,000 bytes, like a buffer. The `from` mapper and `thisArg` see the original
+      values, so `Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))` decodes base64. A fractional length truncates
+      and `NaN` is 0, as `ToIndex` gives.
+- [x] Index reads and writes with JS semantics for the kind (an Int8Array wraps, a Uint8ClampedArray clamps and
+      rounds, a Float32Array rounds, a BigInt64Array takes BigInts): out-of-range writes are ignored, indexes cannot
+      be deleted. `buffer`, `length`, `byteLength` and `byteOffset` are prototype accessors, so `Object.keys` lists
       only indexes.
-- [x] Every Uint8Array sits on an `ArrayBuffer`, its `buffer` (always the same one). `new Uint8Array(buffer, offset,
+- [x] Every typed array sits on an `ArrayBuffer`, its `buffer` (always the same one). `new Int32Array(buffer, offset,
       length)` and `subarray` make views on its memory: views over one buffer see each other's writes, share its
       identity (`a.buffer === b.buffer`), and keep both across a suspend and resume.
 - [x] `at`, `slice`, `subarray` (a view on the same bytes), `set`, `fill`, `reverse`, `copyWithin`, `toReversed`,
-      `toSorted`, `with`, `indexOf`, `lastIndexOf`, `includes`, `join`, `toString`, `toBase64` (with `alphabet` and
-      `omitPadding`), `toHex`, `setFromBase64`, `setFromHex`, and live `keys`, `values`, `entries`, and `[Symbol.iterator]`
-      iterators. Start indexes coerce as for arrays, search values do not (`bytes.includes("1")` is `false`), and
-      `lastIndexOf(x, undefined)` searches from index 0 while `lastIndexOf(x)` searches from the end, as in JS.
+      `toSorted`, `with`, `indexOf`, `lastIndexOf`, `includes`, `join`, `toString`, and live `keys`, `values`,
+      `entries`, and `[Symbol.iterator]` iterators, and Uint8Array's own `toBase64` (with `alphabet` and
+      `omitPadding`), `toHex`, `setFromBase64` and `setFromHex`. The index arguments of `with` and `copyWithin` on the
+      kinds other than Uint8Array convert through a program `valueOf`, in order, as in JS; search values do not
+      (`bytes.includes("1")` is `false`), and `lastIndexOf(x, undefined)` searches from index 0 while `lastIndexOf(x)` searches from the end, as in JS.
 - [x] Spread, destructuring, `for...of`, `yield*`, `Array.from`, and `new Set(bytes)`. `Array.isArray` is false.
 - [x] String coercion joins with commas; `JSON.stringify` gives `{"0":1,...}`; `console.log` prints
-      `Uint8Array(n) [...]`.
+      `Int16Array(n) [...]`.
 - [x] Callback methods `forEach`, `map`, `filter`, `find`, `findIndex`, `findLast`, `findLastIndex`, `some`, `every`,
-      `reduce`, and `reduceRight`, sharing the Array implementations; the callback receives `(byte, index, bytes)`.
-      `map` and `filter` return new Uint8Arrays with results clamped like index writes (`map((b) => b * 100)` on
-      `[1, 2, 3]` is `[100, 200, 44]`); `reduce` on an empty Uint8Array without an initial value is a `TypeError`.
+      `reduce`, and `reduceRight`, sharing the Array implementations; the callback receives `(value, index, array)`.
+      `map` and `filter` return typed arrays of the receiver's kind, converted like index writes (`map((b) => b * 100)` on
+      `[1, 2, 3]` is `[100, 200, 44]`); `reduce` on an empty typed array without an initial value is a `TypeError`.
 - [x] `sort` in place, numeric ascending by default (`[10, 9, 1]` sorts to `[1, 9, 10]`) or by comparator.
 - [x] `DataView`: `new DataView(buffer, offset, length)`, the `buffer`, `byteLength` and `byteOffset` accessors, and
       `get`/`set` for Int8, Uint8, Int16, Uint16, Int32, Uint32, Float16, Float32, Float64, BigInt64 and BigUint64
       in either byte order. The index and value convert before the bounds are checked, and reading or writing past the
       end is a `RangeError`. It shares memory with the buffer's other views.
-- [ ] The other typed arrays.
+- [ ] A shared `%TypedArray%`: each kind's prototype inherits `Object.prototype` and has the methods itself, so
+      `Object.getPrototypeOf(Int8Array)` is `Function.prototype`. The Rust implementation is the same; the two would
+      change together.
+- [ ] Subclassing a typed array or `DataView`, and `Symbol.species`: `map`, `filter`, `slice` and `subarray` make the
+      receiver's own kind (a Buffer makes a Buffer), and `from` and `of` take only the built-in constructors.
+- [ ] A typed array converts an element without calling the object's own `valueOf` when it is written by index,
+      `defineProperty` or `fill`, or read from an array, iterable or array-like by the constructor, `from` or `set`. The
+      typed array has no `toLocaleString`, and non-index numeric keys (`"-0"`, `"1.5"`) are ordinary properties.
+- [x] Callback methods use the typed array's internal length even if a property shadows it. `join` converts
+      the separator once, before reading the elements.
 
 ## Buffer
 
@@ -725,15 +767,15 @@ method works on it, and its text conversions default to UTF-8.
 
 - [x] `atob` and `btoa` with forgiving-base64 decoding and WebIDL string conversion; invalid input throws a
       `TypeError`, since there is no `DOMException`.
-- [x] `crypto.randomUUID()` and `crypto.getRandomValues(uint8Array)`.
+- [x] `crypto.randomUUID()` and `crypto.getRandomValues(typedArray)` for the integer kinds.
 - [x] `structuredClone(value)` deep-copies primitives, plain objects (own enumerable string keys onto a plain object;
       the prototype is not kept), arrays (holes and extra keys kept), Map, Set, Date, RegExp (`lastIndex` reset to 0),
-      ArrayBuffer, Uint8Array, DataView (each buffer copied once, so views keep sharing it), and errors (standard `name`, `message`, `cause`, and `stack`; other names become `Error`, extra
+      ArrayBuffer, typed arrays, DataView (each buffer copied once, so views keep sharing it), and errors (standard `name`, `message`, `cause`, and `stack`; other names become `Error`, extra
       fields drop). Shared references stay shared in the copy, and the copy is extensible even when the source was
       frozen. Functions, symbols, promises, iterators, URL, Headers, and host references cannot be cloned; without a
       `DOMException`, the failure is a `TypeError` whose message starts with `DataCloneError:`.
 - [x] `TextEncoder` and `TextDecoder` for UTF-8 only: any other label is a `RangeError`. `TextDecoder` accepts the
-      `fatal` and `ignoreBOM` options. `decode` takes an ArrayBuffer, a Uint8Array or a DataView; `decode(chunk, { stream: true })` accepts incremental input;
+      `fatal` and `ignoreBOM` options. `decode` takes an ArrayBuffer, a typed array or a DataView; `decode(chunk, { stream: true })` accepts incremental input;
       `decode()` flushes the stream. `encodeInto(text, bytes)` returns `{ read, written }`.
 - [x] `new Headers()` from records, synchronous iterables of pairs, and Headers, wrapping the host's `Headers`: names
       fold to lowercase, values are normalized and combined, and invalid names or values throw a `TypeError`.
@@ -746,13 +788,16 @@ method works on it, and its text conversions default to UTF-8.
 
 ## Host functions
 
-Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.namespace`, given to `Runtime.make` as
-`globals` (plain objects of them nest). Nothing is exposed unless a host provides it.
+Host functions a host opts in through `Host.fn`, `Host.getter`, `Host.durableFn`, and `Host.namespace`, given to
+`Runtime.make` as `globals` (plain objects of them nest). Nothing is exposed unless a host provides it.
 
 - [x] Each host function is callable, run with `this` undefined, and constructible only when marked `constructible`.
       Host functions may carry own properties (`properties` on `Host.fn` and `Host.durableFn`, or own enumerable
       properties on plain host functions) so one global or returned handle can be both callable and expose members.
       The program sees the function's own `name` and `length`, or those of `source` when given.
+- [x] `Host.getter(f, options)` attaches a lazy, getter-only property on a host object or `properties` record; `f(call)`
+      runs only when read and may return a plain value, a Promise, or an Effect (blocking the property read until it
+      settles). Results cross through the normal host boundary, and getters on host globals survive suspend/resume.
 - [x] `Host.namespace` is a lazy tree: `keys(path)` answers `Object.keys` and `for...in`, and `resolve(path)` gives
       the function a call reaches or a failure the call throws.
 - [x] A call's `type`: `sync` blocks the program until the function (or the Promise it returns) completes; `async`
@@ -762,7 +807,7 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
       is queued and kept in the saved call; otherwise a suspend fails while a call is running. `Host.durableFn` keeps
       its work running across a suspend through `start`, `wait`, and `cancel`.
 - [x] `Host.observe(value, { before, after })` (Promise and Effect APIs) hooks a `Host.Fn`, `Host.DurableFn`,
-      `Host.Namespace` or plain JS function: `before` runs before each attempt and its failure stops the call, and
+      `Host.Getter`, `Host.Namespace` or plain JS function: `before` runs before each attempt and its failure stops the call, and
       `after` runs once when the value, Promise, Effect or `HostWork` the function gave has ended (`success`,
       `failure`, `interrupted`), but not while a suspend detaches the call. A durable function's `before` runs once,
       before `start`, and never on a resume; `after` runs when `wait` ends, or when `cancel` ends a real abort that
@@ -778,10 +823,10 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
       has the run's context.
 - [x] Every value crossing in either direction is converted, never shared: plain objects and arrays are copied,
       `Date`, `RegExp`, `URL`, `URLSearchParams`, `Headers`, `Map`, `Set`, and `Uint8Array` become fresh copies with
-      their contents converted (a program `ArrayBuffer`, `Uint8Array` or `DataView` reaches a host function as a `Uint8Array` copy
-      of exactly the bytes it holds or views, a `Buffer` as a `Buffer`; a host `ArrayBuffer` comes in as a
-      `Uint8Array`; other typed arrays cannot come out),
-      errors cross as errors with their name, message, `cause`, and own enumerable data, and a `__proto__` key is
+      their contents converted. Typed arrays keep their kind, including `Buffer`. An `ArrayBuffer` crosses in either
+      direction as a `Uint8Array` by default or as an `ArrayBuffer` with `translate: { arrayBuffers: "preserve" }`.
+      A program `DataView` reaches a host function as a `Uint8Array` copy of exactly the bytes it views.
+      Errors cross as errors with their name, message, `cause`, and own enumerable data, and a `__proto__` key is
       dropped. Functions, generators,
       un-awaited promises, and symbols cannot be passed in; a class instance, a symbol, or a BigInt cannot come out.
 - [x] A host function inside a result becomes a program function whose calls cross the same way, so a result can
@@ -845,11 +890,16 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
       failure sees the identical value, so `a === b` holds after awaiting the same rejected promise twice.
 - [x] Rethrowing an interpreter failure keeps its diagnostic: `catch (e) { throw e }` still reports the original
       kind and source location.
-- [x] A failed run's diagnostic message is what Node prints for an uncaught error, without its source excerpt:
+- [x] A failed run's diagnostic message is what Node prints for an uncaught error, without a source excerpt:
       `name: message` and the stack, whoever raised it, as `err.stack` gives it (`Error: x`, then
       `    at f (<program>:3:3)` lines). A program Error reports its `stack`, so a rethrown one names where it was
       made, as in V8; a `stack` the program replaced is reported as it is, with the throw's line added when it names
-      no frame. A syntax error has one `at <program>:line:col` line, as in QuickJS. Another thrown value reports as
+      no frame. A syntax error has one `at <program>:line:col` line, as in QuickJS, then a blank line and the source
+      there, as Babel shows it: the line before and the error's line, numbered, and a `^` under the column (a line
+      longer than 120 UTF-16 units shows the 120 around the column, with `…` where it is cut, and no line before).
+      Where acorn only says `Unexpected token`, the message names it as V8 does: `Unexpected token '}'`,
+      `Unexpected identifier 'name'`, `Unexpected string`, `Unexpected template string`, `Unexpected number` or
+      `Unexpected end of input`. Another thrown value reports as
       `Uncaught <value>` and the stack of the `throw`, as a browser console does; Node prints only the value, with no
       location. A host function's failure, `Host.fail` included, reports as an `Error` with the stack of the call and
       keeps its `kind`; where Node would show no program frame or the host's own, the call says where the program

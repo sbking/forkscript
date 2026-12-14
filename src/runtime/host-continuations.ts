@@ -3,14 +3,18 @@
 // Kept apart from `execute.ts`, which only stops a run for a handler and hands it the continuation (`Running`).
 
 import { fromJson, type Json } from "../data.js"
+import { inAllocationWorld } from "../world.js"
 import { header, type Snapshot, SnapshotError, stringifyHolding } from "../snapshot/snapshot.js"
 import { type Call, Fn as HostFn, type HostContinuation, HostWork } from "./contract.js"
 import { normalizeError } from "./errors.js"
 import {
+  checkDurableCalls,
   finishExecution,
   instantiate,
   keyOf,
   restoreInto,
+  resumeGlobalObject,
+  savedGlobalObject,
   type Result,
   type Run,
   Running,
@@ -100,9 +104,11 @@ export const runRestoredHostContinuation = async <R>(
   onReady?: () => void,
 ): Promise<Result> => {
   const saw = header(snapshot)
+  if (saw.session !== undefined) throw new SnapshotError("A host continuation cannot restore a session snapshot.")
   const resumed: Setup<R> = {
     ...setup,
     continuationKey: keyOf(setup),
+    globalObject: savedGlobalObject(setup, saw),
     limits: {
       timeoutMs: setup.limits.timeoutMs ?? saw.limits.timeoutMs ?? undefined,
       maxOutputBytes: setup.limits.maxOutputBytes ?? saw.limits.maxOutputBytes ?? undefined,
@@ -151,31 +157,38 @@ const prepareRestored = <R>(
   snapshot: Snapshot,
   action: RestoreAction,
 ): Interpreter<R> => {
-  const fresh = instantiate(resumed, run)
+  const hostNames = new Set<string>()
+  const fresh = instantiate(resumed, run, { hostNames })
   restoreInto(snapshot, fresh.vm)
-  if (action.kind === "resume") {
-    const val =
-      fresh.hosts !== undefined
-        ? fresh.hosts.fromHost(action.value, "continuation.resume", undefined)
-        : fromJson(fresh, (action.value as Json) ?? null)
-    fresh.vm.resumeFromHostEffect(val)
-  } else if (action.kind === "throw") {
-    const errVal =
-      action.error instanceof Error
-        ? action.error
-        : new Throw(
-            fresh.hosts !== undefined
-              ? fresh.hosts.fromHost(action.error, "continuation.throw", undefined)
-              : fromJson(fresh, (action.error as Json) ?? null),
-          )
-    fresh.vm.throwFromHostEffect(errVal)
-  } else {
-    const reasonVal =
-      fresh.hosts !== undefined
-        ? fresh.hosts.fromHost(action.reason, "continuation.abort", undefined)
-        : fromJson(fresh, (action.reason as Json) ?? null)
-    fresh.vm.abortFromHostEffect(reasonVal)
+  checkDurableCalls(fresh)
+  if (resumed.globalObject !== undefined) {
+    resumeGlobalObject(fresh, resumed.globalObject, hostNames, snapshot.header.globalObject !== undefined)
   }
+  inAllocationWorld(fresh.vm.activeWorld, () => {
+    if (action.kind === "resume") {
+      const val =
+        fresh.hosts !== undefined
+          ? fresh.hosts.fromHost(action.value, "continuation.resume", undefined)
+          : fromJson(fresh, (action.value as Json) ?? null)
+      fresh.vm.resumeFromHostEffect(val)
+    } else if (action.kind === "throw") {
+      const errVal =
+        action.error instanceof Error
+          ? action.error
+          : new Throw(
+              fresh.hosts !== undefined
+                ? fresh.hosts.fromHost(action.error, "continuation.throw", undefined)
+                : fromJson(fresh, (action.error as Json) ?? null),
+            )
+      fresh.vm.throwFromHost(errVal)
+    } else {
+      const reasonVal =
+        fresh.hosts !== undefined
+          ? fresh.hosts.fromHost(action.reason, "continuation.abort", undefined)
+          : fromJson(fresh, (action.reason as Json) ?? null)
+      fresh.vm.abortFromHostEffect(reasonVal)
+    }
+  })
   return fresh
 }
 

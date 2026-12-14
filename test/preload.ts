@@ -6,8 +6,7 @@ import { accessorRule, nativeRule } from "../src/runtime/objects.js"
 nativeRule.check = true
 accessorRule.check = true
 
-// Every runtime shares one list of idle runtimes, so a test runs on built-ins earlier tests left clean: a run that
-// could see anything of an earlier one fails the suite somewhere.
+// Stress cross-runtime isolation in tests. Production pools remain scoped to one setup.
 reuseRule.shared = []
 
 if (process.env.FORKSCRIPT_ROUNDTRIP === "1") {

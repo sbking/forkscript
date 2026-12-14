@@ -2,13 +2,13 @@
 # Measures the Rust implementation against the reference (`Runtime.make` from `src/` of this repository) and writes
 # bench/RESULTS.md. Both sides run the programs with the same host global, the `tools` namespace
 # of conformance/reference.ts and conformance/reference.rs.
-# Usage: bash bench/compare.sh. The reference is the repository root; set FORKSCRIPT_REF (or PSYCHOSCRIPT_REF) to another package
+# Usage: bash bench/compare.sh. The reference is the repository root; set FORKSCRIPT_REF (or FORKSCRIPT_REF) to another package
 # directory to override it.
 # Needs bun, cargo, jq, strip and /usr/bin/time; runs on Linux and macOS. Rust columns read "n/a" while the core cannot
 # run a case.
 # ITERATIONS (11), COLD_RUNS (20) and PLUGIN_RUNS (2000) scale the run; CI uses smaller values.
 set -uo pipefail
-REF_OVERRIDE=${FORKSCRIPT_REF:-${PSYCHOSCRIPT_REF:-}}
+REF_OVERRIDE=${FORKSCRIPT_REF:-${FORKSCRIPT_REF:-}}
 [ -n "$REF_OVERRIDE" ] && REF_OVERRIDE=$(cd "$REF_OVERRIDE" && pwd)
 cd "$(dirname "$0")/.."
 REF_PKG=${REF_OVERRIDE:-..}

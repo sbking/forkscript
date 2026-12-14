@@ -97,10 +97,11 @@ export type Snapshot = {
   readonly units: { readonly [hash: string]: Json }
   readonly roots: ReadonlyArray<Encoded>
   readonly records: ReadonlyArray<Record>
+  readonly strings?: ReadonlyArray<string>
 }
 
 export type Header = {
-  /** The build that wrote it: the package version, and a hash of the opcodes, the prelude's bytecode, codecs, and built-ins. */
+  /** The build that wrote it: a hash of the format, the opcodes, the prelude's bytecode, codecs, and built-ins. */
   readonly build: string
   /**
    * A hash of the host's globals (their names, the namespaces among them, and the host functions with `snapshot`
@@ -114,6 +115,10 @@ export type Header = {
     readonly code: string
     readonly hash: string
     readonly bytecode: string
+    /** Present and `true` when this source was compiled in erasable TypeScript mode; omitted for plain JS. */
+    readonly typescript?: boolean
+    /** Outer top-level bindings referenced when this session cell compiled; absent for single-run snapshots. */
+    readonly outer?: ReadonlyArray<readonly [string, "var" | "let" | "const" | "function" | "class"]>
   }>
   readonly limits: {
     readonly timeoutMs: number | null
@@ -125,6 +130,21 @@ export type Header = {
   readonly budget: { readonly activeMs: number }
   /** The host's own state for the run (`run.metadata`), given back on resume. */
   readonly metadata: Json
+  /**
+   * The runtime's `globalObject` when it had one: its name and `undeclaredAssignment`, which a restoring runtime takes
+   * when it has none and must match when it has one.
+   */
+  readonly globalObject?: { readonly name: string; readonly undeclaredAssignment: "throw" | "create" }
+  /** Present only on session snapshots (`runtime.experimental.session`). */
+  readonly session?: {
+    readonly nextSource: number
+    /** Present when the snapshot holds a suspended in-flight session cell. */
+    readonly suspended?: true
+    /** The run ids of the suspended cells, on a suspended session snapshot. */
+    readonly runIds?: ReadonlyArray<string>
+    /** Every `SessionStore` key the snapshot references, so a host can keep those blobs without reading the records. */
+    readonly storeKeys?: ReadonlyArray<string>
+  }
 }
 
 export type SnapshotHeader = Header
@@ -164,6 +184,9 @@ const array = (value: unknown, what: string): ReadonlyArray<unknown> =>
 const string = (value: unknown, what: string): string =>
   typeof value === "string" ? value : fail(`${what} is not text.`)
 
+const boolean = (value: unknown, what: string): boolean =>
+  typeof value === "boolean" ? value : fail(`${what} is not a boolean.`)
+
 const number = (value: unknown, what: string): number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fail(`${what} is not a number.`)
 
@@ -183,6 +206,23 @@ const depth = (value: unknown): number =>
 /** A saved state's header, checked in full, before anything is restored. */
 export const header = (saved: unknown): Header => validate(saved).header
 
+const BINDING_KINDS = new Set(["var", "let", "const", "function", "class"])
+
+const bindingKind = (value: unknown): "var" | "let" | "const" | "function" | "class" =>
+  typeof value === "string" && BINDING_KINDS.has(value)
+    ? (value as "var" | "let" | "const" | "function" | "class")
+    : fail(`unknown binding kind ${String(value)}.`)
+
+const nonNegativeInt = (value: unknown, what: string): number =>
+  Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) : fail(`${what} is not a non-negative integer.`)
+
+const outerBindings = (value: unknown): ReadonlyArray<readonly [string, "var" | "let" | "const" | "function" | "class"]> =>
+  array(value, "a source's outer bindings").map((entry) => {
+    const pair = array(entry, "an outer binding")
+    if (pair.length !== 2) fail("an outer binding must be a [name, kind] pair.")
+    return [string(pair[0], "an outer binding name"), bindingKind(pair[1])] as const
+  })
+
 // The header is checked in full; records are checked as they are decoded.
 export const validate = (saved: unknown): Snapshot => {
   const root = object(saved, "the snapshot")
@@ -190,17 +230,43 @@ export const validate = (saved: unknown): Snapshot => {
   const header = object(root.header, "the header")
   const limits = object(header.limits, "the limits")
   const budget = object(header.budget, "the budget")
+  const session =
+    header.session === undefined
+      ? undefined
+      : (() => {
+          const raw = object(header.session, "the session header")
+          if (raw.suspended !== undefined && raw.suspended !== true) fail("session.suspended must be true when present.")
+          return {
+            nextSource: nonNegativeInt(raw.nextSource, "session.nextSource"),
+            ...(raw.suspended === true ? { suspended: true as const } : {}),
+          }
+        })()
+  const globalObject =
+    header.globalObject === undefined
+      ? undefined
+      : (() => {
+          const raw = object(header.globalObject, "the global object")
+          const name = string(raw.name, "globalObject.name")
+          if (!/^[A-Za-z_$][\w$]*$/.test(name)) fail("globalObject.name is not an identifier.")
+          if (raw.undeclaredAssignment !== "throw" && raw.undeclaredAssignment !== "create") {
+            fail('globalObject.undeclaredAssignment is not "throw" or "create".')
+          }
+          return { name, undeclaredAssignment: raw.undeclaredAssignment as "throw" | "create" }
+        })()
   const checked: Header = {
     build: string(header.build, "the build"),
     hosts: string(header.hosts, "the host globals"),
     runId: string(header.runId, "the run id"),
     sources: array(header.sources, "the sources").map((item) => {
       const source = object(item, "a source")
+      if (session !== undefined && source.outer === undefined) fail("a session source is missing outer bindings.")
       return {
         id: string(source.id, "a source id"),
         code: string(source.code, "a source"),
         hash: string(source.hash, "a source hash"),
         bytecode: string(source.bytecode, "a bytecode hash"),
+        ...(source.typescript === undefined ? {} : { typescript: boolean(source.typescript, "a source typescript flag") }),
+        ...(source.outer === undefined ? {} : { outer: outerBindings(source.outer) }),
       }
     }),
     limits: {
@@ -210,15 +276,22 @@ export const validate = (saved: unknown): Snapshot => {
     },
     budget: { activeMs: number(budget.activeMs, "the active time") },
     metadata: json(header.metadata, "the metadata"),
+    ...(globalObject === undefined ? {} : { globalObject }),
+    ...(session === undefined ? {} : { session }),
   }
   const roots = array(root.roots, "the roots")
-  if (roots.length < 3) fail("there are fewer than three roots.")
+  if (roots.length < (session === undefined ? 3 : session.suspended ? 6 : 5)) fail("there are too few roots.")
+  const strings =
+    root.strings === undefined
+      ? undefined
+      : array(root.strings, "the string table").map((item) => string(item, "an interned string"))
   return {
     format: FORMAT,
     header: checked,
     units: object(root.units, "the imported units") as Snapshot["units"],
     roots: roots as ReadonlyArray<Encoded>,
     records: array(root.records, "the records") as ReadonlyArray<Record>,
+    ...(strings === undefined ? {} : { strings }),
   }
 }
 

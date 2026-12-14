@@ -175,6 +175,12 @@ declare const triple: (n: number) => Promise<number>
   export function readFile(path: URL, encoding: "utf8"): Promise<string>
 }
 `,
+  // Emit inferred wrappers without a local Runtime import. Their declarations have to name Result publicly.
+  "wrappers.ts": `import { ForkScript, type ForkProgram } from "forkscript/sdk"
+import { ForkScript as EffectForkScript } from "forkscript/effect"
+export const run = (source: ForkProgram<{ n: number }>) => ForkScript.make().execute(source)
+export const task = (source: string) => EffectForkScript.make().execute(source)
+`,
   // A host file naming a guest global without importing it: an error, since only guest files opt into them.
   "leak.ts": `import { ForkScript } from "forkscript"
 ForkScript.make()
@@ -185,9 +191,9 @@ export const leaked = Fx.perform("Nope")
 const tsconfig = (files: ReadonlyArray<string>, extra: Record<string, unknown> = {}) =>
   JSON.stringify({
     compilerOptions: {
+      noEmit: true,
       ...extra,
       strict: true,
-      noEmit: true,
       target: "ESNext",
       module: "NodeNext",
       moduleResolution: "NodeNext",
@@ -216,6 +222,11 @@ const typecheck = async (consumer: string) => {
   }
   await $`${tsc} -p tsconfig.guests.json`.cwd(consumer)
   await $`${tsc} -p tsconfig.host.json`.cwd(consumer)
+  await Bun.write(
+    path.join(consumer, "tsconfig.wrappers.json"),
+    tsconfig(["wrappers.ts"], { noEmit: false, declaration: true, emitDeclarationOnly: true }),
+  )
+  await $`${tsc} -p tsconfig.wrappers.json`.cwd(consumer)
   const leak = await $`${tsc} -p tsconfig.leak.json`.cwd(consumer).nothrow().quiet()
   if (leak.exitCode === 0 || !leak.stdout.toString().includes("Cannot find name 'Fx'")) {
     throw new Error(`A host file reached the guest Fx global without opting in:\n${leak.stdout}${leak.stderr}`)

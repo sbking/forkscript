@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### PsychoScript v0.20.0 integration
+
+- Integrated upstream `0dec2e31`, including the Rust 0.9.0 core. Future syncs merge a reviewed `upstream/dev` revision as the second parent of the fork tip. ForkScript release numbers remain independent.
+- The TypeScript engine now parses erasable TypeScript directly with Acorn and preserves original source positions. It supports persistent experimental sessions with cell suspension, idle saves, restoration and lazy loading. The SDK defaults to TypeScript and the low-level runtime defaults to JavaScript.
+- The root package exports the `Result` type so libraries can emit declarations for inferred wrappers around either runtime.
+- Transparent Rust round trips keep the original worker handoff deadline. A pending host call can no longer prevent cancellation of a busy loop by repeatedly blocking checkpoints.
+- Both engines support all twelve typed arrays. Views of one backing store stay aliased across captures. A suspended `Array.fromAsync` mapper now resumes with a separate result and cursor in each shot, including with `isolate: false`.
+- Rust path dependencies move from `rust/crates/forkscript` to `rust/crates/psychoscript`. The crate name remains `forkscript`. The default features are `compiler`, `locale` and `preserve-order`. With no defaults, the crate loads precompiled modules only. The Rust compiler continues to accept JavaScript.
+- Typed array callbacks use the internal length. `join` converts object separators before reading elements. In Rust, `ArrayBuffer` and typed array constructors honor object conversions and callable iterables.
+- **Rust source compatibility.** Construct `Limits` with `..Limits::default()` to include the new result, step, allocation and name limits. Update exhaustive matches for the new `DiagnosticKind` and `TranslateFunctions` variants. `HostValue` is now non-exhaustive and includes host tokens and labeled values.
+- Rust uses compact slots, shapes, inline strings and instructions. The collector bounds incremental work for generator state, dense dictionaries and trail entries. Root scans remain separate.
+- **Persistence change.** Rust snapshots now use format 8 for ordinary state and 9 for labeled state. Guest continuations use format 3. TypeScript uses snapshot 5 and compiler 8. Both engines retain separate v2 host and guest envelope domains. Finish old work on its original build and regenerate precompiled modules for the new build.
+
 ## [0.2.0-alpha.1] - 2026-12-04
 
 ### Re-anchored on PsychoScript `0.2.1` (`cd8bc92`)

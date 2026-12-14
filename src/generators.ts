@@ -323,13 +323,14 @@ export const execAwait = (vm: Vm, frame: Frame, a: number, pc: number, sp: numbe
   }
   vm.countFrames(cut, -1)
   const root = cut[0]!
-  const result: Value =
+  const resolving =
     root.mode === Mode.ASYNC || root.mode === Mode.REJECT_ONLY
-      ? (root.target as Resolving).promise
+      ? (root.target as Resolving)
       : root.mode === Mode.GENERATOR
-        ? nextRequest(root.target as GeneratorObj, root.pending)?.resolving.promise
+        ? nextRequest(root.target as GeneratorObj, root.pending)?.resolving
         : undefined
-  const handlerEnv = captureHandlerEnv(vm, vm.frames.length, result instanceof PromiseObj ? result : undefined)
+  const result = resolving?.promise
+  const handlerEnv = captureHandlerEnv(vm, vm.frames.length, resolving)
   // An async frame of a continuation `k.abort()` is unwinding suspended in a `finally`: the barrier defers the guards'
   // `onAbort` hooks until its promise settles (see `handleAbortBarrierReturn`).
   if (vm.abortDepth > 0 && root.mode === Mode.ASYNC && result instanceof PromiseObj) {

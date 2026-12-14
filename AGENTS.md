@@ -5,11 +5,18 @@
 This repository contains only the ForkScript language, VMs, SDK, and tooling (no `website/`, `gpu/`, or `mobile/` trees):
 
 - `src/`: reference TypeScript compiler, bytecode VM, standard library, snapshots, algebraic effects / CoW worlds, Promise API (`forkscript`), typed SDK (`forkscript/sdk`), opt-in guest ambient types (`forkscript/globals`), and optional Effect adapter (`src/effect/`, `forkscript/effect`).
-- `packages/content-mapper/`: `@forkscript/content-mapper`, the TypeScript 7.1 content mapper and runtime loaders (Bun, Node 24+, Vite) for `.fork` guest files (zero dependencies; built with `bun run build` inside that package). Its scanner mirrors `src/typescript.ts`'s tokenizer and statement rules — change both together.
-- `rust/`: pure-Rust embeddable VM workspace (`crates/forkscript`, `bench`, `test262`, `conformance/`), held to parity with `src/` via conformance recordings and the shared effects differential corpus. See `rust/README.md` and `rust/AGENTS.md` for Rust-specific invariants and gates.
+- `packages/content-mapper/`: `@forkscript/content-mapper`, the TypeScript 7.1 content mapper and runtime loaders (Bun, Node 24+, Vite) for `.fork` guest files (zero dependencies; built with `bun run build` inside that package). Its standalone scanner locates spans for the editor. The VM parses the original source independently with the Acorn extension in `src/compiler/typescript.ts`. Verify both with original-source fixtures.
+- `rust/`: pure-Rust embeddable VM workspace (`crates/psychoscript`, `bench`, `test262`, `conformance/`), held to parity with `src/` via conformance recordings and the shared effects differential corpus. See `rust/README.md` and `rust/AGENTS.md` for Rust-specific invariants and gates.
 - `examples/`: runnable TypeScript examples verified with `bun run examples/verify.ts`.
 - `perf/`: Strobe benchmark definitions (`perf/rust.bench.ts`).
 - `script/`: build, tarball/README verification (`script/pack.ts`), prelude bytecode generation (`script/prelude.ts`), benchmarks, and test262 sync helpers.
+
+## Upstream sync
+
+1. Pin the fork tip, the last accepted upstream second parent and a reviewed tag on `upstream/dev`. Check ancestry and inspect the full upstream delta, including newly added paths.
+2. Integrate on a separate branch. Keep the upstream core directory `rust/crates/psychoscript`, Cargo and npm identity `forkscript`, the mapper and the private `bench` and `test262` crates. Exclude the website, std, mobile, GPU, vendor patches and upstream release workflows.
+3. Reconcile effect dispatch and unwind, first writes and aliasing, async ownership, GC roots, snapshots, source modes and host adapters against both parents. Check generated assets, licenses and actual archives. Preserve the frozen corpus and account for every skip and wire-format change.
+4. After verification, land the exact tested tree on `master` as a two-parent merge, fork tip first and the pinned upstream commit second. Verify the parents, tree, merge base and a clean checkout. Record the accepted pin and compatibility changes in the changelog. Keep publication separate.
 
 ## Core conventions
 
@@ -18,7 +25,8 @@ This repository contains only the ForkScript language, VMs, SDK, and tooling (no
 - VM code works on `Value`, not `unknown`. Only `src/effect/` imports `effect` (an optional peer dependency).
 - After changing `src/prelude/` or opcodes, run `bun run script/prelude.ts` and commit `src/prelude/bytecode.json`.
 - Keep `README.md`, `rust/README.md`, `CHANGELOG.md`, and `interpreter-support.md` in step with behavior changes.
-- Keep `test/differential-effects-corpus.json` passing on both the TypeScript oracle (`test/differential-effects.test.ts`) and Rust (`rust/crates/forkscript/tests/differential_effects.rs`).
+- For changes to branching, scheduling or durable calls, [replay the independent model](script/differential/README.md) on both engines and compare host journals across eager and faulted cell sessions.
+- Keep `test/differential-effects-corpus.json` passing on both the TypeScript oracle (`test/differential-effects.test.ts`) and Rust (`rust/crates/psychoscript/tests/differential_effects.rs`).
 
 ## Build & test commands
 
@@ -37,17 +45,22 @@ bun run examples/verify.ts
 bun run check                        # typecheck + test + test:roundtrip + pack + test:content-mapper
 ```
 
-- `test262`: sync with `bun run script/sync-test262.ts <checkout>` at the revision in `test/test262/manifest.json`, then `bun test test/test262.test.ts`. Update `skipped.txt` with `bun run script/test262-report.ts --write`.
+- `test262`: sync with `bun run script/sync-test262.ts <checkout>` at the revision in `test/test262/manifest.json`, then `bun test test/test262.test.ts`. Inspect changed pass and skip lists individually before updating expectations.
 
 ### Rust (run from `rust/`)
 
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p forkscript --features labels --all-targets -- -D warnings
 cargo clippy --locked -p forkscript --no-default-features --all-targets -- -D warnings
 cargo clippy --locked --target wasm32-unknown-unknown -p forkscript --all-targets -- -D warnings
+cargo check --locked -p forkscript --target wasm32-unknown-unknown --no-default-features
 cargo test --locked --workspace
-cargo test --locked -p forkscript --no-default-features --test locale_fallback
+cargo test --release --locked --workspace
+cargo test --locked -p forkscript --features labels --test labels
+cargo test --locked -p forkscript --no-default-features --test no_compiler
+cargo test --locked -p forkscript --no-default-features --features compiler,preserve-order --test locale_fallback
 cargo test --locked -p forkscript --test readme
 FORKSCRIPT_ROUNDTRIP=1 cargo test --locked -p forkscript-bench --test conformance
 FORKSCRIPT_ROUNDTRIP=1 cargo test --locked -p forkscript --test effects

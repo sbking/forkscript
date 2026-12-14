@@ -6,7 +6,7 @@
 #   bash rust/scripts/callgrind-gate.sh [options]
 #
 # Options:
-#   --base <ref|DIR>      Base git ref or directory (default: origin/dev)
+#   --base <ref|DIR>      Base git ref or directory (default: origin/master)
 #   --head <ref|DIR>      Head git ref or directory (default: .)
 #   --extra <slugs>       Comma-separated extra bench slugs (e.g. plain-fill,typed-fill)
 #   --max-pct <float>     Max allowed Ir increase % on standard programs (default: 0.1)
@@ -18,7 +18,7 @@
 #   VALGRIND_LIB          Optional VALGRIND_LIB passed through env -i to valgrind
 set -euo pipefail
 
-BASE="origin/dev"
+BASE="origin/master"
 HEAD="."
 MAX_PCT="0.1"
 ITERATIONS="1"
@@ -240,7 +240,7 @@ prepare_side() {
   fi
   local sha short_sha
   sha=$(git -C "$REPO_ROOT" rev-parse --verify --quiet "${spec}^{commit}" 2>/dev/null) ||
-    die "cannot resolve --$side ref '$spec' (if remote, try 'git fetch origin dev')"
+    die "cannot resolve --$side ref '$spec' (if remote, try 'git fetch origin master')"
   short_sha=$(git -C "$REPO_ROOT" rev-parse --short "$sha")
   local wt="$TMP/wt-$side"
   git -C "$REPO_ROOT" worktree add --quiet --detach "$wt" "$sha"

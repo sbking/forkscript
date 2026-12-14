@@ -12,6 +12,8 @@ import {
   Arguments,
   Arr,
   ArrayBufferObj,
+  hostKind,
+  TypedArrayObj,
   DataViewObj,
   BoundFn,
   Bytes,
@@ -820,7 +822,11 @@ export const cloneWorldGraph = (
         // A generator is the program's object, shared like any other, so every reference to it (a local, a property)
         // is still the one generator in each shot. What is a shot's own about it are the requests pending when it was
         // captured: a running body's frame and a pending `return`'s reaction carry copies of them (`clonePending`).
-        const control = val instanceof PromiseObj || val instanceof Resolver || val instanceof DelimitedSchedulerObj
+        // The implicit for-await adapter owns a cursor. Each shot advances its own copy even
+        // when the underlying iterable and the mapper's other guest objects stay shared.
+        const control =
+          val instanceof PromiseObj || val instanceof Resolver ||
+          val instanceof DelimitedSchedulerObj || val instanceof AsyncFromSyncIterator
         // A native loop's own working state is the shot's own too, like its frame (see `eachLoopState`).
         const own = control || loopState.has(val)
         if (!(own ? inControl(val.world) : inWorld(val.world))) return val
@@ -1024,34 +1030,18 @@ export const cloneWorldGraph = (
         copyObjProps(obj, copy)
         return copy
       }
-      if (obj instanceof BufferObj) {
-        let copy: BufferObj
-        if (obj.buffer !== undefined) {
-          const clonedBuf = cloneBuffer(obj.buffer)
-          copy = new BufferObj(
-            baseProto,
-            new Uint8Array(clonedBuf.data, obj.bytes.byteOffset, obj.bytes.byteLength),
-            clonedBuf,
-          )
-        } else {
-          copy = new BufferObj(baseProto, obj.bytes.slice())
-        }
-        memo.set(obj, copy)
-        copyObjProps(obj, copy)
-        return copy
-      }
-      if (obj instanceof Bytes) {
-        let copy: Bytes
-        if (obj.buffer !== undefined) {
-          const clonedBuf = cloneBuffer(obj.buffer)
-          copy = new Bytes(
-            baseProto,
-            new Uint8Array(clonedBuf.data, obj.bytes.byteOffset, obj.bytes.byteLength),
-            clonedBuf,
-          )
-        } else {
-          copy = new Bytes(baseProto, obj.bytes.slice())
-        }
+      if (obj instanceof TypedArrayObj) {
+        // Views share the memoized buffer, even when that buffer lives outside this shot. A bufferless
+        // view owns its entire allocation. Copy the raw bits, including floating-point NaN payloads.
+        const buffer = obj.buffer === undefined ? undefined : cloneBuffer(obj.buffer)
+        const storage = buffer?.data ?? obj.memory.slice(0)
+        const { byteOffset, length } = obj.array
+        const copy =
+          obj instanceof BufferObj
+            ? new BufferObj(baseProto, new Uint8Array(storage, byteOffset, length), buffer)
+            : obj instanceof Bytes
+              ? new Bytes(baseProto, new Uint8Array(storage, byteOffset, length), buffer)
+              : new TypedArrayObj(baseProto, new (hostKind(obj.tag))(storage, byteOffset, length), buffer)
         memo.set(obj, copy)
         copyObjProps(obj, copy)
         return copy
@@ -1244,12 +1234,27 @@ export const cloneWorldGraph = (
       return copy
     }
 
+    // Cell ids are local to a session. An imported, untagged job joins the receiving cell. Numeric
+    // ids in a donor must never happen to select a same-numbered cell in this VM.
+    const tagOf = (work: Job | Reaction): number | undefined => {
+      if (importing) {
+        if (work.tag !== undefined) throw new SnapshotError("A portable continuation cannot carry a session cell tag.")
+        return vm.activeTag
+      }
+      if (work.tag !== undefined && work.tag !== vm.activeTag) {
+        throw typeError("A continuation cannot take over pending work from another session cell.")
+      }
+      return work.tag
+    }
+
     // A reaction's copy starts out holding the original's parts, goes in the memo, and is filled in afterwards (see
     // `fill`), so a promise chain that reaches the reaction again (through its derived promise, say) finds this copy.
     const cloneReaction = (r: Reaction): Reaction => {
       const existing = memo.get(r)
       if (existing !== undefined) return existing as Reaction
       const copy = { ...r } as Reaction & Record<string, unknown>
+      const tag = tagOf(r)
+      if (tag !== undefined) copy.tag = tag
       memo.set(r, copy)
       fill(() => {
         switch (r.kind) {
@@ -1269,7 +1274,7 @@ export const cloneWorldGraph = (
                 }
                 sink.park(
                   frames[0],
-                  { promise: cloneValue(info.promise), node: info.node, result: cloneValue(info.result) },
+                  { ...info, promise: cloneValue(info.promise), result: cloneValue(info.result) },
                   template,
                 )
               }
@@ -1376,9 +1381,14 @@ export const cloneWorldGraph = (
     }
 
     const cloneJob = (job: Job): Job => {
+      const tag = tagOf(job)
+      const owner = tag === undefined ? {} : { tag }
       switch (job.kind) {
+        case "cell":
+          throw new SnapshotError("A session root cannot belong to a delimited queue.")
         case "reaction":
           return {
+            ...owner,
             kind: "reaction",
             reaction: cloneReaction(job.reaction),
             settled: job.settled.ok
@@ -1387,7 +1397,8 @@ export const cloneWorldGraph = (
           }
         case "thenable":
           return {
-            kind: "thenable",
+            ...owner,
+            kind: job.kind,
             promise: cloneValue(job.promise),
             thenable: cloneValue(job.thenable),
             then: cloneValue(job.then),
@@ -1395,7 +1406,8 @@ export const cloneWorldGraph = (
           }
         case "thenable-get":
           return {
-            kind: "thenable-get",
+            ...owner,
+            kind: job.kind,
             promise: cloneValue(job.promise),
             thenable: cloneValue(job.thenable),
             ...(job.handlerEnv !== undefined ? { handlerEnv: cloneValue(job.handlerEnv) } : {}),
@@ -1457,7 +1469,7 @@ export const cloneWorldGraph = (
 export const captureHandlerEnv = (
   vm: Vm,
   endExclusive: number,
-  innerPromise: PromiseObj | undefined,
+  inner: Resolving | undefined,
 ): HandlerEnv | undefined => {
   if (vm.handlerDepth === 0) return undefined
   let env: HandlerEnv | undefined = undefined
@@ -1465,7 +1477,9 @@ export const captureHandlerEnv = (
     const f = vm.frames[i]!
     if (f.mode === Mode.HANDLE) {
       const t = f.target as HandlerTarget
-      env = new HandlerEnv(t.spec, t.worldId, env, t.asyncSettling, t.asyncInner ?? innerPromise)
+      // A synchronous body can return an async call directly. Its caller is gone on wake,
+      // so a later operation clause must settle that call when there is no outer answer.
+      env = new HandlerEnv(t.spec, t.worldId, env, t.asyncSettling ?? inner, t.asyncInner ?? inner?.promise)
     }
   }
   return env
@@ -1886,6 +1900,15 @@ const findClause = (
   return { index: -1, matched: undefined }
 }
 
+// A full host continuation captures one whole VM. A session also owns its other cells and its
+// backing store, neither of which can be handed to the handler. Refuse before crossing arguments
+// (which can run guest getters) and on the VM-internal perform path. Guest and tail handlers still work.
+const checkHostCapture = (vm: Vm, name: string, site: AstNode | undefined): void => {
+  if (vm.sessionCells !== undefined) {
+    throw typeError(`Host.fx '${name}' cannot capture a persistent session. Use a guest handler or a tail host effect.`, site)
+  }
+}
+
 /**
  * What a perform built-in (`Fx.perform`, `$PerformTuple`) called as `callee(...values)` answers. A perform that
  * reaches a full `Host.fx` handler (a named op no handler on the stack takes) crosses its argument to the host
@@ -1905,6 +1928,7 @@ const performPush = (
   if (hostHandlers.size > 0 && vm.ctx.hosts !== undefined) {
     const op = resolveOpArg(opVal)
     if (op.named && hostHandlers.has(op.name) && findClause(vm, op).index < 0) {
+      checkHostCapture(vm, op.name, site)
       const crossed = vm.hosts.crossEffectArg(unwrapHostArg(arg, isTuple), `effect:${op.name}`, callee as Value, values, site)
       if (crossed instanceof Prefetch) return crossed
       if (crossed === ENTERED) return crossed as unknown as NativeResult
@@ -1934,6 +1958,7 @@ const execPerform = (
       const hostArg = unwrapHostArg(arg, isTuple)
       const fullHostHandler = vm.ctx.hostEffectHandlers.get(op.name)
       if (fullHostHandler !== undefined) {
+        checkHostCapture(vm, op.name, site)
         // Crossed already by the perform built-in (`performPush`); a perform the VM made itself crosses here, and its
         // argument must be one that crosses at once.
         const hostValue =
@@ -2594,7 +2619,10 @@ export const serializeContinuation = (vm: Vm, k: ContinuationObj): Uint8Array =>
     return [uHash, code.index] as const
   }
 
+  const blocking: Array<string> = []
   const encoded = encode([k], {
+    internStrings: false,
+    blocking,
     nameOf: (value) => names.nameOf(value),
     unchanged: () => true,
     anchorOf: () => undefined,
@@ -2606,6 +2634,9 @@ export const serializeContinuation = (vm: Vm, k: ContinuationObj): Uint8Array =>
     external: (value): Json | undefined => {
       if (value === HOLE) return "hole"
       if (value === vm.scheduler) return "sched"
+      if (typeof value === "object" && "kind" in value && "tag" in value && typeof value.tag === "number") {
+        throw typeError("A portable continuation cannot carry pending work bound to a session cell.")
+      }
       if (typeof value === "symbol" || value instanceof Obj) return undefined
       if (value instanceof Code) {
         if (value.source.id === "@prelude" || value.source.id === "@vm-internal") {
@@ -2623,6 +2654,11 @@ export const serializeContinuation = (vm: Vm, k: ContinuationObj): Uint8Array =>
     },
   })
 
+  if (blocking.length > 0) {
+    throw typeError(
+      `Cannot serialize continuation for '${k.opName}' while it holds a response from ${[...new Set(blocking)].join(", ")} whose body is still live.`,
+    )
+  }
   if (encoded.records.length > MAX_CONTINUATION_RECORDS) {
     throw rangeError(
       `Continuation for '${k.opName}' holds ${encoded.records.length} objects; at most ${MAX_CONTINUATION_RECORDS} can be serialized.`,

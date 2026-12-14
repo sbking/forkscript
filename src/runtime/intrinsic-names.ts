@@ -56,7 +56,15 @@ export class IntrinsicNames {
         // In name order, as the globals are: which path names a value two of them reach does not depend on the order
         // the host happened to add properties in.
         const named: Array<readonly [string, Value]> = []
-        for (const [key, slot] of item.props) if ("value" in slot) named.push([member(base, key), slot.value])
+        for (const [key, slot] of item.props) {
+          const path = member(base, key)
+          if ("value" in slot) named.push([path, slot.value])
+          else {
+            named.push([path + "[[Get]]", accessorFunction(slot.get)])
+            named.push([path + "[[Set]]", accessorFunction(slot.set)])
+          }
+        }
+        if (item instanceof Arr) item.items.forEach((element, at) => named.push([member(base, String(at)), element]))
         named.sort(byName)
         for (const [path, value] of named) visit(value, () => path)
         if (item.proto !== null) visit(item.proto, () => member(base, prototypeKey))
@@ -221,11 +229,11 @@ const symbolNames = new Map<symbol, string>([
   [prototypeKey, ".[[Prototype]]"],
 ])
 
-/** How a program reads `key` from `base`: `base.key`, or `base["key"]` for a key that isn't a name. */
 /** Orders `[name, value]` pairs by name, by UTF-16 code units (the same in every JavaScript runtime). */
 const byName = (a: readonly [string, unknown], b: readonly [string, unknown]): number =>
   a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0
 
+/** How a program reads `key` from `base`: `base.key`, or `base["key"]` for a key that isn't a name. */
 export const member = (base: string, key: string | symbol): string => {
   if (typeof key === "symbol") return `${base}${symbolNames.get(key) ?? `[${String(key)}]`}`
   return /^[A-Za-z_$][\w$]*$/.test(key) ? `${base}.${key}` : `${base}[${JSON.stringify(key)}]`

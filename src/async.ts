@@ -86,10 +86,14 @@ export class AsyncFromSyncCloseTarget implements SettlingTarget {
   }
 }
 
+const withTag = <T extends object>(item: T, tag: number | undefined): T & { tag?: number } =>
+  tag === undefined ? item : { ...item, tag }
+
 export type Parked = {
   readonly promise: PromiseObj
   readonly node: AstNode | undefined
   readonly result: Value
+  readonly tag?: number
 }
 
 export class VmScheduler {
@@ -105,6 +109,7 @@ export class VmScheduler {
   pending = 0
   nextID = 0
   readonly unhandled = new Map<PromiseObj, Diagnostic>()
+  readonly unhandledTags = new Map<PromiseObj, number>()
   /** Active delimited sub-scheduler when running inside `Fx.runDelimited(...)`. */
   activeDelimited: DelimitedSchedulerObj | undefined = undefined
 
@@ -129,6 +134,7 @@ export class VmScheduler {
   }
 
   then(promise: PromiseObj, reaction: Reaction): void {
+    if (reaction.tag === undefined && this.vm.activeTag !== undefined) reaction.tag = this.vm.activeTag
     let attached = reaction
     if ((reaction.kind === "handler" || reaction.kind === "finally") && reaction.handlerEnv === undefined) {
       const env = captureHandlerEnv(this.vm, this.vm.frames.length, undefined)
@@ -140,9 +146,12 @@ export class VmScheduler {
     if (promise.state === "pending") {
       promise.reactions.push(attached)
     } else {
-      if (promise.state === "rejected") this.unhandled.delete(promise)
+      if (promise.state === "rejected") {
+        this.unhandled.delete(promise)
+        this.unhandledTags.delete(promise)
+      }
       const settled = promise.state === "fulfilled" ? normal(promise.result) : abrupt(promise.result)
-      this.enqueueOwned(attached.owner, { kind: "reaction", reaction: attached, settled })
+      this.queueReaction(attached, settled)
     }
     promise.handled = true
   }
@@ -162,6 +171,13 @@ export class VmScheduler {
     while (target !== undefined && !target.active) target = target.prevDelimited
     if (target !== undefined) target.queue.push(job)
     else this.queue.push(job)
+  }
+
+  private queueReaction(reaction: Reaction, settled: Completion): void {
+    // A promise retained by a sibling can settle after this cell finished or was cancelled.
+    // Its detached jobs must never run against a later cell's bindings or the base run id.
+    if (reaction.tag !== undefined && !this.vm.hosts.cellRunIds.has(reaction.tag)) return
+    this.enqueueOwned(reaction.owner, withTag({ kind: "reaction", reaction, settled }, reaction.tag))
   }
 
   detach(promise: PromiseObj, reaction: Reaction): void {
@@ -191,28 +207,15 @@ export class VmScheduler {
       return
     }
     const then = access(resolution, "then")
-    // A program `then` getter is program code, so it runs in a job of its own (`$vmThenableGet`), under the effect
-    // handlers active here, as a native promise's reactions are.
+    // A program getter and a user-defined then run under the handlers in force at adoption. Neither the
+    // eventual settlement context nor the current main queue determines which cell owns their jobs.
     if (then instanceof GetterCall) {
       const handlerEnv = captureHandlerEnv(this.vm, this.vm.frames.length, undefined)
-      this.enqueue(
-        handlerEnv === undefined
-          ? { kind: "thenable-get", promise, thenable: resolution }
-          : { kind: "thenable-get", promise, thenable: resolution, handlerEnv },
-      )
-      return
+      return this.enqueue({ kind: "thenable-get", promise, thenable: resolution, handlerEnv })
     }
-    if (typeofValue(then) !== "function") {
-      this.settle(promise, normal(resolution))
-      return
-    }
-    // A native promise's `then` runs no program code; any other `then` is a program method, run under these handlers.
+    if (typeofValue(then) !== "function") return this.settle(promise, normal(resolution))
     const handlerEnv = then === this.intrinsicThen ? undefined : captureHandlerEnv(this.vm, this.vm.frames.length, undefined)
-    this.enqueue(
-      handlerEnv === undefined
-        ? { kind: "thenable", promise, thenable: resolution, then }
-        : { kind: "thenable", promise, thenable: resolution, then, handlerEnv },
-    )
+    this.enqueue({ kind: "thenable", promise, thenable: resolution, then, handlerEnv })
   }
 
   settle(promise: PromiseObj, completion: Completion): void {
@@ -228,15 +231,17 @@ export class VmScheduler {
         ...failure,
         message: `Unhandled rejection from an un-awaited promise: ${failure.message}`,
       })
+      if (this.vm.activeTag !== undefined) this.unhandledTags.set(promise, this.vm.activeTag)
     }
     for (const reaction of reactions) {
-      this.enqueueOwned(reaction.owner, { kind: "reaction", reaction, settled: completion })
+      this.queueReaction(reaction, completion)
     }
   }
 
   /** Queues a job made now: in the running delimited sub-scheduler, if there is one, else the main queue. */
   enqueue(job: Job): void {
-    this.enqueueOwned(this.runningDelimited(), job)
+    if (job.kind === "cell") this.queue.push(job)
+    else this.enqueueOwned(this.runningDelimited(), withTag(job, this.vm.activeTag))
   }
 
   dequeue(): Job | undefined {
@@ -267,8 +272,52 @@ export class VmScheduler {
     result: Value,
     handlerEnv?: HandlerEnv | undefined,
   ): void {
-    this.parked.set(frames[0]!, { promise, node, result })
-    this.then(promise, handlerEnv !== undefined ? { kind: "await", frames, handlerEnv } : { kind: "await", frames })
+    this.parked.set(frames[0]!, withTag({ promise, node, result }, this.vm.activeTag))
+    this.then(promise, { kind: "await", frames, handlerEnv })
+  }
+
+  hasJobsFor(tag: number): boolean {
+    for (let i = this.head; i < this.queue.length; i++) {
+      if (this.queue[i]!.tag === tag) return true
+    }
+    return false
+  }
+
+  diagnosticsFor(tag: number): Array<Diagnostic> {
+    const matched: Array<readonly [PromiseObj, Diagnostic]> = []
+    for (const [promise, diagnostic] of this.unhandled) {
+      if (this.unhandledTags.get(promise) !== tag) continue
+      matched.push([promise, diagnostic])
+    }
+    for (const [promise] of matched) {
+      this.unhandled.delete(promise)
+      this.unhandledTags.delete(promise)
+    }
+    return matched.sort(([left], [right]) => left.id - right.id).map(([, diagnostic]) => diagnostic)
+  }
+
+  cancelTag(tag: number): void {
+    for (const [root, parked] of [...this.parked]) {
+      if (parked.tag !== tag) continue
+      const reaction = parked.promise.reactions.find((item) => item.kind === "await" && item.frames[0] === root)
+      if (reaction !== undefined) this.detach(parked.promise, reaction)
+      this.parked.delete(root)
+    }
+    if (this.head < this.queue.length) {
+      const kept: Array<Job> = []
+      for (let i = this.head; i < this.queue.length; i++) {
+        const job = this.queue[i]!
+        if (job.tag !== tag) kept.push(job)
+      }
+      this.queue.length = 0
+      this.head = 0
+      for (const job of kept) this.queue.push(job)
+    }
+    for (const [promise, owner] of [...this.unhandledTags]) {
+      if (owner !== tag) continue
+      this.unhandled.delete(promise)
+      this.unhandledTags.delete(promise)
+    }
   }
 
   stuckAwait(): AstNode | undefined {
@@ -286,6 +335,12 @@ export class VmScheduler {
 
   beginJob(job: Job): void {
     const vm = this.vm
+    vm.setActiveTag(job.tag)
+    if (job.kind === "cell") {
+      vm.depth = 1
+      vm.frames.push(job.frame)
+      return
+    }
     if (job.kind === "thenable-get") {
       const resolving = this.resolving(job.promise)
       const proto = vm.ctx.builtins.Function

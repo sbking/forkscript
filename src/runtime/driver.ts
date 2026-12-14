@@ -12,11 +12,24 @@ import {
   type Reported,
   type Settled,
 } from "./contract.js"
+import type { UnloadedCell } from "../opcodes.js"
+import { SnapshotError } from "../snapshot/snapshot.js"
 import type { HostCall } from "../scheduler.js"
 import { locate } from "./errors.js"
-import { HostFailure, PendingThrow } from "./model.js"
+import { type AstNode, HostFailure, PendingThrow } from "./model.js"
 import type { Vm } from "../vm.js"
 import { abrupt, type Completion, Interruption, normal } from "./signals.js"
+
+/** In-flight work a snapshot cannot hand to a replacement driver. */
+export const blockingCalls = (vm: Vm): Array<{ readonly key: string; readonly path: string }> =>
+  vm
+    .calls()
+    .filter(
+      (call) =>
+        call.holdsFunctions ||
+        (call.status !== "queued" && call.status !== "started" && call.policy !== "idempotent"),
+    )
+    .map((call) => ({ key: call.key, path: call.label }))
 
 /** What `Driver.run` returns once the run was suspended: its state is saved, and the VM stopped. */
 export const SUSPENDED: unique symbol = Symbol("forkscript.suspended")
@@ -35,7 +48,7 @@ export const FINISHING: unique symbol = Symbol("forkscript.finishing")
  * `MessageChannel` message (browsers, where `setTimeout(0)` waits at least 4 ms once nested), else `setTimeout`, else a
  * microtask on timerless hosts.
  */
-const yieldToHost = (): Promise<void> =>
+export const yieldToHost = (): Promise<void> =>
   new Promise((resolve) => {
     if (typeof setImmediate === "function") return void setImmediate(resolve)
     if (typeof MessageChannel === "function") {
@@ -57,8 +70,32 @@ const yieldToHost = (): Promise<void> =>
     void Promise.resolve().then(resolve)
   })
 
+// How long a run of loads the store answers at once may keep the event loop from running (as `Vm`'s slice).
+const FAULT_SLICE_MS = 1
+
+// A group that is still unloaded right after loading it: the session's bindings and the closures holding the group
+// disagree, and loading it again would change nothing.
+export const stillUnloaded = (unloaded: UnloadedCell) =>
+  new SnapshotError(
+    `Loading the session binding${unloaded.names.length === 1 ? "" : "s"} ${unloaded.names.map((name) => `'${name}'`).join(", ")} from the store left ${unloaded.names.length === 1 ? "it" : "them"} unloaded, so the cell can't continue.`,
+  )
+
 /** For tests: `onPark` is called each time a run has nothing to do but wait on host calls in flight. */
 export const parking: { onPark?: () => void } = {}
+
+/** Optional per-cell hooks used when one `Driver` multiplexes concurrent session cells. */
+export type DriverHooks = {
+  readonly contextFor?: (tag: number | undefined) => unknown
+  readonly canLaunch?: (tag: number | undefined) => boolean
+  /** Handles a completed tagged cell; return `true` to keep the driver loop running. */
+  readonly onCellDone?: (tag: number, completion: Completion) => boolean
+  /** Handles a `SnapshotError` or `Interrupted` from faulting an unloaded island; return `true` to keep running. */
+  readonly onCellFaultError?: (tag: number | undefined, error: SnapshotError | Interrupted) => boolean
+  /** Handles an interrupted blocking host call belonging to `tag`; return `true` to keep the driver running. */
+  readonly onCellInterrupted?: (tag: number) => boolean
+  /** Handles a `stuck` stop; return `"wait"` to park or `"stop"` to end the loop. */
+  readonly onStuck?: (node: AstNode | undefined) => "wait" | "stop"
+}
 
 /**
  * Runs the VM (see `Vm`): the only place program execution meets the host. It calls `vm.run` until the program ends,
@@ -88,6 +125,7 @@ export class Driver {
   private cancelled = false
   // Blocking host work interrupted on its own, which interrupts the execution.
   private interrupted = false
+  private done = false
   /** Called at every slice and host stop, before queued calls start: the round-trip test mode swaps the VM. */
   checkpoint: (() => void) | undefined
   /** Called when an unhandled guest `Fx.perform` hits a full `Host.fx((arg, k, call) => ...)` handler. */
@@ -120,7 +158,18 @@ export class Driver {
     public vm: Vm,
     /** The run's opaque context, given to every host call. */
     private readonly context: unknown,
-  ) {
+    private readonly drainJobs = false,
+    private readonly onFault?: (unloaded: UnloadedCell) => void | Promise<void>,
+    private readonly hooks?: DriverHooks,
+  ) {}
+
+  private contextOf(tag: number | undefined): unknown {
+    return this.hooks?.contextFor !== undefined ? this.hooks.contextFor(tag) : this.context
+  }
+
+  /** Wakes a parked driver loop (for example when a new concurrent session cell is queued). */
+  poke(): void {
+    this.wake?.()
   }
 
   /**
@@ -130,67 +179,143 @@ export class Driver {
    * rejects with `Interrupted`.
    */
   async run(): Promise<Completion | typeof SUSPENDED | typeof CANCELLED> {
-    while (true) {
-      if (this.interrupted) throw new Interrupted()
-      if (this.suspending) return SUSPENDED
-      if (this.cancelled) return CANCELLED
-      const stop = this.vm.run()
-      if (stop.kind === "slice") {
-        this.checkpoint?.()
-        await yieldToHost()
-        continue
-      }
-      if (stop.kind === "host") {
-        if (stop.calls.length === 0) {
-          parking.onPark?.()
-          await this.settled()
-          continue
-        }
-        this.checkpoint?.()
-        // Suspended now: the calls stay queued, and start on resume.
-        if (this.suspending) continue
-        for (const handed of stop.calls) this.launch(this.vm.call(handed.id) ?? handed)
-        continue
-      }
-      if (stop.kind === "hostEffect") {
-        if (this.onHostEffect === undefined) {
-          return abrupt(new HostFailure("ExecutionFailure", `No host effect runner registered for '${stop.opName}'.`))
-        }
-        // A suspend asked for after the VM stopped here: the run was saved before the perform, so it is not started.
+    // The group the last fault loaded, until a stop that isn't a fault: a load that left it unloaded faults again at
+    // once, and loading it again would never end.
+    let loaded: UnloadedCell | undefined
+    let yielded = performance.now()
+    try {
+      while (true) {
+        if (this.interrupted) throw new Interrupted()
         if (this.suspending) return SUSPENDED
-        // The handler's call takes the run's next call id before its continuation is captured, so the continuation's
-        // runs count on from it: each call of a `Host.fx` op has a key of its own, and a run resumed from a save made
-        // before this perform gives the same call the same key again.
-        const key = `${this.vm.hosts.runId}:${this.vm.hosts.nextID++}`
-        const controller = new AbortController()
-        this.activeHostEffectController = controller
-        this.activeHostEffect = { op: stop.opName, key }
-        try {
-          const outcome = await this.onHostEffect(stop, controller.signal, key)
-          if (this.cancelled) return CANCELLED
-          if (this.interrupted) throw new Interrupted()
-          if (outcome === FINISHING) continue
-          return outcome
-        } finally {
-          if (this.activeHostEffectController === controller) {
-            this.activeHostEffectController = undefined
-            this.activeHostEffect = undefined
+        if (this.cancelled) return CANCELLED
+        const stop = this.vm.run(this.drainJobs)
+        if (stop.kind !== "fault") loaded = undefined
+        switch (stop.kind) {
+          case "fault": {
+            this.checkpoint?.()
+            if (this.interrupted || this.suspending || this.cancelled) continue
+            if (this.onFault === undefined) {
+              return abrupt(new PendingThrow("Error", "Unloaded session binding cannot be read without a store."))
+            }
+            const unloaded = stop.unloaded
+            try {
+              if (loaded !== undefined && loaded.key === unloaded.key) throw stillUnloaded(unloaded)
+              loaded = unloaded
+              const loading = this.onFault(unloaded)
+              if (loading instanceof Promise) {
+                await new Promise<void>((resolve, reject) => {
+                  this.wake = () => {
+                    if (this.interrupted || this.suspending || this.cancelled) resolve()
+                  }
+                  loading.then(resolve, reject)
+                }).finally(() => {
+                  this.wake = undefined
+                })
+                if (this.interrupted || this.suspending || this.cancelled) continue
+              }
+            } catch (error) {
+              loaded = undefined
+              if (
+                (error instanceof SnapshotError || error instanceof Interrupted) &&
+                this.hooks?.onCellFaultError?.(this.vm.activeTag, error)
+              ) {
+                continue
+              }
+              if (error instanceof Interrupted || error instanceof SnapshotError) throw error
+              if (this.interrupted || this.suspending || this.cancelled) continue
+              this.vm.throwFromHost(new PendingThrow("Error", error instanceof Error ? error.message : String(error)))
+            }
+            // Loads a store answers at once, or with a promise that settles in microtasks (an `async` wrapper over a
+            // synchronous database), never reach the event loop, so timeouts and aborts couldn't fire: yield once a slice's
+            // worth of time has gone by since the last real yield.
+            if (performance.now() - yielded >= FAULT_SLICE_MS) {
+              await yieldToHost()
+              yielded = performance.now()
+            }
+            continue
+          }
+          case "slice":
+            this.checkpoint?.()
+            await yieldToHost()
+            yielded = performance.now()
+            continue
+          case "host":
+            if (stop.calls.length === 0) {
+              parking.onPark?.()
+              await this.settled()
+              continue
+            }
+            this.checkpoint?.()
+            // Suspended now: the calls stay queued, and start on resume.
+            if (this.suspending) continue
+            for (const handed of stop.calls) this.launch(this.vm.call(handed.id) ?? handed)
+            continue
+          case "hostEffect": {
+            if (this.onHostEffect === undefined) {
+              return abrupt(new HostFailure("ExecutionFailure", `No host effect runner registered for '${stop.opName}'.`))
+            }
+            // A suspend asked for after the VM stopped here: the run was saved before the perform, so it is not started.
+            if (this.suspending) return SUSPENDED
+            // The handler's call takes the run's next call id before its continuation is captured, so the continuation's
+            // runs count on from it: each call of a `Host.fx` op has a key of its own, and a run resumed from a save made
+            // before this perform gives the same call the same key again.
+            const key = `${this.vm.hosts.runId}:${this.vm.hosts.nextID++}`
+            const controller = new AbortController()
+            this.activeHostEffectController = controller
+            this.activeHostEffect = { op: stop.opName, key }
+            try {
+              const outcome = await this.onHostEffect(stop, controller.signal, key)
+              if (this.cancelled) return CANCELLED
+              if (this.interrupted) throw new Interrupted()
+              if (outcome === FINISHING) continue
+              return outcome
+            } finally {
+              if (this.activeHostEffectController === controller) {
+                this.activeHostEffectController = undefined
+                this.activeHostEffect = undefined
+              }
+            }
+          }
+          case "stuck": {
+            if (this.hooks?.onStuck !== undefined) {
+              const action = this.hooks.onStuck(stop.node)
+              if (action === "wait") {
+                await this.settled()
+                continue
+              }
+              return CANCELLED
+            }
+            return abrupt(
+              new PendingThrow(
+                "Error",
+                "The program is waiting on a promise that can never settle: nothing else is running, so nothing can resolve it. There are no timers or sleep, so don't wait or poll inside a program.",
+                stop.node,
+              ),
+            )
+          }
+          case "done": {
+            if (stop.tag !== undefined && this.hooks?.onCellDone !== undefined) {
+              if (this.hooks.onCellDone(stop.tag, stop.completion)) continue
+              return CANCELLED
+            }
+            const outcome = stop.completion
+            if (!outcome.ok && outcome.error instanceof Interruption) throw new Interrupted()
+            return outcome
+          }
+          default: {
+            const unhandled: never = stop
+            throw new Error(`Unhandled VM stop: ${JSON.stringify(unhandled)}`)
           }
         }
       }
-      if (stop.kind === "stuck") {
-        return abrupt(
-          new PendingThrow(
-            "Error",
-            "The program is waiting on a promise that can never settle: nothing else is running, so nothing can resolve it. There are no timers or sleep, so don't wait or poll inside a program.",
-            stop.node,
-          ),
-        )
-      }
-      const outcome = stop.completion
-      if (!outcome.ok && outcome.error instanceof Interruption) throw new Interrupted()
-      return outcome
+    } finally {
+      this.done = true
     }
+  }
+
+  /** Whether `run` has exited (flipped synchronously before its returned promise settles). */
+  get finished(): boolean {
+    return this.done
   }
 
   /**
@@ -200,14 +325,7 @@ export class Driver {
    * continuation capture leaves that handler out (`withHostEffect` false).
    */
   blocking(withHostEffect = true): Array<{ readonly key: string; readonly path: string }> {
-    const calls = this.vm
-      .calls()
-      .filter(
-        (call) =>
-          call.holdsFunctions ||
-          (call.status !== "queued" && call.status !== "started" && call.policy !== "idempotent"),
-      )
-      .map((call) => ({ key: call.key, path: call.label }))
+    const calls = blockingCalls(this.vm)
     if (withHostEffect && this.activeHostEffect !== undefined) {
       calls.push({ key: this.activeHostEffect.key, path: `Host.fx ${this.activeHostEffect.op}` })
     }
@@ -259,19 +377,30 @@ export class Driver {
   interrupt(): Promise<void> {
     this.stopping = true
     this.activeHostEffectController?.abort()
-    return (this.stopped ??= this.stop())
+    return (this.stopped ??= this.stopCalls(undefined))
   }
 
-  private async stop(): Promise<void> {
-    while (this.pending.size > 0) {
-      const entries = [...this.pending.values()]
-      this.pending.clear()
+  /** Stops only host work belonging to concurrent session cell `tag`. */
+  interruptTag(tag: number): Promise<void> {
+    return this.stopCalls(tag)
+  }
+
+  private async stopCalls(tag: number | undefined): Promise<void> {
+    while (true) {
+      const entries: Array<Pending> = []
+      for (const [id, entry] of [...this.pending]) {
+        if (tag !== undefined && entry.tag !== tag) continue
+        this.pending.delete(id)
+        if (tag !== undefined) this.detached.add(id)
+        entries.push(entry)
+      }
+      if (entries.length === 0) break
       for (const entry of entries) entry.abort()
       await Promise.all(entries.map((entry) => entry.done))
     }
     // A suspended run's durable work keeps running, to be waited on at resume.
     if (this.suspending) return
-    const calls = this.vm.calls()
+    const calls = tag === undefined ? this.vm.calls() : this.vm.calls().filter((call) => call.tag === tag)
     for (const call of calls) {
       if (call.status !== "started") continue
       // A continuation captured from this run owns this work now (see `transferred`).
@@ -279,31 +408,38 @@ export class Driver {
       call.status = "completed"
       const fn = this.function(call)
       if (!(fn instanceof DurableFn)) continue
-      const entry = new Pending()
+      const entry = new Pending(call.tag)
+      const ctx = this.contextOf(call.tag)
       await new Promise<void>((resolve) => {
         try {
-          settle(fn.cancel(call.data as Json, this.call(call, entry)), entry, this.context, () => resolve())
+          settle(fn.cancel(call.data as Json, this.call(call, entry)), entry, ctx, () => resolve())
         } catch {
           resolve()
         }
       })
     }
     // `wait` or `cancel` has run by now, and its `after` with it.
-    for (const call of calls) this.ended(call.id)
+    for (const call of calls) {
+      if (tag !== undefined) this.detached.delete(call.id)
+      this.ended(call.id)
+    }
   }
 
-  /** Starts calls that were queued (including idempotent ones) and waits on durable calls in `started`. */
-  resume(): void {
+  /** Starts queued calls (and waits on durable `started` calls), optionally filtered to cell `tag`. */
+  resume(tag?: number): void {
     if (this.suspending) return
     for (const call of this.vm.calls()) {
+      if (tag !== undefined && call.tag !== tag) continue
       if (call.status === "queued") this.launch(call)
       else if (call.status === "started") this.wait(call)
     }
+    if (tag !== undefined) this.poke()
   }
 
   // Starts host work now; its outcome goes back to the VM: a blocking call's continues the job that made it, a
   // concurrent call's waits in the inbox and settles its promise in a later job, in completion order.
   private launch(call: HostCall): void {
+    if (this.hooks?.canLaunch !== undefined && !this.hooks.canLaunch(call.tag)) return
     call.status = "running"
     const work = call.work
     if (work !== undefined) return this.begin(call, () => work)
@@ -352,7 +488,7 @@ export class Driver {
       get: () => this.observed.get(call.id),
       set: (value) => void this.observed.set(call.id, value),
     }
-    return new CallContext(call.key, call.args, () => this.suspending, entry, this.context, reported, observed)
+    return new CallContext(call.key, call.args, () => this.suspending, entry, this.contextOf(call.tag), reported, observed)
   }
 
   // A call is over: its observer state is not needed again, and `after` has run by now.
@@ -369,7 +505,7 @@ export class Driver {
     next?: (value: unknown) => void,
   ): void {
     const id = call.id
-    const entry = new Pending()
+    const entry = new Pending(call.tag)
     this.pending.set(id, entry)
     const finish = (settled: Settled) => {
       if (this.pending.get(id) === entry) this.pending.delete(id)
@@ -381,7 +517,7 @@ export class Driver {
     } catch (error) {
       return finish({ ok: false, error })
     }
-    settle(result, entry, this.context, finish)
+    settle(result, entry, this.contextOf(call.tag), finish)
   }
 
   private report(id: number, settled: Settled, next: ((value: unknown) => void) | undefined): void {
@@ -393,6 +529,11 @@ export class Driver {
     if (call === undefined) return this.ended(id)
     const interrupted = !settled.ok && settled.error instanceof Interrupted
     if (call.blocking && interrupted) {
+      if (call.tag !== undefined && this.hooks?.onCellInterrupted?.(call.tag)) {
+        this.ended(id)
+        this.wake?.()
+        return
+      }
       // Blocking work interrupted on its own interrupts the execution.
       this.interrupted = true
       this.wake?.()
@@ -444,6 +585,7 @@ class CallContext {
 // One call in flight: its abort controller, made when the call first reads its signal, and, for `HostWork`, how to
 // stop it and when it ends, which stopping the run waits for.
 class Pending {
+  constructor(readonly tag?: number) {}
   controller: AbortController | undefined
   // The controller of a call the VM made itself, whose Promise this entry settles.
   made: (() => AbortController | undefined) | undefined
@@ -462,6 +604,7 @@ class Pending {
 // Settles what a host function returned: `HostWork` starts, a Promise settles, and anything else is its value.
 const settle = (result: unknown, entry: Pending, context: unknown, finish: (settled: Settled) => void): void => {
   if (result instanceof HostWork) {
+    entry.made = promiseControllers.get(result)
     let ended = false
     let resolve: (() => void) | undefined
     entry.stop = result.start(context, (settled) => {

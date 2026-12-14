@@ -4,7 +4,7 @@
 
 Upstream PsychoScript already pauses a running script and serializes its stack and heap. On top of that foundation, ForkScript adds algebraic effects with swappable handlers, multi-shot copy-on-write transactional worlds, deterministic `async`/`await` race exploration, and authenticated portable continuations.
 
-The Rust VM is checked against ForkScript's TypeScript VM on a shared differential suite of 37 programs (normal and round-trip modes), on top of the language conformance recordings and test262 suite inherited from PsychoScript. On 16 upstream PsychoScript benchmarks without effects, it runs within noise of upstream (`-1.31%` geomean wall time, `-0.21%` retired instructions).
+The Rust VM is checked against ForkScript's TypeScript VM on a shared differential suite of 49 programs (normal and round-trip modes), on top of the language conformance recordings and test262 suite inherited from PsychoScript.
 
 ## Install
 
@@ -13,12 +13,16 @@ The Rust VM is checked against ForkScript's TypeScript VM on a shared differenti
 forkscript = "0.2.0-alpha.1"
 ```
 
-For lean embedded or `wasm32-unknown-unknown` builds, disable the default `locale` feature to drop ICU4X's compiled CLDR tables (~5 MB) — or supply your own [`LocaleProvider`](crates/forkscript/src/locale.rs) through `Runtime::locale`:
+The default features are `compiler`, `locale` and `preserve-order`. For JavaScript source without ICU4X's compiled CLDR tables, keep the compiler and JSON insertion order. You can supply a `LocaleProvider` through `Runtime::locale`.
 
 ```toml
 [dependencies]
-forkscript = { version = "0.2.0-alpha.1", default-features = false }
+forkscript = { version = "0.2.0-alpha.1", default-features = false, features = ["compiler", "preserve-order"] }
 ```
+
+Disabling all defaults gives a bytecode-only reader for `CompiledModule::from_bytes` and `LiveSession::start_boot_only`. Generate full or stripped PSBC with the matching compiler build. The Rust compiler accepts JavaScript. Hosts must erase TypeScript before passing it to this crate.
+
+For a path dependency use `rust/crates/psychoscript` in the ForkScript checkout. This matches the upstream source directory at PsychoScript v0.20.0 (Rust 0.9.0). The Cargo package and library name remain `forkscript`.
 
 ## Quick Example
 
@@ -100,25 +104,33 @@ In addition to matching the TypeScript reference's language semantics (including
   - `Limits::max_heap_bytes` (including CoW trail and before-image accounting; fails with `MemoryLimitExceeded`) and live `Run::heap_bytes` (available with `max_heap_bytes` or `Runtime::measure_heap(true)`, without `gc-stats`).
   - `Limits::clock: Clock::ThreadCpu` for CPU-time `timeout_ms` budgets (plus public `thread_clock` utilities) and `Limits::slice_ms` to cap each stretch between host awaits (`SliceExceeded`).
   - `Limits::max_source_bytes` (default `DEFAULT_MAX_SOURCE_BYTES` = 256 KiB) and `Limits::max_value_depth` (default 32, max `MAX_VALUE_DEPTH_LIMIT` = 256).
-- **Optional `locale` feature & pluggable `LocaleProvider`:** `default = ["locale"]` uses ICU4X compiled CLDR tables. Disabling `locale` (`default-features = false`) drops ~5 MB of CLDR data and falls back to UTC ISO-8601 dates, decimal `toString` for numbers/BigInts, and NFC UTF-16 `localeCompare` while still validating locale tags and options. `Runtime::locale(...)` plugs in any `Send + Sync` `LocaleProvider` (for example, delegating to browser `Intl` via `wasm-bindgen` on `wasm32`); it is host configuration and not hashed into `build_id()` or saved in snapshots.
+- **Optional `locale` feature & pluggable `LocaleProvider`:** the default `locale` feature uses ICU4X compiled CLDR tables. Disabling `locale` (`default-features = false`) drops ~5 MB of CLDR data and falls back to UTC ISO-8601 dates, decimal `toString` for numbers/BigInts, and NFC UTF-16 `localeCompare` while still validating locale tags and options. `Runtime::locale(...)` plugs in any `Send + Sync` `LocaleProvider` (for example, delegating to browser `Intl` via `wasm-bindgen` on `wasm32`); it is host configuration and not hashed into `build_id()` or saved in snapshots.
 - **Additional Rust host helpers:** `HostError::located` (`HostValue::Located`) for host errors caught with custom fields at the guest call site; `Runtime::program_lines` to map prelude-wrapped errors back to user lines; cheaply cloneable `Runtime`, `'static` `Program`, and `Runtime::offload(false)` to keep async runs on the polling thread.
+
+## Persistence and compatibility
+
+Ordinary Rust snapshots use format **8**, snapshots containing value labels use **9**, and portable guest continuations use **3** inside the authenticated envelope. A labels build can read compatible plain snapshots. A plain reader refuses label-bearing state. Restore requires the same build and compatible program, globals and options. The TypeScript VM has a separate payload format. Drain or finish existing work on its original build before upgrading.
+
+Use `HostContinuation::try_to_bytes()` to handle export failure. A durable call changes owner only after a successful export or replacement. Sealing requires a secure source of entropy and cross-process use requires the same 32-byte key. Set up entropy explicitly on targets that lack it. Opening an existing envelope and executing a precompiled module do not require new randomness.
 
 ## Architecture & Intentional Differences
 
-- **Write-barrier trail CoW worlds:** `Heap::world` is packed alongside the single-byte GC + trail write barrier so non-effect JS pays zero extra cost while multi-shot continuations preserve capture-time state in O(mutated objects) with incremental GC reclamation.
+- **Write-barrier trail CoW worlds:** The first write to captured state records a before-image. Isolated shots remap their own objects and preserve aliases between views. Outer objects and explicit shared cells keep their identity.
+- **Compact layouts:** On 64-bit targets a value slot occupies 8 bytes, an instruction 12 bytes and an object 64 bytes. Snapshots record logical state and rebuild shapes, inline caches and collector state on restore.
+- **Incremental work:** Generator frames, pending requests, dictionary entries and trail references carry cursors between steps. Incremental steps stay within 73,728 visits at the largest tested budget. The initial root scan and explicit trimming are separate operations.
 - **Ephemeron GC & lazy built-ins:** `collector.rs` runs an incremental, non-moving mark-sweep collector at safe points with true ephemeron tracing for `WeakMap`/`WeakSet` (zero-cost when no weak collections are live). Built-in groups (`RegExp`, `Date`, typed arrays, `Fx` via `LAZY_EFFECTS`) initialize lazily on first use.
 - **Threading & `wasm32`:** synchronous runs stay on the calling thread; async runs (`execute_async`/`run_async`) offload compute past 1 ms to a worker unless `Runtime::offload(false)` is set, while host calls always run on the executor in order. On `wasm32-unknown-unknown` (no threads), runs yield cooperatively to the executor, clocks use `performance.now()` / `Date.now()` via `web-time`, `ThreadCpu` falls back to wall-clock time, and a synchronous run that blocks on pending host work fails cleanly with `ExecutionFailure`.
 - **Safe parsing & regex limits:** nesting depth is bounded up front in O(input) (`MAX_COMPILE_LEVELS` = 65,536) before spawning a sized parser stack, and regex literals validate syntax at compile time while compiling lazily at evaluation time inside the run's limits.
 - **Known intentional differences from TypeScript:**
   - Performing or resuming an effect across an implicit native coercion (`valueOf`, `toString`, computed property key) throws a `TypeError` (matching the VM's `parkable()` rule for host calls).
   - Guest `k.toBytes()` follows Rust's `"code is never saved"` + SHA-256 program digest invariant (portable across processes running the same program), whereas TypeScript bundles compiled bytecode units inside the envelope. Snapshots likewise resume only within the implementation and build that created them.
-  - `DataView` crosses to a sync host function as a zero-copy `HostValue::TypedArray` (`TypedKind::DataView`), whereas TypeScript passes a `Uint8Array` copy.
+  - `DataView` crosses to a sync host function as a zero-copy `HostValue::TypedArray` (`TypedKind::DataView`), whereas the TypeScript boundary copies the view's bytes.
   - `Date` and decimal `Number`/`BigInt` locale formatting use ICU4X (recorded in `conformance/date-locale.differences.json` and `conformance/number-locale.differences.json`); non-decimal `NumberFormat` styles/notations (`percent`, `currency`, `unit`, `scientific`, `engineering`, `compact`) validate and throw a `RangeError` in Rust.
   - TypeScript-only exports `parseProgram`, `formatLocation`, and `moduleName` do not exist in Rust (`Runtime::compile` validates and compiles without exposing an ESTree AST).
 
 ## Parity & Known Issues
 
-Apart from the intentional differences above, Rust is held to parity with `src/` via conformance recordings (`conformance/cases/*.js`, `host.json`, `boundary.json`, `streaming.json`), the 37-program effects differential suite (`tests/differential_effects.rs`), Rust-only feature suites (`heap.rs`, `clock.rs`, `typed.rs`, `value_depth.rs`, `session.rs`, `live_session.rs`, `modules.rs`, `readme.rs`), and `test262`.
+Apart from the intentional differences above, Rust is held to parity with `src/` via conformance recordings (`conformance/cases/*.js`, `host.json`, `boundary.json`, `streaming.json`), the 49-program effects differential suite (`tests/differential_effects.rs`), Rust-only feature suites (`heap.rs`, `clock.rs`, `typed.rs`, `value_depth.rs`, `session.rs`, `live_session.rs`, `modules.rs`, `readme.rs`), and `test262`.
 
 Known limitations:
 - Backtracking inside a single `regress` regex match cannot be interrupted mid-match; bound untrusted patterns or inputs.
@@ -133,17 +145,19 @@ Run from `rust/`:
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p forkscript --features labels --all-targets -- -D warnings
 cargo clippy --locked -p forkscript --no-default-features --all-targets -- -D warnings
 cargo clippy --locked --target wasm32-unknown-unknown -p forkscript --all-targets -- -D warnings
 cargo test --locked --workspace                                         # includes differential & conformance suites
-cargo test --locked -p forkscript --no-default-features --test locale_fallback
+cargo test --locked -p forkscript --no-default-features --test no_compiler
+cargo test --locked -p forkscript --no-default-features --features compiler,preserve-order --test locale_fallback
 FORKSCRIPT_ROUNDTRIP=1 cargo test --locked -p forkscript-bench --test conformance
 FORKSCRIPT_ROUNDTRIP=1 cargo test --locked -p forkscript --test effects
 FORKSCRIPT_GC_STRESS=1 cargo test --locked -p forkscript --test effects
 bash test262/run.sh                                                     # test262 parity
 ```
 
-Layout: `crates/forkscript` (compiler on `oxc_parser`, VM, standard library, effects/worlds, host functions, snapshots, `thread_clock`), `conformance/`, `bench/`, `test262/`.
+Layout: `crates/psychoscript` (compiler on `oxc_parser`, VM, standard library, effects/worlds, host functions, snapshots, `thread_clock`), `conformance/`, `bench/`, `test262/`.
 
 Rules: pure Rust and few dependencies, `#![deny(unsafe_code)]` (except `thread_clock`, each block one documented OS call), never panic on user input, and unsupported syntax throws `UnsupportedSyntax` with a source location.
 

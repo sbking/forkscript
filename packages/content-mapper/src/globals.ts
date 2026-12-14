@@ -28,8 +28,6 @@ export const FORBIDDEN_GLOBALS: ReadonlyArray<string> = [
   "require", "module", "exports", "__dirname", "__filename",
   // Language and host intrinsics the VM doesn't implement
   "Proxy", "Reflect", "WeakRef", "FinalizationRegistry", "SharedArrayBuffer", "Atomics", "Intl", "WebAssembly",
-  "Int8Array", "Int16Array", "Int32Array", "Uint8ClampedArray", "Uint16Array", "Uint32Array",
-  "Float16Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
 ]
 
 /** Where the VM runs: it has `Buffer` only on a host that does (Node and Bun). */

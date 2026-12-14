@@ -9,7 +9,7 @@ mins and means are shown for spread, never compared.
 
 - CPU: Apple M5 Max, 18 cores, 48 GiB RAM, macOS 26.7.1 arm64
 - Reference: anomalyco/psychoscript 104de6f5ce313211d0602757d829811d038aca6c, `src/`
-- ForkScript: d520cec90162f2e133c7b15d65f21db2269158c6
+- PsychoScript: d520cec90162f2e133c7b15d65f21db2269158c6
 - bun 1.4.4; rustc 1.99.1 (58cf8f9c3 2026-10-13); cargo 1.99.1 (5f94df478 2026-08-27)
 
 ## (a) Per-case wall time, 11 iterations after one warm-up

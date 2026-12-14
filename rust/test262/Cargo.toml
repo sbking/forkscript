@@ -5,4 +5,4 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-forkscript = { path = "../crates/forkscript", features = ["test262"] }
+forkscript = { path = "../crates/psychoscript", features = ["test262"] }

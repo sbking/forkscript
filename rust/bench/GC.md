@@ -6,7 +6,7 @@ reducer event, but it killed a long-lived plugin loop: a palette-style loop died
 
 ## Design
 
-`crates/forkscript/src/collector.rs` is an incremental, non-moving mark-sweep collector, in the style of Lua 5.1
+`crates/psychoscript/src/collector.rs` is an incremental, non-moving mark-sweep collector, in the style of Lua 5.1
 and gc-arena.
 
 - **What it frees:** objects, closure cells, strings and atoms. A freed slot goes on a free list for the next

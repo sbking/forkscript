@@ -9,7 +9,7 @@
 // its kind and message. Every case is recorded from the reference; then the Rust side runs the same matrix (the
 // `date_locale` example) and the differences — where ICU4X's data or rendering differs from the host's ICU — are
 // written to the differences file. The styles and notations Rust refuses (percent, currency, unit; scientific,
-// engineering, compact) are not here: crates/forkscript/tests/number_locale.rs pins that refusal.
+// engineering, compact) are not here: crates/psychoscript/tests/number_locale.rs pins that refusal.
 //
 // The recordings were made on macOS, whose ICU the reference uses there; date-locale.ts is run on Linux, whose ICU may
 // render a few locales otherwise: regenerate both on the same platform.

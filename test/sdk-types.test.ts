@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test"
+import { Context, Effect } from "effect"
+import { ForkScript, Host, Runtime } from "../src/effect/index.js"
 import type {
   Cap,
   Continuation,
@@ -391,4 +393,30 @@ describe("ForkScript SDK Type-Level Checks", () => {
 
     expect(typeof _typecheckOnly).toBe("function")
   })
+})
+
+it("keeps a getter's services through eight levels and combines them with host effect requirements", async () => {
+  class Settings extends Context.Service<Settings, { readonly value: number }>()("Settings") {}
+  class Offset extends Context.Service<Offset, { readonly n: number }>()("Offset") {}
+  const read = Host.getter(() => Effect.map(Settings, s => s.value))
+  const seven = { a: { b: { c: { d: { e: { f: { g: read } } } } } } }
+  const eight = { root: seven }
+  const nine = { root: eight }
+  assertType<Equals<Runtime.Services<typeof seven>, Settings>>()
+  assertType<Equals<Runtime.Services<typeof eight>, Settings>>()
+  assertType<Equals<Runtime.Services<typeof nine>, Runtime.GlobalsNestedTooDeep>>()
+  const rt = ForkScript.make({
+    globals: () => eight,
+    fx: () => ({ add: Host.fx((n: number) => Effect.map(Offset, s => n + s.n)) }),
+  })
+  const run = rt.execute("const n: number = root.a.b.c.d.e.f.g; return Fx.perform('add', n)")
+  assertType<Equals<Effect.Services<typeof run>, Settings | Offset>>()
+  const partial = Effect.provideService(run, Settings, { value: 40 })
+  assertType<Equals<Effect.Services<typeof partial>, Offset>>()
+  const missingOffset = () => {
+    // @ts-expect-error a getter's service alone cannot discharge the effect handler's requirement
+    void Effect.runPromise(partial)
+  }
+  void missingOffset
+  expect(await Effect.runPromise(Effect.provideService(partial, Offset, { n: 2 }))).toMatchObject({ ok: true, value: 42 })
 })

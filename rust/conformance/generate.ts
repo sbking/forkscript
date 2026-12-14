@@ -14,6 +14,7 @@
 //   // @translate {"functions": "drop", "promises": "await"}  the runtime's `translate` (default the reference's:
 //                                                          both "error")
 //   // @platform "linux"
+//   // @arm64Recording true    use cases/arm64/<name>.json on ARM64 (libm rounds some results differently)
 // A case with @platform depends on the system libm or compiler, so it is recorded and checked only on that platform
 // (`process.platform`). Elsewhere this keeps its recorded outcome but rewrites it in the current format, and fails
 // when the case needs a run on its platform (its inputs changed): see `refreshSkipped`.
@@ -88,9 +89,16 @@ for (const name of names) {
   const bindings = header(code, "bindings") ?? {}
   const limits = header(code, "limits")
   const translate = header(code, "translate")
+  let recording = name
+  if (header(code, "arm64Recording") === true) {
+    // Check both sets of inputs, but only generate results for the current architecture.
+    const arm = join("arm64", name)
+    recording = process.arch === "arm64" ? arm : name
+    refreshSkipped(recording === arm ? name : arm, { bindings, limits, translate })
+  }
   if (platform !== undefined && platform !== process.platform) {
     console.log(
-      `${name.padEnd(36)} ${refreshSkipped(name, { bindings, limits, translate }) ? "reformatted" : "skipped"} (${platform} only)`,
+      `${name.padEnd(36)} ${refreshSkipped(recording, { bindings, limits, translate }) ? "reformatted" : "skipped"} (${platform} only)`,
     )
     continue
   }
@@ -115,7 +123,7 @@ for (const name of names) {
     logs: result.logs ?? [],
     metadata: result.metadata,
   }
-  writeFileSync(join(dir, `${name}.json`), JSON.stringify(expected, null, 2) + "\n")
+  writeFileSync(join(dir, `${recording}.json`), JSON.stringify(expected, null, 2) + "\n")
   console.log(`${name.padEnd(36)} ${result.ok ? "ok" : result.error.kind}`)
 }
 

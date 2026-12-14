@@ -44,6 +44,7 @@ run.sh fails when an unlisted file passes, a listed file fails here, or the refe
 ";
 
 const PRELUDE: &str = concat!(
+    "function isPrimitive(value) { return !value || (typeof value !== \"object\" && typeof value !== \"function\") } ",
     "function assert(mustBeTrue, message) { $assert(mustBeTrue, message) } ",
     "assert.sameValue = $assert.sameValue; assert.notSameValue = $assert.notSameValue; ",
     "assert.compareArray = $assert.compareArray; ",
@@ -429,7 +430,7 @@ fn worker(root: &Path) -> ExitCode {
         if let Ok(mut c) = current.lock() {
             *c = Some(Instant::now());
         }
-        let outcome = run_file(&root.join(&file));
+        let outcome = run_file(root, &root.join(&file));
         let mut out = std::io::stdout().lock();
         if let Ok(mut c) = current.lock() {
             *c = None;
@@ -460,10 +461,11 @@ fn printable(reason: &str) -> String {
 #[derive(Default)]
 struct Frontmatter {
     flags: Vec<String>,
+    includes: Vec<String>,
     negative: Option<(String, String)>,
 }
 
-/// The `flags` and `negative` keys of a test262 YAML frontmatter, in the shapes test262 writes them.
+/// The `flags`, `includes` and `negative` keys of a test262 YAML frontmatter, in the shapes test262 writes them.
 fn frontmatter(source: &str) -> Frontmatter {
     let mut meta = Frontmatter::default();
     let Some(start) = source.find("/*---") else {
@@ -483,18 +485,25 @@ fn frontmatter(source: &str) -> Frontmatter {
             let (k, v) = line.split_once(':').unwrap_or((line, ""));
             key = k.trim();
             let v = v.trim();
-            if key == "flags"
-                && let Some(list) = v.strip_prefix('[').and_then(|v| v.strip_suffix(']'))
-            {
-                meta.flags
-                    .extend(list.split(',').map(|f| f.trim().to_owned()));
+            if let Some(list) = v.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+                let items = list.split(',').map(|f| f.trim().to_owned());
+                match key {
+                    "flags" => meta.flags.extend(items),
+                    "includes" => meta.includes.extend(items),
+                    _ => {}
+                }
             }
             continue;
         }
         match key {
-            "flags" => {
+            "flags" | "includes" => {
                 if let Some(f) = line.strip_prefix('-') {
-                    meta.flags.push(f.trim().to_owned());
+                    let items = if key == "flags" {
+                        &mut meta.flags
+                    } else {
+                        &mut meta.includes
+                    };
+                    items.push(f.trim().to_owned());
                 }
             }
             "negative" => {
@@ -521,7 +530,7 @@ fn kind_name(kind: &DiagnosticKind) -> &str {
 
 /// One file, with the reference's semantics: strict mode, the prelude on the directive's line, the job queue
 /// drained for async tests, and negative tests judged by phase.
-fn run_file(path: &Path) -> Result<(), String> {
+fn run_file(root: &Path, path: &Path) -> Result<(), String> {
     let source = std::fs::read_to_string(path).map_err(|e| format!("read: {e}"))?;
     let meta = frontmatter(&source);
     let is_async = meta.flags.iter().any(|f| f == "async");
@@ -531,7 +540,24 @@ fn run_file(path: &Path) -> Result<(), String> {
         ""
     };
     // The trailing `void 0` keeps the script's completion value (a Uint8Array, say) from becoming the result.
-    let code = format!("\"use strict\"; {PRELUDE}\n{source}{drain}\nvoid 0");
+    // A full sync vendors these helpers. Load only the sources selected by the
+    // reference manifest, in each test's declared order. The sparse sync omits
+    // tests which need a source helper altogether.
+    let mut code = format!("\"use strict\"; {PRELUDE}\n");
+    for name in &meta.includes {
+        if matches!(
+            name.as_str(),
+            "testTypedArray.js" | "byteConversionValues.js" | "nans.js"
+        ) {
+            let helper = std::fs::read_to_string(root.join("harness").join(name))
+                .map_err(|e| format!("read {name}: {e}"))?;
+            code.push_str(&helper);
+            code.push('\n');
+        }
+    }
+    code.push_str(&source);
+    code.push_str(drain);
+    code.push_str("\nvoid 0");
     let run = forkscript::test262::run(&code, TIMEOUT_MS);
     if let Some((phase, kind)) = &meta.negative {
         return match &run.result {

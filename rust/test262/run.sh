@@ -7,20 +7,20 @@
 # - Clones tc39/test262 at the reference manifest's revision into TEST262_CHECKOUT (default: a cache directory).
 # - Runs the reference's own sync script into TEST262_FILES (default: target/test262), so the file set and its
 #   filters are exactly the reference's.
-# - The reference is the repository root; set FORKSCRIPT_REF (or PSYCHOSCRIPT_REF) to another package directory to override it.
+# - The reference is the repository root; set FORKSCRIPT_REF to another package directory to override it.
 # Needs git, bun, cargo, and the reference package's dependencies installed (bun install).
 set -euo pipefail
-REF_OVERRIDE=${FORKSCRIPT_REF:-${PSYCHOSCRIPT_REF:-}}
-[ -n "$REF_OVERRIDE" ] && REF_OVERRIDE=$(cd "$REF_OVERRIDE" && pwd)
+[ -n "${FORKSCRIPT_REF:-}" ] && FORKSCRIPT_REF=$(cd "$FORKSCRIPT_REF" && pwd)
 cd "$(dirname "$0")/.."
-REF_PKG=${REF_OVERRIDE:-..}
+REF_PKG=${FORKSCRIPT_REF:-..}
 MANIFEST=$REF_PKG/test/test262/manifest.json
 [ -f "$MANIFEST" ] || { echo "reference test262 manifest not found at $MANIFEST" >&2; exit 1; }
 REVISION=$(sed -nE 's/^ *"revision": *"([0-9a-f]+)".*/\1/p' "$MANIFEST")
 CHECKOUT=${TEST262_CHECKOUT:-${XDG_CACHE_HOME:-$HOME/.cache}/test262-$REVISION}
 FILES=${TEST262_FILES:-target/test262}
 
-# A shallow, sparse checkout of the pinned revision: the sync reads only test/built-ins and test/language.
+# A shallow sparse checkout omits tests needing source helpers. Set TEST262_CHECKOUT
+# to a full checkout of this revision to include them, using a private TEST262_FILES.
 if [ "$(git -C "$CHECKOUT" rev-parse HEAD 2>/dev/null)" != "$REVISION" ]; then
   echo "fetching tc39/test262 at $REVISION into $CHECKOUT" >&2
   rm -rf "$CHECKOUT"
@@ -33,14 +33,16 @@ fi
 
 # The sync script writes next to the manifest it reads, so give it a private copy of both.
 SYNCED="$FILES/test/test262"
-if [ "$(cat "$FILES/stamp" 2>/dev/null)" != "$REVISION $(cksum <"$MANIFEST") $(cksum <"$REF_PKG/script/sync-test262.ts")" ]; then
+scope=sparse
+if [ -d "$CHECKOUT/harness" ]; then scope=full; fi
+if [ "$(cat "$FILES/stamp" 2>/dev/null)" != "$REVISION $scope $(cksum <"$MANIFEST") $(cksum <"$REF_PKG/script/sync-test262.ts")" ]; then
   echo "syncing the reference's file set into $FILES" >&2
   rm -rf "$FILES"
   mkdir -p "$FILES/script" "$SYNCED"
   cp "$REF_PKG/script/sync-test262.ts" "$FILES/script/"
   cp "$MANIFEST" "$SYNCED/"
   bun run "$FILES/script/sync-test262.ts" "$CHECKOUT" >&2
-  echo "$REVISION $(cksum <"$MANIFEST") $(cksum <"$REF_PKG/script/sync-test262.ts")" >"$FILES/stamp"
+  echo "$REVISION $scope $(cksum <"$MANIFEST") $(cksum <"$REF_PKG/script/sync-test262.ts")" >"$FILES/stamp"
 fi
 
 cargo build --release --locked -p forkscript-test262 >&2

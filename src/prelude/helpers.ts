@@ -1,7 +1,7 @@
 import { isSupportedCallback, requireCallback, withReads } from "../runtime/callback.js"
 import type { Builtins } from "../runtime/intrinsics.js"
 import { SORT_RUN, keyOrder, sortKeys, sorted, type SortInto } from "../stdlib/array.js"
-import { finishBytes } from "../stdlib/bytes.js"
+import { elementsOf, finishElements } from "../stdlib/typed-array.js"
 import { weakKey } from "../stdlib/collections.js"
 import { buildPairs } from "../stdlib/url.js"
 import type { Interpreter } from "../runtime/interpreter.js"
@@ -26,13 +26,14 @@ import {
   IteratorObj,
   positionIterator,
   coerceToInteger,
-  coerceToNumber,
   get,
   MapObj,
   type NativeResult,
   Obj,
   PromiseObj,
   SetObj,
+  type TypedArrayKind,
+  TypedArrayObj,
   type Value,
   WeakMapObj,
   WeakSetObj,
@@ -45,7 +46,7 @@ import { Invoke } from "../runtime/signals.js"
 
 type Helper = readonly [length: number, call: (args: Array<Value>) => NativeResult]
 
-const classes = { Array: Arr, Uint8Array: Bytes, Map: MapObj, Set: SetObj } as const
+const classes = { Array: Arr, Uint8Array: Bytes, TypedArray: TypedArrayObj, Map: MapObj, Set: SetObj } as const
 
 // Bun exposes ES2026 Math.sumPrecise before TypeScript's standard library types.
 declare global {
@@ -129,6 +130,17 @@ export const helpers = (ctx: Interpreter<unknown>): Array<readonly [string, Valu
     ],
     /** Whether `value` is an array whose values for...of reads without its iterator protocol (`Arr.iterator`). */
     $ArrayValues: [1, ([value]) => value instanceof Arr && value.iterator(builtins) !== undefined],
+    /** Validate the callback and take the internal iteration length in one native call. This preserves the
+     * callback fuel charge and ignores a typed array's shadowing length property. */
+    $CallbackLength: [
+      3,
+      ([array, callback, label]) => {
+        requireCallback(callback, String(label))
+        if (array instanceof Arr) return array.items.length
+        if (array instanceof TypedArrayObj) return array.array.length
+        throw invalidData("Expected an array or typed array receiver.")
+      },
+    ],
     /** An array-like's length, as ToLength gives it, capped like arrays. */
     $Length: [
       1,
@@ -139,22 +151,18 @@ export const helpers = (ctx: Interpreter<unknown>): Array<readonly [string, Valu
       },
     ],
     $SumPrecise: [1, ([numbers]) => Math.sumPrecise((numbers as Arr).items as Array<number>)],
-    /** A Uint8Array of the values (see `collectBytes`). */
+    /** A typed array of the values (see `collectBytes`). */
     $Bytes: [
-      3,
-      ([values, into, offset]) => {
-        const items = (values as Arr).items
-        checkArrayLength(items.length)
-        return finishBytes(Uint8Array.from(items, coerceToNumber), into as Obj, offset as number)
-      },
+      4,
+      ([values, into, offset, kind]) =>
+        finishElements((values as Arr).items, kind as TypedArrayKind, into as Obj, offset as number),
     ],
-    /** A Uint8Array of the values, of the same kind as the Uint8Array `source`: a Buffer's map makes a Buffer. */
+    /** A typed array of the values, of the same kind as the typed array `source`: a Buffer's map makes a Buffer. */
     $DerivedBytes: [
       2,
       ([values, source]) => {
-        const items = (values as Arr).items
-        checkArrayLength(items.length)
-        return (source as Bytes).derive(builtins, Uint8Array.from(items, coerceToNumber))
+        const target = source as TypedArrayObj
+        return target.derive(builtins, elementsOf(target.tag, (values as Arr).items))
       },
     ],
     /** Headers or URLSearchParams from the pairs `readPairs` read, or from a record. */
@@ -212,7 +220,7 @@ export const helpers = (ctx: Interpreter<unknown>): Array<readonly [string, Valu
     $Sorted: [
       5,
       ([target, into, holes, values, undefs]) =>
-        sorted(builtins, target as Arr | Bytes, into as SortInto, holes as number, [
+        sorted(builtins, target as Arr | TypedArrayObj, into as SortInto, holes as number, [
           ...(values as Arr).items,
           ...Array<Value>(undefs as number).fill(undefined),
         ]),

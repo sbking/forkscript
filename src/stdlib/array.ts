@@ -13,7 +13,9 @@ import {
   remove,
   set,
   Arr,
-  Bytes,
+  hostKind,
+  typedArray,
+  TypedArrayObj,
   DateObj,
   ErrorObj,
   GeneratorObj,
@@ -81,7 +83,13 @@ const arrayFromReads = <R>(ctx: Interpreter<R>, args: Array<Value>): Value | Inv
 }
 
 /** Where a sort puts its result: back into an array or bytes, or into a new array. */
-export type SortInto = "Array.sort" | "Array.toSorted" | "Uint8Array.sort" | "Uint8Array.toSorted"
+export type SortInto =
+  | "Array.sort"
+  | "Array.toSorted"
+  | "Uint8Array.sort"
+  | "Uint8Array.toSorted"
+  | "TypedArray.sort"
+  | "TypedArray.toSorted"
 
 /** The most values the default sort sorts in one native call; more sort in bounded steps (see `sortDefault`). */
 export const SORT_RUN = 4096
@@ -93,12 +101,12 @@ export const SORT_RUN = 4096
  */
 export const sortArray = <R>(
   ctx: Interpreter<R>,
-  target: Arr | Bytes,
+  target: Arr | TypedArrayObj,
   comparator: Value,
   into: SortInto,
 ): NativeResult => {
   const builtins = ctx.builtins
-  const items = target instanceof Arr ? [...target.items] : [...target.bytes]
+  const items = target instanceof Arr ? [...target.items] : [...target.array]
   // Counted before any comparator runs; a comparator that changes the array does not change where holes go.
   let holes = 0
   if (target instanceof Arr) for (let index = 0; index < items.length; index++) if (!(index in target.items)) holes++
@@ -149,14 +157,14 @@ const unsortable = (item: Value) =>
   !(item instanceof RegExpObj) &&
   !(item instanceof URLObj) &&
   !(item instanceof URLSearchParamsObj) &&
-  !(item instanceof Bytes) &&
+  !(item instanceof TypedArrayObj) &&
   !(item instanceof ErrorObj)
 
 // A default sort of `items` by `primitives`, their values with objects converted to strings: at once, unless there
 // are many, otherwise in bounded steps in the prelude.
 const sortDefault = <R>(
   ctx: Interpreter<R>,
-  target: Arr | Bytes,
+  target: Arr | TypedArrayObj,
   into: SortInto,
   holes: number,
   items: Array<Value>,
@@ -219,14 +227,20 @@ const compareNumeric = (a: Value, b: Value): number => {
 
 export const sorted = (
   builtins: Builtins,
-  target: Arr | Bytes,
+  target: Arr | TypedArrayObj,
   into: SortInto,
   holes: number,
   result: Array<Value>,
 ) => {
-  if (target instanceof Bytes) {
-    target.bytes.set(Uint8Array.from(result, coerceToNumber))
-    return target
+  if (target instanceof TypedArrayObj) {
+    // A comparator can capture a continuation. Allocate the private toSorted result on completion so
+    // each shot publishes a separate view, even when the program shares the original across shots.
+    const out =
+      into === "TypedArray.toSorted" || into === "Uint8Array.toSorted"
+        ? typedArray(builtins[target.tag], new (hostKind(target.tag))(result.length))
+        : target
+    out.array.set(result as never)
+    return out
   }
   if (into === "Array.toSorted") return new Arr(builtins.Array, result)
   changed(target)

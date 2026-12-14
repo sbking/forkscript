@@ -11,7 +11,7 @@ Upstream PsychoScript already pauses a running program and serializes its stack 
 - **Deterministic `async`/`await` race exploration:** run ordinary `async`/`await` and `Promise.all` code across promise scheduling orders up to a configurable branch budget (`Fx.explorePromises`, `Fx.explorePromisesReport`).
 - **Portable continuations:** serialize a captured continuation into bytes (`k.toBytes()`), store it in Postgres or a URL, and resume it later on another worker — even with different host handlers.
 
-Guest code is ordinary JavaScript (or TypeScript in the TypeScript runtime, stripped on the host), with no custom syntax. On upstream PsychoScript's benchmarks, programs without effects ran within 2% of upstream on geometric mean wall time (see [Benchmarks](#benchmarks)). The TypeScript and Rust VMs are checked against each other on a shared differential suite of 37 programs, on top of the language conformance tests inherited from PsychoScript.
+Both engines run JavaScript. The TypeScript engine also parses erasable TypeScript directly, including in browsers. It keeps the original source text for stack traces and `Function.prototype.toString`. The two engines share 49 effects programs with fixed expected results, alongside the language conformance recordings.
 
 ### Where ForkScript fits (and where it doesn't)
 
@@ -349,7 +349,7 @@ const result = await runtime.execute(source, { bindings: { coupons: ["SAVE20", "
 // }
 ```
 
-A program's result is its top-level `return` or, failing that, its last expression. TypeScript doesn't allow a `return` outside a function, so a guest file ends with the expression instead (or puts `// @ts-expect-error` above its `return`). `ForkScript.make()` strips the types before running. (It wraps `Runtime.make()`, the lower-level constructor, which runs plain JavaScript unless you pass `typescript: true`.) TypeScript treats a file with only a reference line as a script, sharing its top-level names with the other guest files; `"moduleDetection": "force"` above gives each file its own scope.
+A program's result is its top-level `return` or, failing that, its last expression. TypeScript doesn't allow a `return` outside a function, so a guest file ends with the expression instead (or puts `// @ts-expect-error` above its `return`). `ForkScript.make()` parses and erases type-only syntax during compilation. (It wraps `Runtime.make()`, the lower-level constructor, which runs plain JavaScript unless you pass `typescript: true`.) TypeScript treats a file with only a reference line as a script, sharing its top-level names with the other guest files; `"moduleDetection": "force"` above gives each file its own scope.
 
 ### 6. Write guest programs as `.fork` files (TypeScript 7.1)
 
@@ -412,15 +412,35 @@ Beyond `Host.fx`, ForkScript exposes the host surface across both the Promise (`
 - **`Host.observe(value, { before, after })`:** wraps a `Host.fn`, `Host.durableFn`, `Host.namespace`, or plain host function with `before` and `after` hooks (in both the Promise and Effect APIs). `before` runs before each call (failing stops the call); `after` fires once when the call finishes with `success`, `failure`, or `interrupted` — never on suspend. For durable functions, `before` runs once before `start` and `after` runs when `wait` finishes or `cancel` completes an abort. A sync host function with sync hooks stays synchronous in the Promise API.
 - **`translate` boundary options:** pass `translate: { functions, promises }` to `Runtime.make` / `ForkScript.make` to control how guest functions and promises cross into host calls (including `Host.fx` arguments) and out in run results. By default both reject; `{ functions: "drop", promises: "await" }` omits functions and awaits promises, while `{ functions: "mark" }` substitutes `Host.functionMarker` wherever a guest function appeared so the host can detect it without calling it (markers cannot be passed back into the VM).
 - **`runtime.compile(code)` and `Script`:** compiles a program once and returns `{ ok: true, value: script }` (or `{ ok: false, error }`). `script.code` is the source and `script.ast` is its shared ESTree syntax tree (matching `parseProgram`, read-only), so hosts that inspect a program before executing it parse only once. `runtime.execute()` and `runtime.program()` accept either `string` or `Script`.
-- **Built-in reuse and process compile cache:** `Runtime.make` reuses untouched built-in object sets across runs (up to 8 idle sets per runtime, discarded if a run mutates a built-in, fails, suspends, resumes, or leaves host work pending; pass `reuse: false` to disable). Identical source texts up to 100,000 characters share a process-wide 64-entry parse/bytecode cache. `Runtime.make({ engine })` (`"jsc" | "v8" | "spidermonkey"`) optionally hints VM warm-up tuning (auto-detected by default).
+- **Built-in reuse and process compile cache:** `Runtime.make` reuses untouched built-in object sets across runs (up to 8 idle sets per runtime, discarded if a run mutates a built-in, fails, suspends, resumes, or leaves host work pending; pass `reuse: false` to disable). Within each language mode, identical source texts up to 100,000 characters share a process-wide 64-entry parse/bytecode cache. `Runtime.make({ engine })` (`"jsc" | "v8" | "spidermonkey"`) optionally hints VM warm-up tuning (auto-detected by default).
 
 ---
+
+## Persistent sessions
+
+Use `runtime.experimental.session()` for a sequence of cells that share top-level bindings. A saved idle session can move to another instance of the same build.
+
+```ts
+import { Runtime, toBytes } from "forkscript"
+
+const runtime = Runtime.make({ typescript: true })
+const session = runtime.experimental.session()
+const first = await session.eval("let counter: number = 40")
+if (!first.ok) throw new Error(first.error.message)
+const restored = runtime.experimental.restore(toBytes(session.save()))
+const next = await restored.eval("counter += 2")
+// { ok: true, value: 42, metadata: null }
+```
+
+For in-flight cells, use `session.suspend()` and `runtime.experimental.resume(state)`. Resume each program once. A session store can unload cold bindings and load them on first access. Guest handlers and tail host effects work in cells. Full `Host.fx` capture is refused because capturing the VM would also take ownership of sibling cells.
+
+`Runtime.make()` defaults to JavaScript. The SDK and the `ForkScript.make()` convenience in the Effect adapter default to erasable TypeScript. An explicit `typescript` option selects the mode for a string. A compiled `Script` keeps its own mode across runs and restores. Type annotations, interfaces and `satisfies` are erased without type checking. Enums, parameter properties and other syntax that needs runtime lowering are rejected. Use the content mapper or `tsc` for static checking.
 
 ## Runtime guarantees and sharp edges
 
 - **What each branch gets its own copy of.** When a handler resumes `k` more than once, every object created inside the handled function is isolated per branch: plain objects, arrays, `Map`, `Set`, `Date`, `ArrayBuffer`, `DataView`, typed arrays, class instances, and the variables closures capture. Two kinds of state are shared on purpose: `Fx.shared` cells, and objects created outside the handled function (like `calls` in example 2). Nothing outside the VM is rolled back either: a host function's side effects happen once per call, in whichever branch made it.
 - **Results, not exceptions.** A run resolves with `{ ok: true, value, metadata }` or `{ ok: false, error: { kind, message, location?, suggestions? } }`. An uncaught guest exception is a failed result, not a rejected promise. Failure messages format like Node uncaught errors (`name: message` followed by the guest stack, including `at async` frames), with `location` on the innermost frame. `metadata` is whatever the run's host functions recorded on it (`null` if none did).
-- **Where it runs.** The TypeScript VM is plain JavaScript and runs on Node >= 24, Bun >= 1.4, and modern browsers (Chrome/Edge >= 140, Firefox >= 134, Safari >= 18.2; `Math.sumPrecise` requires Chrome 147, Firefox 137, or Safari 26.2). Browser execution requires a secure context (HTTPS or `localhost`, for `crypto.randomUUID`), provides no `Buffer`, and does not bundle host TypeScript stripping — use `ForkScript.make({ typescript: false })` or `Runtime.make()` and pass JavaScript. On Node and Bun, `ForkScript.make()` strips TypeScript guest code with the host runtime's own transpiler (`Bun.Transpiler` or Node's `module.stripTypeScriptTypes`). Each guest program is a single file: guest code can't import other guest files.
+- **Where it runs.** The TypeScript VM is plain JavaScript and runs on Node >= 24, Bun >= 1.4, and modern browsers (Chrome/Edge >= 140, Firefox >= 134, Safari >= 18.2; `Math.sumPrecise` requires Chrome 147, Firefox 137, or Safari 26.2). Browser execution requires a secure context (HTTPS or `localhost`) for `crypto.randomUUID`. The guest `Buffer` API requires a host with `Buffer`. TypeScript parsing uses the same Acorn extension in every environment. Hosts choose which modules guests can load.
 - **Saved continuations can be replayed.** Continuation bytes are authenticated against `continuationKey`, not single-use: anyone holding a copy can resume it again. Track which continuations you've already resumed (see example 3).
 
 ---
@@ -433,7 +453,7 @@ ForkScript inherits PsychoScript's strict confinement model:
 - **No dynamic code or prototype mutation:** Strict mode only; no `eval`, `Function`, `with`, `Object.setPrototypeOf`, `__proto__`, `Proxy`, or `Reflect`.
 - **Unforgeable lexical capabilities:** `Fx.define(..., { lexical: true })` (or the low-level `Fx.op("Name")` primitive) creates lexical capabilities that cannot be intercepted by string name or wildcard handlers (`Fx.wildcard`).
 - **Configurable limits:** `limits.timeoutMs`, `limits.maxOutputBytes` (setting `valueTruncated: true` when a result value is truncated), and `limits.maxValueDepth` (default `32`, range `1` to `256`, enforced across host boundaries and `JSON.stringify` and preserved across snapshots), plus Rust-specific `Limits::max_heap_bytes`, `Limits::max_source_bytes`, `Clock::ThreadCpu`, and `Limits::slice_ms`.
-- **Fixed caps and binary built-ins:** strings up to 2^24 characters, arrays up to 10,000,000 elements, `Uint8Array` and `Buffer` up to 10,000,000 bytes, `BigInt` up to 2^20 − 64 bits, and at most 10,000 pending promises. Both VMs support `ArrayBuffer`, `DataView`, and `Uint8Array` (plus `Buffer` on Node/Bun, and the full TypedArray suite in Rust). See [`rust/README.md`](rust/README.md) and [`interpreter-support.md`](interpreter-support.md).
+- **Fixed caps and binary built-ins:** strings up to 2^24 characters, arrays up to 10,000,000 elements, buffers and typed arrays up to 10,000,000 bytes, `BigInt` up to 2^20 − 64 bits, and at most 10,000 pending promises. Both VMs support `ArrayBuffer`, `DataView` and all twelve typed arrays, including `Float16Array` and the BigInt views. Overlapping views of a local buffer stay aliased within a shot. A buffer allocated outside the handler remains shared. See [`rust/README.md`](rust/README.md) and [`interpreter-support.md`](interpreter-support.md).
 
 ### Resource guards and continuation serialization
 - **Resource guards:** `Fx.guard({ allowSerialize, oneShotOnly, onFork, onSuspend, onAbort })` lets guest code enforce one-shot or non-serializable invariants and run lifecycle hooks before a continuation forks, serializes, or aborts.
@@ -442,6 +462,8 @@ ForkScript inherits PsychoScript's strict confinement model:
 ---
 
 ## Benchmarks
+
+The following historical measurements predate the v0.20.0 integration. To measure this checkout, run `perf/rust.bench.ts` with Strobe against a pinned fork commit and follow the [Rust verification guide](rust/AGENTS.md).
 
 Measured on Apple Silicon macOS (`--release` with thin LTO for Rust; Bun for TypeScript), comparing ForkScript against the upstream PsychoScript baseline (`abd7ad3`):
 
@@ -481,6 +503,12 @@ Run all four TypeScript examples against the real VM with `bun run examples/veri
 - [`examples/04-smc-probabilistic-and-sandbox.ts`](examples/04-smc-probabilistic-and-sandbox.ts): sequential Monte Carlo particle filtering (cloning and pruning particles via continuations) and attenuated lexical capability sandboxes (`{ lexical: true }`, a `oneShotOnly` `ResourceGuard`).
 
 ---
+
+## Upstream synchronization
+
+This tree integrates [PsychoScript v0.20.0](https://github.com/anomalyco/psychoscript/tree/v0.20.0) (Rust 0.9.0). ForkScript keeps its own package versions and release schedule. The Rust package is still `forkscript`. Local Cargo consumers should point at `rust/crates/psychoscript`.
+
+Each sync records the fork tip as the first parent and the reviewed `upstream/dev` commit as the second. Compare new upstream changes with that second parent. The [integration notes](AGENTS.md#upstream-sync) cover fork-owned hooks, excluded packages, fixture checks and the two-engine verification workflow.
 
 ## Attribution & License
 

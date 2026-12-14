@@ -1,6 +1,6 @@
 // A confined, resumable JavaScript interpreter: hosts give programs functions through `Host` and run them with `Runtime.make`.
 export { Host } from "./host-function.js"
-export { Runtime } from "./runtime.js"
+export { Runtime, type Result } from "./runtime.js"
 export { StreamingResponse } from "./streaming-response.js"
 export { fromBytes, SnapshotError, toBytes, type Snapshot, type SnapshotHeader } from "./snapshot/snapshot.js"
 export { globalNames } from "./runtime/globals.js"

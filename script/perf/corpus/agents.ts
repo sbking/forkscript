@@ -172,7 +172,7 @@ return { n: comments.length, sample: comments.slice(0, 3) }`,
   `const cfg = await fetchJson({ url: "https://example.com/config.json" })
 return [cfg?.service?.env?.LOG ?? "none", cfg.cache?.ttl ?? 60, cfg.db?.pool?.max ?? 1, cfg.missing?.deep?.x ?? null]`,
   // 25 URL parsing
-  `const urls = ["https://api.example.com/v1/items?page=2&limit=50", "https://example.com/search?q=forkscript&sort=stars"]
+  `const urls = ["https://api.example.com/v1/items?page=2&limit=50", "https://example.com/search?q=psychoscript&sort=stars"]
 const parsed = urls.map((u) => { const url = new URL(u); return { host: url.host, path: url.pathname, params: Object.fromEntries(url.searchParams) } })
 const user = await getUser({ login: parsed[1].params.q })
 return { parsed, user: user.name }`,

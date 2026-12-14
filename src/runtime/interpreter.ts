@@ -43,7 +43,7 @@ export class Interpreter<R> {
   hosts: HostBridge | undefined
   /** The host namespaces among the globals, by the global they are under. */
   hostNamespaces!: Map<string, NamespaceHandler>
-  /** Host effect comodels registered via `Runtime.make({ effects })`, keyed by effect op name. */
+  /** Host effect comodels registered via `Runtime.make({ fx })`, keyed by effect op name. */
   hostEffects!: Map<string, Value>
   /** Full host algebraic effect handlers (`Host.fx((arg, k, call) => ...)`), keyed by effect op name. */
   hostEffectHandlers!: Map<string, EffectHandler<unknown>>
@@ -62,9 +62,11 @@ export class Interpreter<R> {
   sources!: Map<string, Source>
   /** The global bindings: the intrinsics, the host's globals, and the program's bindings. */
   globalScope!: Map<string, Binding>
-  private modules!: Map<string, Value>
+  /** @internal */
+  modules!: Map<string, Value>
   private moduleGlobals!: Readonly<Record<string, string>>
-  private namespaces!: Map<string, Obj>
+  /** @internal */
+  namespaces!: Map<string, Obj>
   /** Whether arrays may still be iterated directly; see `Protector`. Saved with the run. */
   readonly protector = new Protector()
   /** What `console.count`, `group` and `time` remember between calls. Saved with the run. */
@@ -73,6 +75,8 @@ export class Interpreter<R> {
   private readonly made: ReadonlyArray<Obj>
   /** The intrinsic globals, by name, as made. */
   private readonly intrinsicGlobals: ReadonlyArray<readonly [string, Value]>
+  /** Their bindings, made once: every run's global scope starts as a copy. */
+  private readonly intrinsicScope: ReadonlyMap<string, Binding>
 
   constructor(options: AttachOptions<R> & { readonly builtins: Builtins }) {
     this.builtins = options.builtins
@@ -84,6 +88,11 @@ export class Interpreter<R> {
     this.prelude = prelude
     this.made = made
     this.intrinsicGlobals = intrinsics
+    this.intrinsicScope = new Map<string, Binding>([
+      // Program code has no receiver: top-level `this` is undefined, as in a module.
+      ["this", { value: undefined }],
+      ...intrinsics.map(([name, value]) => [name, { value }] as const),
+    ])
     this.builtins.Array.guard = { key: IteratorSymbol, protector: this.protector }
     this.builtins.Iterator.guard = { key: "next", protector: this.protector }
     this.reset()
@@ -119,8 +128,7 @@ export class Interpreter<R> {
     this.moduleGlobals = {}
     this.namespaces = new Map()
     this.consoleState = { counts: new Map(), timers: new Map(), indent: "" }
-    // Program code has no receiver: top-level `this` is undefined, as in a module.
-    this.globalScope = new Map<string, Binding>([["this", { value: undefined }]])
+    this.globalScope = new Map(this.intrinsicScope)
     this.intrinsics = this.names([])
     // The VM never runs host work itself, so it does not need the services that work runs with.
     this.vm = new Vm(this as Interpreter<unknown>)
@@ -137,12 +145,9 @@ export class Interpreter<R> {
     for (const [name, value] of effectEntries) this.hostEffects.set(name, value)
     for (const [name, handler] of options.effectHandlers ?? []) this.hostEffectHandlers.set(name, handler)
     if (hosts.length > 0 || effectEntries.length > 0) this.intrinsics = this.names(hosts, effectEntries)
-    for (const [name, value] of [
-      ...this.intrinsicGlobals,
-      ...(options.bindings?.(this) ?? []),
-      ...hosts,
-      ...(options.privateBindings?.(this) ?? []),
-    ]) {
+    const bindings = options.bindings?.(this) ?? []
+    const privates = options.privateBindings?.(this) ?? []
+    for (const [name, value] of [...bindings, ...hosts, ...privates]) {
       this.globalScope.set(name, { value })
     }
   }

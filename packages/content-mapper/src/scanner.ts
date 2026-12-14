@@ -1,9 +1,8 @@
 // Finds a `.fork` program's top-level statements that must live at module scope: imports, `declare` statements, and
 // leading `/// <reference ... />` directives, plus `export` statements, which a ForkScript program can't have.
 //
-// The tokenizer and the `declare` rules mirror forkscript's own TypeScript stripper (`src/typescript.ts` in forkscript),
-// which blanks the same `import type` and `declare` statements before running a program with a top-level `return`, so
-// what this mapper hoists out of the program is exactly what the runtime erases. A test checks that the two agree.
+// Offsets index the original UTF-16 source. This scanner only decides which spans to hoist in the virtual
+// TypeScript module. The VM parses the original file independently with its own grammar.
 
 export type Token = {
   readonly kind: "name" | "string" | "template" | "number" | "regex" | "punct"
@@ -209,16 +208,13 @@ export const topLevelStatements = (code: string): Array<Statement> => {
   return statements
 }
 
-/**
- * The spans of the program's top-level type-only imports and `declare ...` statements: exactly what forkscript's
- * runtime stripper (`topLevelTypeDeclarations`) blanks.
- */
+/** The spans of top-level type-only imports and ambient declarations in the original program. */
 export const topLevelTypeDeclarations = (code: string): Array<readonly [number, number]> =>
   topLevelStatements(code)
     .filter((statement) => statement.kind === "declare" || statement.kind === "typeImport")
     .map((statement) => [statement.start, statement.end] as const)
 
-/** The spans of the program's top-level value imports: what forkscript's `topLevelValueImports` finds. */
+/** The spans of top-level imports that load modules at run time. */
 export const topLevelValueImports = (code: string): Array<readonly [number, number]> =>
   topLevelStatements(code)
     .filter((statement) => statement.kind === "valueImport")

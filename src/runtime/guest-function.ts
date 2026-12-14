@@ -1,6 +1,6 @@
-import { type Expression, parse } from "acorn"
 import type { Json } from "../data.js"
-import { stripTypeScript } from "../typescript.js"
+import { parseProgram, publicProgramOptions, type Setup, startProgram } from "./execute.js"
+import type { ProgramOptions } from "./options.js"
 
 /** The guest built-ins `runtime.run` hands its function, as the guest context's getters, in order. */
 const GUEST_BUILT_INS = ["Fx", "Continuation"] as const
@@ -21,6 +21,19 @@ export type PrivateBindings = {
 export const privatePrefix = (): string => {
   const bytes = crypto.getRandomValues(new Uint8Array(8))
   return `__forkscript_${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}_`
+}
+
+/** Read the options once so even accessor-backed options select the same grammar for validation and compilation. */
+export const startGuestFunction = <R>(
+  setup: Setup<R>,
+  prefix: string,
+  fn: unknown,
+  input: unknown,
+  options?: ProgramOptions,
+) => {
+  const { bindings, runId, typescript = setup.typescript } = publicProgramOptions(options)
+  const { code, privates } = guestFunctionProgram(fn, input, { bindings, typescript, prefix })
+  return startProgram(setup, code, { bindings, runId, typescript, privates })
 }
 
 /**
@@ -83,38 +96,19 @@ export const guestSourceProgram = (
   }
 }
 
-// Parses `const f = (source)` as a whole program (stripping TypeScript first when the runtime does): it must be that
-// one declaration, initialized with exactly an arrow function or a function expression. A method, getter, or class
-// doesn't parse this way, or parses as something else.
+// Validate the whole declaration with the same parser and mode as execution. Parsing just an expression prefix
+// would also accept another statement after the initializer.
 const isFunctionExpression = (source: string, typescript: boolean): boolean => {
-  const declared = `const ${RUN_FUNCTION} = (${source}\n);`
-  const init = parseInit(declared) ?? (typescript ? parseInit(strip(declared)) : undefined)
-  return init?.type === "ArrowFunctionExpression" || init?.type === "FunctionExpression"
-}
-
-const RUN_FUNCTION = "__forkscript_run_function__"
-
-const parseInit = (code: string | undefined): Expression | undefined => {
-  if (code === undefined) return undefined
-  try {
-    const program = parse(code, { ecmaVersion: "latest", sourceType: "script" })
-    const [statement] = program.body
-    if (program.body.length !== 1 || statement?.type !== "VariableDeclaration") return undefined
-    const [declarator] = statement.declarations
-    return statement.declarations.length === 1 && declarator?.id.type === "Identifier" && declarator.id.name === RUN_FUNCTION
-      ? (declarator.init ?? undefined)
-      : undefined
-  } catch {
-    return undefined
-  }
-}
-
-const strip = (code: string): string | undefined => {
-  try {
-    return stripTypeScript(code)
-  } catch {
-    return undefined
-  }
+  const parsed = parseProgram(`const __forkscript_run_function__ = (${source}\n);`, { typescript })
+  if (!parsed.ok || parsed.program.body.length !== 1) return false
+  const [statement] = parsed.program.body
+  if (statement?.type !== "VariableDeclaration" || statement.declarations.length !== 1) return false
+  const [{ id, init }] = statement.declarations
+  return (
+    id.type === "Identifier" &&
+    id.name === "__forkscript_run_function__" &&
+    (init?.type === "ArrowFunctionExpression" || init?.type === "FunctionExpression")
+  )
 }
 
 /**

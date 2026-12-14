@@ -85,7 +85,7 @@ Under `isolatedDeclarations`, a declaration can't carry an inferred return type,
 
 ## Running `.fork` files
 
-TypeScript never emits JavaScript for a `.fork` file. At run time, a loader makes each one a module whose default export is its source text, which ForkScript strips of types when it runs it (`ForkScript.make()` does by default):
+TypeScript never emits JavaScript for a `.fork` file. At run time, a loader makes each one a module whose default export is its source text, which ForkScript parses in erasable TypeScript mode (`ForkScript.make()` does by default):
 
 | Runtime | Setup |
 |---|---|
@@ -98,7 +98,7 @@ Without a loader, read the file yourself and keep its type: `const triage = (awa
 
 ## How it works
 
-For each `.fork` file, the mapper hands TypeScript a virtual TypeScript module. Its preamble declares the guest built-ins and the shadowed host globals at module scope; the file's imports, `declare` statements, and the top-level types they may name follow; and the rest of the program goes inside `async function __forkscript_main__() { ... }`, where `return` and `await` are legal and the file's own variables shadow the preamble's. The module ends with `export default` of a `ForkProgram` typed by that function's return type. Every byte of the `.fork` file is copied verbatim and mapped back one to one, and TypeScript's diagnostics in the synthesized code are ignored. The transform is a single pass of a small tokenizer, the same one ForkScript uses to strip types at run time; it needs no dependencies and takes well under a millisecond per file.
+For each `.fork` file, the mapper hands TypeScript a virtual TypeScript module. Its preamble declares the guest built-ins and the shadowed host globals at module scope; the file's imports, `declare` statements, and the top-level types they may name follow; and the rest of the program goes inside `async function __forkscript_main__() { ... }`, where `return` and `await` are legal and the file's own variables shadow the preamble's. The module ends with `export default` of a `ForkProgram` typed by that function's return type. Every byte of the `.fork` file is copied verbatim and mapped back one to one, and TypeScript's diagnostics in the synthesized code are ignored. The mapper uses a small, dependency-free scanner to locate these spans. The VM parses the original source independently, keeping its line numbers, comments and function text.
 
 The mapper speaks TypeScript 7.1's content mapper protocol (JSON-RPC 2.0 over stdio, `Content-Length` framing), declared in this package's `package.json` under `typescript.contentMapper`. Its programmatic pieces are exported too: `transformFork(source, options)` gives the virtual module, its mappings and its diagnostics.
 

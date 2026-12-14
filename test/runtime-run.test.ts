@@ -6,7 +6,6 @@ import { Cause, Context, Effect, Exit } from "effect"
 import { ForkScript as EffectForkScript, Host as EffectHost } from "../src/effect/index.js"
 import { ForkScript, Host, Runtime, type GuestContext, type Json } from "../src/index.js"
 import { guestSourceProgram, privatePrefix } from "../src/runtime/guest-function.js"
-import { blankTopLevelTypeDeclarations, topLevelTypeDeclarations, topLevelValueImports } from "../src/typescript.js"
 
 // `runtime.run(fn, input, options)`: guest code written as an ordinary function in a host file, typechecked and
 // highlighted as TypeScript, whose source runs confined in the VM.
@@ -267,7 +266,7 @@ describe("runtime.run", () => {
     await expect(runtime.run("return 1" as unknown as () => unknown)).rejects.toThrow(/expects a function/)
   })
 
-  it("strips TypeScript left in a function's source when the runtime strips guest TypeScript", async () => {
+  it("parses annotated function source in TypeScript mode", async () => {
     // A host that keeps annotations in `toString` (rather than Bun's or Node's stripped source) gives source like this.
     const annotated = "(fx: unknown, n: number): number => n * 3"
     expect(valueOf(await runSource(runtime, annotated, 5))).toBe(15)
@@ -480,7 +479,7 @@ describe("runtime.run types", () => {
 })
 
 describe("TypeScript guest files", () => {
-  it("keeps a program's final expression as its result once types are stripped", async () => {
+  it("keeps a typed program's final expression as its result", async () => {
     const source = `/// <reference types="forkscript/globals" />
 declare const n: number
 const totals: number[] = [n, n + 1]
@@ -488,71 +487,6 @@ totals
 `
     expect(valueOf(await runtime.execute(source, { bindings: { n: 1 } }))).toEqual([1, 2])
     expect(valueOf(await Runtime.make().execute("const t = [1]\nt\n"))).toEqual([1])
-  })
-
-  it("finds only real top-level import type and declare statements, across lines", () => {
-    const blanked = (code: string) => topLevelTypeDeclarations(code).map(([start, end]) => code.slice(start, end))
-    expect(blanked('import type {} from "forkscript/globals"\nreturn 1')).toEqual(['import type {} from "forkscript/globals"'])
-    expect(blanked('import type {\n  A,\n  B,\n} from "./types"; const x = 1')).toEqual([
-      'import type {\n  A,\n  B,\n} from "./types";',
-    ])
-    expect(blanked('import type * as T from "t"\nimport type D from "d"')).toEqual(['import type * as T from "t"', 'import type D from "d"'])
-    // A value import named `type`, and a type import that isn't erased, stay.
-    expect(blanked('import type from "m"\nimport type X = require("m")')).toEqual([])
-    // Text that looks like one inside a template, a string, a comment, or a nested block stays too.
-    expect(blanked('const t = `\nimport type {} from "x"\ndeclare const y: number\n`')).toEqual([])
-    expect(blanked('const t = `${`\nimport type {} from "x"`}`; const s = "import type {} from \'x\'"')).toEqual([])
-    expect(blanked('// import type {} from "x"\n/* declare const y: number */')).toEqual([])
-    expect(blanked('function f() {\n  declare const y: number\n}')).toEqual([])
-    expect(
-      blanked(
-        'declare const a: string\ndeclare const b: {\n  n: number\n}\ndeclare function f(\n  x: number,\n): void\ndeclare const c:\n  | "x"\n  | "y"\nconst after = 1',
-      ),
-    ).toEqual([
-      "declare const a: string",
-      "declare const b: {\n  n: number\n}",
-      "declare function f(\n  x: number,\n): void",
-      'declare const c:\n  | "x"\n  | "y"',
-    ])
-    expect(blanked('declare global\n{\n  const g: number\n}\ndeclare const m: Map<\n  string,\n  number\n>; m')).toEqual([
-      "declare global\n{\n  const g: number\n}",
-      "declare const m: Map<\n  string,\n  number\n>;",
-    ])
-    // Braces holding only `type` specifiers import only types; any value specifier (or a default) imports a value.
-    expect(blanked('import { type A, type B as C } from "a"\nimport { type } from "b"\nimport { type as t } from "c"')).toEqual([
-      'import { type A, type B as C } from "a"',
-    ])
-    expect(blanked('import { type A, b } from "a"\nimport D, { type E } from "d"\nimport {} from "e"')).toEqual([])
-    const values = (code: string) => topLevelValueImports(code).map(([start, end]) => code.slice(start, end))
-    expect(values('import { type A, b } from "a";\nimport "side"\nimport * as ns from "n" with { type: "json" }\nimport("dyn")')).toEqual([
-      'import { type A, b } from "a";',
-      'import "side"',
-      'import * as ns from "n" with { type: "json" }',
-    ])
-    // `declare` as a name, or alone on its line, isn't a declaration.
-    expect(blanked("const declare = 1\ndeclare\nconst z = 2")).toEqual([])
-    // A default value import named `type` beside braces or before `from` is a value import; `import type from from` isn't.
-    expect(blanked('import type, { URL } from "url"\nimport type, * as ns from "n"\nimport type from from "f"')).toEqual([
-      'import type from from "f"',
-    ])
-    expect(values('import type, { URL } from "url"\nimport type, * as ns from "n"')).toEqual([
-      'import type, { URL } from "url"',
-      'import type, * as ns from "n"',
-    ])
-    // A regular expression right after a control-flow condition's `)` is one, not a division: its `{` opens nothing.
-    expect(blanked('if (ok) /[{]/.test(text);\ndeclare const a: string')).toEqual(["declare const a: string"])
-    expect(blanked('while (x) /[(]/.exec(s)\nfor (;;) /[[]/u.test(s)\nfor await (const y of z) /{/.test(y)\ndeclare const b: 1')).toEqual([
-      "declare const b: 1",
-    ])
-    // After any other `)` a `/` divides.
-    expect(blanked('const q = (a) / 2 / (b)\ndeclare const c: 1')).toEqual(["declare const c: 1"])
-    expect(blanked('x.if (a) / 2; declare const d: 1')).toEqual(["declare const d: 1"])
-    // Blanking keeps every line break, so the rest of the program keeps its lines and columns.
-    const code = 'import type {\n  A,\n} from "a"\nreturn 1'
-    const out = blankTopLevelTypeDeclarations(code)
-    expect(out.length).toBe(code.length)
-    expect(out.split("\n").length).toBe(code.split("\n").length)
-    expect(out.endsWith("\nreturn 1")).toBe(true)
   })
 
   it("keeps a template literal that merely looks like an import type, above a top-level return", async () => {
@@ -576,10 +510,10 @@ return [text, n + 1, shape.label]
     ])
   })
 
-  it("strips the same way under Node", async () => {
+  it("parses the same source and runs it under Node", async () => {
     const node = Bun.which("node")
     if (node === null) {
-      console.warn("node not found: skipping the Node stripping check")
+      console.warn("node not found: skipping the Node parser check")
       return
     }
     const sources = [
@@ -592,36 +526,45 @@ return [text, n + 1, shape.label]
       // A regular expression after a condition, whose `{` mustn't hide the declare after it.
       'declare const text: string\nlet hits = 0\nif (text.length > 0) /[{]/.test(text) && hits++\ndeclare const more: number\nreturn [hits, more]\n',
     ]
-    const script = `const { stripTypeScript } = await import(process.argv[2])
-const sources = JSON.parse(process.argv[3])
-console.log(JSON.stringify(sources.map((source) => stripTypeScript(source))))
-`
-    const dir = await mkdtemp(path.join(tmpdir(), "forkscript-strip-"))
-    const file = path.join(dir, "strip.mjs")
-    await Bun.write(file, script)
-    const child = Bun.spawnSync([node, file, new URL("../src/typescript.ts", import.meta.url).pathname, JSON.stringify(sources)])
-    await rm(dir, { recursive: true, force: true })
-    if (child.exitCode !== 0) throw new Error(`node failed: ${child.stderr.toString()}`)
-    const stripped = JSON.parse(child.stdout.toString()) as Array<string>
-    // Node's stripping keeps every line where it was.
-    expect(stripped.map((code) => code.split("\n").length)).toEqual(sources.map((code) => code.split("\n").length))
-    const plain = Runtime.make()
-    expect(valueOf(await plain.execute(stripped[0]!, { bindings: { shape: { n: 3 } } }))).toEqual(['\nimport type {} from "x"\n', 3])
-    expect(valueOf(await plain.execute(stripped[1]!))).toEqual([1])
-    expect(valueOf(await plain.execute(stripped[2]!))).toBe("a.b")
-    expect(stripped[2]!.startsWith(" ".repeat('import { type Cap } from "forkscript"'.length) + "\nimport {")).toBe(true)
-    expect(valueOf(await plain.execute(stripped[3]!))).toEqual(["function", "a.b"])
-    expect(valueOf(await plain.execute(stripped[4]!, { bindings: { text: "a{b", more: 7 } }))).toEqual([1, 7])
+    // Bundle the runtime itself so Node executes the same parser without a TS loader or build prerequisite.
+    const build = await Bun.build({ entrypoints: [path.resolve(import.meta.dir, "../src/index.ts")], target: "node" })
+    if (!build.success) throw new AggregateError(build.logs)
+    const dir = await mkdtemp(path.join(tmpdir(), "forkscript-parser-"))
+    try {
+      const file = path.join(dir, "engine.mjs")
+      await Bun.write(file, build.outputs[0]!)
+      const script = `
+        const { ForkScript } = await import(process.argv[1])
+        const runtime = ForkScript.make()
+        const results = []
+        for (const source of JSON.parse(process.argv[2])) {
+          const compiled = runtime.compile(source)
+          if (!compiled.ok) throw new Error(compiled.error.message)
+          const result = await runtime.execute(compiled.value, { bindings: { shape: { n: 3 }, text: "a{b", more: 7 } })
+          if (!result.ok) throw new Error(result.error.message)
+          results.push([compiled.value.code, result.value])
+        }
+        console.log(JSON.stringify(results))`
+      const child = Bun.spawnSync([node, "--input-type=module", "--eval", script, file, JSON.stringify(sources)])
+      if (child.exitCode !== 0) throw new Error(`node failed: ${child.stderr.toString()}`)
+      const results: Array<[string, unknown]> = JSON.parse(child.stdout.toString())
+      expect(results.map(([source]) => source)).toEqual(sources)
+      expect(results.map(([, value]) => value)).toEqual([
+        ["\nimport type {} from \"x\"\n", 3], [1], "a.b", ["function", "a.b"], [1, 7],
+      ])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
-  it("keeps a default import named type and a regex after a condition under Bun's stripping too", async () => {
+  it("keeps a default import named type and a regex after a condition under Bun too", async () => {
     const named = 'import type, { URL } from "url"\nconst host: string = new URL("http://a.b/").host\nreturn [typeof type.URLSearchParams, host]\n'
     expect(valueOf(await runtime.execute(named))).toEqual(["function", "a.b"])
     const regex = 'declare const text: string\nlet hits = 0\nif (text.length > 0) /[{]/.test(text) && hits++\ndeclare const more: number\nreturn [hits, more]\n'
     expect(valueOf(await runtime.execute(regex, { bindings: { text: "a{b", more: 7 } }))).toEqual([1, 7])
   })
 
-  it("strips a type-only import above a top-level return", async () => {
+  it("ignores a type-only import above a top-level return", async () => {
     const source = `import type {} from "forkscript/globals"
 const Weather = Fx.define<{ tempC(city: string): number }>("Weather")
 const stub = Fx.intercept(Weather, { tempC: () => 20 })

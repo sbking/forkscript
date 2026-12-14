@@ -573,7 +573,7 @@ export type GuestContext = {
 // --- Convenience Host Preset (Promise API, zero `effect` peer dependency!) ---
 
 export const ForkScript = {
-  /** Creates a Promise-based ForkScript runtime with TypeScript guest stripping enabled by default. */
+  /** Creates a Promise-based ForkScript runtime with erasable TypeScript syntax enabled by default. */
   make: <const G extends Globals = {}, const E extends Globals = {}>(options: Options<G, E> = {}) =>
-    Runtime.make({ typescript: true, ...options }),
+    Runtime.make({ ...options, typescript: options.typescript ?? true }),
 }

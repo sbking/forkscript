@@ -1,9 +1,9 @@
-import { parse, type AwaitExpression, type Expression, type MemberExpression, type NewExpression } from "acorn"
+import { type AwaitExpression, type Expression, type MemberExpression, type NewExpression } from "acorn"
 import type { Diagnostic } from "./runtime/model.js"
 import { conversions, isSupportedCallback } from "./runtime/callback.js"
 import { isHostStackOverflow, locate, materialize, stackFrame, traceFailure } from "./runtime/errors.js"
 import type { Interpreter } from "./runtime/interpreter.js"
-import { type Builtins, isErrorType } from "./runtime/intrinsics.js"
+import { type Builtins, createErrorValue, isErrorType } from "./runtime/intrinsics.js"
 import {
   checkArrayLength,
   checkStringLength,
@@ -46,8 +46,10 @@ import {
   own,
   hasOwn,
   HostNamespace,
+  isPlainObject,
   IteratorObj,
-  Bytes,
+  changed,
+  TypedArrayObj,
   LazyMembers,
   MapObj,
   SetObj,
@@ -58,6 +60,7 @@ import {
   PromiseObj,
   readonly,
   remove,
+  type Slot,
   type Value,
 } from "./runtime/objects.js"
 import {
@@ -99,7 +102,6 @@ import {
   Resume,
 } from "./runtime/signals.js"
 import { Source, sourceOf } from "./runtime/source.js"
-import { currentEngine } from "./engine.js"
 import type { HostCall, Reaction, Resolving, Stop } from "./scheduler.js"
 import { compiledPrelude } from "./prelude/prelude.js"
 import { constructRegExp } from "./stdlib/regexp.js"
@@ -117,7 +119,7 @@ import {
   type ResourceGuardObj,
 } from "./effects.js"
 import type { EffectHandler } from "./runtime/contract.js"
-import { setActiveWorld } from "./world.js"
+import { inAllocationWorld, setActiveWorld } from "./world.js"
 import { type CaptureOptions, captureVm, type RestoreOptions, restoreVm } from "./snapshot.js"
 import { SnapshotError } from "./snapshot/codec.js"
 import { compileSource } from "./compiler/compile.js"
@@ -164,6 +166,7 @@ import {
   type RegExpSite,
   type TemplateSite,
   UnaryOp,
+  UnloadedCell,
 } from "./opcodes.js"
 import { ClassInfo, hidden } from "./runtime/objects.js"
 
@@ -187,6 +190,10 @@ const INITIAL_FUEL = 10_000
  */
 const NATIVE_FUEL = 50
 const SLICE_MS = 1
+
+// An unloaded global object's recorded keys (`globalKeys`) as a set, made on the first miss. A new unload records a
+// new array, so an entry never goes stale.
+const globalKeySets = new WeakMap<ReadonlyArray<string>, ReadonlySet<string>>()
 
 export const Mode = {
   CALLER: 0,
@@ -265,6 +272,8 @@ const encloses = (frame: Frame, site: AstNode | undefined, node: AstNode): boole
 
 const EXEC_DONE = 0
 const EXEC_FUEL = 1
+// Note: 2 is returned inline for host blocking (called === 2 / made === 2 / getter).
+const EXEC_FAULT = 3
 
 const allocRegs = (size: number): Array<unknown> => {
   const regs: Array<unknown> = []
@@ -304,7 +313,11 @@ export class VmInternalFn {
  *   - `slice`: the time slice is over; yield to the host scheduler and call `run()` again;
  *   - `done(completion)`: the program's body ended; host calls may still be running (`diagnostics()` reports
  *     unhandled rejections);
- *   - `stuck(node)`: nothing is queued or running, and the body awaits something that can never settle.
+ *   - `stuck(node)`: nothing is queued or running, and the body awaits something that can never settle;
+ *   - `fault(unloaded)`: the job on the stack needs an unloaded session binding; load it and call `run()` again,
+ *     which runs the faulting op again from its start.
+ *
+ *   `Driver.run` is the only loop over `run()`; it handles every kind of `Stop`.
  * - **Host calls.** `complete(id, completion)` reports how a handed-over call ended, at any time between `run()`s: a
  *   blocking call's outcome continues the job that made it; a concurrent call's waits in the inbox and settles its
  *   promise in a later job, in completion order. Unknown or completed ids are ignored. `call(id)`/`calls()` list the
@@ -356,12 +369,50 @@ export class Vm {
   sliceStart = -1
   sliced = false
   outcome: Completion | undefined = undefined
+  /** Active session cell tag for the job currently executing; undefined for single-run programs or idle state. */
+  activeTag: number | undefined = undefined
+  /** Completed root outcomes for tagged session cells waiting to drain their own microtasks/inbox. */
+  readonly cellOutcomes = new Map<number, Completion>()
+  /** Optional host hook invoked whenever `activeTag` changes (swaps per-cell logs, runId, and bindings). */
+  onTagChange: ((tag: number | undefined) => void) | undefined = undefined
+  /** Optional predicate reporting whether `name` is an uninitialized declaration owned by another running cell. */
+  cellTdzOwner: ((name: string, tag: number | undefined) => boolean) | undefined = undefined
   /** Round-trip test mode (task C): slice after this many fuel ticks, so the run is saved and restored all through. */
   tripEvery = 0
   /** The runtime's `limits.maxValueDepth`: how deep the result and `JSON.stringify` copy. */
   valueDepth = DEFAULT_VALUE_DEPTH
   /** The runtime's `translate: { functions: "mark" }`: a function in the result is `Host.functionMarker`. */
   markFunctions = false
+  /**
+   * The runtime's `globalObject`: the binding that holds it (a session binding, or the run's global binding) and whether
+   * assigning an undeclared name creates its property. Names no scope declares fall back to its own properties.
+   */
+  globalObject: { readonly name: string; readonly create: boolean } | undefined = undefined
+  /**
+   * Persistent top-level bindings for a session so unresolved reads from earlier cells can see names declared later.
+   * `globalKeys` is set on the global object's binding while it is unloaded (see `mayHaveGlobal`).
+   */
+  sessionCells: ReadonlyMap<string, { readonly cell: Cell; readonly globalKeys?: ReadonlyArray<string> }> | undefined =
+    undefined
+  /**
+   * The cell of the session binding that holds the global object, which no write may replace. Set when the session binds
+   * or adopts it; the cell stays the same for the session's life (faulting in replaces its value, not the cell).
+   */
+  globalCell: Cell | undefined = undefined
+  /** Number of session binding cells currently holding an `UnloadedCell` placeholder. */
+  unloadedCount = 0
+  /** The session cell running now, which every binding read or write stamps on its `Cell` (`Cell.used`). */
+  currentCell = 0
+  /**
+   * Pending cell fault when `exec()` paused before an upvalue op.
+   *
+   * Faults are restartable: an op that can fault (return `EXEC_FAULT`, or throw an `UnloadedCell` from a helper) must
+   * not change registers, `sp` or any other state before its fault point. It saves `frame.pc` at its own start and
+   * `frame.sp` as the op found it, and the whole op runs again once the binding is loaded. `regs[sp++] = helper(…)`
+   * breaks this: `sp` moves before the helper faults, and the saved stack keeps a stray slot.
+   * `test/unload-fuzz.test.ts` checks it against a session that never unloads.
+   */
+  fault: UnloadedCell | undefined = undefined
   /**
    * The reads an iterator op replays while it runs again after a getter (`Mode.REDO`). It never outlives the
    * `exec` turn the getter returned in, so it is never saved.
@@ -385,7 +436,8 @@ export class Vm {
     }
   }
 
-  private initIntrinsics(): void {
+  /** @internal Populates the intrinsic map used by snapshot encoding/decoding. */
+  initIntrinsics(): void {
     registerVmIntrinsics(this.intrinsics, this)
     registerAsyncIntrinsics(this.intrinsics, this)
     registerGeneratorIntrinsics(this.intrinsics, this)
@@ -400,8 +452,7 @@ export class Vm {
   }
 
   /** Queues the program's body as the root frame, from its bytecode (`compileCodes`) when it is compiled already. */
-  start(source: Source, compiled?: ReadonlyArray<Code> | RangeError): void {
-    if (!warmed) warmupVm(this)
+  start(source: Source, compiled?: ReadonlyArray<Code> | RangeError, cells = EMPTY_CELLS): void {
     this.ctx.sources.set(source.id, source)
     const codes = compiled ?? compileCodes(source)
     // A program nested deeper than the compiler's host stack fails the run, as running it would.
@@ -413,7 +464,7 @@ export class Vm {
     const progCode = codes[0]!
     const frame = this.acquire(progCode)
     frame.fn = null
-    frame.cells = EMPTY_CELLS
+    frame.cells = cells
     frame.pc = 0
     frame.sp = progCode.locals
     frame.thisValue = undefined
@@ -425,11 +476,118 @@ export class Vm {
     this.frames.push(frame)
   }
 
-  /**
-   * Runs until it has to stop (`Stop`), in this order: hand over queued host calls; a due slice; continue the job a
-   * completed blocking call waits on; wait while the job on the stack is blocked; continue a sliced job before any
-   * other; the outcome; the next job; one inbox completion; wait for running calls; stuck.
-   */
+  /** Switches the active cell tag, invoking `onTagChange` only when the tag changes. */
+  setActiveTag(tag: number | undefined): void {
+    if (this.activeTag === tag) return
+    this.activeTag = tag
+    this.onTagChange?.(tag)
+  }
+
+  /** Enqueues a concurrent session cell's root frame under `tag` without disturbing any currently running stack. */
+  startCell(tag: number, source: Source, compiled: ReadonlyArray<Code>, cells: ReadonlyArray<Cell>): void {
+    this.ctx.sources.set(source.id, source)
+    this.sourceCodes.set(source.id, compiled)
+    const progCode = compiled[0]!
+    const frame = this.acquire(progCode)
+    frame.fn = null
+    frame.cells = cells
+    frame.pc = 0
+    frame.sp = progCode.locals
+    frame.thisValue = undefined
+    frame.args = undefined
+    frame.mode = Mode.PROGRAM
+    frame.target = tag
+    frame.origin = undefined
+    frame.counted = true
+    this.scheduler.enqueue({ kind: "cell", frame, tag })
+  }
+
+  /** Cancels and clears only state belonging to session cell `tag`, leaving sibling active cells untouched. */
+  cancelCell(tag: number): void {
+    const previousTag = this.activeTag
+    if (this.frames.length > 0 && previousTag === tag) {
+      this.frames.length = 0
+      this.handlerDepth = 0
+      this.abortDepth = 0
+      this.activeWorld = 0
+      this.scheduler.activeDelimited = undefined
+      this.pendingHostEffect = undefined
+      this.depth = 0
+      this.redo = undefined
+      this.fault = undefined
+      this.sliced = false
+    }
+    // Attribute cancelled host-call rejections to `tag` so `scheduler.cancelTag(tag)` reaps them instead of leaving
+    // them untagged in `unhandled` or misattributing them to a sibling cell.
+    this.setActiveTag(tag)
+    try {
+      this.hosts.cancelTag(tag, () =>
+        createErrorValue(this.ctx.builtins.Error, "Host call was cancelled when the previous cell ended."),
+      )
+    } finally {
+      this.setActiveTag(previousTag === tag ? undefined : previousTag)
+    }
+    this.scheduler.cancelTag(tag)
+    this.cellOutcomes.delete(tag)
+  }
+
+  /** Unhandled rejections belonging to session cell `tag`, after delivering its completed host calls. */
+  diagnosticsFor(tag: number): Array<Diagnostic> {
+    // Draining a finished cell can temporarily install its tag while a sibling is still suspended.
+    const previous = this.activeTag
+    try {
+      this.hosts.deliverFor(tag)
+      return this.scheduler.diagnosticsFor(tag)
+    } finally {
+      this.setActiveTag(previous)
+    }
+  }
+
+  /** Leaves the VM idle and ready for another session cell after its driver has stopped its host work. */
+  finishCell(): void {
+    const hosts = this.hosts
+    for (const call of [...hosts.queued, ...hosts.running.values()]) {
+      call.resolving?.reject(
+        createErrorValue(this.ctx.builtins.Error, "Host call was cancelled when the previous cell ended."),
+      )
+    }
+    hosts.queued.length = 0
+    hosts.running.clear()
+    hosts.inbox.length = 0
+    hosts.blocked = undefined
+    hosts.input = undefined
+
+    const scheduler = this.scheduler
+    for (const [root, parked] of scheduler.parked) {
+      const reaction = parked.promise.reactions.find((item) => item.kind === "await" && item.frames[0] === root)
+      if (reaction !== undefined) scheduler.detach(parked.promise, reaction)
+    }
+    scheduler.parked.clear()
+    scheduler.queue.length = 0
+    scheduler.head = 0
+    scheduler.unhandled.clear()
+    scheduler.unhandledTags.clear()
+    hosts.cellRunIds.clear()
+    hosts.cellNextIds.clear()
+
+    this.frames.length = 0
+    this.pool.length = 0
+    this.handlerDepth = 0
+    this.abortDepth = 0
+    this.activeWorld = 0
+    this.scheduler.activeDelimited = undefined
+    this.pendingHostEffect = undefined
+    this.depth = 0
+    this.redo = undefined
+    this.fault = undefined
+    this.fuel = INITIAL_FUEL
+    this.sliceStart = -1
+    this.sliced = false
+    this.outcome = undefined
+    this.cellOutcomes.clear()
+    this.setActiveTag(undefined)
+  }
+
   /** Allocates a fresh child allocation world under `parent` for a new handler or resumed branch. */
   allocateWorld(parent: number): number {
     const id = ++this.worldCounter
@@ -474,7 +632,7 @@ export class Vm {
     setActiveWorld(world)
   }
 
-  /** Invokes a host effect comodel registered via `Runtime.make({ effects })` as a colorless blocking call. */
+  /** Invokes a host effect comodel registered via `Runtime.make({ fx })` as a colorless blocking call. */
   invokeHostEffect(
     callerFrame: Frame,
     hostEffect: Value,
@@ -495,10 +653,10 @@ export class Vm {
     }
   }
 
-  /** Resumes a VM paused at a `hostEffect` stop by throwing `error` at the `Fx.perform(...)` call site. */
-  throwFromHostEffect(error: unknown): void {
+  /** Throws at a stopped host effect or store fault. Unwinding can switch worlds outside `run`. */
+  throwFromHost(error: unknown): void {
     this.pendingHostEffect = undefined
-    this.unwind(error)
+    inAllocationWorld(this.activeWorld, () => this.unwind(error))
   }
 
   /**
@@ -511,6 +669,10 @@ export class Vm {
   finishFromHostEffect(value: Value): Completion | undefined {
     this.pendingHostEffect = undefined
     for (let frame = this.frames.pop(); frame !== undefined; frame = this.frames.pop()) this.release(frame)
+    this.handlerDepth = 0
+    this.abortDepth = 0
+    this.activeWorld = 0
+    this.scheduler.activeDelimited = undefined
     if (!isThenable(value)) {
       let fast: ReturnType<typeof tryFastBoundaryOrJson>
       try {
@@ -528,19 +690,24 @@ export class Vm {
   /** Aborts a VM paused at a `hostEffect` stop by unwinding all pending `finally` blocks (skipping `catch`). */
   abortFromHostEffect(reason: Value): void {
     this.pendingHostEffect = undefined
-    this.unwind(new ContinuationAbort(reason))
+    inAllocationWorld(this.activeWorld, () => this.unwind(new ContinuationAbort(reason)))
   }
 
-  run(): Stop {
+  /**
+   * Runs until it has to stop (`Stop`), in this order: hand over queued host calls; a due slice; continue the job a
+   * completed blocking call waits on; wait while the job on the stack is blocked; continue a sliced job before any
+   * other; the outcome; the next job; one inbox completion; wait for running calls; stuck.
+   */
+  run(drainJobs = false): Stop {
     const prevWorld = setActiveWorld(this.activeWorld)
     try {
-      return this.runLoop()
+      return this.runLoop(drainJobs)
     } finally {
       setActiveWorld(prevWorld)
     }
   }
 
-  private runLoop(): Stop {
+  private runLoop(drainJobs: boolean): Stop {
     if (this.sliceStart < 0) this.sliceStart = performance.now()
     if (this.tripEvery > 0) this.fuel = this.tripEvery
     const sched = this.scheduler
@@ -578,9 +745,15 @@ export class Vm {
         try {
           signal = this.exec()
         } catch (error) {
+          if (error instanceof UnloadedCell) return { kind: "fault", unloaded: error }
           if (error instanceof NotYetImplemented) throw error
           this.unwind(error)
           continue
+        }
+        if (signal === EXEC_FAULT) {
+          const unloaded = this.fault!
+          this.fault = undefined
+          return { kind: "fault", unloaded }
         }
         if (signal === EXEC_FUEL) {
           this.fuel = this.tripEvery || INITIAL_FUEL
@@ -590,7 +763,22 @@ export class Vm {
         }
         continue
       }
-      if (this.outcome !== undefined) return { kind: "done", completion: this.outcome }
+      // Between jobs there is no active handler. A reaction reinstalls its own environment, independently
+      // of the cell or host delivery that woke it. A sliced job took the nonempty-stack path above.
+      if (this.activeWorld !== 0) this.setWorld(0)
+      this.scheduler.activeDelimited = undefined
+      if (this.cellOutcomes.size > 0) {
+        for (const [tag, completion] of this.cellOutcomes) {
+          if (!drainJobs || (!sched.hasJobsFor(tag) && !hosts.hasInboxFor(tag))) {
+            this.cellOutcomes.delete(tag)
+            this.setActiveTag(undefined)
+            return { kind: "done", completion, tag }
+          }
+        }
+      }
+      if (this.outcome !== undefined && (!drainJobs || (!sched.hasJobs && hosts.inbox.length === 0))) {
+        return { kind: "done", completion: this.outcome }
+      }
       const job = sched.dequeue()
       if (job !== undefined) {
         sched.beginJob(job)
@@ -603,6 +791,7 @@ export class Vm {
         continue
       }
       if (hosts.deliver()) continue
+      this.setActiveTag(undefined)
       if (hosts.running.size > 0) return { kind: "host", calls: [] }
       return { kind: "stuck", node: sched.stuckAwait() }
     }
@@ -629,7 +818,10 @@ export class Vm {
   /** Whether `run` has something to do: a blocking call's outcome, or one in the inbox while no job runs. */
   get ready(): boolean {
     const hosts = this.hosts
-    return hosts.input !== undefined || (this.frames.length === 0 && (hosts.inbox.length > 0 || this.scheduler.hasJobs))
+    return (
+      hosts.input !== undefined ||
+      (this.frames.length === 0 && (hosts.inbox.length > 0 || this.scheduler.hasJobs || this.cellOutcomes.size > 0))
+    )
   }
 
   /** A host call handed over and not yet completed, by id. */
@@ -922,8 +1114,16 @@ export class Vm {
           case 17: {
             // Op.GET_UPVAL
             const idx = w >>> 16
-            const v = cells[idx]!.v
+            const cell = cells[idx]!
+            const v = cell.v
             if (v === hole) this.failTdz(frame, fcode.upvalNames[idx]!, pc, sp)
+            if (this.unloadedCount > 0 && v instanceof UnloadedCell) {
+              frame.pc = pc
+              frame.sp = sp
+              this.fault = v
+              return EXEC_FAULT
+            }
+            if (cell.used < this.currentCell) cell.used = this.currentCell
             regs[sp++] = v
             pc++
             continue
@@ -934,9 +1134,16 @@ export class Vm {
             const kind = (w >>> 8) & 0xff
             const v = ld(regs, --sp)
             const cell = cells[idx]!
-            if (kind !== 1 && (cell.v === hole || kind === 2)) {
+            if (
+              (kind !== 1 && (cell.v === hole || kind === 2)) ||
+              cell === this.globalCell
+            ) {
               this.failPut(frame, fcode.upvalNames[idx]!, cell.v, pc, sp)
             }
+            if (this.unloadedCount > 0 && cell.v instanceof UnloadedCell && this.faultOnPut(frame, cell.v, pc, sp)) {
+              return EXEC_FAULT
+            }
+            if (cell.used < this.currentCell) cell.used = this.currentCell
             cell.v = v
             pc++
             continue
@@ -952,7 +1159,10 @@ export class Vm {
                 continue
               }
             }
-            regs[sp++] = this.execGetGlobal(frame, (w >>> 8) & 0xff, name, pc, sp)
+            // An assignment (mode 2) goes to `execWide`.
+            if ((w & 0xff00) === 0x200) break
+            regs[sp] = this.execGetGlobal(frame, (w >>> 8) & 0xff, name, pc, sp)
+            sp++
             pc++
             continue
           }
@@ -1040,6 +1250,8 @@ export class Vm {
               const items = o.items
               // A hole or a new element looks at the prototypes first, which may hold a program setter there.
               if (keyVal < items.length && (keyVal in items || this.plainArrayChain(o))) {
+                // A built-in or host global array is saved by name until it changes.
+                changed(o)
                 if (keyVal === 0) items[0] = ""
                 items[keyVal] = v
                 sp -= 2
@@ -1048,6 +1260,7 @@ export class Vm {
                 continue
               }
               if (keyVal === items.length && keyVal < 10_000_000 && this.plainArrayChain(o)) {
+                changed(o)
                 items.push(v)
                 sp -= 2
                 regs[sp - 1] = v
@@ -1526,7 +1739,7 @@ export class Vm {
     // though dense built-in allocations stay under MAX_ARRAY_LENGTH.
     const end = kind === Each.from ? MAX_SPARSE_ARRAY_LENGTH : length
     if (
-      !(array instanceof Arr || (array instanceof Bytes && kind !== Each.from)) ||
+      !(array instanceof Arr || (array instanceof TypedArrayObj && kind !== Each.from)) ||
       !Number.isSafeInteger(length) ||
       length < 0 ||
       length > MAX_SPARSE_ARRAY_LENGTH ||
@@ -1602,7 +1815,7 @@ export class Vm {
       }
     }
     index += step
-    const items = array instanceof Arr ? array.items : (array as Bytes).bytes
+    const items = array instanceof Arr ? array.items : (array as TypedArrayObj).array
     const stop = kind === Each.from ? items.length : length
     let holes = 0
     // Holes are skipped; Array.from reads one as undefined.
@@ -1864,38 +2077,153 @@ export class Vm {
     regs[sp - 1 - n] = top
   }
 
+  private tdzMessage(name: string): string {
+    return this.cellTdzOwner?.(name, this.activeTag)
+      ? `Cannot access '${name}' before initialization: another running cell declared it and has not set it yet.`
+      : `Cannot access '${name}' before initialization.`
+  }
+
   private failTdz(frame: Frame, name: string, pc: number, sp: number): never {
     frame.pc = pc
     frame.sp = sp
     if (name === "this") throw referenceError(THIS_BEFORE_SUPER, frame.code.siteAt(pc))
-    throw referenceError(`Cannot access '${name}' before initialization.`, frame.code.siteAt(pc))
+    throw referenceError(this.tdzMessage(name), frame.code.siteAt(pc))
+  }
+
+  private faultOnPut(frame: Frame, unloaded: UnloadedCell, pc: number, sp: number): boolean {
+    if (unloaded.names.length > 1) {
+      frame.pc = pc
+      frame.sp = sp + 1
+      this.fault = unloaded
+      return true
+    }
+    this.unloadedCount--
+    return false
   }
 
   private failPut(frame: Frame, name: string, current: unknown, pc: number, sp: number): never {
     frame.pc = pc
     frame.sp = sp
     if (current === HOLE) {
-      throw referenceError(`Cannot access '${name}' before initialization.`, frame.code.siteAt(pc))
+      throw referenceError(this.tdzMessage(name), frame.code.siteAt(pc))
     }
     throw typeError(`Cannot assign to constant '${name}'.`, frame.code.siteAt(pc))
   }
 
+  // A read (mode 0) or `typeof` (mode 1) of a name the compiler couldn't resolve: a host global or built-in, a
+  // session binding declared later, or an own property of the global object.
   private execGetGlobal(frame: Frame, mode: number, name: string, pc: number, sp: number): Value {
     const fcode = frame.code
-    const binding = this.ctx.globalScope.get(name)
-    if (mode === 2) {
-      frame.pc = pc
-      frame.sp = sp - 1
-      if (binding === undefined) throw referenceError(`Unknown identifier '${name}'.`, fcode.siteAt(pc))
-      throw typeError(`Cannot assign to constant '${name}'.`, fcode.siteAt(pc))
-    }
-    if (binding === undefined) {
+    const global = this.ctx.globalScope.get(name)
+    if (global !== undefined) return mode === 1 ? typeofValue(global.value) : global.value
+    const cell = this.sessionCells?.get(name)?.cell
+    if (cell === undefined || cell.v === HOLE) {
+      if (cell !== undefined && this.cellTdzOwner?.(name, this.activeTag)) {
+        frame.pc = pc
+        frame.sp = sp
+        throw referenceError(this.tdzMessage(name), fcode.siteAt(pc))
+      }
+      if (this.globalObject !== undefined && this.mayHaveGlobal(name)) {
+        const slot = own(this.globalTarget(frame, pc, sp), name)
+        if (slot !== undefined) {
+          this.useGlobal()
+          const value = this.globalProperty(slot, frame, name, pc, sp)
+          return mode === 1 ? typeofValue(value) : value
+        }
+      }
       if (mode === 1) return "undefined"
       frame.pc = pc
       frame.sp = sp
       throw referenceError(`Unknown identifier '${name}'.`, fcode.siteAt(pc))
     }
-    return mode === 1 ? typeofValue(binding.value) : binding.value
+    if (this.unloadedCount > 0 && cell.v instanceof UnloadedCell) {
+      frame.pc = instructionStart(fcode.code, pc)
+      frame.sp = sp
+      throw cell.v
+    }
+    if (cell.used < this.currentCell) cell.used = this.currentCell
+    return mode === 1 ? typeofValue(cell.v as Value) : (cell.v as Value)
+  }
+
+  // An assignment to a name the compiler couldn't resolve, with the value on top of the stack for the caller to pop. Only
+  // the global object can take it: an own property it has, or a new one under `undeclaredAssignment: "create"`.
+  private execPutGlobal(frame: Frame, name: string, pc: number, sp: number): void {
+    const fcode = frame.code
+    const global = this.ctx.globalScope.get(name)
+    if (
+      global === undefined &&
+      this.globalObject !== undefined &&
+      this.sessionCells?.get(name) === undefined &&
+      (this.globalObject.create || this.mayHaveGlobal(name))
+    ) {
+      const target = this.globalTarget(frame, pc, sp)
+      const slot = own(target, name)
+      if (slot !== undefined || this.globalObject.create) {
+        this.useGlobal()
+        frame.pc = pc
+        frame.sp = sp - 1
+        if (slot !== undefined && !("value" in slot)) throw this.globalAccessor(name, fcode, pc)
+        if (assignToReference(target, name, frame.regs[sp - 1] as Value, fcode.siteAt(pc)) !== undefined) {
+          throw this.globalAccessor(name, fcode, pc)
+        }
+        return
+      }
+    }
+    frame.pc = pc
+    frame.sp = sp - 1
+    if (global === undefined) throw referenceError(`Unknown identifier '${name}'.`, fcode.siteAt(pc))
+    throw typeError(`Cannot assign to constant '${name}'.`, fcode.siteAt(pc))
+  }
+
+  // Whether the global object may have own property `name`, so a miss never loads it: an unloaded one answers from the
+  // keys recorded when it was unloaded. One unloaded by an older version has no record, and only loading it tells.
+  private mayHaveGlobal(name: string): boolean {
+    if (!(this.globalCell?.v instanceof UnloadedCell)) return true
+    const keys = this.sessionCells!.get(this.globalObject!.name)!.globalKeys
+    if (keys === undefined) return true
+    let set = globalKeySets.get(keys)
+    if (set === undefined) globalKeySets.set(keys, (set = new Set(keys)))
+    return set.has(name)
+  }
+
+  // The global object: its session binding (loaded first when unloaded), or the run's global binding. Looking in it
+  // isn't a use of the binding: only finding the name (`useGlobal`) is, so a session's misses never keep it from
+  // being unloaded or make a fresh one look used.
+  private globalTarget(frame: Frame, pc: number, sp: number): Obj {
+    const name = this.globalObject!.name
+    const cell = this.globalCell
+    const value = cell === undefined ? this.ctx.globalScope.get(name)?.value : cell.v
+    if (cell !== undefined && this.unloadedCount > 0 && value instanceof UnloadedCell) {
+      frame.pc = instructionStart(frame.code.code, pc)
+      frame.sp = sp
+      throw value
+    }
+    if (isPlainObject(value)) return value
+    frame.pc = pc
+    frame.sp = sp
+    throw typeError(`The global object '${name}' isn't a plain object.`, frame.code.siteAt(pc))
+  }
+
+  // A bare name found on the global object, or assigned to it: a use of the session binding that holds it.
+  private useGlobal(): void {
+    const cell = this.globalCell
+    if (cell !== undefined && cell.used < this.currentCell) cell.used = this.currentCell
+  }
+
+  // A data property's value; bare names don't reach accessors, which would run program code in the middle of the op.
+  private globalProperty(slot: Slot, frame: Frame, name: string, pc: number, sp: number): Value {
+    if ("value" in slot) return slot.value
+    frame.pc = pc
+    frame.sp = sp
+    throw this.globalAccessor(name, frame.code, pc)
+  }
+
+  private globalAccessor(name: string, fcode: Code, pc: number) {
+    const holder = this.globalObject!.name
+    return typeError(
+      `'${name}' is an accessor property of ${holder}; use ${holder}.${name} to reach it.`,
+      fcode.siteAt(pc),
+    )
   }
 
   private execArgs(frame: Frame, kind: number, bx: number): unknown {
@@ -2363,9 +2691,10 @@ export class Vm {
       return true
     }
     if (frame.mode === Mode.BOUNDARY_OUT) {
+      const target = frame.target
       frames.pop()
       this.release(frame)
-      this.outcome = normal(v)
+      this.completeRoot(target, normal(v))
       return false
     }
     if (frame.mode === Mode.PROGRAM) {
@@ -2688,7 +3017,7 @@ export class Vm {
     this.redo = undefined
 
     if (this.frames.length === 0) {
-      this.outcome = aborting ? normal(undefined) : abrupt(error)
+      this.completeRoot(this.activeTag, aborting ? normal(undefined) : abrupt(error))
       return false
     }
 
@@ -2759,16 +3088,26 @@ export class Vm {
         }
         continue
       }
+      const target = frame.target
       this.release(frame)
       if (mode === Mode.PROGRAM || mode === Mode.BOUNDARY_OUT) {
-        this.outcome = aborting ? normal(undefined) : abrupt(error)
+        this.completeRoot(target, aborting ? normal(undefined) : abrupt(error))
         return false
       }
     }
     return false
   }
 
+  private completeRoot(target: unknown, completion: Completion): void {
+    if (typeof target === "number") {
+      this.cellOutcomes.set(target, completion)
+      return
+    }
+    this.outcome = completion
+  }
+
   private finishProgram(frame: Frame, value: Value): boolean {
+    const target = frame.target
     if (!isThenable(value)) {
       let fast: ReturnType<typeof tryFastBoundaryOrJson>
       try {
@@ -2783,19 +3122,19 @@ export class Vm {
       } catch (error) {
         this.frames.pop()
         this.release(frame)
-        this.outcome = abrupt(error)
+        this.completeRoot(target, abrupt(error))
         return false
       }
       if (fast.ok) {
         this.frames.pop()
         this.release(frame)
-        this.outcome = normal(fast.json)
+        this.completeRoot(target, normal(fast.json))
         return false
       }
     }
     this.frames.pop()
     this.release(frame)
-    this.pushInternal(internalCode("$vmResult"), [value, walkDepth(this.valueDepth)], undefined, Mode.BOUNDARY_OUT)
+    this.pushInternal(internalCode("$vmResult"), [value, walkDepth(this.valueDepth)], undefined, Mode.BOUNDARY_OUT, target)
     return true
   }
 
@@ -3597,9 +3936,21 @@ export class Vm {
         const v = regs[--sp]
         frame.sp = sp
         const cell = op === Op.PUT_CELL ? (regs[bx] as Cell) : cells[bx]!
-        if (a !== PutKind.INIT && (cell.v === HOLE || a === PutKind.CONST)) {
+        if (
+          (a !== PutKind.INIT && (cell.v === HOLE || a === PutKind.CONST)) ||
+          (op === Op.PUT_UPVAL && cell === this.globalCell)
+        ) {
           this.failPut(frame, (op === Op.PUT_CELL ? fcode.localNames : fcode.upvalNames)[bx]!, cell.v, pc, sp)
         }
+        if (op === Op.PUT_UPVAL && this.unloadedCount > 0 && cell.v instanceof UnloadedCell) {
+          if (cell.v.names.length > 1) {
+            frame.pc = instructionStart(fcode.code, pc)
+            frame.sp = sp + 1
+            throw cell.v
+          }
+          this.unloadedCount--
+        }
+        if (op === Op.PUT_UPVAL && cell.used < this.currentCell) cell.used = this.currentCell
         cell.v = v
         return pc + 1
       }
@@ -3613,13 +3964,25 @@ export class Vm {
         regs[bx] = new Cell((regs[bx] as Cell).v)
         return pc + 1
       case Op.GET_UPVAL: {
-        const v = cells[bx]!.v
+        const cell = cells[bx]!
+        const v = cell.v
         if (v === HOLE) this.failTdz(frame, fcode.upvalNames[bx]!, pc, sp)
+        if (this.unloadedCount > 0 && v instanceof UnloadedCell) {
+          frame.pc = instructionStart(fcode.code, pc)
+          frame.sp = sp
+          throw v
+        }
+        if (cell.used < this.currentCell) cell.used = this.currentCell
         regs[sp++] = v
         frame.sp = sp
         return pc + 1
       }
       case Op.GET_GLOBAL:
+        if (a === 2) {
+          this.execPutGlobal(frame, consts[bx] as string, pc, sp)
+          frame.sp = sp - 1
+          return pc + 1
+        }
         regs[sp] = this.execGetGlobal(frame, a, consts[bx] as string, pc, sp)
         frame.sp = sp + 1
         return pc + 1
@@ -4083,13 +4446,14 @@ const eachWindow = (frame: Frame, n: number, sp: number) => {
 
 /**
  * The locals in which prelude functions collect what they make while program code runs (a callback, an iterator, a
- * getter), by function: the result of `Array.from` over an iterable or an array-like, the collection `new Map`, `Set`,
- * `WeakMap` or `WeakSet` fills, `Object.fromEntries`'s object, the groups of `groupBy` (with each group's array),
+ * getter), by function: the result of `Array.from` or `Array.fromAsync`, the collection `new Map`, `Set`, `WeakMap`
+ * or `WeakSet` fills, `Object.fromEntries`'s object, the groups of `groupBy` (with each group's array),
  * `Iterator.prototype.toArray`'s array, and the values `Math.sumPrecise`, `AggregateError`, a `Uint8Array`'s `from` and
  * `Headers` or `URLSearchParams` collect. The Rust VM keeps the same state in its native frames' slots
  * (`native::loop_state`).
  */
 const PRELUDE_LOOP_LOCALS: ReadonlyMap<string, ReadonlyArray<string>> = new Map([
+  ["Array$fromAsync", ["result"]],
   ["arrayFromIterable", ["result"]],
   ["arrayFromLike", ["result"]],
   ["fillCollection", ["target"]],
@@ -4225,9 +4589,7 @@ const normalizeItems = (value: unknown) => {
   value.items[0] = first
 }
 
-let warmed = false
-
-// The first run in a process starts with this program, so the VM's main loop is first compiled from most of its
+// `Runtime.warmup()` runs this program on a scratch VM, so the VM's main loop is first compiled from most of its
 // instructions and kinds of values, not only from what the first program happens to run.
 export const warmupSource = (wide: boolean) =>
   [
@@ -4318,60 +4680,3 @@ const WIDE_ROUND = [
   "    sum += ([r] + 1).length + `${[r]}`.length",
   '    try { const s = "s"; s.x = r } catch {}',
 ]
-
-const warmupVm = (vm: Vm): void => {
-  warmed = true
-  const source = warmupSource(currentEngine() !== "v8")
-  const savedTripEvery = vm.tripEvery
-  vm.tripEvery = 0
-  try {
-    const ast = parse(source, {
-      ecmaVersion: "latest",
-      sourceType: "script",
-      allowReturnOutsideFunction: true,
-    })
-    const warmup = new Source("<warmup>", source, ast)
-    vm.start(warmup)
-    for (;;) {
-      const stop = vm.run()
-      if (stop.kind === "done" || stop.kind === "stuck") break
-      if (stop.kind === "host") {
-        for (const call of stop.calls) vm.complete(call.id, normal(1))
-      }
-    }
-    vm.sourceCodes.delete(warmup.id)
-    vm.ctx.sources.delete(warmup.id)
-  } catch {
-  } finally {
-    vm.frames.length = 0
-    vm.handlerDepth = 0
-    vm.abortDepth = 0
-    vm.worldCounter = 0
-    vm.activeWorld = 0
-    setActiveWorld(0)
-    vm.worldParents.clear()
-    vm.worldChildren.clear()
-    vm.worldGuards.clear()
-    vm.pendingHostEffect = undefined
-    vm.redo = undefined
-    vm.scheduler.activeDelimited = undefined
-    vm.templates.clear()
-    vm.scheduler.parked.clear()
-    vm.scheduler.queue.length = 0
-    vm.scheduler.head = 0
-    vm.scheduler.pending = 0
-    vm.scheduler.nextID = 0
-    vm.scheduler.unhandled.clear()
-    vm.hosts.queued.length = 0
-    vm.hosts.running.clear()
-    vm.hosts.inbox.length = 0
-    vm.hosts.nextID = 0
-    vm.hosts.blocked = undefined
-    vm.hosts.input = undefined
-    vm.depth = 0
-    vm.fuel = INITIAL_FUEL
-    vm.sliced = false
-    vm.outcome = undefined
-    vm.tripEvery = savedTripEvery
-  }
-}

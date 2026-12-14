@@ -1,7 +1,7 @@
 name: test262-rust
 
 # test262 for rust/, on demand: fails on a failure not in rust/test262/rust-skipped.txt, or on a listed reference gap
-# that the reference now passes. It restores the cache check-rust saves on dev.
+# that the reference now passes. It restores the cache check-rust saves on master.
 on:
   workflow_dispatch:
 

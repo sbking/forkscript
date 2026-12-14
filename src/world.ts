@@ -14,3 +14,13 @@ export const setActiveWorld = (world: number): number => {
   activeWorld = world
   return prev
 }
+
+/** Installs an allocation world only for the synchronous call, including nested entry from a host callback. */
+export const inAllocationWorld = <T>(world: number, run: () => T): T => {
+  const previous = setActiveWorld(world)
+  try {
+    return run()
+  } finally {
+    setActiveWorld(previous)
+  }
+}

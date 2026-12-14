@@ -148,6 +148,7 @@ fn conformance() {
 
     let hook = panic::take_hook();
     panic::set_hook(Box::new(|_| {}));
+    let mut checked = 0;
     let failures: Vec<String> = names
         .iter()
         .filter_map(|name| {
@@ -159,8 +160,13 @@ fn conformance() {
             if platform.is_some_and(|p| p != std::env::consts::OS) {
                 return None;
             }
+            checked += 1;
+            // Keep exact libm recordings on both architectures, as in generate.ts.
+            let arm = cfg!(target_arch = "aarch64")
+                && code.lines().any(|line| line == "// @arm64Recording true");
+            let recordings = if arm { dir.join("arm64") } else { dir.clone() };
             let expected: Json = serde_json::from_str(
-                &std::fs::read_to_string(dir.join(format!("{name}.json"))).unwrap(),
+                &std::fs::read_to_string(recordings.join(format!("{name}.json"))).unwrap(),
             )
             .unwrap();
             check(name, &code, &expected, false)
@@ -176,11 +182,12 @@ fn conformance() {
         panic!(
             "{} of {} conformance cases failed:\n{}",
             failures.len(),
-            names.len(),
+            checked,
             failures.join("\n")
         );
     }
-    println!("{} conformance cases passed", names.len());
+    let skipped = names.len() - checked;
+    println!("{checked} conformance cases passed ({skipped} skipped for this platform)");
 }
 
 /// Polls a future to its end on this thread, parking until it is woken.

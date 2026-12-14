@@ -15,8 +15,8 @@
 //       bench-numeric, bench-closure, bench-array, bench-json, bench-map-set, bench-tool
 //
 //   bunx strobe bench perf/rust.bench.ts --head . --check                                 # absolute gates + workloads, once
-//   bunx strobe bench perf/rust.bench.ts --head . --check --base origin/dev --noworse count.snapshot.bytes
-//   bunx strobe bench perf/rust.bench.ts --base origin/dev --head .                       # timed: CPU verdicts
+//   bunx strobe bench perf/rust.bench.ts --head . --check --base origin/master --noworse count.snapshot.bytes
+//   bunx strobe bench perf/rust.bench.ts --base origin/master --head .                       # timed: CPU verdicts
 import { bench, cli, type Context } from "@hona/strobe"
 
 const isWin = process.platform === "win32"

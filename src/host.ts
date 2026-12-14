@@ -1,3 +1,4 @@
+import { inAllocationWorld } from "./world.js"
 import type { Code } from "./code.js"
 import { DurableFn, Fn } from "./runtime/contract.js"
 import type { Interpreter } from "./runtime/interpreter.js"
@@ -69,6 +70,9 @@ export const VISIT_BUDGET = 2048
 export class HostCalls {
   /** Names this run's host calls (`<runId>:<callId>`). */
   runId = ""
+  /** Per-cell runIds and sequence counters when concurrent session cells share this VM. */
+  readonly cellRunIds = new Map<number, string>()
+  readonly cellNextIds = new Map<number, number>()
   queued: Array<HostCall> = []
   readonly running = new Map<number, HostCall>()
   readonly inbox: Array<Delivery> = []
@@ -124,14 +128,17 @@ export class HostCalls {
     if (!crossed.ok) throw crossed.error
     const args = crossed.args
     if (waiting.length > 0) return this.wait(waiting, callee, values, site)
+    const tag = this.ctx.vm.activeTag
     const id = this.nextID++
-    const result = hosts.invoke(fn, args, `${this.runId}:${id}`, target.label)
+    const key = this.nextKey(tag, id)
+    const result = hosts.invoke(fn, args, key, target.label)
     if (result.kind === "value") {
       const value = hosts.fromHost(result.value, target.label, target.owner)
       return fn.type === "sync-thenable" ? promiseLike(this.ctx, value) : value
     }
-    if (result.kind === "pending") return this.pending(target, result.work, site, id)
-    const call = new HostCall(id, `${this.runId}:${id}`, target, fn.type, [], true, undefined, site)
+    if (result.kind === "pending") return this.pending(target, result.work, site, id, key, tag)
+    const call = new HostCall(id, key, target, fn.type, [], true, undefined, site)
+    call.tag = tag
     call.work = result.work
     this.queued.push(call)
     this.blocked = call
@@ -237,10 +244,26 @@ export class HostCalls {
     return ENTERED
   }
 
+  private nextKey(tag: number | undefined, id: number): string {
+    if (tag === undefined) return `${this.runId}:${id}`
+    const runId = this.cellRunIds.get(tag) ?? this.runId
+    const seq = this.cellNextIds.get(tag) ?? 0
+    this.cellNextIds.set(tag, seq + 1)
+    return `${runId}:${seq}`
+  }
+
   // What a host function left pending (a Promise, or an Effect): the program holds a promise for it.
-  private pending(target: HostTarget, work: unknown, site: AstNode | undefined, id = this.nextID++): PromiseObj {
+  private pending(
+    target: HostTarget,
+    work: unknown,
+    site: AstNode | undefined,
+    id = this.nextID++,
+    key?: string,
+    tag = this.ctx.vm.activeTag,
+  ): PromiseObj {
     const resolving = this.promises.resolving(this.promises.newPromise(), site)
-    const call = new HostCall(id, `${this.runId}:${id}`, target, "sync", [], false, resolving, site)
+    const call = new HostCall(id, key ?? this.nextKey(tag, id), target, "sync", [], false, resolving, site)
+    call.tag = tag
     call.work = work
     this.queued.push(call)
     return resolving.promise
@@ -254,10 +277,49 @@ export class HostCalls {
     resolving: Resolving | undefined,
     site: AstNode | undefined,
   ): HostCall {
+    const tag = this.ctx.vm.activeTag
     const id = this.nextID++
-    const call = new HostCall(id, `${this.runId}:${id}`, target, policy, args, blocking, resolving, site)
+    const call = new HostCall(id, this.nextKey(tag, id), target, policy, args, blocking, resolving, site)
+    call.tag = tag
     this.queued.push(call)
     return call
+  }
+
+  hasInboxFor(tag: number): boolean {
+    return this.inbox.some((entry) => entry.call.tag === tag)
+  }
+
+  deliverFor(tag: number): void {
+    const kept: Array<Delivery> = []
+    const mine: Array<Delivery> = []
+    for (const entry of this.inbox) {
+      if (entry.call.tag === tag) mine.push(entry)
+      else kept.push(entry)
+    }
+    this.inbox.length = 0
+    for (const entry of kept) this.inbox.push(entry)
+    for (const entry of mine) this.deliverOne(entry)
+  }
+
+  cancelTag(tag: number, makeError: () => Value): void {
+    const keptQueued: Array<HostCall> = []
+    for (const call of this.queued) {
+      if (call.tag === tag) call.resolving?.reject(makeError())
+      else keptQueued.push(call)
+    }
+    this.queued = keptQueued
+    for (const [id, call] of [...this.running]) {
+      if (call.tag !== tag) continue
+      this.running.delete(id)
+      call.resolving?.reject(makeError())
+    }
+    if (this.inbox.length > 0) {
+      const kept = this.inbox.filter((entry) => entry.call.tag !== tag)
+      this.inbox.length = 0
+      for (const entry of kept) this.inbox.push(entry)
+    }
+    if (this.blocked?.tag === tag) this.blocked = undefined
+    if (this.input?.call.tag === tag) this.input = undefined
   }
 
   /** Continues the job stopped at a blocking call with its outcome. */
@@ -302,35 +364,43 @@ export class HostCalls {
   deliver(): boolean {
     const delivery = this.inbox.shift()
     if (delivery === undefined) return false
+    this.deliverOne(delivery)
+    return true
+  }
+
+  private deliverOne(delivery: Delivery): void {
     const call = delivery.call
     const completion = delivery.completion
     call.status = "completed"
+    this.ctx.vm.setActiveTag(call.tag)
     const resolving = call.resolving!
     const hosts = this.ctx.hosts!
+    // Both a host result and a thrown value belong to the world that requested the call.
+    const world = resolving.promise.world
     if (!completion.ok) {
-      const failure = locate(hosts.failure(completion.error, call.label), call.site)
+      const failure = locate(inAllocationWorld(world, () => hosts.failure(completion.error, call.label)), call.site)
       traceFailure(failure, (node) => this.ctx.vm.stackTrace(node, resolving.promise))
       resolving.reject(failure)
-      return true
+      return
     }
     let value: Value
     try {
-      value = hosts.fromHost(completion.value, call.label, call.owner)
+      value = inAllocationWorld(world, () => hosts.fromHost(completion.value, call.label, call.owner))
     } catch (error) {
       resolving.reject(error)
-      return true
+      return
     }
     resolving.resolve(value)
-    return true
   }
 }
 
 // Whether a call of `fn` is safe to run twice, decided once when the call is queued. A predicate gets the arguments as
 // they crossed to the host; a throwing predicate, or one that gives something other than `true`, is not idempotent.
 const idempotentCall = (fn: Fn<unknown>, args: ReadonlyArray<unknown>): boolean => {
-  if (typeof fn.idempotent !== "function") return fn.idempotent === true
+  const predicate = fn.idempotent
+  if (typeof predicate !== "function") return predicate === true
   try {
-    return fn.idempotent(args) === true
+    return inAllocationWorld(0, () => predicate(args)) === true
   } catch {
     return false
   }

@@ -7,10 +7,24 @@ export const HOLE: unique symbol = Symbol("forkscript.hole")
 
 /** Mutable box for a binding captured by a closure. */
 export class Cell {
-  world: number
-  constructor(public v: unknown) {
+  declare v: unknown
+  /** The session cell that last read or wrote this box (`SessionBinding.lastUsedCell`). */
+  declare used: number
+  /** Allocation world for continuation shots. */
+  declare world: number
+  constructor(v: unknown) {
+    this.v = v
+    this.used = 0
     this.world = getActiveWorld()
   }
+}
+
+/** Placeholder stored in a session `Cell.v` while its binding group is unloaded to a host `SessionStore`. */
+export class UnloadedCell {
+  constructor(
+    readonly key: string,
+    readonly names: ReadonlyArray<string>,
+  ) {}
 }
 
 const initCell = new Cell(0)

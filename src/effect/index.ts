@@ -4,11 +4,11 @@ export { Host } from "./host-function.js"
 export { Runtime } from "./runtime.js"
 import { Runtime as EffectRuntime, type Globals, type Options, type Services } from "./runtime.js"
 
-/** Convenience Effect TS ForkScript runtime preset with TypeScript guest stripping enabled by default. */
+/** Convenience Effect TS ForkScript runtime preset with erasable TypeScript syntax enabled by default. */
 export const ForkScript = {
   make: <const G extends Globals = {}, const E extends Globals = {}>(
     options: Options<G, E> = {},
-  ): EffectRuntime.Runtime<Services<G> | Services<E>> => EffectRuntime.make({ typescript: true, ...options }),
+  ): EffectRuntime.Runtime<Services<G> | Services<E>> => EffectRuntime.make({ ...options, typescript: options.typescript ?? true }),
 }
 export { StreamingResponse } from "../streaming-response.js"
 export { fromBytes, SnapshotError, toBytes, type Snapshot, type SnapshotHeader } from "../snapshot/snapshot.js"

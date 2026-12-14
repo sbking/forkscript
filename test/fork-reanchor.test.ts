@@ -7,6 +7,9 @@ import { createBuiltins } from "../src/runtime/intrinsics.js"
 import { makeSetup, type Options } from "../src/runtime/options.js"
 import { openSealed, seal } from "../src/runtime/seal.js"
 import { digestDifference, realmDigest } from "./realm-digest.js"
+import { Effect } from "effect"
+import { ForkScript as EffectForkScript } from "../src/effect/index.js"
+import { guestSourceProgram, privatePrefix } from "../src/runtime/guest-function.js"
 
 // ForkScript's effects, worlds and continuations on the upstream features they meet: native callback loops,
 // DataView, runtimes reused between runs, the compile cache and `Host.observe`.
@@ -249,7 +252,7 @@ describe("runtimes reused between runs", () => {
 })
 
 describe("compile and the compile cache with TypeScript", () => {
-  test("a TypeScript text compiles once, to the Script of the JavaScript left once its types are stripped", async () => {
+  test("the cache keeps original source and separates both modes, even for identical text", async () => {
     const ts = ForkScript.make()
     const js = Runtime.make()
     const text = "const n: number = 41\ninterface Unused { a: string }\nreturn n + 1"
@@ -257,13 +260,19 @@ describe("compile and the compile cache with TypeScript", () => {
     const again = ts.compile(text)
     if (!first.ok || !again.ok) throw new Error("did not compile")
     expect(again.value).toBe(first.value)
-    expect(first.value.code).not.toContain(": number")
+    expect(first.value.code).toBe(text)
+    expect(first.value.typescript).toBe(true)
     expect(first.value.ast.type).toBe("Program")
     expect(first.value.ast.body.length).toBeGreaterThan(0)
-    // A JavaScript runtime never gets the TypeScript text's Script, but shares the stripped text's.
     expect(js.compile(text)).toMatchObject({ ok: false, error: { kind: "ParseError" } })
-    const stripped = js.compile(first.value.code)
-    expect(stripped.ok && stripped.value).toBe(first.value)
+    const plain = "return x + 1"
+    const a = ts.compile(plain)
+    const b = js.compile(plain)
+    if (!a.ok || !b.ok) throw new Error("did not compile")
+    expect(a.value).not.toBe(b.value)
+    expect(a.value.globals).toEqual(["x"])
+    expect(b.value.typescript).toBe(false)
+    expect(ts.compile(plain, { typescript: false })).toEqual(b)
     expect(await js.execute(first.value)).toMatchObject({ ok: true, value: 42 })
     expect(await ts.execute(text)).toMatchObject({ ok: true, value: 42 })
   })
@@ -273,6 +282,58 @@ describe("compile and the compile cache with TypeScript", () => {
     for (let i = 0; i < 2; i++) expect(ts.compile("const x: = 1")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
   })
 })
+
+describe("guest source and named startup options", () => {
+  test("the two presets honor an explicit false and default to TypeScript even with an undefined option", async () => {
+    const code = "const n: number = 6; n * 7"
+    const plain = Runtime.make()
+    expect((await plain.execute(code)).ok).toBe(false)
+    const sdk = ForkScript.make({ typescript: undefined })
+    expect((await sdk.execute(code)).ok).toBe(true)
+    expect((await sdk.program(code, { typescript: false }).run()).ok).toBe(false)
+    const fx = EffectForkScript.make({ typescript: undefined })
+    expect((await Effect.runPromise(fx.execute(code))).ok).toBe(true)
+    expect((await Effect.runPromise(fx.execute(code, { typescript: false }))).ok).toBe(false)
+    expect(ForkScript.make({ typescript: false }).compile(code).ok).toBe(false)
+    expect(EffectForkScript.make({ typescript: false }).compile(code).ok).toBe(false)
+  })
+
+  test("only the trusted wrapper can supply private bindings, including on reuse", async () => {
+    const options = { runId: "task", bindings: { visible: 42 }, privates: { intrinsics: [], input: ["visible", -1] } }
+    const code = "return visible"
+    const rt = Runtime.make({ globals: (run) => { run.metadata = run.id; return {} } })
+    expect(await rt.execute(code, options)).toEqual({ ok: true, value: 42, metadata: "task" })
+    expect(await rt.program(code, options).run()).toEqual({ ok: true, value: 42, metadata: "task" })
+    expect(await Effect.runPromise(EffectForkScript.make().execute(code, options))).toMatchObject({ ok: true, value: 42 })
+  })
+
+  test("the wrapper accepts one function initializer and preserves its source", async () => {
+    const options = { typescript: true, prefix: privatePrefix() }
+    for (const source of ["() => 0); extra(); (() => 1", "() => 0), b = (() => 1", "class C {}", "get x() {}"]) {
+      expect(() => guestSourceProgram(source, "", undefined, options)).toThrow("standalone function expression")
+    }
+    const source = "function café(guest: unknown) {\r\n  /* hello */ return [café.toString(), String(café)]\r\n}"
+    const guest = guestSourceProgram(source, "café", undefined, options)
+    expect(await ForkScript.make().execute(guest.code, {
+      bindings: Object.fromEntries(guest.privates.intrinsics.map(([name]) => [name, null])),
+    })).toMatchObject({ ok: true, value: [source, source] })
+  })
+})
+
+// Keep the former fifth arguments in distinct slots. These calls are checked by tsc, never run.
+const checkStartup = (setup: Setup<never>) => {
+  const privates = { intrinsics: [] }
+  startProgram(setup, "return 1", { privates, typescript: false, bindings: {}, runId: "ok" })
+  // @ts-expect-error a public program cannot provide private input
+  Runtime.make().program("return 1", { privates })
+  // @ts-expect-error a mode is not a private binding
+  startProgram(setup, "return 1", { privates: true })
+  // @ts-expect-error a private binding is not a mode
+  startProgram(setup, "return 1", { typescript: privates })
+  // @ts-expect-error five positional arguments are no longer callable
+  startProgram(setup, "return 1", {}, "id", true)
+}
+void checkStartup
 
 describe("continuation bytes are bound to their format and build", () => {
   const key = new TextEncoder().encode("bound-key")
@@ -348,4 +409,27 @@ describe("Host.observe alongside Host.fx", () => {
     expect(events.filter((event) => event.startsWith("after")).every((event) => event === "after success")).toBe(true)
     expect(events.filter((event) => event.startsWith("before")).length).toBeGreaterThanOrEqual(3)
   })
+})
+
+describe("a suspended Array.fromAsync mapper", () => {
+  for (const isolate of [true, false]) {
+    for (const input of ["[1, 2, 3]", "{ length: 3, 0: 1, 1: 2, 2: 3 }"]) {
+      test(`maps ${input} once per shot (isolate: ${isolate})`, async () => {
+        const result = await value(`
+          const pick = Fx.op("map")
+          return await Fx.handle(
+            () => Array.fromAsync(${input}, (v, i) => i === 1 ? Fx.perform(pick, v) : v),
+            {
+              [pick]: async (v, k) => {
+                const a = await k.resume(v + 5)
+                const b = await k.resume(v + 6)
+                return [a, b, a === b]
+              },
+            },
+            { isolate: ${isolate} }
+          )`)
+        expect(result).toEqual([[1, 7, 3], [1, 8, 3], false])
+      })
+    }
+  }
 })

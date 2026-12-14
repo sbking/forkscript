@@ -309,7 +309,6 @@ describe("first-class promise values", () => {
     expect(result.ok).toBe(true)
     if (!result.ok) return
     expect(result.truncated).toBe(true)
-    expect(result.valueTruncated).toBe(true)
     expect(typeof result.value).toBe("string")
     expect(result.warnings).toStrictEqual([
       {

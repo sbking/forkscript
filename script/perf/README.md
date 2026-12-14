@@ -3,15 +3,16 @@
 `script/perf/run.ts` measures forkscript in the states a host actually sees it in, not only after a clean warm-up. On
 JavaScriptCore (Bun) one compile of `Vm.exec` serves every program a Runtime runs, so what ran before decides how fast
 the next program is: a long-lived host can be 2-3x slower on the same program than a fresh process. "Warm up, then time"
-cannot see that, so the runner has five cells:
+cannot see that, so the runner has six cells:
 
 | cell | what one process does | answers |
 |---|---|---|
-| `cold` | import forkscript, `Runtime.make`, first `execute` of one target (`empty`, `agent`) | startup cost |
+| `cold` | import forkscript and `Runtime.warmup()` (timed together as import), `Runtime.make`, first `execute` of one target (`empty`, `agent`) | startup cost |
 | `warm` | one target: 3 untimed runs, then `--iters` timed runs | the best case, a fresh process per program |
 | `polluted` | the fixed history (`corpus/history.ts`, 52 programs) twice in one order, then every target timed | the long-lived host; compare to warm |
 | `mixed` | 30 agent-style bodies (`corpus/agents.ts`), each with unique source text, round after round in one Runtime | the typical small run, parse and compile included |
 | `repeat` | the same 30 bodies with the same text every round | the same with repeated text |
+| `runtimes` | as `mixed`, each body on a `Runtime.make` of its own (timed: the `execute`) | a host that makes a runtime per tool set or per call |
 
 History orders are `fwd`, `rev` and `shuf:<seed>`. Different orders leave `exec` with different type profiles, so
 report several. The history is versioned: change a program in `corpus/history.ts` and bump `HISTORY_VERSION`; every
@@ -50,7 +51,7 @@ Options: `--cells`, `--engine bun,node`, `--procs N` (processes per cell and sid
 ## A/B two checkouts
 
 ```sh
-git worktree add ../forkscript-base origin/dev && (cd ../forkscript-base && bun install)
+git worktree add ../forkscript-base origin/master && (cd ../forkscript-base && bun install)
 bun run perf --base ../forkscript-base                # head = this checkout, or --head <dir>
 ```
 

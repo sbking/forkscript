@@ -2,6 +2,7 @@ import type { Json } from "./data.js"
 import type { DurableFn, EffectHandler, Fn } from "./runtime/contract.js"
 import type { HostTarget } from "./host.js"
 import { locate } from "./runtime/errors.js"
+import type { UnloadedCell } from "./opcodes.js"
 import type { AstNode } from "./runtime/model.js"
 import type { Callable, Cursor, GeneratorEntry, GeneratorObj, Obj, PromiseObj, Value } from "./runtime/objects.js"
 import type { Completion } from "./runtime/signals.js"
@@ -38,6 +39,8 @@ export type Combination = {
  *   synchronous iterator `close` first on a rejection when one is given.
  */
 export type Reaction = ReactionBody & {
+  /** The cell that registered this reaction, independent of the cell settling the promise. */
+  tag?: number
   /**
    * The delimited sub-scheduler (`Fx.runDelimited`) that was running when the reaction was registered: its job
    * runs in that scheduler's queue, whichever one is running when the promise settles. Unset outside one.
@@ -79,8 +82,8 @@ type ReactionBody =
       readonly site: AstNode
     }
 
-/** One queued job, as data: run a settled promise's reaction (resuming parked frames, say), or adopt a thenable. */
-export type Job =
+/** One queued job, as data: run a settled promise's reaction, adopt a thenable, or start a session cell. */
+export type Job = (
   | { readonly kind: "reaction"; readonly reaction: Reaction; readonly settled: Completion }
   | {
       readonly kind: "thenable"
@@ -96,6 +99,8 @@ export type Job =
       readonly thenable: Obj
       readonly handlerEnv?: HandlerEnv | undefined
     }
+  | { readonly kind: "cell"; readonly frame: Frame; readonly tag: number }
+) & { tag?: number }
 
 /**
  * How a host call runs, from its function's options (see `Host.Type`): `sync` and `sync-thenable` calls block the job
@@ -124,6 +129,8 @@ export class HostCall {
   work: unknown = undefined
   /** Whether host functions crossed back among its arguments: they have no data form, so it blocks a suspend. */
   holdsFunctions = false
+  /** Owning session cell tag for concurrent cells; undefined for single-run programs. */
+  tag: number | undefined = undefined
   /** What the program names it by, where it is among the host globals, and whose hooks save what it returns. */
   readonly label: string
   readonly path: ReadonlyArray<string> | undefined
@@ -186,10 +193,13 @@ type Settles = {
  *   it completes). With no calls, the VM waits for host work already running to complete.
  * - `slice`: the step budget is used up; let the host run, then continue.
  * - `stuck`: nothing can run or settle any more; `node` is the `await` that waits forever, when one is known.
+ * - `hostEffect`: a named operation stopped at a host continuation handler.
+ * - `fault`: the job on the stack needs `unloaded`, an unloaded session binding group; load it, then continue.
  */
 export type Stop =
-  | { readonly kind: "done"; readonly completion: Completion }
+  | { readonly kind: "done"; readonly completion: Completion; readonly tag?: number }
   | { readonly kind: "host"; readonly calls: ReadonlyArray<HostCall> }
+  | { readonly kind: "fault"; readonly unloaded: UnloadedCell }
   | {
       readonly kind: "hostEffect"
       readonly opName: string

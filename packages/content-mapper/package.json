@@ -17,7 +17,11 @@
   },
   "type": "module",
   "license": "MIT",
-  "repository": "https://github.com/sbking/forkscript",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sbking/forkscript.git",
+    "directory": "packages/content-mapper"
+  },
   "sideEffects": [
     "./dist/loaders/bun.js",
     "./dist/loaders/node.js"
