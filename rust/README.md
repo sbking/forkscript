@@ -2,6 +2,8 @@
 
 `forkscript` is an embeddable, confined JavaScript bytecode VM written in pure Rust (no Node, Bun, or external JS engine at build or run time, with `wasm32-unknown-unknown` support). It is an independent, MIT-licensed fork of [PsychoScript](https://github.com/anomalyco/psychoscript).
 
+**Interactive showcase:** [forkscript.com](https://forkscript.com) · **Root guide:** [github.com/sbking/forkscript](https://github.com/sbking/forkscript)
+
 Upstream PsychoScript already pauses a running script and serializes its stack and heap. On top of that foundation, ForkScript adds algebraic effects with swappable handlers, multi-shot copy-on-write transactional worlds, deterministic `async`/`await` race exploration, and authenticated portable continuations.
 
 The Rust VM is checked against ForkScript's TypeScript VM on a shared differential suite of 49 programs (normal and round-trip modes), on top of the language conformance recordings and test262 suite inherited from PsychoScript.
@@ -26,7 +28,7 @@ For a path dependency use `rust/crates/psychoscript` in the ForkScript checkout.
 
 ## Quick Example
 
-A Rust `HostEffect` catches an unhandled `Fx.define` call from guest JavaScript and can resume the captured continuation `k` multiple times. Everything the script ran before `Branch.choose(...)` executes once, while each `k.resume(...)` branch mutates its own isolated copy of `trace`:
+A Rust `HostEffect` catches an unhandled `Branch.choose` operation declared with `Fx.define` in guest JavaScript and can resume the captured continuation `k` multiple times. Everything the script ran before `Branch.choose(...)` executes once, while each `k.resume(...)` branch mutates its own isolated copy of `trace`:
 
 ```rust
 use forkscript::{HostEffect, HostValue, Limits, Runtime};
@@ -70,7 +72,7 @@ When `Limits::max_output_bytes` cuts a return value short, `Outcome.value_trunca
 
 ### Portable Host Continuations
 
-`HostEffect` handlers receive a `HostContinuation` handle (which implements `Clone`) supporting `.resume(val)`, `.throw(err)`, `.abort(reason)` (plus `_async` variants), and fallible `.try_to_bytes()` (or panicking `.to_bytes()`). Serialization seals the paused execution into authenticated, encrypted bytes keyed by `continuation_key` under the `v2` domain tags (`forkscript-host-continuation-v2` for host envelopes, `forkscript-continuation-v2` for guest envelopes, rejecting legacy v1 envelopes and cross-domain replay). Another `Runtime` sharing the same `continuation_key` and host `globals` can resume it with different `fx` handlers via `Runtime::resume_continuation`, `throw_continuation`, or `abort_continuation` (and their `_async` variants). See the [pause and resume example](../README.md#3-pause-to-portable-bytes-resume-later-on-another-server) in the root README.
+`HostEffect` handlers receive a `HostContinuation` handle (which implements `Clone`) supporting `.resume(val)`, `.throw(err)`, `.abort(reason)` (plus `_async` variants), and fallible `.try_to_bytes()` (or panicking `.to_bytes()`). Serialization seals the paused execution into authenticated, encrypted bytes keyed by `continuation_key` under the `v2` domain tags (`forkscript-host-continuation-v2` for host envelopes, `forkscript-continuation-v2` for guest envelopes, rejecting legacy v1 envelopes and cross-domain replay). Another `Runtime` sharing the same `continuation_key` and host `globals` can resume it with different `fx` handlers via `Runtime::resume_continuation`, `throw_continuation`, or `abort_continuation` (and their `_async` variants). See the [pause and resume example](../README.md#pause-to-portable-bytes-resume-later-on-another-server) in the root README.
 
 ### TypeScript ↔ Rust API Mapping
 

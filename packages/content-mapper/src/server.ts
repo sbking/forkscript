@@ -8,18 +8,38 @@ import { FrameReader, frame, type Frame } from "./protocol.js"
 // Nothing but protocol frames may reach stdout.
 for (const level of ["log", "info", "warn", "debug"] as const) console[level] = console.error
 
-const write = (bytes: Uint8Array) => process.stdout.write(bytes)
-const handle = createHandler({ write, log: (message) => process.stderr.write(`${message}\n`) })
+let pendingWrites = 0
+let exitCode: number | undefined
 
-// Exits once everything written to stdout has been flushed: a pipe's writes can still be queued at EOF (on macOS,
-// say), and `process.exit` would drop them.
+// Exits once every queued stdout/stderr write has flushed: a pipe's writes can still be queued when stdin ends (or on a
+// protocol error), and an abrupt `process.exit` (or a zero-byte write callback in Bun on Linux) can drop buffered bytes.
+const maybeExit = () => {
+  if (exitCode === undefined || pendingWrites > 0) return
+  process.exitCode = exitCode
+  process.stdin.pause()
+  process.stdin.unref?.()
+}
+
+const trackWrite = (stream: NodeJS.WriteStream, data: Uint8Array | string) => {
+  pendingWrites += 1
+  stream.write(data, () => {
+    pendingWrites -= 1
+    maybeExit()
+  })
+}
+
+const write = (bytes: Uint8Array) => trackWrite(process.stdout, bytes)
+const log = (message: string) => trackWrite(process.stderr, `${message}\n`)
+const handle = createHandler({ write, log })
+
 const exitAfterDrain = (code: number) => {
-  process.stdout.write(new Uint8Array(0), () => process.exit(code))
+  exitCode = code
+  maybeExit()
 }
 
 // The stream can't be read past a frame without a `Content-Length`: answer what came before it, then stop.
 const fail = (error: Error) => {
-  process.stderr.write(`@forkscript/content-mapper: ${error.message}\n`)
+  log(`@forkscript/content-mapper: ${error.message}`)
   process.stdin.removeAllListeners("data")
   process.stdin.pause()
   exitAfterDrain(1)
