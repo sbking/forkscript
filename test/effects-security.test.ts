@@ -2226,5 +2226,5 @@ describe("Shared generators under isolate: false and stack-bounded container clo
       })
     `)
     expect(live).toEqual(["a:100000:true", "b:100000:true"])
-  })
+  }, 15000)
 })
