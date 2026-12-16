@@ -2,7 +2,7 @@
 
 ForkScript is an independent, MIT-licensed fork of [PsychoScript](https://github.com/anomalyco/psychoscript) that adds algebraic effects and multi-shot branching to its confined JavaScript bytecode VM, across both the **TypeScript** and **pure Rust** implementations.
 
-**Interactive showcase:** [forkscript.dev](https://forkscript.dev) — a live 3D Eurorack effect patchbay and 10 browser apps ([source](https://github.com/sbking/forkscript-website)).
+**Interactive showcase:** [forkscript.com](https://forkscript.com) — a live 3D Eurorack effect patchbay and 10 browser apps ([source](https://github.com/sbking/forkscript-website)).
 
 Upstream PsychoScript already pauses a running program and serializes its stack and heap. On top of that foundation, ForkScript lets ordinary JavaScript pause mid-function, swap capabilities through algebraic effect handlers, and branch down multiple isolated paths:
 
