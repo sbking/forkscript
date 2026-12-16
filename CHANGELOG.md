@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.2.0-alpha.1] - 2026-12-15
 
 ### PsychoScript v0.20.0 integration
 
@@ -14,8 +14,6 @@
 - **Rust source compatibility.** Construct `Limits` with `..Limits::default()` to include the new result, step, allocation and name limits. Update exhaustive matches for the new `DiagnosticKind` and `TranslateFunctions` variants. `HostValue` is now non-exhaustive and includes host tokens and labeled values.
 - Rust uses compact slots, shapes, inline strings and instructions. The collector bounds incremental work for generator state, dense dictionaries and trail entries. Root scans remain separate.
 - **Persistence change.** Rust snapshots now use format 8 for ordinary state and 9 for labeled state. Guest continuations use format 3. TypeScript uses snapshot 5 and compiler 8. Both engines retain separate v2 host and guest envelope domains. Finish old work on its original build and regenerate precompiled modules for the new build.
-
-## [0.2.0-alpha.1] - 2026-12-04
 
 ### Re-anchored on PsychoScript `0.2.1` (`cd8bc92`)
 
