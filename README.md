@@ -415,4 +415,4 @@ const next = await restored.eval("counter += 2")
 
 ## Attribution & License
 
-ForkScript is an independent fork of [PsychoScript](https://github.com/anomalyco/psychoscript), licensed under the [MIT License](LICENSE).
+Built by [@sbkingio](https://x.com/sbkingio). ForkScript is an independent fork of [PsychoScript](https://github.com/anomalyco/psychoscript), licensed under the [MIT License](LICENSE).
