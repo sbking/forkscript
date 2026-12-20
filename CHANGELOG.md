@@ -4,6 +4,7 @@
 
 - Replay one path with `Fx.explorePromisesReport(fn, { order, replay: schedule, trace: true })`. Use `Fx.enqueueTask(label, callback)` to explore arrivals at microtask checkpoints. Deterministic outcomes carry a restorable random cursor.
 - Promise reports keep rejected schedules alongside fulfilled ones. Read the reason from `value` when `rejected` is true. Both VMs now dispatch reactions for pending losers of `race`, `all` and `any`. Re-record schedules that depended on skipped jobs.
+- TypeScript Promise reports now isolate mutable rejection reasons per schedule. Discarding a report releases the returned rejection and its pending promises without an unhandled-rejection warning.
 - The TypeScript pending-Promise limit counts reachable copies on allocation and cloning, including promises in retained reports.
 - Promise exploration now defaults to FIFO. Pass `order: "adversarial"` for the previous ready-job search. Reports accept `trace: true` to include every dispatch and its available guest source coordinates.
 - Added per-run deterministic guest time and seeded `Math.random()`, a TypeScript live-object budget and a Rust builder for the existing collector limit.

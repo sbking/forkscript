@@ -117,3 +117,86 @@ it("copies a materialized stack when an outer branch captures a rejection", asyn
   `)
   expect(result).toMatchObject({ ok: true, value: [true, true] })
 })
+
+it("keeps rejected objects, aliases and error properties local to each schedule", async () => {
+  const result = await Runtime.make().execute(`
+    function sample(make) {
+      const report = Fx.explorePromisesReport(async () => {
+        const reason = make()
+        const data = { x: 0 }
+        reason.left = data
+        reason.right = data
+        Fx.enqueueTask("one", () => data.x = 1)
+        Fx.enqueueTask("two", () => reason.right.x = 2)
+        throw reason
+      })
+      const [first, second] = report.outcomes
+      const a = first.value, b = second.value
+      const summary = [first.rejected, second.rejected, a !== b, a.left !== b.left,
+        a.left === a.right, b.left === b.right,
+        a.left.x, b.left.x, a instanceof Error, b instanceof Error]
+      a.left.x = 3
+      return [...summary, b.right.x]
+    }
+    return [sample(() => ({})), sample(() => Error("custom"))]
+  `)
+  const expected = [true, true, true, true, true, true, 2, 1]
+  expect(result).toMatchObject({ ok: true, value: [[...expected, false, false, 1], [...expected, true, true, 1]] })
+  if (!result.ok) return
+  expect(result.warnings).toBeUndefined()
+})
+
+it("materializes a built-in rejection once per shot, shared with that shot's observers", async () => {
+  const result = await Runtime.make().execute(`
+    const report = Fx.explorePromisesReport(() => {
+      const bad = (async () => null.missing)()
+      bad.catch(e => {
+        e.data = { x: 0 }
+        Fx.enqueueTask("one", () => e.data.x = 1)
+        Fx.enqueueTask("two", () => e.data.x = 2)
+      })
+      return bad
+    })
+    const [a, b] = report.outcomes.map(o => o.value)
+    return [a !== b, a instanceof TypeError, b instanceof TypeError, a.data.x, b.data.x]
+  `)
+  expect(result).toMatchObject({ ok: true, value: [true, true, true, 2, 1] })
+  if (!result.ok) return
+  expect(result.warnings).toBeUndefined()
+})
+
+for (const [size, tasks, nested] of [[3400, 2, false], [5000, 2, false], [3400, 1, true], [3400, 2, true]] as const) {
+  it(`releases ${size} pending promises in discarded rejections (${tasks} tasks, nested=${nested})`, async () => {
+    const result = await Runtime.make().execute(`
+      function discard() {
+        Fx.explorePromisesReport(async () => {
+          const pending = Array.from({ length: ${size} }, () => new Promise(() => {}))
+          for (let i = 0; i < ${tasks}; i++) Fx.enqueueTask("task", () => {})
+          throw pending
+        })
+      }
+      ${nested ? "Fx.explorePromisesReport(async () => discard())" : "discard()"}
+      const live = []
+      try { while (live.length < 10001) live.push(new Promise(() => {})) }
+      catch (e) { return [live.length, e.name] }
+    `)
+    expect(result).toMatchObject({ ok: true, value: [10000, "RangeError"] })
+    if (!result.ok) return
+    expect(result.warnings).toBeUndefined()
+  })
+}
+
+it("observes only the returned promise, including when it rejects after a fork", async () => {
+  const result = await Runtime.make().execute(`
+    Promise.reject(Error("outside"))
+    const report = Fx.explorePromisesReport(() => new Promise((_, reject) => {
+      Fx.enqueueTask("one", () => reject("one"))
+      Fx.enqueueTask("two", () => reject("two"))
+    }))
+    return report.outcomes.map(o => o.value)
+  `)
+  expect(result).toMatchObject({ ok: true, value: ["one", "two"] })
+  if (!result.ok) return
+  expect(result.warnings).toHaveLength(1)
+  expect(result.warnings?.[0].message).toContain("Unhandled rejection from an un-awaited promise: Error: outside")
+})

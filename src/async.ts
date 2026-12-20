@@ -144,6 +144,14 @@ export class VmScheduler {
     return new Resolving(this, promise, site)
   }
 
+  markHandled(promise: PromiseObj): void {
+    promise.handled = true
+    if (promise.state === "rejected") {
+      this.unhandled.delete(promise)
+      this.unhandledTags.delete(promise)
+    }
+  }
+
   then(promise: PromiseObj, reaction: Reaction): void {
     if (reaction.tag === undefined && this.vm.activeTag !== undefined) reaction.tag = this.vm.activeTag
     let attached = reaction
@@ -157,14 +165,10 @@ export class VmScheduler {
     if (promise.state === "pending") {
       promise.reactions.push(attached)
     } else {
-      if (promise.state === "rejected") {
-        this.unhandled.delete(promise)
-        this.unhandledTags.delete(promise)
-      }
       const settled = promise.state === "fulfilled" ? normal(promise.result) : abrupt(promise.result)
       this.queueReaction(attached, settled)
     }
-    promise.handled = true
+    this.markHandled(promise)
   }
 
   /** The delimited sub-scheduler that new jobs go to now, if one is running. */

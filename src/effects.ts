@@ -56,7 +56,7 @@ import {
 } from "./runtime/objects.js"
 import { materialize } from "./runtime/errors.js"
 import { capability } from "./runtime/promises.js"
-import { type GeneratorRequest, Interruption, MAX_CALL_DEPTH, Prefetch, Push } from "./runtime/signals.js"
+import { type Completion, Convert, type GeneratorRequest, Interruption, MAX_CALL_DEPTH, Prefetch, Push } from "./runtime/signals.js"
 import { deleted, OrderedTable } from "./runtime/table.js"
 import { type Combination, type Job, Resolving, type Reaction } from "./scheduler.js"
 import {
@@ -74,7 +74,7 @@ import { buildId, frameClassSpecs } from "./snapshot.js"
 import { AsyncFromSyncIterator } from "./generators.js"
 import { BufferObj } from "./stdlib/buffer.js"
 import { TextDecoderObj } from "./stdlib/bytes.js"
-import type { Parked, SettlingTarget } from "./async.js"
+import { AsyncFromSyncCloseTarget, FinallyTarget, type Parked, type SettlingTarget } from "./async.js"
 import { ENTERED } from "./host.js"
 
 /** Wildcard key in a handler object: catches any named effect not matched by a specific clause. */
@@ -748,6 +748,61 @@ export const cloneWorldGraph = (
       // Every copy below is in the memo before anything it holds is cloned (a cycle reaches the one copy), and what it
       // holds is cloned in a `fill`, so a long chain (nested handler environments, delimited schedulers) clones in
       // bounded stack.
+      // Rejections travel through frames and queued jobs as wrappers. A PendingThrow
+      // can already have materialized an ErrorObj which points back to that same failure.
+      if (val instanceof Throw || val instanceof PendingThrow) {
+        const copy = val instanceof Throw
+          ? new Throw(val.value)
+          : new PendingThrow(val.type, val.message, val.node, val.kind, val.suggestions)
+        memo.set(val, copy)
+        fill(() => Object.assign(copy, { node: val.node, trace: val.trace, value: cloneValue(val.value) }))
+        return copy as unknown as T
+      }
+      if (val instanceof ContinuationAbort) {
+        const copy = new ContinuationAbort(val.reason)
+        memo.set(val, copy)
+        fill(() => Object.assign(copy, { reason: cloneValue(val.reason) }))
+        return copy as unknown as T
+      }
+      if (val instanceof AbortBarrierTarget) {
+        const copy = new AbortBarrierTarget(remapWorld(val.parentWorldId), val.savedDelimited, val.guards, val.reason)
+        memo.set(val, copy)
+        fill(() => Object.assign(copy, {
+          savedDelimited: cloneValue(val.savedDelimited),
+          guards: cloneValue(val.guards),
+          reason: cloneValue(val.reason),
+          pendingAsync: cloneValue(val.pendingAsync),
+        }))
+        return copy as unknown as T
+      }
+      if (val instanceof AsyncOpClauseTarget) {
+        const copy = new AsyncOpClauseTarget(val.settling)
+        memo.set(val, copy)
+        fill(() => Object.assign(copy, { settling: cloneValue(val.settling) }))
+        return copy as unknown as T
+      }
+      if (val instanceof FinallyTarget) {
+        const copy = new FinallyTarget(vm, val.made, val.site, val.outcome)
+        memo.set(val, copy)
+        fill(() => Object.assign(copy, { made: cloneValue(val.made), outcome: cloneCompletion(val.outcome) }))
+        return copy as unknown as T
+      }
+      if (val instanceof AsyncFromSyncCloseTarget) {
+        const copy = new AsyncFromSyncCloseTarget(val.made, val.reason)
+        memo.set(val, copy)
+        fill(() => Object.assign(copy, { made: cloneValue(val.made), reason: cloneValue(val.reason) }))
+        return copy as unknown as T
+      }
+      if (val instanceof Convert || val instanceof Prefetch) {
+        const copy = val instanceof Convert
+          ? new Convert(val.hints, val.values, val.ordinal, val.coerce)
+          : new Prefetch(val.reads)
+        memo.set(val, copy)
+        fill(() => Object.assign(copy, val instanceof Convert
+          ? { values: cloneValue(val.values) }
+          : { reads: cloneValue(val.reads) }))
+        return copy as unknown as T
+      }
       if (val instanceof HandlerTarget) {
         if (!inControl(val.worldId)) return val
         const copy = new HandlerTarget(
@@ -1087,8 +1142,8 @@ export const cloneWorldGraph = (
       }
       if (obj instanceof ErrorObj) {
         const copy = new ErrorObj(baseProto)
-        copy.failure = obj.failure
         memo.set(obj, copy)
+        if (obj.failure !== undefined) fill(() => { copy.failure = cloneValue(obj.failure) })
         copyObjProps(obj, copy)
         return copy
       }
@@ -1241,6 +1296,9 @@ export const cloneWorldGraph = (
       throw typeError(`Cannot clone unsupported host/builtin object of type '${obj.constructor.name}' across transactional branches.`)
     }
 
+    const cloneCompletion = (c: Completion): Completion =>
+      c.ok ? { ok: true, value: cloneValue(c.value) } : { ok: false, error: cloneValue(c.error) }
+
     const cloneCombination = (c: Combination): Combination => {
       const existing = memo.get(c)
       if (existing !== undefined) return existing as Combination
@@ -1325,9 +1383,7 @@ export const cloneWorldGraph = (
           case "finallyOutcome":
             Object.assign(copy, {
               target: cloneValue(r.target),
-              outcome: r.outcome.ok
-                ? { ok: true, value: cloneValue(r.outcome.value) }
-                : { ok: false, error: cloneValue(r.outcome.error) },
+              outcome: cloneCompletion(r.outcome),
             })
             break
           case "awaitReturn":
@@ -1413,9 +1469,7 @@ export const cloneWorldGraph = (
             ...owner,
             kind: "reaction",
             reaction: cloneReaction(job.reaction),
-            settled: job.settled.ok
-              ? { ok: true, value: cloneValue(job.settled.value) }
-              : { ok: false, error: cloneValue(job.settled.error) },
+            settled: cloneCompletion(job.settled),
           }
         case "thenable":
           return {
@@ -1888,10 +1942,6 @@ export const handleEffectPush = (
           )
         }
         rejected = promise.state === "rejected"
-        if (rejected) {
-          vm.scheduler.unhandled.delete(promise)
-          vm.scheduler.unhandledTags.delete(promise)
-        }
         if (rejected && (!report || promise.result instanceof Interruption || promise.result instanceof ContinuationAbort)) {
           throw promise.result
         }
@@ -3180,6 +3230,10 @@ export const registerEffectIntrinsics = (map: Map<string, unknown>, vm: Vm): voi
   )
   add("$SerializeDirect", ([k]) => new Push("Fx.serialize", [k, true]))
   add("$DelimitedStart", () => new Push("Fx.delimitedStart", []))
+  add("$DelimitedObserve", ([promise]) => {
+    if (promise instanceof PromiseObj) vm.scheduler.markHandled(promise)
+    return undefined
+  })
   add("$DelimitedCount", ([sched]) => {
     const s = sched as DelimitedSchedulerObj
     if (s.active) vm.scheduler.activeDelimited = s

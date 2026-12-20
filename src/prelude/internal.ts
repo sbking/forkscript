@@ -226,6 +226,8 @@ function $vmRunDelimited(asyncFn, fifo, trace, replay, contention, report) {
   const sched = $DelimitedStart()
   try {
     const promise = $Call(asyncFn)
+    // Observe the original before any schedule can capture it. Every shot inherits the handled flag.
+    $DelimitedObserve(promise)
     let at = 0
     while (true) {
       const jobs = $DelimitedCount(sched)
