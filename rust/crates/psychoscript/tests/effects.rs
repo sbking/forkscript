@@ -4298,3 +4298,13 @@ fn case_parked_finally_closure_matches_node() {
         case(order, &code, json!(expected));
     }
 }
+
+#[test]
+fn case_rejected_schedules() {
+    let outcomes = json!([[[0], "offline"], [[1], 1]]);
+    case(
+        "rejected schedules",
+        include_str!("../../../../test/fixtures/rejected-schedules.js"),
+        json!([outcomes, outcomes, "direct", "direct"]),
+    );
+}

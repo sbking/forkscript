@@ -112,7 +112,7 @@ describe("ForkScript SDK Type-Level Checks", () => {
       }
 
       const report = Fx.explorePromisesReport(async () => "done", { maxBranches: 1 })
-      const values: string[] = report.outcomes.map((outcome) => outcome.value)
+      const values: string[] = report.outcomes.flatMap((outcome) => outcome.rejected ? [] : [outcome.value])
       return { winners, winners2, nested, _embedRes, _level3, values }
     }
 

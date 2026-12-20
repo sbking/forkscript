@@ -61,3 +61,59 @@ it("retires unreachable multi-shot work without exempting live pending promises"
   `)
   expect(result).toMatchObject({ ok: true, value: [3000, 10000, "RangeError"] })
 }, 30000)
+
+it("reports rejected schedules and still throws for direct exploration", async () => {
+  const source = readFileSync(new URL("fixtures/rejected-schedules.js", import.meta.url), "utf8")
+  const outcomes = [[[0], "offline"], [[1], 1]]
+  expect(await Runtime.make().execute(source)).toMatchObject({
+    ok: true,
+    value: [outcomes, outcomes, "direct", "direct"],
+  })
+})
+
+it("charges pending promises copied into competing schedules before returning a report", async () => {
+  const result = await Runtime.make().execute(`
+    try {
+      const report = Fx.explorePromisesReport(async () => {
+        const pending = Array.from({ length: 5100 }, () => new Promise(() => {}))
+        Fx.enqueueTask("first", () => {})
+        Fx.enqueueTask("second", () => {})
+        return pending
+      })
+      return report.outcomes.length
+    } catch (e) { return [e.name, e.message] }
+  `)
+  expect(result).toMatchObject({ ok: true, value: ["RangeError", expect.stringContaining("Too many pending promises")] })
+})
+
+it("recounts after discarding a large report and admits exactly 10,000 live promises", async () => {
+  const result = await Runtime.make().execute(`
+    function discard() {
+      Fx.explorePromisesReport(async () => {
+        const pending = Array.from({ length: 3400 }, () => new Promise(() => {}))
+        Fx.enqueueTask("first", () => pending.length)
+        Fx.enqueueTask("second", () => pending.length)
+        return pending
+      })
+    }
+    discard()
+    const live = []
+    try { for (let i = 0; i <= 10000; i++) live.push(new Promise(() => {})) }
+    catch (e) { return [live.length, e.name] }
+    return false
+  `)
+  expect(result).toMatchObject({ ok: true, value: [10000, "RangeError"] })
+})
+
+it("copies a materialized stack when an outer branch captures a rejection", async () => {
+  const result = await Runtime.make().execute(`
+    const Fork = Fx.op("fork")
+    return Fx.handle(() => {
+      const item = Fx.explorePromisesReport(async () => { throw Error("offline") }).outcomes[0]
+      const stack = item.value.stack
+      Fx.perform(Fork)
+      return item.value.stack === stack && item.value.message === "offline"
+    }, { [Fork](_, k) { return [k.resume(), k.resume()] } })
+  `)
+  expect(result).toMatchObject({ ok: true, value: [true, true] })
+})

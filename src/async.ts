@@ -1,5 +1,6 @@
 import type { Diagnostic } from "./runtime/model.js"
 import { normalizeError, locate } from "./runtime/errors.js"
+import { checkLiveObjects } from "./snapshot.js"
 import { MAX_PENDING_PROMISES } from "./runtime/limits.js"
 import { type AstNode, IteratorSymbol, rangeError, typeError } from "./runtime/model.js"
 import {
@@ -106,19 +107,20 @@ export class VmScheduler {
   readonly parkedTemplates = new WeakMap<Frame, Parked>()
   readonly queue: Array<Job> = []
   head = 0
-  // Cloning charges every pending copy. Only a VM checkpoint can see which templates,
-  // parked frames and closed regions are still reachable (all registers are spilled).
+  // An upper bound between graph walks. Recount at the boundary every time: a
+  // previously live template or report can become unreachable after any return.
   pending = 0
-  mayHaveRetired = false
 
-  retireWork(copies = 0): void {
-    this.pending += copies
-    this.mayHaveRetired = true
-    if (this.needsRecount) this.vm.fuel = 0
-  }
-
-  get needsRecount(): boolean {
-    return this.mayHaveRetired && this.pending >= MAX_PENDING_PROMISES * 0.9
+  chargePending(count: number): void {
+    if (this.pending + count > MAX_PENDING_PROMISES) {
+      checkLiveObjects(this.vm)
+      if (this.pending + count > MAX_PENDING_PROMISES) {
+        throw rangeError(
+          `Too many pending promises (limit ${MAX_PENDING_PROMISES}); await promises before creating more.`,
+        )
+      }
+    }
+    this.pending += count
   }
 
   nextID = 0
@@ -134,13 +136,7 @@ export class VmScheduler {
   }
 
   newPromise(): PromiseObj {
-    if (this.pending >= MAX_PENDING_PROMISES) {
-      throw rangeError(
-        `Too many pending promises (limit ${MAX_PENDING_PROMISES}); await promises before creating more.`,
-      )
-    }
-    this.pending++
-    if (this.needsRecount) this.vm.fuel = 0
+    this.chargePending(1)
     return new PromiseObj(this.vm.ctx.builtins.Promise, this.nextID++)
   }
 
@@ -583,7 +579,7 @@ export const registerAsyncIntrinsics = (map: Map<string, unknown>, vm: Vm): void
     }
     const top = vm.frames[vm.frames.length - 1]!
     const made = top.target as Resolving
-    const comb: Combination = { name, made, values: [], reasons: [], remaining: 1, attached: [] }
+    const comb: Combination = { name, made, values: [], reasons: [], remaining: 1 }
     return comb as unknown as Value
   })
 
@@ -594,14 +590,13 @@ export const registerAsyncIntrinsics = (map: Map<string, unknown>, vm: Vm): void
     c.values.push(undefined)
     c.reasons.push(undefined)
     c.remaining++
-    c.attached.push([p, reaction])
     vm.scheduler.then(p, reaction)
     return undefined
   })
 
   add("$CombineEnd", ([combVal]) => {
     const c = combVal as unknown as Combination
-    if (c.name === "race" && c.attached.length === 0) {
+    if (c.name === "race" && c.values.length === 0) {
       throw typeError("Promise.race([]) would never settle; provide at least one promise or value.")
     }
     finishCombination(ctx, c)

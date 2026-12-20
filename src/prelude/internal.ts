@@ -154,7 +154,8 @@ function $vmHandleCall1(fn, a) {
 }
 
 function $vmHandleCall2(fn, a, b) {
-  return $Call(fn, undefined, a, b)
+  // The trampoline has no use for the continuation once it hands it to the clause.
+  return $Call(fn, undefined, a, $Move(b, b = undefined))
 }
 
 // Runs resource guard callbacks (e.g. onFork / onSuspend / onAbort) in guest bytecode with zero host re-entrancy.
@@ -220,7 +221,7 @@ function $vmSuspendSerialize(hooks, info, k) {
 
 // Delimited sub-scheduler driver: owns all microtasks spawned inside asyncFn so Fx.Schedule can
 // deterministically control or multi-shot explore every Promise/await interleaving.
-function $vmRunDelimited(asyncFn, fifo, trace, replay, contention) {
+function $vmRunDelimited(asyncFn, fifo, trace, replay, contention, report) {
   const steps = trace ? [] : undefined
   const sched = $DelimitedStart()
   try {
@@ -245,8 +246,7 @@ function $vmRunDelimited(asyncFn, fifo, trace, replay, contention) {
       else $Call($TakeTask(sched, pick, steps))
     }
     if (replay !== undefined && at !== replay.length) $Throw("RangeError", "Invalid replay microtask schedule: unused picks.")
-    const value = $DelimitedFinish(sched, promise)
-    return trace ? [value, steps] : value
+    return $DelimitedFinish(sched, promise, report, steps)
   } finally {
     $DelimitedClose(sched)
   }

@@ -54,6 +54,7 @@ import {
   WeakMapObj,
   WeakSetObj,
 } from "./runtime/objects.js"
+import { materialize } from "./runtime/errors.js"
 import { capability } from "./runtime/promises.js"
 import { type GeneratorRequest, Interruption, MAX_CALL_DEPTH, Prefetch, Push } from "./runtime/signals.js"
 import { deleted, OrderedTable } from "./runtime/table.js"
@@ -520,7 +521,7 @@ const parentLookup = (vm: Vm, extra: ReadonlyArray<readonly [number, number]> | 
 export type CloneSink = {
   allocateWorld(parent: number): number
   nextPromiseId(): number
-  pendingPromise(): void
+  pendingPromises(count: number): void
   park(frame: Frame, parked: Parked, template: boolean): void
   /** Registers a cloned Map/Set iterator position with its table, so the table moves it when it compacts. */
   track(table: OrderedTable, cursor: Position): void
@@ -529,9 +530,7 @@ export type CloneSink = {
 const liveSink = (vm: Vm): CloneSink => ({
   allocateWorld: (parent) => vm.allocateWorld(parent),
   nextPromiseId: () => vm.scheduler.nextID++,
-  pendingPromise: () => {
-    vm.scheduler.retireWork(1)
-  },
+  pendingPromises: (count) => vm.scheduler.chargePending(count),
   park: (frame, parked, template) => {
     if (template) vm.scheduler.parkedTemplates.set(frame, parked)
     else vm.scheduler.parked.set(frame, parked)
@@ -560,8 +559,8 @@ class StagedCloneSink implements CloneSink {
   nextPromiseId(): number {
     return this.vm.scheduler.nextID + this.promises++
   }
-  pendingPromise(): void {
-    this.pending++
+  pendingPromises(count: number): void {
+    this.pending += count
   }
   park(frame: Frame, parked: Parked, template: boolean): void {
     this.parks.push([frame, parked, template])
@@ -572,10 +571,10 @@ class StagedCloneSink implements CloneSink {
   }
   commit(): void {
     const vm = this.vm
+    if (this.pending) vm.scheduler.chargePending(this.pending)
     for (const [id, parent] of this.worlds) vm.recordWorld(id, parent)
     vm.worldCounter += this.worlds.length
     vm.scheduler.nextID += this.promises
-    if (this.pending) vm.scheduler.retireWork(this.pending)
     for (const [frame, parked, template] of this.parks) {
       if (template) vm.scheduler.parkedTemplates.set(frame, parked)
       else vm.scheduler.parked.set(frame, parked)
@@ -652,6 +651,9 @@ export const cloneWorldGraph = (
   const isolate = options.isolate ?? true
   const extraRoots = options.extraRoots
   const sink = options.sink ?? liveSink(vm)
+  let pendingCopies = 0
+  // Keep new awaits off the live scheduler until their whole graph fits the promise budget.
+  const parks: Array<readonly [Frame, Parked]> = []
   const template = options.template === true
   const donorParents = options.donorParents
   const importing = donorParents !== undefined
@@ -889,10 +891,7 @@ export const cloneWorldGraph = (
       for (const [k, slot] of src.props) {
         if (slot instanceof StackSlot) {
           const s = new StackSlot(dst as ErrorObj, slot.trace ?? "")
-          if (slot.trace === undefined) {
-            ;(s as { trace: string | undefined }).trace = undefined
-            s.value = cloneValue(slot.value)
-          }
+          if (slot.trace === undefined) s.value = cloneValue(slot.value)
           s.writable = slot.writable
           s.enumerable = slot.enumerable
           s.configurable = slot.configurable
@@ -1023,7 +1022,7 @@ export const cloneWorldGraph = (
         } finally {
           if (live) insideLiveAnswer--
         }
-        if (copy.state === "pending") sink.pendingPromise()
+        if (copy.state === "pending") pendingCopies++
         copyObjProps(obj, copy)
         return copy
       }
@@ -1251,14 +1250,12 @@ export const cloneWorldGraph = (
         values: [],
         reasons: [],
         remaining: c.remaining,
-        attached: [],
       }
       memo.set(c, copy)
       fill(() => {
         Object.assign(copy, { made: cloneValue(c.made) })
         for (const v of c.values) copy.values.push(cloneValue(v))
         for (const r of c.reasons) copy.reasons.push(cloneValue(r))
-        for (const [p, r] of c.attached) copy.attached.push([cloneValue(p), cloneReaction(r)])
       })
       return copy
     }
@@ -1301,11 +1298,7 @@ export const cloneWorldGraph = (
                 if (template && live !== undefined && !importing && insideLiveAnswer === 0) {
                   vm.scheduler.parked.delete(first)
                 }
-                sink.park(
-                  frames[0],
-                  { ...info, promise: cloneValue(info.promise), result: cloneValue(info.result) },
-                  template,
-                )
+                parks.push([frames[0], { ...info, promise: cloneValue(info.promise), result: cloneValue(info.result) }])
               }
             }
             break
@@ -1486,6 +1479,8 @@ export const cloneWorldGraph = (
     const clonedFrames = frames.map((f) => cloneFrame(f))
     const clonedExtra = extraRoots === undefined ? [] : extraRoots.map((x) => cloneValue(x))
     drainQueued()
+    if (pendingCopies) sink.pendingPromises(pendingCopies)
+    for (const [frame, parked] of parks) sink.park(frame, parked, template)
     for (const [source, cursor] of cursors) sink.track(source instanceof MapObj ? source.map : source.set, cursor)
     return { frames: clonedFrames, extra: clonedExtra, worldMap, remap: remapWorld, running: [...runningShared] }
   } finally {
@@ -1843,7 +1838,7 @@ export const handleEffectPush = (
       if (!(asyncFn instanceof Callable)) {
         throw typeError("Fx.runDelimited expects a function as its first argument.", site)
       }
-      vm.pushInternal(internalCode("$vmRunDelimited"), [asyncFn, slots[1], slots[2], slots[3], slots[4]], site ?? callerFrame.origin, Mode.CALLER)
+      vm.pushInternal(internalCode("$vmRunDelimited"), [asyncFn, slots[1], slots[2], slots[3], slots[4], slots[5]], site ?? callerFrame.origin, Mode.CALLER)
       return 1
     }
     case "Fx.delimitedStart": {
@@ -1881,26 +1876,35 @@ export const handleEffectPush = (
     case "Fx.delimitedFinish": {
       const sched = slots[0] as DelimitedSchedulerObj
       const promise = slots[1] as Value
-      if (!(promise instanceof PromiseObj)) {
-        callerFrame.regs[callerFrame.sp++] = promise
-        return 0
+      const report = slots[2] === true
+      let value = promise
+      let rejected = false
+      if (promise instanceof PromiseObj) {
+        if (promise.state === "pending") {
+          throw new PendingThrow(
+            "Error",
+            `Delimited async computation did not settle (${sched.queue.length} pending jobs remaining).`,
+            site,
+          )
+        }
+        rejected = promise.state === "rejected"
+        if (rejected) {
+          vm.scheduler.unhandled.delete(promise)
+          vm.scheduler.unhandledTags.delete(promise)
+        }
+        if (rejected && (!report || promise.result instanceof Interruption || promise.result instanceof ContinuationAbort)) {
+          throw promise.result
+        }
+        value = rejected ? materialize(vm.ctx, promise.result) : promise.result as Value
       }
-      if (promise.state === "fulfilled") {
-        callerFrame.regs[callerFrame.sp++] = promise.result as Value
-        return 0
-      }
-      if (promise.state === "rejected") {
-        throw promise.result
-      }
-      throw new PendingThrow(
-        "Error",
-        `Delimited async computation did not settle (${sched.queue.length} pending jobs remaining).`,
-        site,
-      )
+      // Capture only the returned promise's rejection. Scheduler errors still unwind the region.
+      callerFrame.regs[callerFrame.sp++] = report
+        ? new Arr(vm.ctx.builtins.Array, [value, slots[3] as Value, rejected])
+        : value
+      return 0
     }
     case "Fx.delimitedClose": {
       const sched = slots[0] as DelimitedSchedulerObj
-      vm.scheduler.retireWork()
       sched.active = false
       if (vm.scheduler.activeDelimited === sched) {
         vm.scheduler.activeDelimited = sched.prevDelimited
@@ -3165,6 +3169,8 @@ export const registerEffectIntrinsics = (map: Map<string, unknown>, vm: Vm): voi
   // The op a namespace's operation `name` performs, or undefined for a name it reserves (see `NAMESPACE_RESERVED`).
   add("$NamespaceOp", ([ns, name]) => (ns as EffectNamespaceObj).op(name as string))
   add("$Shared", ([initial]) => new SharedCellObj(vm.ctx.builtins.SharedCell, initial))
+  // $Move(value, value = undefined) clears a dead register before entering another frame.
+  add("$Move", ([value]) => value)
   add("$RunDelimited", (args) => new Push("Fx.delimitedRun", args))
   add("$RandomState", () => vm.mathState?.toString())
   add("$RestoreRandom", ([state]) => restoreRandom(vm, state))
@@ -3194,7 +3200,7 @@ export const registerEffectIntrinsics = (map: Map<string, unknown>, vm: Vm): voi
     return task.run
   })
   add("$DelimitedStep", ([sched, pick, steps]) => new Push("Fx.delimitedStep", [sched, pick, steps]))
-  add("$DelimitedFinish", ([sched, promise]) => new Push("Fx.delimitedFinish", [sched, promise]))
+  add("$DelimitedFinish", (args) => new Push("Fx.delimitedFinish", args))
   add("$DelimitedClose", ([sched]) => new Push("Fx.delimitedClose", [sched]))
 }
 

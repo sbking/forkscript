@@ -152,7 +152,7 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       name: "VmScheduler",
       ctor: VmScheduler,
       anchor: "scheduler",
-      fields: ["intrinsicThen", "parked", "queue", "head", "pending", "nextID", "unhandled", "unhandledTags", "activeDelimited", "mayHaveRetired"],
+      fields: ["intrinsicThen", "parked", "queue", "head", "pending", "nextID", "unhandled", "unhandledTags", "activeDelimited"],
       // Parked awaits inside continuation templates only name where a template's await waits, for diagnostics.
       skip: ["vm", "parkedTemplates"],
     },
@@ -194,10 +194,7 @@ export const checkLiveObjects = (vm: Vm, budget?: ObjectBudget): void => {
       return true
     },
   })
-  if (vm.scheduler.needsRecount) {
-    vm.scheduler.pending = pending
-    vm.scheduler.mayHaveRetired = false
-  }
+  vm.scheduler.pending = pending
   if (budget) budget.remaining = budget.limit - live + 1
 }
 

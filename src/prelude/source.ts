@@ -851,7 +851,9 @@ function effExplorePromises(asyncFn, maxBranches, report, options) {
   const clauses = {
     return(value) {
       const schedule = replay === undefined ? [] : replay
-      const item = trace ? { value: value[0], schedule, steps: value[1] } : { value, schedule }
+      const item = { value: report ? value[0] : value, schedule }
+      if (trace) $Define(item, "steps", value[1], true)
+      if (report && value[2]) $Define(item, "rejected", true, true)
       if (initial !== undefined) $Define(item, "randomState", $RandomState(), true)
       return [item]
     },
@@ -871,7 +873,8 @@ function effExplorePromises(asyncFn, maxBranches, report, options) {
           forks.value++
         }
         $RestoreRandom(cursor)
-        const branchResults = k.resume(i)
+        // The last shot no longer needs a live template beside its copy.
+        const branchResults = i + 1 === readyCount ? $Move(k, k = undefined).resume(i) : k.resume(i)
         for (let j = 0; j < branchResults.length; j++) {
           const item = branchResults[j]
           item.schedule = effAppend([i], item.schedule)
@@ -883,7 +886,7 @@ function effExplorePromises(asyncFn, maxBranches, report, options) {
     true,
   )
   try {
-    const outcomes = $Handle(() => $RunDelimited(asyncFn, order !== "adversarial", trace, replay, contention), clauses, undefined)
+    const outcomes = $Handle(() => $RunDelimited(asyncFn, order !== "adversarial", trace, replay, contention, report), clauses, undefined)
     if (!report) return outcomes
     const result = { outcomes, truncated: forks.value === null, exploredBranches: outcomes.length, maxBranches }
     if (contention && contention.value) $Define(result, "fifoContended", true, true)

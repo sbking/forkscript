@@ -345,6 +345,7 @@ Math.floor)` is `"3"`). A detached method loses its receiver, as in JS: `values.
 ## Promises and host calls
 
 - [x] Competing `Fx.enqueueTask` arrivals, direct schedule replay and per-outcome deterministic random cursors.
+- [x] Per-schedule rejections in Promise reports and replay, with direct calls still throwing.
 - [x] FIFO delimited Promise exploration, opt-in adversarial ready-job selection and per-dispatch source coordinates via `Fx.explorePromisesReport(fn, { trace: true })`.
 
 - [x] Host calls start eagerly and return supervised, run-once forkscript promises.

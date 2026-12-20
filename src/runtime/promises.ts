@@ -158,26 +158,26 @@ const invokePromiseMethod = <R>(
 // promise observed through a reaction, so the result settles in the job where the deciding element's reaction runs,
 // or at once for an empty input. A failure while iterating rejects the result.
 
-// One member settled. Once the result settles early, the remaining members' reactions can do nothing: they are
-// detached so a member that stays pending for the rest of the program does not keep them.
+// Each registered reaction still gets its job when its member settles, even after another
+// member decided the result. The job is observable in delimited scheduling and replay.
 const combine = <R>(
   ctx: Interpreter<R>,
   reaction: Extract<Reaction, { readonly kind: "combinator" }>,
   settled: Completion,
 ) => {
-  if (reaction.called) return
+  if (reaction.called || reaction.combination.made.done) return
   reaction.called = true
   const combination = reaction.combination
   const made = combination.made
   const name = combination.name
   if (name === "race" || (!settled.ok && settled.error instanceof Interruption)) {
     settleWith(made, settled)
-    return detachAll(ctx, combination)
+    return
   }
   if (name === "all") {
     if (!settled.ok) {
       made.reject(settled.error)
-      return detachAll(ctx, combination)
+      return
     }
     combination.values[reaction.index] = settled.value as Value
     return finishCombination(ctx, combination)
@@ -185,7 +185,7 @@ const combine = <R>(
   if (name === "any") {
     if (settled.ok) {
       made.resolve(settled.value as Value)
-      return detachAll(ctx, combination)
+      return
     }
     combination.reasons[reaction.index] = materialize(ctx, settled.error)
     return finishCombination(ctx, combination)
@@ -194,10 +194,6 @@ const combine = <R>(
     ? record(ctx.builtins.Object, { status: "fulfilled", value: settled.value as Value })
     : record(ctx.builtins.Object, { status: "rejected", reason: materialize(ctx, settled.error) })
   finishCombination(ctx, combination)
-}
-
-const detachAll = <R>(ctx: Interpreter<R>, combination: Combination) => {
-  for (const [item, reaction] of combination.attached) ctx.vm.scheduler.detach(item, reaction)
 }
 
 export const finishCombination = <R>(ctx: Interpreter<R>, combination: Combination) => {

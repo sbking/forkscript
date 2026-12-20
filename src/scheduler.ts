@@ -21,8 +21,6 @@ export type Combination = {
   readonly reasons: Array<Value>
   /** Members still to settle, plus one until iteration ends. */
   remaining: number
-  /** Every member's reaction, detached once the result is decided. */
-  readonly attached: Array<readonly [PromiseObj, Reaction]>
 }
 
 /**

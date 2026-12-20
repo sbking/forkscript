@@ -458,7 +458,11 @@ export type PromiseInterleaving<T> = {
 export type PromiseExplorationReport<T> = {
   /** Tracing observed multiple ready jobs drained in FIFO order. */
   readonly fifoContended?: boolean
-  readonly outcomes: Array<PromiseInterleaving<T>>
+  /** A rejection carries the thrown reason as its value and does not stop sibling schedules. */
+  readonly outcomes: Array<
+    | (PromiseInterleaving<T> & { readonly rejected?: false })
+    | (PromiseInterleaving<unknown> & { readonly rejected: true })
+  >
   readonly truncated: boolean
   readonly exploredBranches: number
   readonly maxBranches: number

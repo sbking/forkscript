@@ -1922,7 +1922,7 @@ fn enter_delimited_run(
     async_fn: Value,
     callee: Value,
     fifo: bool,
-    trace: bool,
+    report_trace: Option<bool>,
     replay: Value,
     contention: Value,
 ) -> Res {
@@ -1943,10 +1943,11 @@ fn enter_delimited_run(
     let tasks = vm.new_array(Vec::new());
     let key = vm.atoms.intern_static("tasks");
     vm.define(sched, key, tasks);
-    let steps = if trace {
-        vm.new_array(Vec::new())
-    } else {
-        Value::Undef
+    // An untraced report still captures rejections. Direct calls propagate them.
+    let steps = match report_trace {
+        Some(true) => vm.new_array(Vec::new()),
+        Some(false) => Value::Bool(false),
+        None => Value::Undef,
     };
     if let Err(e) = vm.enter_native_with(
         NativeOp::Effects,
@@ -1978,7 +1979,7 @@ fn effect_run_delimited(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -
         arg(args, 0),
         Value::Obj(callee),
         false,
-        false,
+        None,
         Value::Undef,
         Value::Undef,
     )
@@ -2040,12 +2041,17 @@ fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
                     }
                     close_delimited(vm, sched);
                     let promise = fr.get(vm, DR_PROMISE);
-                    let value = if let Some(pid) = vm.as_promise(&promise)
+                    let steps = fr.get(vm, DR_STEPS);
+                    let (value, rejected) = if let Some(pid) = vm.as_promise(&promise)
                         && let Kind::Promise(p) = &vm.heap[pid as usize].kind
                     {
                         match &p.reactions {
-                            PromiseState::Fulfilled(v) => v.get(),
-                            PromiseState::Rejected(e) => return Err(e.get()),
+                            PromiseState::Fulfilled(v) => (v.get(), false),
+                            PromiseState::Rejected(e) => {
+                                let reason = e.get();
+                                crate::host::handled(vm, pid);
+                                (reason, true)
+                            }
                             _ => {
                                 let proto = vm.realm.error_proto;
                                 return Err(vm.make_error(
@@ -2055,14 +2061,20 @@ fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
                             }
                         }
                     } else {
-                        promise
+                        (promise, false)
                     };
-                    let steps = fr.get(vm, DR_STEPS);
-                    return Ok(Step::Done(if steps.as_obj().is_some() {
-                        vm.new_array(vec![value, steps])
-                    } else {
-                        value
-                    }));
+                    if matches!(steps, Value::Undef) {
+                        return if rejected {
+                            Err(value)
+                        } else {
+                            Ok(Step::Done(value))
+                        };
+                    }
+                    return Ok(Step::Done(vm.new_array(vec![
+                        value,
+                        steps,
+                        Value::Bool(rejected),
+                    ])));
                 }
                 // One choice per contested arrival or (only in stress mode) ready queue.
                 // Replay consumes the same choices in place, without capturing continuations.
@@ -2252,7 +2264,11 @@ fn explore_promises(vm: &mut Vm, args: &[Value], callee: Id, report: bool) -> Re
     let config = vm.new_array(vec![
         async_fn,
         Value::Bool(fifo),
-        Value::Bool(trace),
+        if report {
+            Value::Bool(trace)
+        } else {
+            Value::Undef
+        },
         replay,
         contention,
     ]);
@@ -2345,7 +2361,10 @@ fn explore_body(vm: &mut Vm, _this: Value, _args: &[Value], callee: Id) -> Res {
     let config = vm.native_data(callee);
     let async_fn = vm.get_elem(&config, &Value::Num(0.0))?;
     let fifo = matches!(vm.get_elem(&config, &Value::Num(1.0))?, Value::Bool(true));
-    let trace = matches!(vm.get_elem(&config, &Value::Num(2.0))?, Value::Bool(true));
+    let report_trace = match vm.get_elem(&config, &Value::Num(2.0))? {
+        Value::Bool(trace) => Some(trace),
+        _ => None,
+    };
     let replay = vm.get_elem(&config, &Value::Num(3.0))?;
     let contention = vm.get_elem(&config, &Value::Num(4.0))?;
     enter_delimited_run(
@@ -2353,7 +2372,7 @@ fn explore_body(vm: &mut Vm, _this: Value, _args: &[Value], callee: Id) -> Res {
         async_fn,
         Value::Obj(callee),
         fifo,
-        trace,
+        report_trace,
         replay,
         contention,
     )
@@ -2361,9 +2380,10 @@ fn explore_body(vm: &mut Vm, _this: Value, _args: &[Value], callee: Id) -> Res {
 
 fn explore_return(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
     let config = vm.native_data(callee);
-    let trace = matches!(vm.get_elem(&config, &Value::Num(2.0))?, Value::Bool(true));
+    let trace = vm.get_elem(&config, &Value::Num(2.0))?;
+    let report = matches!(trace, Value::Bool(_));
     let result = arg(args, 0);
-    let value = if trace {
+    let value = if report {
         vm.get_elem(&result, &Value::Num(0.0))?
     } else {
         result
@@ -2379,10 +2399,14 @@ fn explore_return(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res 
     };
     vm.define(obj, vk, value);
     vm.define(obj, sk, sched);
-    if trace {
+    if matches!(trace, Value::Bool(true)) {
         let key = vm.atoms.intern_static("steps");
         let steps = vm.get_elem(&result, &Value::Num(1.0))?;
         vm.define(obj, key, steps);
+    }
+    if report && matches!(vm.get_elem(&result, &Value::Num(2.0))?, Value::Bool(true)) {
+        let key = vm.atoms.intern_static("rejected");
+        vm.define(obj, key, Value::Bool(true));
     }
     let state = cursor(vm);
     if !matches!(state, Value::Undef) {
