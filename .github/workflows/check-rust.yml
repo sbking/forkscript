@@ -8,7 +8,7 @@ on:
       - rust/**
       - .github/workflows/check-rust.yml
   push:
-    branches: [master]
+    branches: [main]
     paths:
       - rust/**
       - .github/workflows/check-rust.yml
@@ -44,7 +44,7 @@ jobs:
           workspaces: rust -> target
           shared-key: rust
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/master' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked -p forkscript --features labels --all-targets -- -D warnings

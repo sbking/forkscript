@@ -2,12 +2,12 @@
 
 **Algebraic effects, swappable handlers, and isolated multi-shot branching inside a confined JS/TS bytecode VM — written in TypeScript and pure Rust.**
 
-[![CI](https://img.shields.io/github/actions/workflow/status/sbking/forkscript/ci.yml?branch=master&label=CI&style=flat-square)](https://github.com/sbking/forkscript/actions/workflows/ci.yml)
-[![Rust CI](https://img.shields.io/github/actions/workflow/status/sbking/forkscript/check-rust.yml?branch=master&label=Rust&style=flat-square)](https://github.com/sbking/forkscript/actions/workflows/check-rust.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/sbking/forkscript/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/sbking/forkscript/actions/workflows/ci.yml)
+[![Rust CI](https://img.shields.io/github/actions/workflow/status/sbking/forkscript/check-rust.yml?branch=main&label=Rust&style=flat-square)](https://github.com/sbking/forkscript/actions/workflows/check-rust.yml)
 [![npm](https://img.shields.io/npm/v/forkscript/alpha?label=npm&style=flat-square)](https://www.npmjs.com/package/forkscript)
 [![crates.io](https://img.shields.io/crates/v/forkscript?label=crates.io&style=flat-square)](https://crates.io/crates/forkscript)
 
-[![ForkScript interactive 3D Eurorack effect patchbay and 10 live browser apps at forkscript.com](https://raw.githubusercontent.com/sbking/forkscript/master/.github/assets/showcase-hero.webp)](https://forkscript.com)
+[![ForkScript interactive 3D Eurorack effect patchbay and 10 live browser apps at forkscript.com](https://raw.githubusercontent.com/sbking/forkscript/main/.github/assets/showcase-hero.webp)](https://forkscript.com)
 
 > **Try it live at [forkscript.com](https://forkscript.com)** — wire effect handlers on a 3D Eurorack patchbay or launch 10 browser apps running the real ForkScript VM in Web Workers ([showcase source](https://github.com/sbking/forkscript-website)).
 
