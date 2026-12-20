@@ -161,6 +161,7 @@ export type Run = {
 export type Limits = {
   readonly timeoutMs: number | undefined
   readonly maxOutputBytes: number | undefined
+  readonly maxLiveObjects?: number | undefined
   readonly maxValueDepth?: number | undefined
 }
 
@@ -168,6 +169,7 @@ type Globals<R> = (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value
 
 /** How a runtime runs programs: its limits and host globals, shared by every run it starts. */
 export type Setup<R> = {
+  readonly deterministic?: { readonly nowMs: number; readonly seed: bigint } | undefined
   readonly limits: Limits
   readonly translate?: Required<Translate> | undefined
   /** Turns what a plain host function (one inside a result, or among the globals) returned into a value, a Promise or `HostWork`. */
@@ -358,6 +360,7 @@ export const resumeProgram = <R>(
         limits: {
           timeoutMs: saw.limits.timeoutMs ?? undefined,
           maxOutputBytes: saw.limits.maxOutputBytes ?? undefined,
+          maxLiveObjects: saw.limits.maxLiveObjects,
           maxValueDepth: saw.limits.maxValueDepth,
         },
         globalObject: savedGlobalObject(setup, saw),
@@ -481,6 +484,8 @@ const runOptions = <R>(
   const effectValues: Array<readonly [string, Value]> = []
   const effectHandlers: Array<readonly [string, EffectHandler<unknown>]> = []
   return {
+    maxLiveObjects: setup.limits.maxLiveObjects,
+    deterministic: setup.deterministic,
     modules: setup.modules,
     globals: (ctx) => {
       const programGlobals = setup.programGlobals?.(ctx) ?? []
@@ -659,6 +664,7 @@ export class Running<R> {
         limits: {
           timeoutMs: limits.timeoutMs ?? null,
           maxOutputBytes: limits.maxOutputBytes ?? null,
+          ...(limits.maxLiveObjects === undefined ? {} : { maxLiveObjects: limits.maxLiveObjects }),
           ...(limits.maxValueDepth === undefined ? {} : { maxValueDepth: limits.maxValueDepth }),
         },
         activeMs: this.activeBefore + (Date.now() - this.startedAt),
@@ -1208,6 +1214,7 @@ export const captureSuspended = (
       limits: {
         timeoutMs: limits.timeoutMs ?? null,
         maxOutputBytes: limits.maxOutputBytes ?? null,
+        ...(limits.maxLiveObjects === undefined ? {} : { maxLiveObjects: limits.maxLiveObjects }),
         ...(limits.maxValueDepth === undefined ? {} : { maxValueDepth: limits.maxValueDepth }),
       },
       activeMs: options.activeMs,

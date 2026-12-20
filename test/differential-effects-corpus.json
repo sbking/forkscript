@@ -116,7 +116,7 @@
   },
   {
     "name": "16_explore_promises_lost_update_detector",
-    "code": "const outcomes = Fx.explorePromises(async () => {\n  const acct = { bal: 100 };\n  async function deposit(amt) {\n    await Promise.resolve();\n    const cur = acct.bal;\n    await Promise.resolve();\n    acct.bal = cur + amt;\n  }\n  await Promise.all([deposit(10), deposit(25)]);\n  return acct.bal;\n});\nconst unique = Array.from(new Set(outcomes.map((o) => o.value))).sort((a, b) => a - b);\nreturn { count: outcomes.length, unique };",
+    "code": "const outcomes = Fx.explorePromises(async () => {\n  const acct = { bal: 100 };\n  async function deposit(amt) {\n    await Promise.resolve();\n    const cur = acct.bal;\n    await Promise.resolve();\n    acct.bal = cur + amt;\n  }\n  await Promise.all([deposit(10), deposit(25)]);\n  return acct.bal;\n}, { order: 'adversarial' });\nconst unique = Array.from(new Set(outcomes.map((o) => o.value))).sort((a, b) => a - b);\nreturn { count: outcomes.length, unique };",
     "expected": {
       "count": 20,
       "unique": [110, 125, 135]
@@ -250,7 +250,7 @@
   },
   {
     "name": "31_explore_promises_max_branches_cap_and_no_perform_tuple",
-    "code": "const capped = Fx.explorePromises(async () => {\n  const out = [];\n  async function step(tag) {\n    await Promise.resolve();\n    out.push(tag);\n  }\n  await Promise.all([step('a'), step('b'), step('c')]);\n  return out.join('');\n}, { maxBranches: 3 });\nreturn { count: capped.length, hasPerformTuple: '_performTuple' in Fx };",
+    "code": "const capped = Fx.explorePromises(async () => {\n  const out = [];\n  async function step(tag) {\n    await Promise.resolve();\n    out.push(tag);\n  }\n  await Promise.all([step('a'), step('b'), step('c')]);\n  return out.join('');\n}, { maxBranches: 3, order: 'adversarial' });\nreturn { count: capped.length, hasPerformTuple: '_performTuple' in Fx };",
     "expected": {
       "count": 3,
       "hasPerformTuple": false
@@ -290,7 +290,7 @@
   },
   {
     "name": "36_explore_promises_report_exact_fit_and_unvisited_sibling",
-    "code": "const completed = Fx.shared(0);\nconst fn = async () => { const deposits = []; async function deposit(amount) { await null; const balance = deposits.length; await null; deposits.push(balance + amount); } await Promise.all([deposit(1), deposit(2)]); completed.value++; return deposits; };\nconst legacy = Fx.explorePromises(fn);\nfunction check(limit) { completed.value = 0; const r = Fx.explorePromisesReport(fn, { maxBranches: limit }); return [completed.value, r.outcomes.length, r.truncated, r.exploredBranches, r.maxBranches, JSON.stringify(r.outcomes) === JSON.stringify(legacy.slice(0, limit))]; }\nreturn [check(20), check(19), check(1), Fx.explorePromisesReport(async () => 7, { maxBranches: 1 }), Fx.explorePromisesReport(async () => 7).maxBranches];",
+    "code": "const completed = Fx.shared(0);\nconst fn = async () => { const deposits = []; async function deposit(amount) { await null; const balance = deposits.length; await null; deposits.push(balance + amount); } await Promise.all([deposit(1), deposit(2)]); completed.value++; return deposits; };\nconst legacy = Fx.explorePromises(fn, { order: 'adversarial' });\nfunction check(limit) { completed.value = 0; const r = Fx.explorePromisesReport(fn, { maxBranches: limit, order: 'adversarial' }); return [completed.value, r.outcomes.length, r.truncated, r.exploredBranches, r.maxBranches, JSON.stringify(r.outcomes) === JSON.stringify(legacy.slice(0, limit))]; }\nreturn [check(20), check(19), check(1), Fx.explorePromisesReport(async () => 7, { maxBranches: 1 }), Fx.explorePromisesReport(async () => 7).maxBranches];",
     "expected": [
       [20, 20, false, 20, 20, true],
       [19, 19, true, 19, 19, true],
@@ -416,5 +416,50 @@
     "name": "49_cached_modules_stay_one_across_shots",
     "code": "const Choose = Fx.op('Choose');\nconst all = { [Choose](opts, k) { return opts.map((o) => k.resume(o)) } };\n// A module the run caches is the one module in every shot, however a shot copies the world that first loaded it.\nconst out = {};\nfor (const isolate of [true, false]) {\n  out[String(isolate)] = Fx.handle(() => {\n    const url = require('url');\n    const util = require('node:util');\n    const buffer = require('buffer');\n    Fx.perform(Choose, [1, 2]);\n    return [url === require('url'), util === require('util'), buffer === require('node:buffer'), url.URL === URL];\n  }, all, { isolate });\n}\nreturn out;",
     "expected": {"true": [[true, true, true, true], [true, true, true, true]], "false": [[true, true, true, true], [true, true, true, true]]}
+  },
+  {
+    "name": "50_fifo_already_settled_race_and_adversarial_control",
+    "code": "const race = async () => await Promise.race([Promise.resolve(1), Promise.resolve(2)]);\nconst normal = Fx.explorePromises(race);\nconst fifo = Fx.explorePromisesReport(race, {maxBranches: 1});\nconst stress = Fx.explorePromisesReport(race, {order: 'adversarial', trace: true});\nreturn [normal, fifo, stress.outcomes.map(o => [o.value, o.schedule, o.steps.map(s => s.jobIndex)])];",
+    "expected": [[{"value": 1, "schedule": []}], {"outcomes": [{"value": 1, "schedule": []}], "truncated": false, "exploredBranches": 1, "maxBranches": 1}, [[1, [0, 0], [0, 0, 0]], [1, [0, 1], [0, 1, 0]], [2, [1, 0], [1, 0, 0]], [2, [1, 1], [1, 1, 0]]]]
+  },
+  {
+    "name": "51_inner_await_trace_and_lost_update",
+    "code": "const r = Fx.explorePromisesReport(async () => {\n  let n = 0\n  async function inc(){\n    const x = n\n    await Promise.resolve()\n    n=x+1\n  }\n  await Promise.all([inc(),inc()])\n  return n\n}, {trace:true})\nreturn r.outcomes",
+    "expected": [{"value": 1, "schedule": [], "steps": [{"jobIndex": 0, "line": 5, "column": 5}, {"jobIndex": 0, "line": 5, "column": 5}, {"jobIndex": 0, "line": 8, "column": 9}, {"jobIndex": 0, "line": 8, "column": 9}, {"jobIndex": 0, "line": 8, "column": 3}]}]
+  },
+  {
+    "name": "52_deferred_callback_registered_before_settlement",
+    "code": "return Fx.explorePromisesReport(async () => {\n  const p = Promise.withResolvers()\n  const a = p.promise.then(() => 1)\n  p.resolve()\n  return await a\n}, {trace:true}).outcomes[0].steps",
+    "expected": [{"jobIndex": 0, "line": 3, "column": 13}, {"jobIndex": 0, "line": 5, "column": 10}]
+  },
+  {
+    "name": "53_order_validation_precedes_guest_work",
+    "code": "let calls = 0;\nconst errors = [];\nfor (const fn of [Fx.explorePromises, Fx.explorePromisesReport]) {\n  try { fn(async () => ++calls, {order: 'lifo'}) } catch (e) { errors.push(e.name) }\n}\nreturn [calls, errors]",
+    "expected": [0, ["RangeError", "RangeError"]]
+  },
+  {
+    "name": "54_external_gate_order_is_a_choice_microtasks_are_fifo",
+    "code": "const Order = Fx.op('order')\nreturn Fx.handle(() => {\n  const order = Fx.perform(Order)\n  return Fx.explorePromises(async () => {\n    const first = Promise.withResolvers()\n    const second = Promise.withResolvers()\n    let title = 'B'\n    const a = first.promise.catch(() => { title = 'base' })\n    const b = second.promise.then(() => { title = 'B' })\n    for (const event of order) {\n      if (event === 'A') { first.reject('failed'); await a }\n      else { second.resolve(); await b }\n    }\n    return title\n  })[0].value\n}, { [Order](_, k) { return [k.resume('AB'), k.resume('BA')] } })",
+    "expected": ["B", "base"]
+  },
+  {
+    "name": "55_async_generator_await_and_yield_sites",
+    "code": "return Fx.explorePromisesReport(async()=>{\nasync function* g() {\n  await 1;\n  yield 2;\n}\nreturn (await g().next()).value\n},{trace:true}).outcomes[0].steps",
+    "expected": [{"jobIndex": 0, "line": 3, "column": 3}, {"jobIndex": 0, "line": 4, "column": 3}, {"jobIndex": 0, "line": 6, "column": 9}]
+  },
+  {
+    "name": "56_finally_cleanup_stays_at_registration_site",
+    "code": "return Fx.explorePromisesReport(async()=>{\nawait Promise.resolve(1).finally(() => 2)\nreturn true\n},{trace:true}).outcomes[0].steps",
+    "expected": [{"jobIndex": 0, "line": 2, "column": 7}, {"jobIndex": 0, "line": 2, "column": 7}, {"jobIndex": 0, "line": 2, "column": 7}, {"jobIndex": 0, "line": 2, "column": 1}]
+  },
+  {
+    "name": "57_promise_adoption_and_internal_dispatch",
+    "code": "return Fx.explorePromisesReport(async()=>{\nreturn await Promise.resolve(2).then(x => Promise.resolve(x+1))\n},{trace:true}).outcomes[0].steps",
+    "expected": [{"jobIndex": 0, "line": 2, "column": 14}, {"jobIndex": 0}, {"jobIndex": 0, "line": 2, "column": 14}, {"jobIndex": 0, "line": 2, "column": 8}]
+  },
+  {
+    "name": "58_utf16_await_column",
+    "code": "return Fx.explorePromisesReport(async()=>{\nconst x = '🦔'; return await Promise.resolve(2)\n},{trace:true}).outcomes[0].steps",
+    "expected": [{"jobIndex": 0, "line": 2, "column": 24}]
   }
 ]

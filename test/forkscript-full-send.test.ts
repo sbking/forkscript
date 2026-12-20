@@ -263,7 +263,7 @@ describe("ForkScript Full-Send: Valid-TS 3-Level SDK + Core Runtime Frontiers", 
 
         await Promise.all([deposit(10), deposit(25)])
         return account.balance
-      })
+      }, { order: "adversarial" })
 
       const uniqueBalances = [...new Set(explored.map((r: any) => r.value))].sort((a: number, b: number) => a - b)
       const raceExample = explored.find((r: any) => r.value === 110)

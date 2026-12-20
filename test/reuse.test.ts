@@ -478,6 +478,7 @@ test("each field of a runtime and its VM is either built-ins, checked by clean, 
   // look: it must not hold anything shared with the built-ins that the run could change.
   expect(Object.keys(ctx.vm).sort()).toEqual(
     ["activeTag", "cellOutcomes", "cellTdzOwner", "ctx", "currentCell", "depth", "fault", "frames", "fuel", "hosts", "intrinsics", "onTagChange", "outcome", "pool", "redo", "scheduler", "sessionCells", "sliceStart", "sliced", "sourceCodes", "templates", "tripEvery", "unloadedCount", "valueDepth", "markFunctions", "globalObject", "globalCell",
+      "mathState", "nowMs", "objectBudget",
       "worldCounter", "activeWorld", "worldParents", "worldChildren", "worldGuards", "handlerDepth", "abortDepth", "pendingHostEffect",
     ].sort(),
   )

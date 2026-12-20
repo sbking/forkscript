@@ -1125,7 +1125,7 @@ describe("Authenticated continuation envelopes, atomic import, and async/guard i
         await a
         await b
         return log.join("")
-      })
+      }, { order: "adversarial" })
       return out.map((o) => o.value).sort()
       `,
     )
@@ -1673,7 +1673,7 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
         const b = (async () => { await null; release("g"); return "b" })()
         const r = await ret
         return [await a, await b, r.value, r.done].join(",")
-      })
+      }, { order: "adversarial" })
       // for await over a sync iterable of promises (asyncFromSync reactions).
       const adapters = Fx.explorePromises(async () => {
         let release: () => void = () => {}
@@ -1685,7 +1685,7 @@ describe("Encrypt-then-MAC envelope security, unisolated control flow, and durab
         })()
         const a = (async () => { await null; release(); return "a" })()
         return [await loop, await a].join(",")
-      })
+      }, { order: "adversarial" })
       return {
         generators: generators.map((o) => o.value),
         adapters: adapters.map((o) => o.value),

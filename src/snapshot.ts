@@ -1,3 +1,5 @@
+import type { ObjectBudget } from "./world.js"
+import { type AstNode, PendingThrow } from "./runtime/model.js"
 import type { Interruption } from "./runtime/signals.js"
 import { staticNames, unchanged } from "./runtime/intrinsic-names.js"
 import { Arr, ClassInfo, Fn, Native, Obj } from "./runtime/objects.js"
@@ -111,6 +113,7 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
         "outcome",
         "activeTag",
         "cellOutcomes",
+        "mathState",
         "worldCounter",
         "activeWorld",
         "worldParents",
@@ -129,6 +132,8 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
         "sliceStart",
         "tripEvery",
         "redo",
+        "nowMs",
+        "objectBudget",
         "valueDepth",
         "markFunctions",
         "globalObject",
@@ -163,6 +168,32 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
     { name: "AsyncFromSyncCloseTarget", ctor: AsyncFromSyncCloseTarget, fields: ["made", "reason"] },
     ...effectClassSpecs(),
   ])
+
+// TS delegates collection to the host. Use the snapshot graph's precise frame and queue
+// roots to count live guest objects independently of host GC timing or process memory.
+export const checkLiveObjects = (vm: Vm, budget: ObjectBudget): void => {
+  vm.compact()
+  let live = 0
+  walkGraph([vm, vm.ctx, vm.sessionCells, ...vm.ctx.intrinsics.changed()], {
+    specs: vmSpecs(),
+    hosts: vm.ctx.hosts,
+    enter(item) {
+      if (typeof item === "symbol" || item instanceof Code) return false
+      if (!(item instanceof Obj)) return nodeId(item as AstNode) === undefined
+      if (item.intrinsic !== 0) return !unchanged(item)
+      if (++live > budget.limit) {
+        throw new PendingThrow(
+          "Error",
+          `Execution reached its live object limit of ${budget.limit} (${live} live objects). Raise limits.maxLiveObjects.`,
+          vm.currentSite(),
+          "ObjectLimitExceeded",
+        )
+      }
+      return true
+    },
+  })
+  budget.remaining = budget.limit - live + 1
+}
 
 let frames: ReadonlyArray<ClassSpec> | undefined
 
@@ -1476,6 +1507,10 @@ function restoreStack(vm: Vm): void {
       invalid("a getter frame's op is outside its caller's code.")
   })
   if (!Number.isSafeInteger(vm.depth) || vm.depth < 0) invalid("the call depth is not a count.")
+  if ((vm.mathState === undefined) !== (vm.nowMs === undefined))
+    invalid("resume with the original deterministic mode.")
+  if (vm.mathState !== undefined && (typeof vm.mathState !== "bigint" || vm.mathState < 0n || vm.mathState >= 1n << 64n))
+    invalid("the random state is malformed.")
   vm.rederive()
 }
 

@@ -285,6 +285,7 @@ export class CellSession<R = never> {
       limits: {
         timeoutMs: saw.limits.timeoutMs ?? undefined,
         maxOutputBytes: saw.limits.maxOutputBytes ?? undefined,
+        maxLiveObjects: saw.limits.maxLiveObjects,
         maxValueDepth: saw.limits.maxValueDepth,
       },
       globalObject: savedGlobalObject(setup, saw),
@@ -1110,6 +1111,7 @@ export class CellSession<R = never> {
         limits: {
           timeoutMs: limits.timeoutMs ?? null,
           maxOutputBytes: limits.maxOutputBytes ?? null,
+          ...(limits.maxLiveObjects === undefined ? {} : { maxLiveObjects: limits.maxLiveObjects }),
           ...(limits.maxValueDepth === undefined ? {} : { maxValueDepth: limits.maxValueDepth }),
         },
         activeMs: 0,
@@ -1205,6 +1207,7 @@ export class CellSession<R = never> {
           )
         }
       }
+      this.ctx.vm.invalidateObjectCount()
       this.reloads++
       for (let i = 0; i < unloaded.names.length; i++) {
         const entry = this.bindingsMap.get(unloaded.names[i]!)!

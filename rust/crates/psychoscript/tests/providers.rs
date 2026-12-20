@@ -1160,3 +1160,50 @@ fn a_frozen_guest_clock_does_not_freeze_the_execution_timeout() {
         forkscript::DiagnosticKind::TimeoutExceeded
     );
 }
+
+#[test]
+fn deterministic_math_and_clock_match_the_reference_and_reset_per_run() {
+    let code = "return [Date.now(), new Date().getTime(), Date(), Math.random(), Math.random(), Math.random()]";
+    let rt = Runtime::make().deterministic(123456, 42);
+    let expected = json!([
+        123456,
+        123456,
+        "1970-01-01T00:02:03.456Z",
+        0.7415648787718233,
+        0.1599103928769201,
+        0.27860113025513866
+    ]);
+    assert_eq!(run(&rt, code), expected);
+    assert_eq!(run(&rt, code), expected);
+    assert_eq!(
+        run(&Runtime::make().deterministic(0, 0), code),
+        json!([
+            0,
+            0,
+            "1970-01-01T00:00:00.000Z",
+            0.8833108082136426,
+            0.43152799704850997,
+            0.026433771592597743
+        ])
+    );
+}
+
+#[test]
+fn deterministic_math_resumes_at_the_next_draw() {
+    let make = || Runtime::make().deterministic(123456, 42);
+    let state = suspend_at_wait(
+        make,
+        "const a = Math.random(); await wait(); return [a, Date.now(), Math.random()]",
+    );
+    assert_eq!(state.0["format"], json!(10));
+    assert!(with_wait(Runtime::make(), None).resume(&state).is_err());
+    let result = with_wait(make(), None)
+        .resume(&state)
+        .unwrap()
+        .run()
+        .unwrap();
+    assert_eq!(
+        result.json().unwrap(),
+        json!([0.7415648787718233, 123456, 0.1599103928769201])
+    );
+}

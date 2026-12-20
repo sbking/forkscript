@@ -71,6 +71,7 @@ The default sparse Rust checkout omits 1,017 files that need source harnesses.
       Node presents a CommonJS module. Anything else throws, and `import()` of it rejects. `export` is a parse error,
       and an import below the top level throws.
 - [x] Cooperative timeout, output bounding, and unrestricted host-call concurrency.
+- [x] Optional `limits.maxLiveObjects` in TypeScript and `Limits::with_max_live_objects` in Rust. A limit stop reports `ObjectLimitExceeded`.
 - [x] `limits.maxValueDepth` (32 by default, 1 to 256): how deep a value may nest where it crosses between the program
       and the host, in either direction, and where `JSON.stringify` copies it. Deeper fails with a `TypeError` naming
       where (`Argument 1 to f`), a `RangeError` for the result and `JSON.stringify`. The walk a result takes when it
@@ -343,6 +344,8 @@ Math.floor)` is `"3"`). A detached method loses its receiver, as in JS: `values.
 
 ## Promises and host calls
 
+- [x] FIFO delimited Promise exploration, opt-in adversarial ready-job selection and per-dispatch source coordinates via `Fx.explorePromisesReport(fn, { trace: true })`.
+
 - [x] Host calls start eagerly and return supervised, run-once forkscript promises.
 - [x] Direct `await`, repeated awaits, and recursive thenable assimilation when a promise or thenable is returned from
       a function/program.
@@ -592,6 +595,7 @@ reject }` object. The resolvers are anonymous (`name` is `""`) with `length` 1, 
 
 ## Date
 
+- [x] Optional fixed guest time and a per-run SplitMix64 stream for `Math.random()`. See [replay settings](docs/reference.md#promise-schedules-and-replay).
 - [x] `Date.now`, `Date.parse`, and `Date.UTC`.
 - [x] `new Date()` from the current time, epoch milliseconds, a date string, another Date, or local components.
 - [x] `Date()` without `new` returns the current time as a string, like JS, but in deterministic ISO format

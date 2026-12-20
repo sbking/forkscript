@@ -703,7 +703,7 @@ pub fn start(
             run,
             setup.continuation_key.clone(),
         );
-        host.set_providers(setup.clock.clone(), setup.random.clone());
+        host.set_providers(setup.clock.clone(), setup.random.clone(), setup.math_seed);
         #[cfg(feature = "labels")]
         host.set_labels(setup.labels.clone(), setup.derivations.clone());
         host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
@@ -748,7 +748,7 @@ pub fn start(
         run,
         setup.continuation_key.clone(),
     );
-    host.set_providers(setup.clock.clone(), setup.random.clone());
+    host.set_providers(setup.clock.clone(), setup.random.clone(), setup.math_seed);
     #[cfg(feature = "labels")]
     host.set_labels(setup.labels.clone(), setup.derivations.clone());
     host.set_extra(setup.scope_ids.clone(), None);
@@ -897,7 +897,7 @@ pub fn start_for_resume(
             run,
             setup.continuation_key.clone(),
         );
-        host.set_providers(setup.clock.clone(), setup.random.clone());
+        host.set_providers(setup.clock.clone(), setup.random.clone(), setup.math_seed);
         #[cfg(feature = "labels")]
         host.set_labels(setup.labels.clone(), setup.derivations.clone());
         host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
@@ -926,7 +926,7 @@ pub fn start_for_resume(
         run,
         setup.continuation_key.clone(),
     );
-    host.set_providers(setup.clock.clone(), setup.random.clone());
+    host.set_providers(setup.clock.clone(), setup.random.clone(), setup.math_seed);
     #[cfg(feature = "labels")]
     host.set_labels(setup.labels.clone(), setup.derivations.clone());
     host.set_extra(setup.scope_ids.clone(), None);

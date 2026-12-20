@@ -90,6 +90,8 @@ export type Job = (
       readonly promise: PromiseObj
       readonly thenable: Obj
       readonly then: Value
+      /** The site of the capability whose native adoption will register a settle reaction. */
+      readonly site?: AstNode | undefined
       /** The effect handlers active where the thenable was resolved, reinstalled around its `then` call. */
       readonly handlerEnv?: HandlerEnv | undefined
     }

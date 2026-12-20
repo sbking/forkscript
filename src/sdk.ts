@@ -429,9 +429,26 @@ type DynamicStackTransforms<Items extends ReadonlyArray<unknown>> = [Items[numbe
   ? readonly []
   : readonly [UnknownResult]
 
+export type PromiseExplorationOptions = {
+  readonly maxBranches?: number
+  /** Enqueue order by default. Adversarial mode tries arbitrary ready-job permutations. */
+  readonly order?: "fifo" | "adversarial"
+}
+
+export type PromiseJobStep = {
+  /** Index in the ready queue just before dispatch, including uncontested jobs. */
+  readonly jobIndex: number
+  /** One-based registration site, when the job has guest source. */
+  readonly line?: number
+  readonly column?: number
+}
+
 export type PromiseInterleaving<T> = {
   readonly value: T
+  /** Picks at choice points only. FIFO has no choices. */
   readonly schedule: ReadonlyArray<number>
+  /** Every dispatch, when explorePromisesReport was called with trace: true. */
+  readonly steps?: ReadonlyArray<PromiseJobStep>
 }
 
 export type PromiseExplorationReport<T> = {
@@ -537,15 +554,15 @@ export type FxGlobal = {
   guard(options?: ResourceGuardOptions): ResourceGuard
   /** Runs `asyncFn` under a delimited sub-scheduler, performing `Fx.Schedule` at each scheduling point. */
   runDelimited<T>(asyncFn: () => Promise<T>): T
-  /** Every interleaving of `asyncFn`'s promise jobs, up to `maxBranches` results. */
+  /** Drain `asyncFn`'s promise jobs in FIFO order, or explore up to `maxBranches` adversarial schedules. */
   explorePromises<T>(
     asyncFn: () => Promise<T>,
-    options?: { readonly maxBranches?: number },
+    options?: PromiseExplorationOptions,
   ): Array<PromiseInterleaving<T>>
   /** `Fx.explorePromises`, reporting too whether the search finished or was cut off. */
   explorePromisesReport<T>(
     asyncFn: () => Promise<T>,
-    options?: { readonly maxBranches?: number },
+    options?: PromiseExplorationOptions & { readonly trace?: boolean },
   ): PromiseExplorationReport<T>
 
   // Portable continuations.

@@ -2110,7 +2110,7 @@ fn case_delimited_scheduler_and_explore_promises() {
             }
             await Promise.all([deposit(10), deposit(25)])
             return balance
-          })
+          }, { order: "adversarial" })
           const uniqueBalances = [...new Set(explored.map((r) => r.value))].sort((a, b) => a - b)
 
           // 4. maxBranches cap limits exploration cleanly.
@@ -2124,7 +2124,7 @@ fn case_delimited_scheduler_and_explore_promises() {
             }
             await Promise.all([step(1), step(2)])
             return x
-          }, { maxBranches: 4 })
+          }, { maxBranches: 4, order: "adversarial" })
 
           return {
             lifo,
@@ -2171,7 +2171,7 @@ fn async_effects_and_delimited_scheduler_survive_a_suspend() {
         }
         await Promise.all([add(1), add(2)])
         return b
-      })
+      }, { order: "adversarial" })
       const vals = [...new Set(explored.map((r) => r.value))].sort((a, b) => a - b)
       return { asyncRes, vals, count: explored.length }
     "#;
@@ -4267,4 +4267,34 @@ fn a_restored_host_wait_keeps_its_waker_and_survives_spurious_polls() {
     };
     assert_eq!(outcome.json().unwrap(), json!(42));
     support::in_round_trip_mode("a_restored_host_wait_keeps_its_waker_and_survives_spurious_polls");
+}
+
+#[test]
+fn case_parked_finally_closure_matches_node() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../test/fixtures/nfr.js");
+    let source = std::fs::read_to_string(path).unwrap();
+    for order in ["fifo", "adversarial"] {
+        let code = format!(
+            r#"{source}
+            return [["NFR", false], ["NFR", true], ["RNF", false], ["RNF", true]].map(args =>
+                Fx.explorePromisesReport(() => exercise(...args), {{ order: "{order}" }}).outcomes.map(o => o.value))
+        "#
+        );
+        let expected: Vec<_> = [2, 2, 3, 2]
+            .into_iter()
+            .enumerate()
+            .map(|(i, calls)| {
+                let count = if order == "fifo" {
+                    1
+                } else if i < 2 {
+                    5
+                } else {
+                    3
+                };
+                vec![json!([calls, "new"]); count]
+            })
+            .collect();
+        case(order, &code, json!(expected));
+    }
 }

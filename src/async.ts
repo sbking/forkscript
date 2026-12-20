@@ -215,7 +215,7 @@ export class VmScheduler {
     }
     if (typeofValue(then) !== "function") return this.settle(promise, normal(resolution))
     const handlerEnv = then === this.intrinsicThen ? undefined : captureHandlerEnv(this.vm, this.vm.frames.length, undefined)
-    this.enqueue({ kind: "thenable", promise, thenable: resolution, then, handlerEnv })
+    this.enqueue({ kind: "thenable", promise, thenable: resolution, then, handlerEnv, site })
   }
 
   settle(promise: PromiseObj, completion: Completion): void {
@@ -355,7 +355,7 @@ export class VmScheduler {
       return
     }
     if (job.kind === "thenable") {
-      const call = adoptThenable(vm.ctx, job.promise, job.thenable, job.then)
+      const call = adoptThenable(vm.ctx, job.promise, job.thenable, job.then, job.site)
       if (call === undefined || call.kind !== "thenable") return
       if (job.handlerEnv !== undefined) restoreHandlerEnv(vm, job.handlerEnv, call.resolving)
       this.enterSettlingCall(

@@ -3,7 +3,7 @@ import { type Engine, engines, preferEngine } from "../engine.js"
 import type { Run, Setup } from "./execute.js"
 import { globalNames } from "./globals.js"
 import { continuationKeyBytes } from "./seal.js"
-import { MAX_VALUE_DEPTH_LIMIT } from "./limits.js"
+import { MAX_LIVE_OBJECTS_LIMIT, MAX_VALUE_DEPTH_LIMIT } from "./limits.js"
 
 /** Budgets enforced on each run. Time counts active time only, across every resume of a run. */
 export type Limits = {
@@ -14,6 +14,8 @@ export type Limits = {
    * are additional.
    */
   readonly maxOutputBytes?: number
+  /** Stop when a VM checkpoint finds more than this many reachable guest objects. Unlimited by default. */
+  readonly maxLiveObjects?: number
   /**
    * The deepest nesting a value may have where it crosses between the program and the host: the result, a host call's
    * arguments and what it returns. `JSON.stringify` copies to the same depth. 32 by default; from 1 to 256, as the
@@ -77,6 +79,8 @@ export type Options<G extends Globals = Globals, E extends Globals = Globals> = 
   readonly fx?: ((run: Run) => E) | undefined
   /** Module names that load a global, beyond its own name: `{ bun: "Bun" }` makes `import "bun"` load `Bun`. */
   readonly modules?: Readonly<Record<string, string>> | undefined
+  /** Freeze the guest clock and seed Math.random anew on every run. True uses epoch zero and seed zero. */
+  readonly deterministic?: boolean | { readonly nowMs?: number; readonly seed?: number } | undefined
   /** Budgets every run gets; none by default. */
   readonly limits?: Limits | undefined
   /** How functions, promises and ArrayBuffers cross the host boundary. */
@@ -150,9 +154,15 @@ export type SuspendOptions = {
 
 /** A runtime's setup from its options. Throws a `RangeError` for invalid limits or an unknown engine. */
 export const makeSetup = <R>(options: Options<Globals, Globals>): Setup<R> => {
+  const replay = options.deterministic === true ? {} : options.deterministic
   const setup: Setup<R> = {
+    deterministic: replay ? {
+      nowMs: validateLimit("nowMs", replay.nowMs, -8_640_000_000_000_000, 8_640_000_000_000_000) ?? 0,
+      seed: BigInt(validateLimit("seed", replay.seed, 0) ?? 0),
+    } : undefined,
     limits: {
       timeoutMs: validateLimit("timeoutMs", options.limits?.timeoutMs, 1),
+      maxLiveObjects: validateLimit("maxLiveObjects", options.limits?.maxLiveObjects, 1, MAX_LIVE_OBJECTS_LIMIT),
       maxOutputBytes: validateLimit("maxOutputBytes", options.limits?.maxOutputBytes, 0),
       maxValueDepth: validateLimit("maxValueDepth", options.limits?.maxValueDepth, 1, MAX_VALUE_DEPTH_LIMIT),
     },

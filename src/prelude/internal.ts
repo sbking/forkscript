@@ -220,16 +220,18 @@ function $vmSuspendSerialize(hooks, info, k) {
 
 // Delimited sub-scheduler driver: owns all microtasks spawned inside asyncFn so Fx.Schedule can
 // deterministically control or multi-shot explore every Promise/await interleaving.
-function $vmRunDelimited(asyncFn) {
+function $vmRunDelimited(asyncFn, fifo, trace) {
+  const steps = trace ? [] : undefined
   const sched = $DelimitedStart()
   try {
     const promise = $Call(asyncFn)
     while ($DelimitedCount(sched) > 0) {
       const count = $DelimitedCount(sched)
-      const pick = count > 1 ? $DelimitedSchedule(count) : 0
-      $DelimitedStep(sched, pick)
+      const pick = !fifo && count > 1 ? $DelimitedSchedule(count) : 0
+      $DelimitedStep(sched, pick, steps)
     }
-    return $DelimitedFinish(sched, promise)
+    const value = $DelimitedFinish(sched, promise)
+    return trace ? [value, steps] : value
   } finally {
     $DelimitedClose(sched)
   }

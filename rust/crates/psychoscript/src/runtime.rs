@@ -312,6 +312,7 @@ pub(crate) struct Setup {
     pub locale: Option<Arc<dyn crate::locale::LocaleProvider>>,
     pub clock: Option<Arc<dyn crate::providers::ClockProvider>>,
     pub random: Option<Arc<dyn crate::providers::RandomProvider>>,
+    pub math_seed: Option<u64>,
     /// The hook of `Runtime::labels`, which turns labels on.
     #[cfg(feature = "labels")]
     pub labels: Option<Arc<crate::labels::LabelHook>>,
@@ -343,6 +344,7 @@ impl Default for Setup {
             locale: None,
             clock: None,
             random: None,
+            math_seed: None,
             #[cfg(feature = "labels")]
             labels: None,
             #[cfg(feature = "labels")]
@@ -729,12 +731,33 @@ impl Runtime {
         self
     }
 
+    /// Freeze the guest clock at a Unix timestamp in milliseconds and restart the SplitMix64
+    /// stream for `Math.random` on every run. Use `deterministic(0, 0)` for the reference defaults.
+    /// The clock and seed do not control timeouts, cryptographic randomness or run identifiers.
+    /// Resume with the same options to continue the saved stream.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `now_ms` is outside the ECMAScript Date range (±8,640,000,000,000,000 ms).
+    pub fn deterministic(mut self, now_ms: i64, seed: u64) -> Self {
+        assert!(
+            now_ms.unsigned_abs() <= 8_640_000_000_000_000,
+            "now_ms is outside the Date range"
+        );
+        let setup = Arc::make_mut(&mut self.setup);
+        setup.clock = Some(Arc::new(crate::FixedClock::utc(now_ms as f64)));
+        setup.math_seed = Some(seed);
+        self
+    }
+
     /// What supplies randomness for `Math.random`, `crypto.randomUUID` and `crypto.getRandomValues`, instead of
     /// the default generator; see [`RandomProvider`](crate::providers::RandomProvider). Shared across runs started
     /// from this runtime (and its clones), and not saved in snapshots: a resumed run uses the resuming runtime's
     /// provider.
     pub fn random(mut self, provider: impl crate::providers::RandomProvider + 'static) -> Self {
-        Arc::make_mut(&mut self.setup).random = Some(Arc::new(provider));
+        let setup = Arc::make_mut(&mut self.setup);
+        setup.math_seed = None;
+        setup.random = Some(Arc::new(provider));
         self
     }
 

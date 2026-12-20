@@ -142,7 +142,16 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
             let value = fr.slot(vm, SETTLE_B);
             let ok = fr.index(vm, SETTLE_A) == 0;
             let q = vm.promise_resolve(r);
+            // The synthetic cleanup reaction belongs to the original finally call, even if
+            // the scheduler has since returned to an enclosing exploration frame.
+            let site = match &vm.heap[p as usize].kind {
+                Kind::Promise(p) => p.site,
+                _ => None,
+            };
             let cleaned = vm.new_promise();
+            if let Kind::Promise(p) = &mut vm.heap[cleaned as usize].kind {
+                p.site = site;
+            }
             vm.perform_then(q, Reaction::Resolve(cleaned));
             vm.perform_then(
                 cleaned,

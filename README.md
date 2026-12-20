@@ -224,7 +224,9 @@ let resumed = worker_b.resume_continuation(&bytes, true).unwrap(); // "charged 2
 
 ### Catch `async`/`await` race conditions deterministically (`Fx.explorePromises`)
 
-Wrap ordinary `async`/`await` and `Promise.all` code in `Fx.explorePromises` to trap every microtask in a delimited sub-scheduler and explore legal interleavings deterministically (up to 1,024 schedules by default, configurable via `maxBranches`):
+`Fx.explorePromises(fn)` drains Promise jobs in enqueue order. For example, `Promise.race([Promise.resolve(1), Promise.resolve(2)])` always yields `1`. To model competing I/O completions, choose the order of external events with a handler and release deferred promises in that order. Each choice runs with FIFO microtasks.
+
+For a stress test, `order: "adversarial"` also tries running later jobs first. This can expose dependence on timing, including outcomes JavaScript's FIFO queue rules out.
 
 ```ts
 import { ForkScript } from "forkscript"
@@ -242,7 +244,7 @@ const result = await runtime.run(({ Fx }) => {
     }
     await Promise.all([deposit(10), deposit(25)])
     return account.balance
-  })
+  }, { order: "adversarial" })
   return {
     interleavings: runs.length,
     balances: [...new Set(runs.map((run) => run.value))].sort((a, b) => a - b),
@@ -251,7 +253,7 @@ const result = await runtime.run(({ Fx }) => {
 // { ok: true, value: { interleavings: 20, balances: [110, 125, 135] }, metadata: null }
 ```
 
-All 20 schedules execute deterministically, surfacing both lost-update races (`110` and `125`). Use `Fx.explorePromisesReport(fn, { maxBranches })` when you need a truncation flag alongside the outcomes.
+The adversarial search tries 20 schedules. FIFO alone already catches a lost update here, returning `125` because both deposits read `100` before either writes. Use `Fx.explorePromisesReport(fn, { trace: true })` for the job indices and source locations, plus a truncation flag. See the [runtime reference](docs/reference.md#promise-schedules-and-replay) for replay settings and limits.
 
 ---
 

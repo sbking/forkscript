@@ -35,9 +35,31 @@ use crate::{DiagnosticKind, Json, Limits};
 pub const FORMAT: u64 = 8;
 
 /// Format 9 adds label sets, text ranges, derivations, and parked label frames.
-/// Runs without labels still use format 8 on either build.
+/// Ordinary runs without labels use format 8 on either build.
 #[cfg(feature = "labels")]
 pub const LABELED_FORMAT: u64 = 9;
+
+/// Deterministic runs also save the independent Math.random cursor. Plain runs keep their
+/// original layout and version, including on a build that supports labels.
+const DETERMINISTIC_FORMAT: u64 = 10;
+#[cfg(feature = "labels")]
+const LABELED_DETERMINISTIC_FORMAT: u64 = 11;
+
+fn snapshot_format(state: &J) -> Option<u64> {
+    match (
+        state.get("labels").is_some(),
+        state.get("mathState").is_some(),
+    ) {
+        (false, false) => Some(FORMAT),
+        (false, true) => Some(DETERMINISTIC_FORMAT),
+        #[cfg(feature = "labels")]
+        (true, false) => Some(LABELED_FORMAT),
+        #[cfg(feature = "labels")]
+        (true, true) => Some(LABELED_DETERMINISTIC_FORMAT),
+        #[cfg(not(feature = "labels"))]
+        (true, _) => None,
+    }
+}
 
 /// A run's saved state: plain JSON, with a `header` that says where it can resume. A state changed since it was saved
 /// is refused, by a hash of it in the header; the hash guards against damage, not forgery, so resume only states your
@@ -933,15 +955,7 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
         header["limits"]["maxSteps"] = json!(n);
         header["budget"]["stepsUsed"] = json!(vm.steps_used());
     }
-    // Only a state that holds labels is one a build without them can't read.
-    #[cfg(feature = "labels")]
-    let format = if state.get("labels").is_some() {
-        LABELED_FORMAT
-    } else {
-        FORMAT
-    };
-    #[cfg(not(feature = "labels"))]
-    let format = FORMAT;
+    let format = snapshot_format(&state).expect("the current build can save its own state");
     Ok(Snapshot(
         json!({ "format": format, "header": header, "state": state }),
     ))
@@ -1197,6 +1211,9 @@ impl Enc<'_> {
             "loaded": vm.realm.std.loaded,
             "host": host,
         });
+        if let Some(cursor) = vm.host.providers.as_ref().and_then(|p| p.math_state) {
+            state["mathState"] = cursor.to_string().into();
+        }
         // Absent fields already denote the root world and an idle scheduler.
         // Ordinary programs need none of the effect tables.
         if vm.heap.world != 0 {
@@ -4119,15 +4136,9 @@ pub struct Restored {
 /// checks its host globals (`hosts_id`).
 pub fn header(snapshot: &Snapshot) -> R<Restored> {
     let s = &snapshot.0;
-    let labeled = s
-        .get("state")
-        .and_then(|state| state.get("labels"))
-        .is_some();
-    match (s.get("format").and_then(J::as_u64), labeled) {
-        (Some(FORMAT), false) => {}
-        #[cfg(feature = "labels")]
-        (Some(LABELED_FORMAT), true) => {}
-        _ => return Err(invalid("its format is unknown.")),
+    let expected_format = snapshot_format(&s["state"]);
+    if expected_format.is_none() || s.get("format").and_then(J::as_u64) != expected_format {
+        return Err(invalid("its format is unknown."));
     }
     let header = field(s, "header")?;
     let build = field(header, "build")?.as_str().unwrap_or("");
@@ -4800,6 +4811,21 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         .as_str()
         .and_then(|r| r.parse().ok())
         .ok_or_else(|| invalid("the random state is malformed."))?;
+    let cursor = vm
+        .host
+        .providers
+        .as_mut()
+        .and_then(|p| p.math_state.as_mut());
+    match (cursor, st.get("mathState")) {
+        (Some(cursor), Some(saved)) => {
+            *cursor = saved
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| invalid("the Math.random state is malformed."))?;
+        }
+        (None, None) => {}
+        _ => return Err(invalid("resume with the original deterministic mode.")),
+    }
     vm.arrays_walked = field(st, "arraysWalked")?
         .as_bool()
         .ok_or_else(|| invalid("the array-iteration protector is malformed."))?;

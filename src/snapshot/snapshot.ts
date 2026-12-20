@@ -1,5 +1,5 @@
 import type { Interpreter } from "../runtime/interpreter.js"
-import { MAX_VALUE_DEPTH_LIMIT } from "../runtime/limits.js"
+import { MAX_LIVE_OBJECTS_LIMIT, MAX_VALUE_DEPTH_LIMIT } from "../runtime/limits.js"
 import { type Encoded, type Json, type Record, SnapshotError } from "./codec.js"
 
 export { SnapshotError }
@@ -125,6 +125,7 @@ export type Header = {
     readonly maxOutputBytes: number | null
     /** Absent when the run has the default depth. */
     readonly maxValueDepth?: number
+    readonly maxLiveObjects?: number
   }
   /** What the run has used so far, across every resume: active milliseconds. */
   readonly budget: { readonly activeMs: number }
@@ -196,6 +197,11 @@ const json = (value: unknown, what: string): Json => {
 }
 
 const limit = (value: unknown, what: string): number | null => (value === null ? null : number(value, what))
+
+const liveObjects = (value: unknown): number =>
+  Number.isSafeInteger(value) && (value as number) >= 1 && (value as number) <= MAX_LIVE_OBJECTS_LIMIT
+    ? (value as number)
+    : fail("invalid maxLiveObjects limit.")
 
 // A saved depth is checked as `Runtime.make` checks it: past the bound, the copies could run out of stack.
 const depth = (value: unknown): number =>
@@ -272,6 +278,7 @@ export const validate = (saved: unknown): Snapshot => {
     limits: {
       timeoutMs: limit(limits.timeoutMs, "timeoutMs"),
       maxOutputBytes: limit(limits.maxOutputBytes, "maxOutputBytes"),
+      ...(limits.maxLiveObjects === undefined ? {} : { maxLiveObjects: liveObjects(limits.maxLiveObjects) }),
       ...(limits.maxValueDepth === undefined ? {} : { maxValueDepth: depth(limits.maxValueDepth) }),
     },
     budget: { activeMs: number(budget.activeMs, "the active time") },

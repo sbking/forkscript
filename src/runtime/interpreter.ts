@@ -138,6 +138,11 @@ export class Interpreter<R> {
   attach(options: AttachOptions<R>): void {
     if (options.logs !== undefined) this.logs = options.logs
     this.continuationKey = options.continuationKey ?? continuationKeyBytes(undefined)
+    if (options.maxLiveObjects !== undefined) {
+      this.vm.objectBudget = { limit: options.maxLiveObjects, remaining: 0, vm: this.vm }
+    }
+    this.vm.nowMs = options.deterministic?.nowMs
+    this.vm.mathState = options.deterministic?.seed
     this.moduleGlobals = options.modules ?? {}
     const hosts = options.globals?.(this) ?? []
     this.hostGlobalShape = describeHostGlobals(hosts)
@@ -242,6 +247,8 @@ export class Interpreter<R> {
 
 /** What binds a runtime, fresh or reset, to one run; see `Interpreter.attach`. */
 export type AttachOptions<R> = {
+  readonly maxLiveObjects?: number | undefined
+  readonly deterministic?: { readonly nowMs: number; readonly seed: bigint } | undefined
   readonly logs?: Array<string>
   /** Module names that load a global, beyond its own name; see `Runtime.Options`. */
   readonly modules?: Readonly<Record<string, string>> | undefined

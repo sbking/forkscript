@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Promise exploration now defaults to FIFO. Pass `order: "adversarial"` for the previous ready-job search. Reports accept `trace: true` to include every dispatch and its available guest source coordinates.
+- Added per-run deterministic guest time and seeded `Math.random()`, a TypeScript live-object budget and a Rust builder for the existing collector limit.
+- Fixed a TypeScript crash when copying a closure whose captures reach its own suspended async frame. The prelude and VM build IDs changed. Resume existing snapshots on their original build.
+
 ## [0.2.0-alpha.1] - 2026-12-15
 
 ### PsychoScript v0.20.0 integration

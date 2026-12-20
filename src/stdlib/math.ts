@@ -3,6 +3,18 @@ import { Obj, coerceToNumber } from "../runtime/objects.js"
 import { conversions, withPrimitives } from "../runtime/callback.js"
 import type { Interpreter } from "../runtime/interpreter.js"
 
+// SplitMix64, using the same 53 high bits as Rust's SeededRandom. Keep state on the run:
+// built-in methods can be reused by another run, and suspension must preserve the next draw.
+const random = <R>(ctx: Interpreter<R>): number => {
+  const vm = ctx.vm
+  if (vm.mathState === undefined) return Math.random()
+  vm.mathState = BigInt.asUintN(64, vm.mathState + 0x9e3779b97f4a7c15n)
+  let z = vm.mathState
+  z = BigInt.asUintN(64, (z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n)
+  z = BigInt.asUintN(64, (z ^ (z >> 27n)) * 0x94d049bb133111ebn)
+  return Number((z ^ (z >> 31n)) >> 11n) / 2 ** 53
+}
+
 export const mathGlobal = <R>(ctx: Interpreter<R>) => {
   const builtins = ctx.builtins
   const math = new Obj(builtins.Object)
@@ -49,7 +61,7 @@ export const mathGlobal = <R>(ctx: Interpreter<R>) => {
     SQRT1_2: Math.SQRT1_2,
   })
   methods(builtins, math, [
-    ["random", 0, () => Math.random()],
+    ["random", 0, () => random(ctx)],
     variadic("max", Math.max),
     variadic("min", Math.min),
     variadic("hypot", Math.hypot),

@@ -142,7 +142,7 @@ describe("runtime.run", () => {
         }
         await Promise.all([deposit(10), deposit(25)])
         return account.balance
-      })
+      }, { order: "adversarial" })
       return { runs: runs.length, balances: [...new Set(runs.map((run) => run.value))].sort((a, b) => a - b) }
     })
     expect(valueOf(result)).toEqual({ runs: 20, balances: [110, 125, 135] })
@@ -162,7 +162,7 @@ describe("runtime.run", () => {
         return account.balance
       }
       return [20, 19].map((maxBranches) => {
-        const report = Fx.explorePromisesReport(search, { maxBranches })
+        const report = Fx.explorePromisesReport(search, { maxBranches, order: "adversarial" })
         return [report.outcomes.length, report.truncated, report.exploredBranches, report.maxBranches]
       })
     })

@@ -45,6 +45,8 @@ export {
   type IdentityReturn,
   type InterceptImpl,
   type Jsonify,
+  type PromiseExplorationOptions,
+  type PromiseJobStep,
   type PromiseInterleaving,
   type PromiseExplorationReport,
   type ReservedFxName,

@@ -814,11 +814,12 @@ function Fx$collector(fx, implOrFactory, options) {
   return effMakeHandler(fx, implOrFactory, options, false, true, "Fx.collector")
 }
 
-// Every interleaving of asyncFn's promise jobs, up to maxBranches results in all: each schedule point runs its first
-// ready job, and forks for another only while the forks taken so far leave room for one more result.
+// FIFO keeps all microtasks in enqueue order. Only adversarial exploration forks the ready queue.
 function Fx$explorePromises(asyncFn, options) {
-  const maxBranches = options && typeof options.maxBranches === "number" ? options.maxBranches : 1024
-  return effExplorePromises(asyncFn, maxBranches, false)
+  if (typeof asyncFn !== "function") $Throw("TypeError", "Fx.explorePromises expects a function as its first argument.")
+  const requested = $IsObject(options) ? options.maxBranches : undefined
+  const maxBranches = typeof requested === "number" ? requested : 1024
+  return effExplorePromises(asyncFn, maxBranches, false, options)
 }
 
 function Fx$explorePromisesReport(asyncFn, options) {
@@ -828,14 +829,19 @@ function Fx$explorePromisesReport(asyncFn, options) {
   if (!(typeof maxBranches === "number" && maxBranches >= 1 && maxBranches <= 9007199254740991 && maxBranches % 1 === 0)) {
     $Throw("RangeError", "maxBranches must be a positive safe integer.")
   }
-  return effExplorePromises(asyncFn, maxBranches, true)
+  return effExplorePromises(asyncFn, maxBranches, true, options)
 }
 
-function effExplorePromises(asyncFn, maxBranches, report) {
+function effExplorePromises(asyncFn, maxBranches, report, options) {
+  const order = $IsObject(options) ? options.order : undefined
+  if (order !== undefined && order !== "fifo" && order !== "adversarial") {
+    $Throw("RangeError", "order must be fifo or adversarial.")
+  }
+  const trace = report && $IsObject(options) && options.trace === true
   const forks = $Shared(0)
   const clauses = {
     return(value) {
-      return [{ value, schedule: [] }]
+      return trace ? [{ value: value[0], schedule: [], steps: value[1] }] : [{ value, schedule: [] }]
     },
   }
   $Define(
@@ -855,14 +861,14 @@ function effExplorePromises(asyncFn, maxBranches, report) {
         for (let j = 0; j < branchResults.length; j++) {
           const item = branchResults[j]
           const schedule = effAppend([i], item.schedule)
-          $ArraySet(out, out.length, { value: item.value, schedule })
+          $ArraySet(out, out.length, trace ? { value: item.value, schedule, steps: item.steps } : { value: item.value, schedule })
         }
       }
       return out
     },
     true,
   )
-  const outcomes = $Handle(() => $RunDelimited(asyncFn), clauses, undefined)
+  const outcomes = $Handle(() => $RunDelimited(asyncFn, order !== "adversarial", trace), clauses, undefined)
   return report ? { outcomes, truncated: forks.value === null, exploredBranches: outcomes.length, maxBranches } : outcomes
 }
 

@@ -2133,6 +2133,15 @@ fn hypot(xs: &[f64]) -> f64 {
 }
 
 fn m_random(vm: &mut Vm, _this: Value, _args: &[Value], _: Id) -> Res {
+    if let Some(state) = vm
+        .host
+        .providers
+        .as_mut()
+        .and_then(|p| p.math_state.as_mut())
+    {
+        let bits = crate::providers::next_u64(state) >> 11;
+        return Ok(Value::Num(bits as f64 / (1u64 << 53) as f64));
+    }
     if let Some(random) = vm.host.random() {
         let res = random.next_f64();
         return match res {

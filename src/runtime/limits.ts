@@ -18,6 +18,8 @@ export const MAX_PENDING_PROMISES = 10_000
 export const DEFAULT_VALUE_DEPTH = 32
 /** The most `limits.maxValueDepth` may be: those copies recurse once a level. */
 export const MAX_VALUE_DEPTH_LIMIT = 256
+/** Same ceiling as Rust's object ID space, leaving room for diagnostic construction. */
+export const MAX_LIVE_OBJECTS_LIMIT = 0xffff_ffff - 65_536
 /** The depth the prelude walk (a result holding a promise or a `toJSON`, `JSON.stringify` with a replacer) allows, at the least. */
 export const WALK_DEPTH = 100
 

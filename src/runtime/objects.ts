@@ -14,7 +14,7 @@ import type { Code } from "../code.js"
 import { type Cell, CodeFlags } from "../opcodes.js"
 import type { Reaction, Resolving } from "../scheduler.js"
 import type { Frame } from "../vm.js"
-import { getActiveWorld } from "../world.js"
+import { chargeObject, getActiveWorld } from "../world.js"
 import { OrderedTable, type TableCursor } from "./table.js"
 import { toBigInt } from "../stdlib/number.js"
 
@@ -145,6 +145,7 @@ export class Obj {
   declare guard?: { readonly key: PropertyKey; readonly protector: Protector }
   constructor(public proto: Obj | null) {
     this.world = getActiveWorld()
+    chargeObject()
     if (making !== undefined) making.push(this)
   }
 

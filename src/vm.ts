@@ -119,8 +119,8 @@ import {
   type ResourceGuardObj,
 } from "./effects.js"
 import type { EffectHandler } from "./runtime/contract.js"
-import { inAllocationWorld, setActiveWorld } from "./world.js"
-import { type CaptureOptions, captureVm, type RestoreOptions, restoreVm } from "./snapshot.js"
+import { inAllocationWorld, type ObjectBudget, setActiveWorld, setObjectBudget } from "./world.js"
+import { type CaptureOptions, captureVm, checkLiveObjects, type RestoreOptions, restoreVm } from "./snapshot.js"
 import { SnapshotError } from "./snapshot/codec.js"
 import { compileSource } from "./compiler/compile.js"
 import {
@@ -327,6 +327,10 @@ export class VmInternalFn {
  *   whose function or result is still live) can't be restored faithfully.
  */
 export class Vm {
+  /** Guest clock configuration and per-run SplitMix64 state. Host timeouts always use real time. */
+  nowMs: number | undefined = undefined
+  mathState: bigint | undefined = undefined
+  objectBudget: ObjectBudget | undefined = undefined
   readonly frames: Array<Frame> = contiguous<Frame>()
   private readonly pool: Array<Frame> = contiguous<Frame>()
   readonly sourceCodes = new Map<string, ReadonlyArray<Code>>()
@@ -485,6 +489,7 @@ export class Vm {
 
   /** Enqueues a concurrent session cell's root frame under `tag` without disturbing any currently running stack. */
   startCell(tag: number, source: Source, compiled: ReadonlyArray<Code>, cells: ReadonlyArray<Cell>): void {
+    this.invalidateObjectCount()
     this.ctx.sources.set(source.id, source)
     this.sourceCodes.set(source.id, compiled)
     const progCode = compiled[0]!
@@ -645,6 +650,7 @@ export class Vm {
 
   /** Resumes a VM paused at a `hostEffect` stop by delivering `value` as the return value of `Fx.perform(...)`. */
   resumeFromHostEffect(value: Value): void {
+    this.invalidateObjectCount()
     this.pendingHostEffect = undefined
     const frame = this.frames[this.frames.length - 1]
     if (frame !== undefined) {
@@ -700,9 +706,11 @@ export class Vm {
    */
   run(drainJobs = false): Stop {
     const prevWorld = setActiveWorld(this.activeWorld)
+    const previousBudget = setObjectBudget(this.objectBudget)
     try {
       return this.runLoop(drainJobs)
     } finally {
+      setObjectBudget(previousBudget)
       setActiveWorld(prevWorld)
     }
   }
@@ -713,6 +721,8 @@ export class Vm {
     const sched = this.scheduler
     const hosts = this.hosts
     while (true) {
+      // Outside guest exception handling: a program cannot catch and ignore its own limit.
+      if (this.objectBudget && this.objectBudget.remaining <= 0) checkLiveObjects(this, this.objectBudget)
       if (this.pendingHostEffect !== undefined) {
         const eff = this.pendingHostEffect
         this.pendingHostEffect = undefined
@@ -810,9 +820,15 @@ export class Vm {
     }
   }
 
+  /** A host completion or cell can introduce a whole graph between two runs of the VM loop. */
+  invalidateObjectCount(): void {
+    if (this.objectBudget) this.objectBudget.remaining = 0
+  }
+
   /** Reports how host work handed over by a `host` stop ended. */
   complete(id: number, completion: Completion): void {
     this.hosts.complete(id, completion)
+    this.invalidateObjectCount()
   }
 
   /** Whether `run` has something to do: a blocking call's outcome, or one in the inbox while no job runs. */
@@ -1546,6 +1562,11 @@ export class Vm {
           case 67: // Op.RETURN
           case 87: {
             // Op.END_PROGRAM
+            if (this.objectBudget && this.objectBudget.remaining <= 0) {
+              frame.pc = pc
+              frame.sp = sp
+              return EXEC_FUEL
+            }
             const v = ld(regs, sp - 1) as Value
             if (frame.mode === 0) {
               frames.pop()
@@ -4224,6 +4245,7 @@ export class Vm {
         return this.execEndFinally(frame, bx, pc, sp)
       case Op.RETURN:
       case Op.END_PROGRAM: {
+        if (this.objectBudget && this.objectBudget.remaining <= 0) return -3
         const v = regs[sp - 1] as Value
         if (frame.mode === 0) {
           this.frames.pop()

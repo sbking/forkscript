@@ -88,9 +88,10 @@ export const adoptThenable = <R>(
   promise: PromiseObj,
   thenable: Obj,
   then: Value,
+  site: AstNode | undefined,
 ): JobCall | void => {
   const vm = ctx.vm
-  const resolving = vm.scheduler.resolving(promise)
+  const resolving = vm.scheduler.resolving(promise, site)
   if (then === vm.scheduler.intrinsicThen && thenable instanceof PromiseObj) {
     vm.scheduler.then(thenable, { kind: "settle", target: resolving })
     return

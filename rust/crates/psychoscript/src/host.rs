@@ -417,6 +417,8 @@ pub struct RunHost {
 }
 
 pub(crate) struct HostProviders {
+    /// Per-run Math.random state, independent of the host's shared random byte provider.
+    pub(crate) math_state: Option<u64>,
     pub(crate) clock: Option<Arc<dyn crate::providers::ClockProvider>>,
     pub(crate) random: Option<Arc<dyn crate::providers::RandomProvider>>,
     /// The hook of `Runtime::labels`, which turns labels on.
@@ -552,11 +554,13 @@ impl RunHost {
         &mut self,
         clock: Option<Arc<dyn crate::providers::ClockProvider>>,
         random: Option<Arc<dyn crate::providers::RandomProvider>>,
+        math_state: Option<u64>,
     ) {
-        self.providers = if clock.is_some() || random.is_some() {
+        self.providers = if clock.is_some() || random.is_some() || math_state.is_some() {
             Some(Box::new(HostProviders {
                 clock,
                 random,
+                math_state,
                 #[cfg(feature = "labels")]
                 labels: None,
                 #[cfg(feature = "labels")]
@@ -585,6 +589,7 @@ impl RunHost {
                 self.providers = Some(Box::new(HostProviders {
                     clock: None,
                     random: None,
+                    math_state: None,
                     labels: Some(hook),
                     derivations,
                 }))

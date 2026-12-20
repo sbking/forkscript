@@ -120,6 +120,8 @@ const DR_SCHED: usize = 0;
 const DR_FN: usize = 1;
 const DR_PROMISE: usize = 2;
 const DR_PHASE: usize = 3;
+const DR_FIFO: usize = 4;
+const DR_STEPS: usize = 5;
 
 /// Slots of an `EXPLORE_SCHEDULE` frame.
 const ES_COUNT: usize = 0;
@@ -576,6 +578,8 @@ pub(crate) const SHAPE: &[(&str, u64)] = &[
     ("ABORT_BARRIER", ABORT_BARRIER as u64),
     ("FORK_RESUME", FORK_RESUME as u64),
     ("DELIMITED_RUN", DELIMITED_RUN as u64),
+    ("DR_FIFO", DR_FIFO as u64),
+    ("DR_STEPS", DR_STEPS as u64),
     ("EXPLORE_SCHEDULE", EXPLORE_SCHEDULE as u64),
     ("SDK_APPLY", SDK_APPLY as u64),
     ("SDK_CALL", SDK_CALL as u64),
@@ -1764,7 +1768,78 @@ fn close_delimited(vm: &mut Vm, sched: Id) {
     }
 }
 
-fn enter_delimited_run(vm: &mut Vm, async_fn: Value, callee: Value) -> Res {
+// The job already owns its registration site through the suspended coroutine or the promise
+// created for a callback/combinator. Read it before dispatch can resume and reuse the frame.
+fn job_site(vm: &Vm, job: &crate::vm::Job) -> Option<crate::bytecode::CallSite> {
+    use crate::vm::{Job, Reaction};
+    let Job::Reaction { reaction, .. } = job else {
+        return None;
+    };
+    let suspended_site = |saved: &SavedFrame| {
+        let frame = saved.frame.as_deref()?;
+        let offset = *frame.func.meta.pos.get(frame.pc.checked_sub(1)?)?;
+        Some(crate::bytecode::CallSite::from_tag(
+            frame.func.source_tag,
+            offset,
+        ))
+    };
+    let id = match reaction.inner() {
+        Reaction::Await(c) => {
+            return suspended_site(vm.coroutines.get(*c as usize)?.saved.as_ref()?);
+        }
+        Reaction::AwaitGen(g) => {
+            if let Kind::AsyncGenerator(generator) = &vm.heap[*g as usize].kind
+                && let GenState::Suspended(saved) = &generator.state
+            {
+                return suspended_site(saved);
+            }
+            return None;
+        }
+        Reaction::Then { derived, .. }
+        | Reaction::Finally { derived, .. }
+        | Reaction::Restore { derived, .. }
+        | Reaction::Resolve(derived) => *derived,
+        Reaction::Comb { comb, .. } => match &vm.heap[*comb as usize].kind {
+            Kind::Combinator(c) => c.promise,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match &vm.heap[id as usize].kind {
+        Kind::Promise(p) => p.site,
+        _ => None,
+    }
+}
+
+fn trace_job(vm: &mut Vm, fr: Slots, job: &crate::vm::Job, idx: usize) {
+    let Some(steps) = fr.get(vm, DR_STEPS).as_obj() else {
+        return;
+    };
+    let step = vm.new_object();
+    let key = vm.atoms.intern_static("jobIndex");
+    vm.define(step, key, Value::Num(idx as f64));
+    if let Some((offset, base, code)) = vm.call_site_code(job_site(vm, job))
+        && !code.is_empty()
+    {
+        let (line, column) = crate::run::line_col_with_offset(&code, offset, base);
+        for (name, number) in [("line", line), ("column", column)] {
+            let key = vm.atoms.intern_static(name);
+            vm.define(step, key, Value::Num(number as f64));
+        }
+    }
+    vm.heap.mark_contained_id(step);
+    if let Kind::Array(items) = &mut vm.heap[steps as usize].kind {
+        items.push(Slot::pack(Value::Obj(step)));
+    }
+}
+
+fn enter_delimited_run(
+    vm: &mut Vm,
+    async_fn: Value,
+    callee: Value,
+    fifo: bool,
+    trace: bool,
+) -> Res {
     if !vm.is_callable(&async_fn) {
         return Err(vm.type_error("Fx.runDelimited expects a function as its first argument."));
     }
@@ -1779,12 +1854,24 @@ fn enter_delimited_run(vm: &mut Vm, async_fn: Value, callee: Value) -> Res {
         })),
     ));
     vm.delimited = Some(sched);
+    let steps = if trace {
+        vm.new_array(Vec::new())
+    } else {
+        Value::Undef
+    };
     if let Err(e) = vm.enter_native_with(
         NativeOp::Effects,
         DELIMITED_RUN,
         callee,
         Value::Undef,
-        &[Value::Obj(sched), async_fn, Value::Undef, Value::Num(0.0)],
+        &[
+            Value::Obj(sched),
+            async_fn,
+            Value::Undef,
+            Value::Num(0.0),
+            Value::Bool(fifo),
+            steps,
+        ],
     ) {
         close_delimited(vm, sched);
         return Err(e);
@@ -1793,7 +1880,7 @@ fn enter_delimited_run(vm: &mut Vm, async_fn: Value, callee: Value) -> Res {
 }
 
 fn effect_run_delimited(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
-    enter_delimited_run(vm, arg(args, 0), Value::Obj(callee))
+    enter_delimited_run(vm, arg(args, 0), Value::Obj(callee), false, false)
 }
 
 fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
@@ -1849,6 +1936,7 @@ fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
                 };
                 fr.set_index(vm, DR_PHASE, 2);
                 if let Some(job) = job {
+                    trace_job(vm, fr, &job, idx as usize);
                     vm.handlers_mut()
                         .push(Handler::new(crate::native::THREW as u32, 4, true));
                     match vm.begin_job_inline(job) {
@@ -1876,32 +1964,37 @@ fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
                 if count == 0 {
                     close_delimited(vm, sched);
                     let promise = fr.get(vm, DR_PROMISE);
-                    let Some(pid) = vm.as_promise(&promise) else {
-                        return Ok(Step::Done(promise));
-                    };
-                    let Kind::Promise(p) = &vm.heap[pid as usize].kind else {
-                        return Ok(Step::Done(promise));
-                    };
-                    return match &p.reactions {
-                        PromiseState::Fulfilled(v) => Ok(Step::Done(v.get())),
-                        PromiseState::Rejected(e) => Err(e.get()),
-                        PromiseState::PendingNone
-                        | PromiseState::PendingOne(_)
-                        | PromiseState::PendingMany(_) => {
-                            let proto = vm.realm.error_proto;
-                            Err(vm.make_error(
-                                proto,
-                                "Delimited async computation did not settle (0 pending jobs remaining).",
-                            ))
+                    let value = if let Some(pid) = vm.as_promise(&promise)
+                        && let Kind::Promise(p) = &vm.heap[pid as usize].kind
+                    {
+                        match &p.reactions {
+                            PromiseState::Fulfilled(v) => v.get(),
+                            PromiseState::Rejected(e) => return Err(e.get()),
+                            _ => {
+                                let proto = vm.realm.error_proto;
+                                return Err(vm.make_error(
+                                    proto,
+                                    "Delimited async computation did not settle (0 pending jobs remaining).",
+                                ));
+                            }
                         }
+                    } else {
+                        promise
                     };
+                    let steps = fr.get(vm, DR_STEPS);
+                    return Ok(Step::Done(if steps.as_obj().is_some() {
+                        vm.new_array(vec![value, steps])
+                    } else {
+                        value
+                    }));
                 }
-                if count == 1 {
+                if count == 1 || matches!(fr.get(vm, DR_FIFO), Value::Bool(true)) {
                     let job = match &mut vm.heap[sched as usize].kind {
                         Kind::DelimitedScheduler(s) => s.queue.pop_front(),
                         _ => None,
                     };
                     if let Some(job) = job {
+                        trace_job(vm, fr, &job, 0);
                         vm.handlers_mut()
                             .push(Handler::new(crate::native::THREW as u32, 4, true));
                         match vm.begin_job_inline(job) {
@@ -1958,6 +2051,7 @@ fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
                         };
                         fr.set_index(vm, DR_PHASE, 2);
                         if let Some(job) = job {
+                            trace_job(vm, fr, &job, idx as usize);
                             vm.handlers_mut().push(Handler::new(
                                 crate::native::THREW as u32,
                                 4,
@@ -2023,6 +2117,22 @@ fn explore_promises(vm: &mut Vm, args: &[Value], callee: Id, report: bool) -> Re
     {
         return Err(vm.range_error("maxBranches must be a positive safe integer."));
     }
+    let mut fifo = true;
+    let mut trace = false;
+    if let Value::Obj(_) = opts {
+        let key = vm.atoms.intern_static("order");
+        fifo = match vm.get(&opts, key)? {
+            Value::Undef => true,
+            Value::Str(s) if vm.text(s) == "fifo" => true,
+            Value::Str(s) if vm.text(s) == "adversarial" => false,
+            _ => return Err(vm.range_error("order must be fifo or adversarial.")),
+        };
+        if report {
+            let key = vm.atoms.intern_static("trace");
+            trace = matches!(vm.get(&opts, key)?, Value::Bool(true));
+        }
+    }
+    let config = vm.new_array(vec![async_fn, Value::Bool(fifo), Value::Bool(trace)]);
     let budget = Value::Obj(new_shot_state(vm));
     let max = Value::Num(max_branches);
     if report {
@@ -2031,10 +2141,10 @@ fn explore_promises(vm: &mut Vm, args: &[Value], callee: Id, report: bool) -> Re
             EXPLORE_REPORT,
             callee,
             Value::Undef,
-            &[async_fn, budget, max],
+            &[config, budget, max],
         )
     } else {
-        start_exploration(vm, async_fn, budget, max, Value::Obj(callee))
+        start_exploration(vm, config, budget, max, Value::Obj(callee))
     }
 }
 
@@ -2068,17 +2178,11 @@ fn explore_report_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Val
     }
 }
 
-fn start_exploration(
-    vm: &mut Vm,
-    async_fn: Value,
-    budget: Value,
-    max: Value,
-    callee: Value,
-) -> Res {
+fn start_exploration(vm: &mut Vm, config: Value, budget: Value, max: Value, callee: Value) -> Res {
     let world = std::mem::take(&mut vm.heap.world);
     let state = vm.new_array(vec![budget, max]);
-    let body = vm.native_fn("", 0, explore_body, async_fn);
-    let ret = vm.native_fn("return", 1, explore_return, Value::Undef);
+    let body = vm.native_fn("", 0, explore_body, config);
+    let ret = vm.native_fn("return", 1, explore_return, config);
     let sched_clause = vm.native_fn(SCHEDULE_OP_NAME, 2, explore_schedule, state);
     vm.heap.world = world;
     let sched_key = vm.atoms.intern(SCHEDULE_OP_NAME);
@@ -2093,18 +2197,33 @@ fn start_exploration(
 }
 
 fn explore_body(vm: &mut Vm, _this: Value, _args: &[Value], callee: Id) -> Res {
-    let async_fn = vm.native_data(callee);
-    enter_delimited_run(vm, async_fn, Value::Obj(callee))
+    let config = vm.native_data(callee);
+    let async_fn = vm.get_elem(&config, &Value::Num(0.0))?;
+    let fifo = matches!(vm.get_elem(&config, &Value::Num(1.0))?, Value::Bool(true));
+    let trace = matches!(vm.get_elem(&config, &Value::Num(2.0))?, Value::Bool(true));
+    enter_delimited_run(vm, async_fn, Value::Obj(callee), fifo, trace)
 }
 
-fn explore_return(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
-    let value = arg(args, 0);
+fn explore_return(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+    let config = vm.native_data(callee);
+    let trace = matches!(vm.get_elem(&config, &Value::Num(2.0))?, Value::Bool(true));
+    let result = arg(args, 0);
+    let value = if trace {
+        vm.get_elem(&result, &Value::Num(0.0))?
+    } else {
+        result
+    };
     let obj = vm.new_object();
     let vk = vm.names.value;
     let sk = vm.atoms.intern_static("schedule");
     let sched = vm.new_array(Vec::new());
     vm.define(obj, vk, value);
     vm.define(obj, sk, sched);
+    if trace {
+        let key = vm.atoms.intern_static("steps");
+        let steps = vm.get_elem(&result, &Value::Num(1.0))?;
+        vm.define(obj, key, steps);
+    }
     Ok(vm.new_array(vec![Value::Obj(obj)]))
 }
 
@@ -2162,10 +2281,10 @@ fn explore_schedule_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, V
                 && let Kind::Array(items) = &vm.heap[res_id as usize].kind
             {
                 let items = items.clone();
-                let vk = vm.names.value;
                 let sk = vm.atoms.intern_static("schedule");
                 for item in items.into_iter().map(Slot::get) {
-                    let val = vm.get(&item, vk)?;
+                    // Each leaf owns its result record, including its optional job trace.
+                    let Some(entry) = item.as_obj() else { continue };
                     let sched = vm.get(&item, sk)?;
                     let mut new_sched = vec![Value::Num(choice as f64)];
                     if let Value::Obj(sid) = sched
@@ -2174,8 +2293,6 @@ fn explore_schedule_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, V
                         new_sched.extend(prev.iter().copied().map(Slot::get));
                     }
                     let sched_arr = vm.new_array(new_sched);
-                    let entry = vm.new_object();
-                    vm.define(entry, vk, val);
                     vm.define(entry, sk, sched_arr);
                     if let Value::Obj(out_id) = out
                         && let Kind::Array(out_items) = &mut vm.heap[out_id as usize].kind

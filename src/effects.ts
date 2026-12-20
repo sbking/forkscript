@@ -1,10 +1,10 @@
 import { Code, type CodeJson, hashCodeUnit, unitFromJson, unitToJson, validateCodeUnit } from "./code.js"
 import { openSealed, seal, SEAL_OVERHEAD } from "./runtime/seal.js"
-import { setActiveWorld } from "./world.js"
+import { chargeObject, setActiveWorld } from "./world.js"
 import { Cell, CodeFlags, EMPTY_CELLS, HOLE, Op } from "./opcodes.js"
 import { getInternalPrelude, internalCode, VmIntrinsic } from "./prelude/internal.js"
 import { compiledPrelude } from "./prelude/prelude.js"
-import { type AstNode, PendingThrow, rangeError, Throw, typeError } from "./runtime/model.js"
+import { type AstNode, PendingThrow, rangeError, sourceLocation, Throw, typeError } from "./runtime/model.js"
 import type { Interpreter } from "./runtime/interpreter.js"
 import { createErrorValue } from "./runtime/intrinsics.js"
 import { fn, methods, native, receiver } from "./runtime/native.js"
@@ -328,6 +328,27 @@ export class DelimitedSchedulerObj extends Opaque {
 
   override inspect(): string {
     return `DelimitedScheduler(pending=${this.queue.length}, active=${this.active})`
+  }
+}
+
+// Jobs already retain the registration site in their parked frame or result capability. Read it
+// before resuming the frame, while its pc still points just beyond the suspending await.
+const jobSite = (job: Job): AstNode | undefined => {
+  if (job.kind !== "reaction") return undefined
+  const r = job.reaction
+  switch (r.kind) {
+    case "await": {
+      const frame = r.frames[r.frames.length - 1]
+      if (frame && !(frame.code.flags & CodeFlags.INTERNAL)) return frame.code.siteAt(frame.pc - 1)
+      return undefined
+    }
+    case "handler": return r.derived.site
+    case "combinator": return r.combination.made.site
+    case "finally": return r.site
+    case "settle":
+    case "finallyCleaned":
+    case "finallyOutcome": return r.target.site
+    default: return undefined
   }
 }
 
@@ -915,20 +936,25 @@ export const cloneWorldGraph = (
         return copy
       }
       if (obj instanceof Fn) {
+        chargeObject()
         const copy = Object.create(Fn.prototype) as Fn
         memo.set(obj, copy)
         ;(copy as unknown as { props: Map<string | symbol, Slot> }).props = new Map()
         ;(copy as { intrinsic: number }).intrinsic = 0
         ;(copy as { code: Code }).code = obj.code
         ;(copy as { length: number }).length = obj.length
-        ;(copy as { cells: ReadonlyArray<Cell> }).cells =
-          obj.cells.length === 0 ? EMPTY_CELLS : obj.cells.map((c) => cloneValue(c))
+        // A captured cell can reach a parked frame of this very closure through a promise reaction.
+        // Publish the array first so that frame.cells aliases it even while the copy is being filled.
+        const cells = new Array<Cell>(obj.cells.length)
+        ;(copy as { cells: ReadonlyArray<Cell> }).cells = cells.length === 0 ? EMPTY_CELLS : cells
+        for (let i = 0; i < cells.length; i++) cells[i] = cloneValue(obj.cells[i]!)
         copy.home = obj.home === undefined ? undefined : cloneValue(obj.home)
         copy.klass = obj.klass
         copyObjProps(obj, copy)
         return copy
       }
       if (obj instanceof BoundFn) {
+        chargeObject()
         const copy = Object.create(BoundFn.prototype) as BoundFn
         memo.set(obj, copy)
         ;(copy as unknown as { props: Map<string | symbol, Slot> }).props = new Map()
@@ -1129,6 +1155,7 @@ export const cloneWorldGraph = (
       }
       if (obj instanceof TextDecoderObj) {
         const td = new TextDecoder("utf-8", { fatal: obj.decoder.fatal, ignoreBOM: obj.decoder.ignoreBOM })
+        chargeObject()
         const copy = Object.create(TextDecoderObj.prototype) as TextDecoderObj
         memo.set(obj, copy)
         ;(copy as unknown as { props: Map<string | symbol, Slot> }).props = new Map()
@@ -1402,6 +1429,7 @@ export const cloneWorldGraph = (
             promise: cloneValue(job.promise),
             thenable: cloneValue(job.thenable),
             then: cloneValue(job.then),
+            site: job.site,
             ...(job.handlerEnv !== undefined ? { handlerEnv: cloneValue(job.handlerEnv) } : {}),
           }
         case "thenable-get":
@@ -1813,7 +1841,7 @@ export const handleEffectPush = (
       if (!(asyncFn instanceof Callable)) {
         throw typeError("Fx.runDelimited expects a function as its first argument.", site)
       }
-      vm.pushInternal(internalCode("$vmRunDelimited"), [asyncFn], site ?? callerFrame.origin, Mode.CALLER)
+      vm.pushInternal(internalCode("$vmRunDelimited"), [asyncFn, slots[1], slots[2]], site ?? callerFrame.origin, Mode.CALLER)
       return 1
     }
     case "Fx.delimitedStart": {
@@ -1831,6 +1859,18 @@ export const handleEffectPush = (
       }
       vm.scheduler.activeDelimited = sched
       const job = sched.queue.splice(idx, 1)[0]!
+      const steps = slots[2]
+      if (steps instanceof Arr) {
+        const step = new Obj(vm.ctx.builtins.Object)
+        define(step, "jobIndex", idx)
+        const site = jobSite(job)
+        if (site?.loc) {
+          const { line, column } = sourceLocation(site)
+          define(step, "line", line)
+          define(step, "column", column)
+        }
+        steps.items.push(step)
+      }
       callerFrame.regs[callerFrame.sp++] = undefined
       callerFrame.pc++
       vm.scheduler.beginJob(job)
@@ -3122,7 +3162,7 @@ export const registerEffectIntrinsics = (map: Map<string, unknown>, vm: Vm): voi
   // The op a namespace's operation `name` performs, or undefined for a name it reserves (see `NAMESPACE_RESERVED`).
   add("$NamespaceOp", ([ns, name]) => (ns as EffectNamespaceObj).op(name as string))
   add("$Shared", ([initial]) => new SharedCellObj(vm.ctx.builtins.SharedCell, initial))
-  add("$RunDelimited", ([fn]) => new Push("Fx.delimitedRun", [fn]))
+  add("$RunDelimited", ([fn, fifo, trace]) => new Push("Fx.delimitedRun", [fn, fifo, trace]))
   add("$ScheduleOp", () => scheduleOp(vm))
   add("$ResumeDirect", ([k, val, shallow, asThrow]) =>
     new Push("Fx.resume", [k, val, Boolean(shallow), true, Boolean(asThrow)]),
@@ -3134,7 +3174,7 @@ export const registerEffectIntrinsics = (map: Map<string, unknown>, vm: Vm): voi
     if (s.active) vm.scheduler.activeDelimited = s
     return s.queue.length
   })
-  add("$DelimitedStep", ([sched, pick]) => new Push("Fx.delimitedStep", [sched, pick]))
+  add("$DelimitedStep", ([sched, pick, steps]) => new Push("Fx.delimitedStep", [sched, pick, steps]))
   add("$DelimitedFinish", ([sched, promise]) => new Push("Fx.delimitedFinish", [sched, promise]))
   add("$DelimitedClose", ([sched]) => new Push("Fx.delimitedClose", [sched]))
 }

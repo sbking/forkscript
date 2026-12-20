@@ -93,7 +93,7 @@ function exploreAllFaultsAndSchedules() {
       const seenIdemKeys = new Set<string>()
       let injected = false
 
-      const runs = Fx.handle(() => Fx.explorePromises(runTransferBatch, { maxBranches: 128 }), {
+      const runs = Fx.handle(() => Fx.explorePromises(runTransferBatch, { maxBranches: 128, order: "adversarial" }), {
         return(explored: Array<{ value: any; schedule: number[] }>) {
           return explored.map((r) => ({ ...r, fault: faultMode }))
         },

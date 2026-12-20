@@ -59,7 +59,7 @@ describe("SDK hardening", () => {
           const log = [];
           await Promise.all([1, 2, 3].map(async (n) => { await null; log.push(n) }));
           return log.join("");
-        }, { maxBranches });
+        }, { maxBranches, order: "adversarial" });
         counts.push(out.length);
       }
       return counts;`)

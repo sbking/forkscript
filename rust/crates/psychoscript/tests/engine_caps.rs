@@ -842,3 +842,22 @@ fn empty_and_whitespace_limit_names_fall_back_to_unset() {
         assert!(!heap_msg.contains("; raise"), "{heap_msg}");
     }
 }
+
+#[test]
+fn live_object_builder_uses_the_collector_and_names_the_setting() {
+    let limits = Limits::default().with_max_live_objects(10_000);
+    assert_eq!(limits.max_objects, Some(10_000));
+    let out = Runtime::make().limits(limits).execute(&keep_arrays(20_000));
+    let error = failed(&out);
+    assert_eq!(error.kind, DiagnosticKind::ObjectLimitExceeded);
+    assert!(error.message_lossy().contains("raise maxLiveObjects."));
+    let higher = limits.with_max_live_objects(3_500_000);
+    assert_eq!(
+        Runtime::make()
+            .limits(higher)
+            .execute(&keep_arrays(20_000))
+            .json()
+            .unwrap(),
+        json!(20_000)
+    );
+}

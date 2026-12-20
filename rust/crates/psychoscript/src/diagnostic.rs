@@ -95,6 +95,14 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// Set the live-object cap (`max_objects`) and name the corresponding SDK option in diagnostics.
+    /// Retain any more specific option name the embedder supplied.
+    pub fn with_max_live_objects(mut self, limit: usize) -> Self {
+        self.max_objects = Some(limit);
+        self.names.max_objects.get_or_insert("maxLiveObjects");
+        self
+    }
+
     pub(crate) fn source_limit(&self) -> usize {
         self.max_source_bytes
             .unwrap_or(crate::DEFAULT_MAX_SOURCE_BYTES)

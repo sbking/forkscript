@@ -39,7 +39,7 @@ export const consoleGlobal = <R>(ctx: Interpreter<R>) => {
   const elapsed = (name: string, method: string): string | undefined => {
     const start = state().timers.get(name)
     if (start === undefined) push("[warn] ", `No such label '${name}' for console.${method}()`)
-    return start === undefined ? undefined : formatDuration(Date.now() - start)
+    return start === undefined ? undefined : formatDuration((ctx.vm.nowMs ?? Date.now()) - start)
   }
   const group = (_: Value, args: Array<Value>) => {
     if (args.length > 0) push("", formatArgs(args))
@@ -95,7 +95,7 @@ export const consoleGlobal = <R>(ctx: Interpreter<R>) => {
       (_, args) => {
         const name = label(args[0])
         if (state().timers.has(name)) return push("[warn] ", `Label '${name}' already exists for console.time()`)
-        state().timers.set(name, Date.now())
+        state().timers.set(name, ctx.vm.nowMs ?? Date.now())
         return undefined
       },
     ],
