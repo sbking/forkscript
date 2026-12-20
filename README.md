@@ -291,7 +291,39 @@ Programs without effects showed no measurable baseline slowdown; the Rust VM ini
 
 ---
 
-## Standalone guest files, Effect TS bridge, and sessions
+## Effect TS host bridge
+
+Base `forkscript` has **zero** dependency on `effect`. If you use [Effect](https://effect.website) as your host control plane, [`forkscript/effect`](src/effect) lets `Host.fn` and `Host.fx` return `Effect<A, E, R>`, flows service requirements into `Runtime<R>`, suspends guest calls transparently until the `Effect` settles (no `Promise` or `async`/`await` needed in guest code), and cancels in-flight host work on fiber interruption:
+
+```ts
+import { Context, Effect } from "effect"
+import { ForkScript, Host } from "forkscript/effect"
+
+class Prices extends Context.Service<Prices, { readonly of: (sku: string) => Effect.Effect<number> }>()("Prices") {}
+
+const runtime = ForkScript.make({
+  globals: () => ({
+    price: Host.fn(([sku]: ReadonlyArray<string>) => Effect.flatMap(Prices, (prices) => prices.of(sku))),
+  }),
+})
+
+declare const price: (sku: string) => number
+
+const total = runtime.run((_fx, skus) => {
+  let sum = 0
+  for (const sku of skus) sum += price(sku)
+  return sum
+}, ["apple", "pear"]) // Effect<Result, never, Prices>
+
+const program = Effect.provideService(total, Prices, {
+  of: (sku) => Effect.succeed(sku === "apple" ? 10 : 20),
+})
+// Effect.runPromise(program) → { ok: true, value: 30, metadata: null }
+```
+
+---
+
+## Standalone guest files and sessions
 
 <details>
 <summary><strong>Keep guest code in its own <code>.ts</code> files (or typechecked <code>.fork</code> files with TypeScript 7.1)</strong></summary>
@@ -346,39 +378,6 @@ With [`@forkscript/content-mapper`](packages/content-mapper/README.md) and TypeS
 </details>
 
 <details>
-<summary><strong>Optional Effect TS host bridge (<code>forkscript/effect</code>)</strong></summary>
-
-Base `forkscript` has **zero** dependency on `effect`. If you use [Effect](https://effect.website) as your host control plane, `forkscript/effect` lets `Host.fn` and `Host.fx` return `Effect<A, E, R>`, flows service requirements into `Runtime<R>`, and cancels in-flight host work on fiber interruption:
-
-```ts
-import { Context, Effect } from "effect"
-import { ForkScript, Host } from "forkscript/effect"
-
-class Prices extends Context.Service<Prices, { readonly of: (sku: string) => number }>()("Prices") {}
-
-const runtime = ForkScript.make({
-  globals: () => ({
-    price: Host.fn(([sku]: ReadonlyArray<string>) => Effect.map(Prices, (prices) => prices.of(sku))),
-  }),
-})
-
-declare const price: (sku: string) => Promise<number>
-
-const total = runtime.run(async (_fx, skus) => {
-  let sum = 0
-  for (const sku of skus) sum += await price(sku)
-  return sum
-}, ["apple", "pear"]) // Effect<Result, never, Prices>
-
-const result = await Effect.runPromise(
-  Effect.provideService(total, Prices, { of: (sku) => (sku === "apple" ? 10 : 20) }),
-)
-// { ok: true, value: 30, metadata: null }
-```
-
-</details>
-
-<details>
 <summary><strong>Persistent sessions (<code>runtime.experimental.session</code>)</strong></summary>
 
 Run a sequence of cells that share top-level bindings and move saved idle sessions across instances of the same build:
@@ -402,6 +401,7 @@ const next = await restored.eval("counter += 2")
 ## Documentation & runnable examples
 
 - **[Runtime & Host API Reference](docs/reference.md)** — `Host.fn`, `Host.durableFn`, `Host.observe`, `translate`, `Script` compilation & reuse, confinement limits, resource guards, and full benchmarks.
+- **[Effect TS Host Bridge (`src/effect`)](src/effect)** — `Host.fn` and `Host.fx` returning `Effect<A, E, R>`, typed `Runtime<R>` service requirements, and cancellation on fiber interruption.
 - **[Pure Rust VM (`rust/README.md`)](rust/README.md)** — zero-copy `HostCtx`, `LiveSession`, precompiled modules, `wasm32`, `Limits::max_heap_bytes`, and `Clock::ThreadCpu`.
 - **[`.fork` Content Mapper (`packages/content-mapper/README.md`)](packages/content-mapper/README.md)** — TypeScript 7.1 `.fork` files and Bun/Node/Vite loaders.
 - **[Language & Built-in Support (`interpreter-support.md`)](interpreter-support.md)** — full ECMAScript and Web built-in support matrix.
