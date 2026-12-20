@@ -814,11 +814,11 @@ function Fx$collector(fx, implOrFactory, options) {
   return effMakeHandler(fx, implOrFactory, options, false, true, "Fx.collector")
 }
 
-// FIFO keeps all microtasks in enqueue order. Only adversarial exploration forks the ready queue.
+// FIFO forks only external arrivals. Adversarial exploration also forks the ready job queue.
 function Fx$explorePromises(asyncFn, options) {
   if (typeof asyncFn !== "function") $Throw("TypeError", "Fx.explorePromises expects a function as its first argument.")
   const requested = $IsObject(options) ? options.maxBranches : undefined
-  const maxBranches = typeof requested === "number" ? requested : 1024
+  const maxBranches = typeof requested === "number" && requested === requested ? requested : 1024
   return effExplorePromises(asyncFn, maxBranches, false, options)
 }
 
@@ -838,10 +838,22 @@ function effExplorePromises(asyncFn, maxBranches, report, options) {
     $Throw("RangeError", "order must be fifo or adversarial.")
   }
   const trace = report && $IsObject(options) && options.trace === true
+  const input = report && $IsObject(options) ? options.replay : undefined
+  let replay
+  if (input !== undefined) {
+    if (!$IsArray(input)) $Throw("RangeError", "Invalid replay microtask schedule.")
+    replay = []
+    for (let i = 0; i < input.length; i++) $ArraySet(replay, i, input[i])
+  }
+  const contention = trace ? $Shared(false) : undefined
+  const initial = $RandomState()
   const forks = $Shared(0)
   const clauses = {
     return(value) {
-      return trace ? [{ value: value[0], schedule: [], steps: value[1] }] : [{ value, schedule: [] }]
+      const schedule = replay === undefined ? [] : replay
+      const item = trace ? { value: value[0], schedule, steps: value[1] } : { value, schedule }
+      if (initial !== undefined) $Define(item, "randomState", $RandomState(), true)
+      return [item]
     },
   }
   $Define(
@@ -849,6 +861,7 @@ function effExplorePromises(asyncFn, maxBranches, report, options) {
     $PropKey($ScheduleOp()),
     (readyCount, k) => {
       const out = []
+      const cursor = $RandomState()
       for (let i = 0; i < readyCount; i++) {
         if (i > 0) {
           if (forks.value === null || forks.value + 1 >= maxBranches) {
@@ -857,19 +870,27 @@ function effExplorePromises(asyncFn, maxBranches, report, options) {
           }
           forks.value++
         }
+        $RestoreRandom(cursor)
         const branchResults = k.resume(i)
         for (let j = 0; j < branchResults.length; j++) {
           const item = branchResults[j]
-          const schedule = effAppend([i], item.schedule)
-          $ArraySet(out, out.length, trace ? { value: item.value, schedule, steps: item.steps } : { value: item.value, schedule })
+          item.schedule = effAppend([i], item.schedule)
+          $ArraySet(out, out.length, item)
         }
       }
       return out
     },
     true,
   )
-  const outcomes = $Handle(() => $RunDelimited(asyncFn, order !== "adversarial", trace), clauses, undefined)
-  return report ? { outcomes, truncated: forks.value === null, exploredBranches: outcomes.length, maxBranches } : outcomes
+  try {
+    const outcomes = $Handle(() => $RunDelimited(asyncFn, order !== "adversarial", trace, replay, contention), clauses, undefined)
+    if (!report) return outcomes
+    const result = { outcomes, truncated: forks.value === null, exploredBranches: outcomes.length, maxBranches }
+    if (contention && contention.value) $Define(result, "fifoContended", true, true)
+    return result
+  } finally {
+    $RestoreRandom(initial)
+  }
 }
 
 function effMakePipeline(entries) {

@@ -1207,3 +1207,19 @@ fn deterministic_math_resumes_at_the_next_draw() {
         json!([0.7415648787718233, 123456, 0.1599103928769201])
     );
 }
+
+#[test]
+fn deterministic_random_and_direct_schedule_replay() {
+    let code = include_str!("../../../../test/fixtures/replay-promises.js");
+    assert_eq!(
+        run(&Runtime::make().deterministic(0, 0), code),
+        json!([
+            [true, true],
+            [
+                ["A,drain,B,drain", [0], ["A", "B"]],
+                ["B,drain,A,drain", [1], ["B", "A"]]
+            ],
+            true
+        ])
+    );
+}

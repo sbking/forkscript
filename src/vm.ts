@@ -722,7 +722,9 @@ export class Vm {
     const hosts = this.hosts
     while (true) {
       // Outside guest exception handling: a program cannot catch and ignore its own limit.
-      if (this.objectBudget && this.objectBudget.remaining <= 0) checkLiveObjects(this, this.objectBudget)
+      if (sched.needsRecount || (this.objectBudget && this.objectBudget.remaining <= 0)) {
+        checkLiveObjects(this, this.objectBudget)
+      }
       if (this.pendingHostEffect !== undefined) {
         const eff = this.pendingHostEffect
         this.pendingHostEffect = undefined

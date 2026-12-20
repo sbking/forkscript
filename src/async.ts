@@ -106,7 +106,21 @@ export class VmScheduler {
   readonly parkedTemplates = new WeakMap<Frame, Parked>()
   readonly queue: Array<Job> = []
   head = 0
+  // Cloning charges every pending copy. Only a VM checkpoint can see which templates,
+  // parked frames and closed regions are still reachable (all registers are spilled).
   pending = 0
+  mayHaveRetired = false
+
+  retireWork(copies = 0): void {
+    this.pending += copies
+    this.mayHaveRetired = true
+    if (this.needsRecount) this.vm.fuel = 0
+  }
+
+  get needsRecount(): boolean {
+    return this.mayHaveRetired && this.pending >= MAX_PENDING_PROMISES * 0.9
+  }
+
   nextID = 0
   readonly unhandled = new Map<PromiseObj, Diagnostic>()
   readonly unhandledTags = new Map<PromiseObj, number>()
@@ -126,6 +140,7 @@ export class VmScheduler {
       )
     }
     this.pending++
+    if (this.needsRecount) this.vm.fuel = 0
     return new PromiseObj(this.vm.ctx.builtins.Promise, this.nextID++)
   }
 

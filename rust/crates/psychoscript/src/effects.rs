@@ -122,6 +122,10 @@ const DR_PROMISE: usize = 2;
 const DR_PHASE: usize = 3;
 const DR_FIFO: usize = 4;
 const DR_STEPS: usize = 5;
+const DR_TASKS: usize = 6;
+const DR_REPLAY: usize = 7;
+const DR_CURSOR: usize = 8;
+const DR_CONTENTION: usize = 9;
 
 /// Slots of an `EXPLORE_SCHEDULE` frame.
 const ES_COUNT: usize = 0;
@@ -130,6 +134,7 @@ const ES_SEEN: usize = 2;
 const ES_MAX: usize = 3;
 const ES_OUT: usize = 4;
 const ES_IDX: usize = 5;
+const ES_RANDOM: usize = 6;
 
 /// Linear / affine resource lifecycle guard (`Fx.guard`).
 #[derive(Clone)]
@@ -447,6 +452,8 @@ pub(crate) struct PendingHostEffect {
 pub struct EffectState {
     /// Lexical ops made, mixed into each one's nonce.
     pub(crate) ops: u64,
+    // Derived cache. Source slots can be reused between session cells.
+    lines: FxHashMap<u32, crate::run::LineIndex>,
     /// Set when an unhandled named effect reaches a full `HostEffect` continuation handler.
     pub(crate) pending_host: Option<PendingHostEffect>,
 }
@@ -520,6 +527,9 @@ pub fn setup(vm: &mut Vm) {
             ("shared", 1, effect_shared),
             ("guard", 1, effect_guard),
             ("runDelimited", 1, effect_run_delimited),
+            ("enqueueTask", 2, enqueue_task),
+            ("randomState", 0, random_state),
+            ("restoreRandomState", 1, restore_random_state),
             ("explorePromises", 2, effect_explore_promises),
             ("explorePromisesReport", 2, effect_explore_promises_report),
             ("serialize", 1, effect_serialize),
@@ -580,6 +590,11 @@ pub(crate) const SHAPE: &[(&str, u64)] = &[
     ("DELIMITED_RUN", DELIMITED_RUN as u64),
     ("DR_FIFO", DR_FIFO as u64),
     ("DR_STEPS", DR_STEPS as u64),
+    ("DR_TASKS", DR_TASKS as u64),
+    ("DR_REPLAY", DR_REPLAY as u64),
+    ("DR_CURSOR", DR_CURSOR as u64),
+    ("DR_CONTENTION", DR_CONTENTION as u64),
+    ("ES_RANDOM", ES_RANDOM as u64),
     ("EXPLORE_SCHEDULE", EXPLORE_SCHEDULE as u64),
     ("SDK_APPLY", SDK_APPLY as u64),
     ("SDK_CALL", SDK_CALL as u64),
@@ -1818,10 +1833,17 @@ fn trace_job(vm: &mut Vm, fr: Slots, job: &crate::vm::Job, idx: usize) {
     let step = vm.new_object();
     let key = vm.atoms.intern_static("jobIndex");
     vm.define(step, key, Value::Num(idx as f64));
-    if let Some((offset, base, code)) = vm.call_site_code(job_site(vm, job))
+    if let Some(site) = job_site(vm, job)
+        && let Some((offset, base, code)) = vm.call_site_code(Some(site))
         && !code.is_empty()
     {
-        let (line, column) = crate::run::line_col_with_offset(&code, offset, base);
+        let index = vm
+            .effects
+            .get_or_insert_with(Default::default)
+            .lines
+            .entry(site.source())
+            .or_default();
+        let (line, column) = index.lookup(code, offset, base);
         for (name, number) in [("line", line), ("column", column)] {
             let key = vm.atoms.intern_static(name);
             vm.define(step, key, Value::Num(number as f64));
@@ -1833,12 +1855,76 @@ fn trace_job(vm: &mut Vm, fr: Slots, job: &crate::vm::Job, idx: usize) {
     }
 }
 
+fn cursor(vm: &mut Vm) -> Value {
+    vm.host
+        .providers
+        .as_ref()
+        .and_then(|p| p.math_state)
+        .map_or(Value::Undef, |n| vm.str_val(&n.to_string()))
+}
+
+fn random_state(vm: &mut Vm, _: Value, _: &[Value], _: Id) -> Res {
+    Ok(cursor(vm))
+}
+
+fn restore_random_state(vm: &mut Vm, _: Value, args: &[Value], _: Id) -> Res {
+    restore_cursor(vm, arg(args, 0))
+}
+
+fn restore_cursor(vm: &mut Vm, saved: Value) -> Res {
+    let value = match saved {
+        Value::Str(s) => vm
+            .text(s)
+            .parse::<u64>()
+            .ok()
+            .filter(|n| n.to_string() == vm.text(s)),
+        _ => None,
+    };
+    match (
+        vm.host
+            .providers
+            .as_mut()
+            .and_then(|p| p.math_state.as_mut()),
+        value,
+    ) {
+        (Some(cursor), Some(n)) => *cursor = n,
+        (None, None) if matches!(saved, Value::Undef) => (),
+        _ => return Err(vm.range_error("Invalid deterministic random state.")),
+    }
+    Ok(Value::Undef)
+}
+
+// The scheduler is private to the VM. Its own array is part of the normal object
+// graph, so GC, snapshots and continuation relocation preserve callback aliases.
+fn enqueue_task(vm: &mut Vm, _: Value, args: &[Value], _: Id) -> Res {
+    let label = arg(args, 0);
+    let callback = arg(args, 1);
+    if let Some(sched) = vm.delimited
+        && matches!(&vm.heap[sched as usize].kind, Kind::DelimitedScheduler(s) if s.active)
+        && matches!(label, Value::Str(_))
+        && vm.is_callable(&callback)
+    {
+        let key = vm.atoms.intern_static("tasks");
+        if let Some(id) = vm.get(&Value::Obj(sched), key)?.as_obj() {
+            let entry = vm.new_array(vec![label, callback]);
+            vm.heap.mark_contained(entry);
+            if let Kind::Array(items) = &mut vm.heap[id as usize].kind {
+                items.push(Slot::pack(entry));
+                return Ok(Value::Undef);
+            }
+        }
+    }
+    Err(vm.type_error("Fx.enqueueTask expects a label and callback inside a delimited scheduler."))
+}
+
 fn enter_delimited_run(
     vm: &mut Vm,
     async_fn: Value,
     callee: Value,
     fifo: bool,
     trace: bool,
+    replay: Value,
+    contention: Value,
 ) -> Res {
     if !vm.is_callable(&async_fn) {
         return Err(vm.type_error("Fx.runDelimited expects a function as its first argument."));
@@ -1854,6 +1940,9 @@ fn enter_delimited_run(
         })),
     ));
     vm.delimited = Some(sched);
+    let tasks = vm.new_array(Vec::new());
+    let key = vm.atoms.intern_static("tasks");
+    vm.define(sched, key, tasks);
     let steps = if trace {
         vm.new_array(Vec::new())
     } else {
@@ -1871,6 +1960,10 @@ fn enter_delimited_run(
             Value::Num(0.0),
             Value::Bool(fifo),
             steps,
+            tasks,
+            replay,
+            Value::Num(0.0),
+            contention,
         ],
     ) {
         close_delimited(vm, sched);
@@ -1880,7 +1973,15 @@ fn enter_delimited_run(
 }
 
 fn effect_run_delimited(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
-    enter_delimited_run(vm, arg(args, 0), Value::Obj(callee), false, false)
+    enter_delimited_run(
+        vm,
+        arg(args, 0),
+        Value::Obj(callee),
+        false,
+        false,
+        Value::Undef,
+        Value::Undef,
+    )
 }
 
 fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
@@ -1893,8 +1994,11 @@ fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
         Input::Start => {
             fr.set_index(vm, DR_PHASE, 1);
             let f = fr.slot(vm, DR_FN);
-            vm.handlers_mut()
-                .push(Handler::new(crate::native::THREW as u32, 4, true));
+            vm.handlers_mut().push(Handler::new(
+                crate::native::THREW as u32,
+                (DR_CONTENTION + 1) as u32,
+                true,
+            ));
             fr.call_slots(vm, f, Slot::UNDEF, [])
         }
         Input::Threw(e) => {
@@ -1909,59 +2013,31 @@ fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
         }
         Input::Returned(r) => {
             vm.handlers_mut().truncate(hbase);
+            let mut resumed = (phase == 3).then(|| r.get());
             if phase == 1 {
                 fr.set_slot(vm, DR_PROMISE, r);
-                fr.set_index(vm, DR_PHASE, 2);
-            } else if phase == 3 {
-                // Returned from `Fx.perform(Fx.Schedule, count)` with the chosen job index.
-                let count = match &vm.heap[sched as usize].kind {
+            }
+            fr.set_index(vm, DR_PHASE, 2);
+            loop {
+                vm.delimited = Some(sched);
+                let jobs = match &vm.heap[sched as usize].kind {
                     Kind::DelimitedScheduler(s) => s.queue.len(),
                     _ => 0,
                 };
-                let idx = match r.get() {
-                    Value::Num(n) if n.is_finite() && n.fract() == 0.0 => n as isize,
-                    _ => 0,
+                let tasks = fr.get(vm, DR_TASKS).as_obj();
+                let count = if jobs > 0 {
+                    jobs
+                } else {
+                    tasks.map_or(0, |id| vm.array_len(id))
                 };
-                if idx < 0 || (idx as usize) >= count {
-                    close_delimited(vm, sched);
-                    return Err(vm.range_error(&format!(
-                        "Delimited scheduler index {idx} out of range (0..{}).",
-                        count.saturating_sub(1)
-                    )));
-                }
-                vm.delimited = Some(sched);
-                let job = match &mut vm.heap[sched as usize].kind {
-                    Kind::DelimitedScheduler(s) => s.queue.remove(idx as usize),
-                    _ => None,
-                };
-                fr.set_index(vm, DR_PHASE, 2);
-                if let Some(job) = job {
-                    trace_job(vm, fr, &job, idx as usize);
-                    vm.handlers_mut()
-                        .push(Handler::new(crate::native::THREW as u32, 4, true));
-                    match vm.begin_job_inline(job) {
-                        Ok(true) => return Ok(Step::Pushed),
-                        Ok(false) => {
-                            vm.handlers_mut().truncate(hbase);
-                        }
-                        Err(e) => {
-                            vm.handlers_mut().truncate(hbase);
-                            close_delimited(vm, sched);
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-            // Drain loop (phase 2).
-            loop {
-                let (active, count) = match &vm.heap[sched as usize].kind {
-                    Kind::DelimitedScheduler(s) => (s.active, s.queue.len()),
-                    _ => (false, 0),
-                };
-                if active {
-                    vm.delimited = Some(sched);
-                }
+                let replay = fr.get(vm, DR_REPLAY).as_obj();
                 if count == 0 {
+                    if replay.is_some_and(|id| fr.index(vm, DR_CURSOR) != vm.array_len(id)) {
+                        close_delimited(vm, sched);
+                        return Err(
+                            vm.range_error("Invalid replay microtask schedule: unused picks.")
+                        );
+                    }
                     close_delimited(vm, sched);
                     let promise = fr.get(vm, DR_PROMISE);
                     let value = if let Some(pid) = vm.as_promise(&promise)
@@ -1988,93 +2064,112 @@ fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
                         value
                     }));
                 }
-                if count == 1 || matches!(fr.get(vm, DR_FIFO), Value::Bool(true)) {
-                    let job = match &mut vm.heap[sched as usize].kind {
-                        Kind::DelimitedScheduler(s) => s.queue.pop_front(),
+                // One choice per contested arrival or (only in stress mode) ready queue.
+                // Replay consumes the same choices in place, without capturing continuations.
+                let fifo = jobs > 0 && matches!(fr.get(vm, DR_FIFO), Value::Bool(true));
+                let choice = if let Some(pick) = resumed.take() {
+                    pick
+                } else if count == 1 || fifo {
+                    if count > 1
+                        && let Some(id) = fr.get(vm, DR_CONTENTION).as_obj()
+                        && let Kind::SharedCell(v) = &mut vm.heap[id as usize].kind
+                    {
+                        *v = Value::Bool(true);
+                    }
+                    Value::Num(0.0)
+                } else if let Some(id) = replay {
+                    let at = fr.index(vm, DR_CURSOR);
+                    let pick = match &vm.heap[id as usize].kind {
+                        Kind::Array(items) => items.get(at).copied().map(Slot::get),
                         _ => None,
                     };
-                    if let Some(job) = job {
-                        trace_job(vm, fr, &job, 0);
-                        vm.handlers_mut()
-                            .push(Handler::new(crate::native::THREW as u32, 4, true));
-                        match vm.begin_job_inline(job) {
-                            Ok(true) => return Ok(Step::Pushed),
-                            Ok(false) => {
-                                vm.handlers_mut().truncate(hbase);
-                                continue;
-                            }
-                            Err(e) => {
-                                vm.handlers_mut().truncate(hbase);
-                                close_delimited(vm, sched);
-                                return Err(e);
-                            }
-                        }
+                    let Some(Value::Num(n)) = pick.filter(|v| matches!(v, Value::Num(n) if *n >= 0.0 && *n < count as f64 && n.fract() == 0.0)) else {
+                        close_delimited(vm, sched);
+                        return Err(vm.range_error("Invalid replay microtask or task index."));
+                    };
+                    fr.set_index(vm, DR_CURSOR, at + 1);
+                    Value::Num(n)
+                } else {
+                    fr.set_index(vm, DR_PHASE, 3);
+                    let schedule_op = vm.realm.std.schedule_op;
+                    vm.handlers_mut().push(Handler::new(
+                        crate::native::THREW as u32,
+                        (DR_CONTENTION + 1) as u32,
+                        true,
+                    ));
+                    if let Some(f) = vm.frames.last_mut() {
+                        f.pc = crate::native::RETURNED;
                     }
-                    continue;
-                }
-                // More than one ready job: perform `Fx.Schedule(count)` directly without allocating a wrapper fn!
-                fr.set_index(vm, DR_PHASE, 3);
-                let schedule_op = vm.realm.std.schedule_op;
-                vm.handlers_mut()
-                    .push(Handler::new(crate::native::THREW as u32, 4, true));
-                if let Some(f) = vm.frames.last_mut() {
-                    f.pc = crate::native::RETURNED;
-                }
-                match effect_perform_impl(
-                    vm,
-                    Value::Obj(schedule_op),
-                    Value::Num(count as f64),
-                    false,
-                ) {
-                    Ok(v) if vm.entered => {
-                        let _ = v;
+                    let result = effect_perform_impl(
+                        vm,
+                        Value::Obj(schedule_op),
+                        Value::Num(count as f64),
+                        false,
+                    );
+                    if result.is_ok() && vm.entered {
                         return Ok(Step::Pushed);
                     }
-                    Ok(v) => {
-                        // A synchronous tail-resumptive host effect returned directly.
-                        vm.handlers_mut().truncate(hbase);
-                        let idx = match v {
-                            Value::Num(n) if n.is_finite() && n.fract() == 0.0 => n as isize,
-                            _ => 0,
-                        };
-                        if idx < 0 || (idx as usize) >= count {
+                    vm.handlers_mut().truncate(hbase);
+                    fr.set_index(vm, DR_PHASE, 2);
+                    match result {
+                        Ok(pick) => pick,
+                        Err(e) => {
                             close_delimited(vm, sched);
-                            return Err(vm.range_error(&format!(
-                                "Delimited scheduler index {idx} out of range (0..{}).",
-                                count.saturating_sub(1)
-                            )));
+                            return Err(e);
                         }
-                        vm.delimited = Some(sched);
-                        let job = match &mut vm.heap[sched as usize].kind {
-                            Kind::DelimitedScheduler(s) => s.queue.remove(idx as usize),
-                            _ => None,
-                        };
-                        fr.set_index(vm, DR_PHASE, 2);
-                        if let Some(job) = job {
-                            trace_job(vm, fr, &job, idx as usize);
-                            vm.handlers_mut().push(Handler::new(
-                                crate::native::THREW as u32,
-                                4,
-                                true,
-                            ));
-                            match vm.begin_job_inline(job) {
-                                Ok(true) => return Ok(Step::Pushed),
-                                Ok(false) => {
-                                    vm.handlers_mut().truncate(hbase);
-                                }
-                                Err(e) => {
-                                    vm.handlers_mut().truncate(hbase);
-                                    close_delimited(vm, sched);
-                                    return Err(e);
-                                }
-                            }
-                        }
-                        continue;
                     }
-                    Err(e) => {
-                        vm.handlers_mut().truncate(hbase);
-                        close_delimited(vm, sched);
-                        return Err(e);
+                };
+                let idx = match choice {
+                    Value::Num(n) if n.is_finite() && n.fract() == 0.0 => n as isize,
+                    _ => 0,
+                };
+                if idx < 0 || (idx as usize) >= count {
+                    close_delimited(vm, sched);
+                    return Err(vm.range_error(&format!(
+                        "Delimited scheduler index {idx} out of range (0..{}).",
+                        count - 1
+                    )));
+                }
+                let idx = idx as usize;
+                vm.handlers_mut().push(Handler::new(
+                    crate::native::THREW as u32,
+                    (DR_CONTENTION + 1) as u32,
+                    true,
+                ));
+                if jobs == 0 {
+                    let task = match tasks.map(|id| &mut vm.heap[id as usize].kind) {
+                        Some(Kind::Array(items)) if idx < items.len() => items.remove(idx).get(),
+                        _ => return Err(vm.type_error("Invalid scheduled task.")),
+                    };
+                    let callback = vm.get_elem(&task, &Value::Num(1.0))?;
+                    if let Some(steps) = fr.get(vm, DR_STEPS).as_obj() {
+                        let label = vm.get_elem(&task, &Value::Num(0.0))?;
+                        let step = vm.new_object();
+                        let key = vm.atoms.intern_static("jobIndex");
+                        vm.define(step, key, Value::Num(idx as f64));
+                        let key = vm.atoms.intern_static("task");
+                        vm.define(step, key, label);
+                        vm.heap.mark_contained_id(step);
+                        if let Kind::Array(items) = &mut vm.heap[steps as usize].kind {
+                            items.push(Slot::pack(Value::Obj(step)));
+                        }
+                    }
+                    return fr.call_slots(vm, Slot::pack(callback), Slot::UNDEF, []);
+                }
+                let job = match &mut vm.heap[sched as usize].kind {
+                    Kind::DelimitedScheduler(s) => s.queue.remove(idx),
+                    _ => None,
+                };
+                if let Some(job) = job {
+                    trace_job(vm, fr, &job, idx);
+                    match vm.begin_job_inline(job) {
+                        Ok(true) => return Ok(Step::Pushed),
+                        Ok(false) => vm.handlers_mut().truncate(hbase),
+                        Err(e) => {
+                            vm.handlers_mut().truncate(hbase);
+                            close_delimited(vm, sched);
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -2132,20 +2227,51 @@ fn explore_promises(vm: &mut Vm, args: &[Value], callee: Id, report: bool) -> Re
             trace = matches!(vm.get(&opts, key)?, Value::Bool(true));
         }
     }
-    let config = vm.new_array(vec![async_fn, Value::Bool(fifo), Value::Bool(trace)]);
-    let budget = Value::Obj(new_shot_state(vm));
-    let max = Value::Num(max_branches);
-    if report {
-        vm.enter_native_sub(
-            NativeOp::Effects,
-            EXPLORE_REPORT,
-            callee,
-            Value::Undef,
-            &[config, budget, max],
-        )
+    let replay = if report && opts.as_obj().is_some() {
+        let key = vm.atoms.intern_static("replay");
+        let input = vm.get(&opts, key)?;
+        match input {
+            Value::Undef => Value::Undef,
+            Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Array(_)) => {
+                let mut picks = Vec::new();
+                for i in 0..vm.array_len(id) {
+                    picks.push(vm.get_elem(&input, &Value::Num(i as f64))?);
+                }
+                vm.new_array(picks)
+            }
+            _ => return Err(vm.range_error("Invalid replay microtask schedule.")),
+        }
     } else {
-        start_exploration(vm, config, budget, max, Value::Obj(callee))
-    }
+        Value::Undef
+    };
+    let contention = if trace {
+        Value::Obj(new_shot_state(vm))
+    } else {
+        Value::Undef
+    };
+    let config = vm.new_array(vec![
+        async_fn,
+        Value::Bool(fifo),
+        Value::Bool(trace),
+        replay,
+        contention,
+    ]);
+    let budget = Value::Obj(new_shot_state(vm));
+    let initial = cursor(vm);
+    vm.enter_native_sub(
+        NativeOp::Effects,
+        EXPLORE_REPORT,
+        callee,
+        Value::Undef,
+        &[
+            config,
+            budget,
+            Value::Num(max_branches),
+            initial,
+            Value::Bool(report),
+            contention,
+        ],
+    )
 }
 
 fn explore_report_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
@@ -2153,11 +2279,18 @@ fn explore_report_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Val
     let max = fr.get(vm, 2);
     match input {
         Input::Start => {
+            // Also restore the enclosing cursor on rejection or invalid replay.
+            vm.handlers_mut()
+                .push(Handler::new(crate::native::THREW as u32, 6, true));
             start_exploration(vm, fr.get(vm, 0), budget, max, fr.callee(vm).get())?;
             Ok(Step::Pushed)
         }
         Input::Returned(result) | Input::Finished(result) => {
+            restore_cursor(vm, fr.get(vm, 3))?;
             let outcomes = result.get();
+            if matches!(fr.get(vm, 4), Value::Bool(false)) {
+                return Ok(Step::Done(outcomes));
+            }
             let count = outcomes.as_obj().map_or(0, |id| vm.array_len(id));
             let truncated = budget.as_obj().is_some_and(|id| {
                 matches!(vm.heap[id as usize].kind, Kind::SharedCell(Value::Null))
@@ -2172,9 +2305,21 @@ fn explore_report_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Val
                 let key = vm.atoms.intern_static(name);
                 vm.define(report, key, value);
             }
+            if let Some(id) = fr.get(vm, 5).as_obj()
+                && matches!(
+                    vm.heap[id as usize].kind,
+                    Kind::SharedCell(Value::Bool(true))
+                )
+            {
+                let key = vm.atoms.intern_static("fifoContended");
+                vm.define(report, key, Value::Bool(true));
+            }
             Ok(Step::Done(Value::Obj(report)))
         }
-        Input::Threw(error) => Err(error),
+        Input::Threw(error) => {
+            restore_cursor(vm, fr.get(vm, 3))?;
+            Err(error)
+        }
     }
 }
 
@@ -2201,7 +2346,17 @@ fn explore_body(vm: &mut Vm, _this: Value, _args: &[Value], callee: Id) -> Res {
     let async_fn = vm.get_elem(&config, &Value::Num(0.0))?;
     let fifo = matches!(vm.get_elem(&config, &Value::Num(1.0))?, Value::Bool(true));
     let trace = matches!(vm.get_elem(&config, &Value::Num(2.0))?, Value::Bool(true));
-    enter_delimited_run(vm, async_fn, Value::Obj(callee), fifo, trace)
+    let replay = vm.get_elem(&config, &Value::Num(3.0))?;
+    let contention = vm.get_elem(&config, &Value::Num(4.0))?;
+    enter_delimited_run(
+        vm,
+        async_fn,
+        Value::Obj(callee),
+        fifo,
+        trace,
+        replay,
+        contention,
+    )
 }
 
 fn explore_return(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
@@ -2216,13 +2371,23 @@ fn explore_return(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res 
     let obj = vm.new_object();
     let vk = vm.names.value;
     let sk = vm.atoms.intern_static("schedule");
-    let sched = vm.new_array(Vec::new());
+    let replay = vm.get_elem(&config, &Value::Num(3.0))?;
+    let sched = if replay.as_obj().is_some() {
+        replay
+    } else {
+        vm.new_array(Vec::new())
+    };
     vm.define(obj, vk, value);
     vm.define(obj, sk, sched);
     if trace {
         let key = vm.atoms.intern_static("steps");
         let steps = vm.get_elem(&result, &Value::Num(1.0))?;
         vm.define(obj, key, steps);
+    }
+    let state = cursor(vm);
+    if !matches!(state, Value::Undef) {
+        let key = vm.atoms.intern_static("randomState");
+        vm.define(obj, key, state);
     }
     Ok(vm.new_array(vec![Value::Obj(obj)]))
 }
@@ -2252,6 +2417,7 @@ fn explore_schedule(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Re
         _ => (Value::Undef, Value::Num(1024.0)),
     };
     let out = vm.new_array(Vec::new());
+    let state = cursor(vm);
     vm.enter_native_with(
         NativeOp::Effects,
         EXPLORE_SCHEDULE,
@@ -2264,6 +2430,7 @@ fn explore_schedule(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Re
             max_branches,
             out,
             Value::Num(0.0),
+            state,
         ],
     )?;
     Ok(Value::Undef)
@@ -2332,6 +2499,7 @@ fn explore_schedule_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, V
             return Ok(Step::Done(out));
         }
     }
+    restore_cursor(vm, fr.get(vm, ES_RANDOM))?;
     fr.set_index(vm, ES_IDX, idx + 1);
     let k = fr.slot(vm, ES_K);
     fr.call_slots(vm, k, Slot::UNDEF, [Slot::num(idx as f64)])

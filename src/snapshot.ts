@@ -2,7 +2,7 @@ import type { ObjectBudget } from "./world.js"
 import { type AstNode, PendingThrow } from "./runtime/model.js"
 import type { Interruption } from "./runtime/signals.js"
 import { staticNames, unchanged } from "./runtime/intrinsic-names.js"
-import { Arr, ClassInfo, Fn, Native, Obj } from "./runtime/objects.js"
+import { Arr, ClassInfo, Fn, Native, Obj, PromiseObj } from "./runtime/objects.js"
 import { nodeId, type Source } from "./runtime/source.js"
 import { type ClassSpec, codecShape, decode, encode, type Json, SnapshotError, walkGraph } from "./snapshot/codec.js"
 import { FORMAT, type Header, hash, hostsId, type Snapshot, validate } from "./snapshot/snapshot.js"
@@ -152,7 +152,7 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       name: "VmScheduler",
       ctor: VmScheduler,
       anchor: "scheduler",
-      fields: ["intrinsicThen", "parked", "queue", "head", "pending", "nextID", "unhandled", "unhandledTags", "activeDelimited"],
+      fields: ["intrinsicThen", "parked", "queue", "head", "pending", "nextID", "unhandled", "unhandledTags", "activeDelimited", "mayHaveRetired"],
       // Parked awaits inside continuation templates only name where a template's await waits, for diagnostics.
       skip: ["vm", "parkedTemplates"],
     },
@@ -171,7 +171,8 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
 
 // TS delegates collection to the host. Use the snapshot graph's precise frame and queue
 // roots to count live guest objects independently of host GC timing or process memory.
-export const checkLiveObjects = (vm: Vm, budget: ObjectBudget): void => {
+export const checkLiveObjects = (vm: Vm, budget?: ObjectBudget): void => {
+  let pending = 0
   vm.compact()
   let live = 0
   walkGraph([vm, vm.ctx, vm.sessionCells, ...vm.ctx.intrinsics.changed()], {
@@ -181,7 +182,8 @@ export const checkLiveObjects = (vm: Vm, budget: ObjectBudget): void => {
       if (typeof item === "symbol" || item instanceof Code) return false
       if (!(item instanceof Obj)) return nodeId(item as AstNode) === undefined
       if (item.intrinsic !== 0) return !unchanged(item)
-      if (++live > budget.limit) {
+      if (item instanceof PromiseObj && item.state === "pending") pending++
+      if (budget && ++live > budget.limit) {
         throw new PendingThrow(
           "Error",
           `Execution reached its live object limit of ${budget.limit} (${live} live objects). Raise limits.maxLiveObjects.`,
@@ -192,7 +194,11 @@ export const checkLiveObjects = (vm: Vm, budget: ObjectBudget): void => {
       return true
     },
   })
-  budget.remaining = budget.limit - live + 1
+  if (vm.scheduler.needsRecount) {
+    vm.scheduler.pending = pending
+    vm.scheduler.mayHaveRetired = false
+  }
+  if (budget) budget.remaining = budget.limit - live + 1
 }
 
 let frames: ReadonlyArray<ClassSpec> | undefined

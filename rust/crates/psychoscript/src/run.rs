@@ -1528,6 +1528,37 @@ fn is_low_surrogate(unit: u16) -> bool {
     (0xdc00..=0xdfff).contains(&unit)
 }
 
+/// Cached byte offsets for trace-heavy dispatch. Rebuild on source replacement.
+#[derive(Default)]
+pub(crate) struct LineIndex {
+    code: Option<Arc<str>>,
+    starts: Vec<usize>,
+}
+
+impl LineIndex {
+    pub(crate) fn lookup(&mut self, code: Arc<str>, offset: u32, base: u32) -> (u32, u32) {
+        if self
+            .code
+            .as_ref()
+            .is_none_or(|prev| !Arc::ptr_eq(prev, &code))
+        {
+            self.starts.clear();
+            self.starts.push(0);
+            self.starts
+                .extend(code.match_indices('\n').map(|(i, _)| i + 1));
+            self.code = Some(code.clone());
+        }
+        let end = if code.is_char_boundary(offset as usize) {
+            offset as usize
+        } else {
+            code.len()
+        };
+        let line = self.starts.partition_point(|&start| start <= end);
+        let col = code[self.starts[line - 1]..end].encode_utf16().count() as u32 + 1;
+        ((line as u32).saturating_sub(base).max(1), col)
+    }
+}
+
 /// `line_col` with the wrapper lines a lowered source was prepended with removed from the line.
 pub(crate) fn line_col_with_offset(code: &str, offset: u32, line_offset: u32) -> (u32, u32) {
     let (line, col) = line_col(code, offset);

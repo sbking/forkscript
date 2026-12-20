@@ -224,7 +224,7 @@ let resumed = worker_b.resume_continuation(&bytes, true).unwrap(); // "charged 2
 
 ### Catch `async`/`await` race conditions deterministically (`Fx.explorePromises`)
 
-`Fx.explorePromises(fn)` drains Promise jobs in enqueue order. For example, `Promise.race([Promise.resolve(1), Promise.resolve(2)])` always yields `1`. To model competing I/O completions, choose the order of external events with a handler and release deferred promises in that order. Each choice runs with FIFO microtasks.
+`Fx.explorePromises(fn)` drains Promise jobs in enqueue order. For example, `Promise.race([Promise.resolve(1), Promise.resolve(2)])` always yields `1`. To model competing I/O completions, use `Fx.enqueueTask(label, callback)` from the guest. Once the microtasks drain, each queued callback can be the next arrival. The VM drains the resulting microtasks before selecting another arrival.
 
 For a stress test, `order: "adversarial"` also tries running later jobs first. This can expose dependence on timing, including outcomes JavaScript's FIFO queue rules out.
 
@@ -253,7 +253,7 @@ const result = await runtime.run(({ Fx }) => {
 // { ok: true, value: { interleavings: 20, balances: [110, 125, 135] }, metadata: null }
 ```
 
-The adversarial search tries 20 schedules. FIFO alone already catches a lost update here, returning `125` because both deposits read `100` before either writes. Use `Fx.explorePromisesReport(fn, { trace: true })` for the job indices and source locations, plus a truncation flag. See the [runtime reference](docs/reference.md#promise-schedules-and-replay) for replay settings and limits.
+The adversarial search tries 20 schedules. FIFO alone already catches a lost update here, returning `125` because both deposits read `100` before either writes. Use `Fx.explorePromisesReport(fn, { trace: true })` for the job indices and source locations, plus a truncation flag. Pass `replay: outcome.schedule` with the same order to run a single path. See the [runtime reference](docs/reference.md#promise-schedules-and-replay) for replay settings and limits.
 
 ---
 

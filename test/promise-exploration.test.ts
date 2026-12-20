@@ -34,3 +34,30 @@ it("agrees with Node on the FIFO winner and exposes the impossible winner only i
   `)
   expect(result).toMatchObject({ ok: true, value: [[{ value: native, schedule: [] }], { value: 2, schedule: [1, 0] }] })
 })
+
+it("replays one leaf, isolates nested random cursors and drains microtasks before arrivals", async () => {
+  const source = readFileSync(new URL("fixtures/replay-promises.js", import.meta.url), "utf8")
+  expect(await Runtime.make({ deterministic: true }).execute(source)).toMatchObject({
+    ok: true,
+    value: [[true, true], [["A,drain,B,drain", [0], ["A", "B"]], ["B,drain,A,drain", [1], ["B", "A"]]], true],
+  })
+})
+
+it("retires unreachable multi-shot work without exempting live pending promises", async () => {
+  const result = await Runtime.make().execute(`
+    let count = 0
+    for (let i = 0; i < 6; i++) {
+      const r = Fx.explorePromisesReport(async () => {
+        async function task() { await null }
+        await Promise.all([task(), task(), task(), task()])
+        return true
+      }, { order: "adversarial", maxBranches: 500 })
+      count += r.exploredBranches
+    }
+    const live = []
+    try { for (let i = 0; i <= 10000; i++) live.push(new Promise(() => {})) }
+    catch (e) { return [count, live.length, e.name] }
+    return false
+  `)
+  expect(result).toMatchObject({ ok: true, value: [3000, 10000, "RangeError"] })
+}, 30000)

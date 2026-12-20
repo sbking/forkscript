@@ -220,16 +220,31 @@ function $vmSuspendSerialize(hooks, info, k) {
 
 // Delimited sub-scheduler driver: owns all microtasks spawned inside asyncFn so Fx.Schedule can
 // deterministically control or multi-shot explore every Promise/await interleaving.
-function $vmRunDelimited(asyncFn, fifo, trace) {
+function $vmRunDelimited(asyncFn, fifo, trace, replay, contention) {
   const steps = trace ? [] : undefined
   const sched = $DelimitedStart()
   try {
     const promise = $Call(asyncFn)
-    while ($DelimitedCount(sched) > 0) {
-      const count = $DelimitedCount(sched)
-      const pick = !fifo && count > 1 ? $DelimitedSchedule(count) : 0
-      $DelimitedStep(sched, pick, steps)
+    let at = 0
+    while (true) {
+      const jobs = $DelimitedCount(sched)
+      const count = jobs || $TaskCount(sched)
+      if (!count) break
+      let pick = 0
+      if (count > 1) {
+        if (jobs && fifo) {
+          if (contention) contention.value = true
+        } else if (replay !== undefined) {
+          pick = replay[at++]
+          if (!(typeof pick === "number" && pick >= 0 && pick < count && pick % 1 === 0)) {
+            $Throw("RangeError", "Invalid replay microtask or task index.")
+          }
+        } else pick = $DelimitedSchedule(count)
+      }
+      if (jobs) $DelimitedStep(sched, pick, steps)
+      else $Call($TakeTask(sched, pick, steps))
     }
+    if (replay !== undefined && at !== replay.length) $Throw("RangeError", "Invalid replay microtask schedule: unused picks.")
     const value = $DelimitedFinish(sched, promise)
     return trace ? [value, steps] : value
   } finally {

@@ -314,6 +314,7 @@ export class ResourceGuardObj extends Opaque {
 export class DelimitedSchedulerObj extends Opaque {
   override readonly tag = "DelimitedScheduler"
   readonly queue: Array<Job> = []
+  readonly tasks: Array<{ label: string; run: Callable }> = []
   active = true
   constructor(
     proto: Obj,
@@ -529,7 +530,7 @@ const liveSink = (vm: Vm): CloneSink => ({
   allocateWorld: (parent) => vm.allocateWorld(parent),
   nextPromiseId: () => vm.scheduler.nextID++,
   pendingPromise: () => {
-    vm.scheduler.pending++
+    vm.scheduler.retireWork(1)
   },
   park: (frame, parked, template) => {
     if (template) vm.scheduler.parkedTemplates.set(frame, parked)
@@ -574,7 +575,7 @@ class StagedCloneSink implements CloneSink {
     for (const [id, parent] of this.worlds) vm.recordWorld(id, parent)
     vm.worldCounter += this.worlds.length
     vm.scheduler.nextID += this.promises
-    vm.scheduler.pending += this.pending
+    if (this.pending) vm.scheduler.retireWork(this.pending)
     for (const [frame, parked, template] of this.parks) {
       if (template) vm.scheduler.parkedTemplates.set(frame, parked)
       else vm.scheduler.parked.set(frame, parked)
@@ -1174,6 +1175,7 @@ export const cloneWorldGraph = (
         fill(() => {
           Object.assign(copy, { prevDelimited: cloneValue(obj.prevDelimited) })
           for (const job of obj.queue) copy.queue.push(cloneJob(job))
+          for (const task of obj.tasks) copy.tasks.push({ label: task.label, run: cloneValue(task.run) })
         })
         copyObjProps(obj, copy)
         return copy
@@ -1841,7 +1843,7 @@ export const handleEffectPush = (
       if (!(asyncFn instanceof Callable)) {
         throw typeError("Fx.runDelimited expects a function as its first argument.", site)
       }
-      vm.pushInternal(internalCode("$vmRunDelimited"), [asyncFn, slots[1], slots[2]], site ?? callerFrame.origin, Mode.CALLER)
+      vm.pushInternal(internalCode("$vmRunDelimited"), [asyncFn, slots[1], slots[2], slots[3], slots[4]], site ?? callerFrame.origin, Mode.CALLER)
       return 1
     }
     case "Fx.delimitedStart": {
@@ -1898,6 +1900,7 @@ export const handleEffectPush = (
     }
     case "Fx.delimitedClose": {
       const sched = slots[0] as DelimitedSchedulerObj
+      vm.scheduler.retireWork()
       sched.active = false
       if (vm.scheduler.activeDelimited === sched) {
         vm.scheduler.activeDelimited = sched.prevDelimited
@@ -3081,7 +3084,7 @@ export const effectClassSpecs = (): ReadonlyArray<ClassSpec> => [
   {
     name: "DelimitedSchedulerObj",
     ctor: DelimitedSchedulerObj,
-    fields: ["queue", "active", "prevDelimited"],
+    fields: ["queue", "tasks", "active", "prevDelimited"],
     obj: true,
     constants: { tag: "DelimitedScheduler" },
   },
@@ -3162,7 +3165,9 @@ export const registerEffectIntrinsics = (map: Map<string, unknown>, vm: Vm): voi
   // The op a namespace's operation `name` performs, or undefined for a name it reserves (see `NAMESPACE_RESERVED`).
   add("$NamespaceOp", ([ns, name]) => (ns as EffectNamespaceObj).op(name as string))
   add("$Shared", ([initial]) => new SharedCellObj(vm.ctx.builtins.SharedCell, initial))
-  add("$RunDelimited", ([fn, fifo, trace]) => new Push("Fx.delimitedRun", [fn, fifo, trace]))
+  add("$RunDelimited", (args) => new Push("Fx.delimitedRun", args))
+  add("$RandomState", () => vm.mathState?.toString())
+  add("$RestoreRandom", ([state]) => restoreRandom(vm, state))
   add("$ScheduleOp", () => scheduleOp(vm))
   add("$ResumeDirect", ([k, val, shallow, asThrow]) =>
     new Push("Fx.resume", [k, val, Boolean(shallow), true, Boolean(asThrow)]),
@@ -3173,6 +3178,20 @@ export const registerEffectIntrinsics = (map: Map<string, unknown>, vm: Vm): voi
     const s = sched as DelimitedSchedulerObj
     if (s.active) vm.scheduler.activeDelimited = s
     return s.queue.length
+  })
+  add("$TaskCount", ([sched]) => (sched as DelimitedSchedulerObj).tasks.length)
+  add("$TakeTask", ([sched, index, steps]) => {
+    const tasks = (sched as DelimitedSchedulerObj).tasks
+    const pick = typeof index === "number" && Number.isInteger(index) ? index : 0
+    if (pick < 0 || pick >= tasks.length) throw rangeError("Invalid task index.")
+    const task = tasks.splice(pick, 1)[0]!
+    if (steps instanceof Arr) {
+      const step = new Obj(vm.ctx.builtins.Object)
+      define(step, "jobIndex", pick)
+      define(step, "task", task.label)
+      steps.items.push(step)
+    }
+    return task.run
   })
   add("$DelimitedStep", ([sched, pick, steps]) => new Push("Fx.delimitedStep", [sched, pick, steps]))
   add("$DelimitedFinish", ([sched, promise]) => new Push("Fx.delimitedFinish", [sched, promise]))
@@ -3199,6 +3218,15 @@ export const continuationGlobal = <R>(ctx: Interpreter<R>): Obj => {
     hidden,
   )
   return contObj
+}
+
+const restoreRandom = (vm: Vm, state: Value): undefined => {
+  if (vm.mathState === undefined && state === undefined) return
+  if (vm.mathState === undefined || typeof state !== "string" ||
+      !/^(0|[1-9][0-9]{0,19})$/.test(state) || BigInt(state) >= 1n << 64n) {
+    throw rangeError("Invalid deterministic random state.")
+  }
+  vm.mathState = BigInt(state)
 }
 
 export const fxGlobal = <R>(ctx: Interpreter<R>): Obj => {
@@ -3269,6 +3297,18 @@ export const fxGlobal = <R>(ctx: Interpreter<R>): Obj => {
 
   // Fx namespace object
   const effectObj = new Obj(builtins.Object)
+  methods(builtins, effectObj, [
+    ["randomState", 0, () => ctx.vm.mathState?.toString()],
+    ["restoreRandomState", 1, (_, [state]) => restoreRandom(ctx.vm, state)],
+    ["enqueueTask", 2, (_, [label, run]) => {
+      const sched = ctx.vm.scheduler.activeDelimited
+      if (!sched?.active || typeof label !== "string" || !(run instanceof Callable)) {
+        throw typeError("Fx.enqueueTask expects a label and callback inside a delimited scheduler.")
+      }
+      sched.tasks.push({ label, run })
+      return undefined
+    }],
+  ])
   define(effectObj, "wildcard", WILDCARD_KEY, readonly)
   const schedule = new EffectOpObj(builtins.EffectOp, SCHEDULE_OP_NAME, SCHEDULE_OP_NAME, true)
   scheduleOps.set(ctx, schedule)

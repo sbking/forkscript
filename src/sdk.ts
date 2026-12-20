@@ -438,6 +438,8 @@ export type PromiseExplorationOptions = {
 export type PromiseJobStep = {
   /** Index in the ready queue just before dispatch, including uncontested jobs. */
   readonly jobIndex: number
+  /** Label of an external task dispatched after microtasks drained. */
+  readonly task?: string
   /** One-based registration site, when the job has guest source. */
   readonly line?: number
   readonly column?: number
@@ -445,13 +447,17 @@ export type PromiseJobStep = {
 
 export type PromiseInterleaving<T> = {
   readonly value: T
-  /** Picks at choice points only. FIFO has no choices. */
+  /** Ending cursor for this branch in a deterministic runtime. */
+  readonly randomState?: string
+  /** Picks at choice points only, including competing external tasks. */
   readonly schedule: ReadonlyArray<number>
   /** Every dispatch, when explorePromisesReport was called with trace: true. */
   readonly steps?: ReadonlyArray<PromiseJobStep>
 }
 
 export type PromiseExplorationReport<T> = {
+  /** Tracing observed multiple ready jobs drained in FIFO order. */
+  readonly fifoContended?: boolean
   readonly outcomes: Array<PromiseInterleaving<T>>
   readonly truncated: boolean
   readonly exploredBranches: number
@@ -552,6 +558,11 @@ export type FxGlobal = {
   shared<T>(initialValue: T): SharedCell<T>
   /** A linear / affine resource guard over the continuations captured while it is held. */
   guard(options?: ResourceGuardOptions): ResourceGuard
+  /** Capture or restore the deterministic run's random cursor across a branch. */
+  randomState(): string | undefined
+  restoreRandomState(state: string | undefined): void
+  /** Queue a callback for the next microtask checkpoint. Competing tasks fork in either order mode. */
+  enqueueTask(label: string, callback: () => void): void
   /** Runs `asyncFn` under a delimited sub-scheduler, performing `Fx.Schedule` at each scheduling point. */
   runDelimited<T>(asyncFn: () => Promise<T>): T
   /** Drain `asyncFn`'s promise jobs in FIFO order, or explore up to `maxBranches` adversarial schedules. */
@@ -562,7 +573,7 @@ export type FxGlobal = {
   /** `Fx.explorePromises`, reporting too whether the search finished or was cut off. */
   explorePromisesReport<T>(
     asyncFn: () => Promise<T>,
-    options?: PromiseExplorationOptions & { readonly trace?: boolean },
+    options?: PromiseExplorationOptions & { readonly trace?: boolean; readonly replay?: readonly number[] },
   ): PromiseExplorationReport<T>
 
   // Portable continuations.
