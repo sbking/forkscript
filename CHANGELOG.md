@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## [0.2.0] - 2026-12-20
+
+- Rust Promise exploration now preserves active value labels across scheduler choices. Competing tasks and adversarial races no longer trigger an internal interpreter error.
 
 - Rust now reports a shared rejection once if any returned schedule still lacks a handler. A late handler clears only its own copy. Snapshots with pending schedule warnings use formats 12–15.
 

@@ -39,8 +39,8 @@ Inside a `.fork` file:
 ## Setup
 
 ```sh
-npm install forkscript@alpha
-npm install --save-dev @forkscript/content-mapper@alpha typescript@7.1.0-beta
+npm install forkscript@0.2.0
+npm install --save-dev @forkscript/content-mapper@0.2.0 typescript@7.1.0-beta
 ```
 
 Register the mapper in `tsconfig.json`, beside `compilerOptions`:

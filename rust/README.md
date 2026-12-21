@@ -12,14 +12,14 @@ The Rust VM is checked against ForkScript's TypeScript VM on a shared differenti
 
 ```toml
 [dependencies]
-forkscript = "0.2.0-alpha.1"
+forkscript = "0.2.0"
 ```
 
 The default features are `compiler`, `locale` and `preserve-order`. For JavaScript source without ICU4X's compiled CLDR tables, keep the compiler and JSON insertion order. You can supply a `LocaleProvider` through `Runtime::locale`.
 
 ```toml
 [dependencies]
-forkscript = { version = "0.2.0-alpha.1", default-features = false, features = ["compiler", "preserve-order"] }
+forkscript = { version = "0.2.0", default-features = false, features = ["compiler", "preserve-order"] }
 ```
 
 Disabling all defaults gives a bytecode-only reader for `CompiledModule::from_bytes` and `LiveSession::start_boot_only`. Generate full or stripped PSBC with the matching compiler build. The Rust compiler accepts JavaScript. Hosts must erase TypeScript before passing it to this crate.

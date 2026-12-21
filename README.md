@@ -88,20 +88,20 @@ const result = await runtime.run(({ Fx }, bug) => {
 
 ```sh
 # TypeScript / JavaScript (Node >= 24, Bun >= 1.4, or modern browsers; 1 dep: acorn)
-npm install forkscript@alpha
-bun add forkscript@alpha
+npm install forkscript@0.2.0
+bun add forkscript@0.2.0
 
 # Optional: Effect TS host bridge (forkscript/effect)
-npm install forkscript@alpha effect
+npm install forkscript@0.2.0 effect
 
 # Optional: typechecked .fork guest files (TypeScript 7.1)
-npm install --save-dev @forkscript/content-mapper@alpha
+npm install --save-dev @forkscript/content-mapper@0.2.0
 ```
 
 ```toml
 # Pure Rust embeddable VM (no Node, Bun, or external JS engine; supports wasm32)
 [dependencies]
-forkscript = "0.2.0-alpha.1"
+forkscript = "0.2.0"
 ```
 
 Both engines run JavaScript; the TypeScript engine also parses erasable TypeScript directly (including in browsers) while preserving source text for stack traces and `Function.prototype.toString`.
@@ -320,7 +320,8 @@ const total = runtime.run((_fx, skus) => {
 const program = Effect.provideService(total, Prices, {
   of: (sku) => Effect.succeed(sku === "apple" ? 10 : 20),
 })
-// Effect.runPromise(program) → { ok: true, value: 30, metadata: null }
+const result = await Effect.runPromise(program)
+// { ok: true, value: 30, metadata: null }
 ```
 
 ---
