@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "@forkscript/alchemy",
+  "version": "0.2.0",
+  "description": "Forkable ForkScript workflows, sessions and Code Mode for Alchemy",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sbking/forkscript.git",
+    "directory": "packages/alchemy"
+  },
+  "sideEffects": false,
+  "engines": { "node": ">=24", "bun": ">=1.4" },
+  "publishConfig": { "access": "public" },
+  "files": ["dist", "README.md"],
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./ai": { "types": "./dist/ai/index.d.ts", "default": "./dist/ai/index.js" },
+    "./aws": { "types": "./dist/aws/index.d.ts", "default": "./dist/aws/index.js" },
+    "./cloudflare": { "types": "./dist/cloudflare/index.d.ts", "default": "./dist/cloudflare/index.js" },
+    "./sql": { "types": "./dist/sql/index.d.ts", "default": "./dist/sql/index.js" },
+    "./testing": { "types": "./dist/testing/index.d.ts", "default": "./dist/testing/index.js" },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test ./test/*.test.ts",
+    "e2e": "bun run script/e2e.ts"
+  },
+  "peerDependencies": {
+    "forkscript": ">=0.2.0",
+    "effect": "~4.2.0",
+    "alchemy": "^2.0.0-beta.88",
+    "@alchemy.run/ai": "^2.0.0-beta.88",
+    "@alchemy.run/aws": "^2.0.0-beta.88",
+    "@alchemy.run/cloudflare": "^2.0.0-beta.88",
+    "@alchemy.run/sql": "^2.0.0-beta.88",
+    "@cloudflare/workers-types": "^5.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@alchemy.run/ai": { "optional": true },
+    "@alchemy.run/aws": { "optional": true },
+    "@alchemy.run/cloudflare": { "optional": true },
+    "@alchemy.run/sql": { "optional": true },
+    "@cloudflare/workers-types": { "optional": true }
+  },
+  "overrides": { "effect": "4.2.1" },
+  "devDependencies": {
+    "forkscript": "file:../..",
+    "effect": "4.2.1",
+    "alchemy": "2.0.0-beta.88",
+    "@alchemy.run/ai": "2.0.0-beta.88",
+    "@alchemy.run/aws": "2.0.0-beta.88",
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@alchemy.run/sql": "2.0.0-beta.88",
+    "@cloudflare/workers-types": "^5.0.0"
+  }
+}

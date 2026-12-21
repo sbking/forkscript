@@ -113,6 +113,7 @@ export const runRestoredHostContinuation = async <R>(
       timeoutMs: setup.limits.timeoutMs ?? saw.limits.timeoutMs ?? undefined,
       maxOutputBytes: setup.limits.maxOutputBytes ?? saw.limits.maxOutputBytes ?? undefined,
       maxValueDepth: setup.limits.maxValueDepth ?? saw.limits.maxValueDepth,
+      maxLiveObjects: setup.limits.maxLiveObjects ?? saw.limits.maxLiveObjects ?? undefined,
     },
   }
   const run: Run = { id: saw.runId, metadata: saw.metadata }

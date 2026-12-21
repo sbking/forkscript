@@ -1,2 +1,4 @@
 [test]
 preload = ["./test/preload.ts"]
+# Alchemy installs its optional provider peers separately. Run its suite from packages/alchemy.
+pathIgnorePatterns = ["packages/alchemy/**"]

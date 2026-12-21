@@ -59,6 +59,20 @@ it("limits live objects, leaving unreachable allocations and aliases out of the 
   for (const n of [0, -1, 1.5, NaN, Infinity, 2 ** 32]) expect(() => make(n)).toThrow(RangeError)
 })
 
+it("enforces the captured live object budget when resumeContinuation restores a host effect", async () => {
+  const continuationKey = "live-object-test"
+  let saved: Uint8Array | undefined
+  const source = Runtime.make({
+    continuationKey, limits: { maxLiveObjects: 100 },
+    fx: () => ({ pause: Host.fx((_, k) => { saved = k.toBytes(); return null }) }),
+  })
+  await source.execute('Fx.perform("pause"); const keep = []; for (let i=0; i<1000; i++) keep.push({i}); return keep.length')
+  if (!saved) throw new Error("Expected a captured host continuation")
+  expect(await Runtime.make({ continuationKey }).resumeContinuation(saved, null)).toMatchObject({
+    ok: false, error: { kind: "ObjectLimitExceeded", message: expect.stringContaining("100") },
+  })
+})
+
 it("keeps the saved live object limit when a host delivers a large graph on resume", async () => {
   const ready = Promise.withResolvers<void>()
   const make = (pause: boolean) => Runtime.make({
