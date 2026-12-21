@@ -221,9 +221,12 @@ pub fn roots_non_code(vm: &Vm, guards: bool, visit: &mut impl FnMut(Ref)) {
     if let Some(p) = h.promise_like {
         t.id(p);
     }
-    for (p, v) in &h.unhandled {
+    for (p, v, marker) in &h.unhandled {
         t.id(*p);
         t.val(v);
+        if let Some(id) = marker {
+            t.id(*id);
+        }
     }
     t.vals(h.modules_loaded.values());
     t.vals(h.namespaces.values());

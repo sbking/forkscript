@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Rust now reports a shared rejection once if any returned schedule still lacks a handler. A late handler clears only its own copy. Snapshots with pending schedule warnings use formats 12–15.
+
 - Both VMs now track rejected promises within each delimited schedule. Adopting or awaiting a rejection after a fork clears its warning. Discarded reports release their pending promises.
 - TypeScript now preserves Promise combinator state when an iterator performs an effect before or between yields or during cleanup. The snapshot build ID changed. Resume earlier snapshots with their original build.
 

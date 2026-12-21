@@ -46,7 +46,7 @@ const DETERMINISTIC_FORMAT: u64 = 10;
 const LABELED_DETERMINISTIC_FORMAT: u64 = 11;
 
 fn snapshot_format(state: &J) -> Option<u64> {
-    match (
+    let base = match (
         state.get("labels").is_some(),
         state.get("mathState").is_some(),
     ) {
@@ -58,7 +58,13 @@ fn snapshot_format(state: &J) -> Option<u64> {
         (true, true) => Some(LABELED_DETERMINISTIC_FORMAT),
         #[cfg(not(feature = "labels"))]
         (true, _) => None,
-    }
+    }?;
+    // Formats 12–15 extend the corresponding 8–11 only while a published
+    // rejection carries a shared marker. Older readers would lose that identity.
+    let marked = state["host"]["unhandled"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|row| row.get(2).is_some()));
+    Some(if marked { base + 4 } else { base })
 }
 
 /// A run's saved state: plain JSON, with a `header` that says where it can resume. A state changed since it was saved
@@ -1423,7 +1429,10 @@ impl Enc<'_> {
             "unhandled": h
                 .unhandled
                 .iter()
-                .map(|(p, v)| json!([p, self.val(v)]))
+                .map(|(p, v, marker)| match marker {
+                    Some(id) => json!([p, self.val(v), id]),
+                    None => json!([p, self.val(v)]),
+                })
                 .collect::<Vec<_>>(),
             "modules": modules
                 .iter()
@@ -5728,7 +5737,10 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
     vm.host.promise_like = dec.opt_id(field(j, "promiseLike")?)?;
     vm.host.unhandled = field_list(j, "unhandled")?
         .iter()
-        .map(|u| Ok((dec.id(at(u, 0)?)?, dec.val(at(u, 1)?)?)))
+        .map(|u| {
+            let marker = u.get(2).map(|id| dec.id(id)).transpose()?;
+            Ok((dec.id(at(u, 0)?)?, dec.val(at(u, 1)?)?, marker))
+        })
         .collect::<R<_>>()?;
     vm.host.modules_loaded.clear();
     for m in field_list(j, "modules")? {

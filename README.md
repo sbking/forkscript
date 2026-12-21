@@ -253,7 +253,7 @@ const result = await runtime.run(({ Fx }) => {
 // { ok: true, value: { interleavings: 20, balances: [110, 125, 135] }, metadata: null }
 ```
 
-The adversarial search tries 20 schedules. FIFO alone already catches a lost update here, returning `125` because both deposits read `100` before either writes. Use `Fx.explorePromisesReport(fn, { trace: true })` for the job indices and source locations, plus a truncation flag. If a schedule rejects, the report sets `outcome.rejected` to `true` and stores the reason in `outcome.value`. The report handles that rejection. Unrelated rejections still produce warnings, including those left unhandled inside a schedule. Pass `replay: outcome.schedule` with the same order to run a single path. See the [runtime reference](docs/reference.md#promise-schedules-and-replay) for replay settings and limits.
+The adversarial search tries 20 schedules. FIFO alone already catches a lost update here, returning `125` because both deposits read `100` before either writes. Use `Fx.explorePromisesReport(fn, { trace: true })` for the job indices and source locations, plus a truncation flag. If a schedule rejects, the report sets `outcome.rejected` to `true` and stores the reason in `outcome.value`. The report handles that rejection. Unrelated rejections still produce warnings, including those left unhandled inside a schedule. A rejection shared by several schedules warns once if any copy remains unhandled. Pass `replay: outcome.schedule` with the same order to run a single path. See the [runtime reference](docs/reference.md#promise-schedules-and-replay) for replay settings and limits.
 
 ---
 

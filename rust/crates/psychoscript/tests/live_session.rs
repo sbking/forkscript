@@ -1074,6 +1074,25 @@ fn for_each_own_rechecks_own_enumerability_after_getter_mutation() {
 }
 
 #[test]
+fn draining_published_sibling_rejections_after_gc() {
+    let source = include_str!("../../../../test/fixtures/sibling-rejections.js");
+    for (handlers, count) in [1, 1, 1, 0].into_iter().enumerate() {
+        let mut session = Runtime::make()
+            .live_session("undefined", &ProgramOptions::new())
+            .unwrap();
+        let code = format!("const handlers = {handlers}\n{source}");
+        session
+            .enter(|ctx| {
+                ctx.eval_module(&code, "siblings.js").unwrap();
+            })
+            .unwrap();
+        session.collect_garbage();
+        assert_eq!(session.take_unhandled_rejections().len(), count);
+        assert!(session.take_unhandled_rejections().is_empty());
+    }
+}
+
+#[test]
 fn take_logs_and_take_unhandled_rejections_drain_and_release_gc_roots() {
     let rt = Runtime::make();
     let mut session = rt

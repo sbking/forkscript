@@ -1159,11 +1159,11 @@ fn warnings(vm: &mut Vm, code: &str) -> Vec<Diagnostic> {
             host::settle(vm, p, s);
         }
     }
-    let mut unhandled = std::mem::take(&mut vm.host.unhandled);
-    unhandled.sort_by_key(|(p, _)| *p);
+    let mut unhandled = host::take_unhandled(vm);
+    unhandled.sort_by_key(|(p, _, _)| *p);
     unhandled
         .into_iter()
-        .map(|(p, reason)| {
+        .map(|(p, reason, _)| {
             // Where its reason was thrown, as the promise keeps it.
             vm.thrown = match &vm.heap[p as usize].kind {
                 Kind::Promise(d) => d.thrown.as_ref().map(|t| Box::new((reason, (**t).clone()))),

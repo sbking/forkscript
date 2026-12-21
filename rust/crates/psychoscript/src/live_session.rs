@@ -1126,10 +1126,9 @@ impl LiveSession {
     /// long-lived render loops so rejected promises and their reasons can be collected.
     pub fn take_unhandled_rejections(&mut self) -> Vec<String> {
         let vm = self.vm_mut();
-        let unhandled = std::mem::take(&mut vm.host.unhandled);
-        unhandled
+        crate::host::take_unhandled(vm)
             .into_iter()
-            .map(|(_, reason)| crate::session::format_val_readonly(vm, reason))
+            .map(|(_, reason, _)| crate::session::format_val_readonly(vm, reason))
             .collect()
     }
 

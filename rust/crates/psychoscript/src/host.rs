@@ -397,8 +397,9 @@ pub struct RunHost {
     /// Moving long stretches of compute to a worker thread, for a run driven as a future. Boxed: the VM's hot fields
     /// sit after this struct, and a few more bytes here measurably slow its dispatch loop.
     pub(crate) offload: Option<Box<crate::offload::Offload>>,
-    /// Rejected promises nothing handled yet, with their reasons, for the run's warnings.
-    pub unhandled: Vec<(Id, Value)>,
+    /// Promise, reason, and (for delimited shots) the shared warning marker.
+    /// Each promise remains independently retractable until the host drains warnings.
+    pub unhandled: Vec<(Id, Value, Option<Id>)>,
     pub(crate) modules_loaded: FxHashMap<String, Value>,
     pub(crate) namespaces: FxHashMap<String, Value>,
     /// The host namespaces among the globals, by the label of the global they are, with where they are.
@@ -926,7 +927,7 @@ pub fn unhandled(vm: &mut Vm, p: Id, reason: Value) {
         if let Some(sched) = vm.active_delimited() {
             crate::effects::track_delimited_rejection(vm, sched, p);
         } else {
-            vm.host.unhandled.push((p, reason));
+            vm.host.unhandled.push((p, reason, None));
         }
     }
 }
@@ -938,8 +939,26 @@ pub fn handled(vm: &mut Vm, p: Id) {
         crate::effects::handle_delimited_rejection(vm, p);
     }
     if !vm.host.unhandled.is_empty() {
-        vm.host.unhandled.retain(|(q, _)| *q != p);
+        vm.host.unhandled.retain(|(q, _, _)| *q != p);
     }
+}
+
+/// Consume one warning per rejection, even if multiple published copies remain.
+/// Ordinary rejections have no marker and are always distinct.
+pub(crate) fn take_unhandled(vm: &mut Vm) -> Vec<(Id, Value, Option<Id>)> {
+    let mut pending = std::mem::take(&mut vm.host.unhandled);
+    pending.retain(|(_, _, marker)| {
+        if let Some(id) = marker
+            && let Kind::SharedCell(seen) = &mut vm.heap[*id as usize].kind
+        {
+            if matches!(seen, Value::Bool(true)) {
+                return false;
+            }
+            *seen = Value::Bool(true);
+        }
+        true
+    });
+    pending
 }
 
 /// Stops the run at once: it ends interrupted, and calls still running are interrupted with it.

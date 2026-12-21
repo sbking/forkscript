@@ -346,6 +346,7 @@ Math.floor)` is `"3"`). A detached method loses its receiver, as in JS: `values.
 
 - [x] Competing `Fx.enqueueTask` arrivals, direct schedule replay and per-outcome deterministic random cursors.
 - [x] Each delimited schedule tracks its own unhandled rejections, including across adoption and nested exploration.
+      A rejection copied across schedules produces one warning unless every copy is handled.
 - [x] Multi-shot continuations preserve Promise combinator state when a synchronous iterator performs an effect during iteration or cleanup.
 - [x] Per-schedule rejections in Promise reports and replay, with direct calls still throwing.
 - [x] FIFO delimited Promise exploration, opt-in adversarial ready-job selection and per-dispatch source coordinates via `Fx.explorePromisesReport(fn, { trace: true })`.

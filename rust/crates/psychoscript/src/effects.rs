@@ -1843,13 +1843,7 @@ fn close_delimited(vm: &mut Vm, sched: Id) {
             } else if let Kind::Promise(data) = &vm.heap[p as usize].kind
                 && let PromiseState::Rejected(reason) = data.reactions
             {
-                let reason = reason.get();
-                if let Kind::SharedCell(seen @ Value::Bool(false)) =
-                    &mut vm.heap[flag as usize].kind
-                {
-                    *seen = Value::Bool(true);
-                    vm.host.unhandled.push((p, reason));
-                }
+                vm.host.unhandled.push((p, reason.get(), Some(flag)));
             }
         }
     }

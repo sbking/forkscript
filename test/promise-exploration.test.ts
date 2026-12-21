@@ -289,3 +289,15 @@ it("keeps genuine outer and inner warnings and forgets late-handled rejections",
     expect.stringContaining("Error: outside"), expect.stringContaining("Error: inside"),
   ])
 })
+
+it("warns once until every published sibling has a rejection handler", async () => {
+  const source = readFileSync(new URL("fixtures/sibling-rejections.js", import.meta.url), "utf8")
+  for (const [handlers, count] of [1, 1, 1, 0].entries()) {
+    const result = await Runtime.make().execute(`const handlers = ${handlers}\n${source}`)
+    expect(result).toMatchObject({ ok: true, value: [2, true] })
+    if (result.ok) {
+      expect(result.warnings ?? []).toHaveLength(count)
+      if (count) expect(result.warnings?.[0].message).toContain("shared")
+    }
+  }
+})

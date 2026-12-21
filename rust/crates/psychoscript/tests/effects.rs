@@ -4352,3 +4352,16 @@ fn delimited_warnings_follow_the_observing_shot() {
     assert!(out.warnings[0].message_lossy().contains("outer"));
     assert!(out.warnings[1].message_lossy().contains("inner"));
 }
+
+#[test]
+fn late_handlers_retract_only_their_own_sibling_rejection() {
+    let source = include_str!("../../../../test/fixtures/sibling-rejections.js");
+    for (handlers, count) in [1, 1, 1, 0].into_iter().enumerate() {
+        let out = Runtime::make().execute(&format!("const handlers = {handlers}\n{source}"));
+        assert_eq!(out.json().unwrap(), json!([2, true]));
+        assert_eq!(out.warnings.len(), count, "handler mask {handlers}");
+        if count > 0 {
+            assert!(out.warnings[0].message_lossy().contains("shared"));
+        }
+    }
+}

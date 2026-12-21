@@ -224,6 +224,26 @@ const OTHER_GLOBALS: &str =
     "This state was saved by a runtime with other host globals; resume it with the same ones.";
 
 #[test]
+fn published_rejection_markers_survive_suspend_and_late_handling() {
+    let source = include_str!("../../../../test/fixtures/sibling-rejections.js");
+    let source = source.replace("// Before late handlers", &format!("await step(1)\n{BUSY}"));
+    for handlers in [0, 1, 3] {
+        let code = format!("const handlers = {handlers}\n{source}");
+        let gate = Gate::default();
+        let rt = stepping(&gate);
+        let (outcome, _) = background(rt.program(&code, &ProgramOptions::new()), |s| {
+            gate.entered(1);
+            suspend_soon(&s, &gate, None)
+        });
+        let state = suspended(outcome).state;
+        assert_eq!(state.0["format"], json!(12));
+        let result = done(fresh().resume(&state).unwrap().run_resumable().unwrap());
+        assert_eq!(result.result.unwrap(), json!([2, true]));
+        assert_eq!(result.warnings.len(), usize::from(handlers != 3));
+    }
+}
+
+#[test]
 fn a_run_suspended_between_calls_resumes_from_state_and_from_bytes() {
     let code = format!(
         r#"const log = ["before"]
