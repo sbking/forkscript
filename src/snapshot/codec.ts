@@ -59,7 +59,7 @@ import { nodeId } from "../runtime/source.js"
 import { Convert, Interruption, Invoke, Prefetch } from "../runtime/signals.js"
 import { deleted, OrderedTable } from "../runtime/table.js"
 import { AsyncFromSyncIterator } from "../generators.js"
-import { HostCall, Resolving } from "../scheduler.js"
+import { Combination, HostCall, Resolving } from "../scheduler.js"
 import { BufferObj } from "../stdlib/buffer.js"
 import { TextDecoderObj } from "../stdlib/bytes.js"
 
@@ -382,6 +382,7 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
       call.holdsFunctions = false
     },
   },
+  { name: "Combination", ctor: Combination, fields: ["name", "made", "values", "reasons", "remaining"] },
   { name: "Resolving", ctor: Resolving, fields: ["done", "scheduler", "promise", "site"] },
   { name: "Throw", ctor: Throw, fields: ["value", "node", "trace"], reset: checkLocated },
   {

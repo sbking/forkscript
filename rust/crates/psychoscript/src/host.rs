@@ -923,13 +923,20 @@ pub enum Start {
 /// A promise was rejected with nothing to handle it: a warning, unless something handles it before the run ends.
 pub fn unhandled(vm: &mut Vm, p: Id, reason: Value) {
     if vm.fatal.is_none() {
-        vm.host.unhandled.push((p, reason));
+        if let Some(sched) = vm.active_delimited() {
+            crate::effects::track_delimited_rejection(vm, sched, p);
+        } else {
+            vm.host.unhandled.push((p, reason));
+        }
     }
 }
 
 /// A reaction was attached to a rejected promise, so its rejection is handled after all.
 #[inline]
 pub fn handled(vm: &mut Vm, p: Id) {
+    if vm.delimited.is_some() {
+        crate::effects::handle_delimited_rejection(vm, p);
+    }
     if !vm.host.unhandled.is_empty() {
         vm.host.unhandled.retain(|(q, _)| *q != p);
     }

@@ -24,7 +24,7 @@ import { builtinCursor, isThenable } from "./runtime/operations.js"
 import { adoptThenable, capability, finishCombination, react } from "./runtime/promises.js"
 import { describeValue, typeofValue } from "./runtime/references.js"
 import { abrupt, type Completion, Interruption, Invoke, MAX_CALL_DEPTH, normal } from "./runtime/signals.js"
-import { type Combination, type Job, type Reaction, Resolving } from "./scheduler.js"
+import { Combination, type Job, type Reaction, Resolving } from "./scheduler.js"
 import { internalCode, VmIntrinsic } from "./prelude/internal.js"
 import { CodeFlags } from "./opcodes.js"
 import {
@@ -97,6 +97,17 @@ export type Parked = {
   readonly tag?: number
 }
 
+// Main-queue rejections retain their promise identity. For a closed scope
+// keep only its id, so a late handler can still retract the warning without
+// keeping the discarded shot and its rejection payload alive.
+type WarningKey = PromiseObj | number
+const warningId = (key: WarningKey) => typeof key === "number" ? key : key.id
+
+// Branch copies of a rejection share one immutable diagnostic. Report it
+// once if any completed schedule left it unhandled.
+const orderedWarnings = (entries: Array<readonly [WarningKey, Diagnostic]>): Diagnostic[] =>
+  [...new Set(entries.sort(([a], [b]) => warningId(a) - warningId(b)).map(([, diagnostic]) => diagnostic))]
+
 export class VmScheduler {
   intrinsicThen: Callable | undefined
   readonly parked = new Map<Frame, Parked>()
@@ -124,8 +135,8 @@ export class VmScheduler {
   }
 
   nextID = 0
-  readonly unhandled = new Map<PromiseObj, Diagnostic>()
-  readonly unhandledTags = new Map<PromiseObj, number>()
+  readonly unhandled = new Map<WarningKey, Diagnostic>()
+  readonly unhandledTags = new Map<WarningKey, number>()
   /** Active delimited sub-scheduler when running inside `Fx.runDelimited(...)`. */
   activeDelimited: DelimitedSchedulerObj | undefined = undefined
 
@@ -147,9 +158,31 @@ export class VmScheduler {
   markHandled(promise: PromiseObj): void {
     promise.handled = true
     if (promise.state === "rejected") {
-      this.unhandled.delete(promise)
-      this.unhandledTags.delete(promise)
+      for (let scope = this.activeDelimited; scope; scope = scope.prevDelimited) {
+        if (scope.unhandled.delete(promise)) return
+      }
+      const key = this.unhandled.has(promise) ? promise : promise.id
+      this.unhandled.delete(key)
+      this.unhandledTags.delete(key)
     }
+  }
+
+  private warn(id: WarningKey, diagnostic: Diagnostic): void {
+    this.unhandled.set(id, diagnostic)
+    if (this.vm.activeTag !== undefined) this.unhandledTags.set(id, this.vm.activeTag)
+  }
+
+  closeDelimited(scope: DelimitedSchedulerObj): void {
+    scope.active = false
+    if (this.activeDelimited === scope) this.activeDelimited = scope.prevDelimited
+    // Only unresolved diagnostics leave a completed shot. In particular the
+    // original scheduler captured by a fork never contributes warnings.
+    const outer = this.runningDelimited()
+    for (const [promise, diagnostic] of scope.unhandled) {
+      if (outer) outer.unhandled.set(promise, diagnostic)
+      else this.warn(promise.id, diagnostic)
+    }
+    scope.unhandled.clear()
   }
 
   then(promise: PromiseObj, reaction: Reaction): void {
@@ -242,11 +275,13 @@ export class VmScheduler {
     promise.reactions = []
     if (!completion.ok && !promise.handled && !(completion.error instanceof Interruption)) {
       const failure = normalizeError(completion.error)
-      this.unhandled.set(promise, {
+      const diagnostic = {
         ...failure,
         message: `Unhandled rejection from an un-awaited promise: ${failure.message}`,
-      })
-      if (this.vm.activeTag !== undefined) this.unhandledTags.set(promise, this.vm.activeTag)
+      }
+      const scope = this.runningDelimited()
+      if (scope) scope.unhandled.set(promise, diagnostic)
+      else this.warn(promise, diagnostic)
     }
     for (const reaction of reactions) {
       this.queueReaction(reaction, completion)
@@ -299,7 +334,7 @@ export class VmScheduler {
   }
 
   diagnosticsFor(tag: number): Array<Diagnostic> {
-    const matched: Array<readonly [PromiseObj, Diagnostic]> = []
+    const matched: Array<readonly [WarningKey, Diagnostic]> = []
     for (const [promise, diagnostic] of this.unhandled) {
       if (this.unhandledTags.get(promise) !== tag) continue
       matched.push([promise, diagnostic])
@@ -308,7 +343,7 @@ export class VmScheduler {
       this.unhandled.delete(promise)
       this.unhandledTags.delete(promise)
     }
-    return matched.sort(([left], [right]) => left.id - right.id).map(([, diagnostic]) => diagnostic)
+    return orderedWarnings(matched)
   }
 
   cancelTag(tag: number): void {
@@ -345,7 +380,7 @@ export class VmScheduler {
   }
 
   diagnostics(): Array<Diagnostic> {
-    return [...this.unhandled].sort(([left], [right]) => left.id - right.id).map(([, diagnostic]) => diagnostic)
+    return orderedWarnings([...this.unhandled])
   }
 
   beginJob(job: Job): void {
@@ -583,8 +618,7 @@ export const registerAsyncIntrinsics = (map: Map<string, unknown>, vm: Vm): void
     }
     const top = vm.frames[vm.frames.length - 1]!
     const made = top.target as Resolving
-    const comb: Combination = { name, made, values: [], reasons: [], remaining: 1 }
-    return comb as unknown as Value
+    return new Combination(name, made) as unknown as Value
   })
 
   add("$CombineAdd", ([combVal, item]) => {

@@ -1770,6 +1770,54 @@ fn abort_deferred_reject(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) 
 
 // ---------- delimited scheduler & promise exploration ----------
 
+// Like the task list, this private map is part of the scheduler's heap graph.
+// Relocation rewrites keys to the very promises the shot's jobs will observe.
+// Only a completed shot may publish a warning. Sibling copies share a flag
+// so one rejection before a fork is reported at most once.
+fn rejection_map(vm: &mut Vm, sched: Id) -> Option<Id> {
+    let key = vm.atoms.intern_static("unhandled");
+    vm.heap[sched as usize]
+        .props
+        .get(key, &vm.heap.shapes)?
+        .as_obj()
+}
+
+fn track_rejection(vm: &mut Vm, sched: Id, promise: Id, marker: Value) {
+    let id = rejection_map(vm, sched).unwrap_or_else(|| {
+        let map = vm.alloc(Obj::new(None, Kind::Map(Box::default())));
+        let key = vm.atoms.intern_static("unhandled");
+        vm.define_hidden(sched, key, Value::Obj(map));
+        map
+    });
+    if let Kind::Map(map) = &mut vm.heap[id as usize].kind {
+        map.set(MapKey::Obj(promise), Value::Obj(promise), marker);
+    }
+}
+
+pub(crate) fn track_delimited_rejection(vm: &mut Vm, sched: Id, promise: Id) {
+    let marker = vm.alloc(Obj::new(None, Kind::SharedCell(Value::Bool(false))));
+    track_rejection(vm, sched, promise, Value::Obj(marker));
+}
+
+pub(crate) fn handle_delimited_rejection(vm: &mut Vm, promise: Id) {
+    let mut current = vm.delimited;
+    // A nested computation can observe an enclosing scheduler's promise.
+    // Bound the walk as in Vm::open_scheduler.
+    for _ in 0..4096 {
+        let Some(id) = current else { break };
+        let Kind::DelimitedScheduler(s) = &vm.heap[id as usize].kind else {
+            break;
+        };
+        current = s.prev;
+        if let Some(map) = rejection_map(vm, id)
+            && let Kind::Map(records) = &mut vm.heap[map as usize].kind
+            && records.delete(MapKey::Obj(promise))
+        {
+            return;
+        }
+    }
+}
+
 fn close_delimited(vm: &mut Vm, sched: Id) {
     let prev = match &mut vm.heap[sched as usize].kind {
         Kind::DelimitedScheduler(s) => {
@@ -1780,6 +1828,30 @@ fn close_delimited(vm: &mut Vm, sched: Id) {
     };
     if vm.delimited == Some(sched) {
         vm.delimited = prev;
+    }
+    if let Some(id) = rejection_map(vm, sched)
+        && let Kind::Map(records) = &mut vm.heap[id as usize].kind
+    {
+        let records = std::mem::take(records);
+        let outer = vm.active_delimited();
+        for (promise, marker) in records.iter() {
+            let (Value::Obj(p), Value::Obj(flag)) = (promise, marker) else {
+                continue;
+            };
+            if let Some(parent) = outer {
+                track_rejection(vm, parent, p, marker);
+            } else if let Kind::Promise(data) = &vm.heap[p as usize].kind
+                && let PromiseState::Rejected(reason) = data.reactions
+            {
+                let reason = reason.get();
+                if let Kind::SharedCell(seen @ Value::Bool(false)) =
+                    &mut vm.heap[flag as usize].kind
+                {
+                    *seen = Value::Bool(true);
+                    vm.host.unhandled.push((p, reason));
+                }
+            }
+        }
     }
 }
 
@@ -2039,19 +2111,18 @@ fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
                             vm.range_error("Invalid replay microtask schedule: unused picks.")
                         );
                     }
-                    close_delimited(vm, sched);
                     let promise = fr.get(vm, DR_PROMISE);
+                    if let Some(pid) = vm.as_promise(&promise) {
+                        crate::host::handled(vm, pid);
+                    }
+                    close_delimited(vm, sched);
                     let steps = fr.get(vm, DR_STEPS);
                     let (value, rejected) = if let Some(pid) = vm.as_promise(&promise)
                         && let Kind::Promise(p) = &vm.heap[pid as usize].kind
                     {
                         match &p.reactions {
                             PromiseState::Fulfilled(v) => (v.get(), false),
-                            PromiseState::Rejected(e) => {
-                                let reason = e.get();
-                                crate::host::handled(vm, pid);
-                                (reason, true)
-                            }
+                            PromiseState::Rejected(e) => (e.get(), true),
                             _ => {
                                 let proto = vm.realm.error_proto;
                                 return Err(vm.make_error(

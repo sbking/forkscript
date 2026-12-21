@@ -789,6 +789,13 @@ impl Cloner {
                 .get_at(i, &vm.heap.shapes)
                 .expect("valid property index")
                 .slot();
+            // The scheduler's private task list and rejection map are control
+            // state even in a handler which shares ordinary guest objects.
+            if matches!(o.kind, Kind::DelimitedScheduler(_))
+                && let Some(id) = slot.obj()
+            {
+                self.own.insert(id);
+            }
             let remapped = self.slot(vm, slot)?;
             o.props.set_slot_at(i, remapped, &vm.heap.shapes);
         }

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Both VMs now track rejected promises within each delimited schedule. Adopting or awaiting a rejection after a fork clears its warning. Discarded reports release their pending promises.
+- TypeScript now preserves Promise combinator state when an iterator performs an effect before or between yields or during cleanup. The snapshot build ID changed. Resume earlier snapshots with their original build.
+
 - Replay one path with `Fx.explorePromisesReport(fn, { order, replay: schedule, trace: true })`. Use `Fx.enqueueTask(label, callback)` to explore arrivals at microtask checkpoints. Deterministic outcomes carry a restorable random cursor.
 - Promise reports keep rejected schedules alongside fulfilled ones. Read the reason from `value` when `rejected` is true. Both VMs now dispatch reactions for pending losers of `race`, `all` and `any`. Re-record schedules that depended on skipped jobs.
 - TypeScript Promise reports now isolate mutable rejection reasons per schedule. Discarding a report releases the returned rejection and its pending promises without an unhandled-rejection warning.

@@ -200,3 +200,92 @@ it("observes only the returned promise, including when it rejects after a fork",
   expect(result.warnings).toHaveLength(1)
   expect(result.warnings?.[0].message).toContain("Unhandled rejection from an un-awaited promise: Error: outside")
 })
+
+it("forks all four combinators before the first item, after it and in return cleanup", async () => {
+  const source = readFileSync(new URL("fixtures/combinator-forks.js", import.meta.url), "utf8")
+  const fulfilled = (value: number) => ({ status: "fulfilled", value })
+  const all = [[[1, 3], 3], [[1, 5], 5]]
+  const single = [[1, 3], [1, 5]]
+  const settled = [[[fulfilled(1), fulfilled(3)], 3], [[fulfilled(1), fulfilled(5)], 5]]
+  expect(await Runtime.make().execute(source)).toMatchObject({
+    ok: true,
+    value: [
+      [[[3], [5]], all, all],
+      [[3, 5], single, single],
+      [[3, 5], single, single],
+      [[[fulfilled(3)], [fulfilled(5)]], settled, settled],
+    ],
+  })
+})
+
+it("clones the constructor field initializer with its captured cells", async () => {
+  const result = await Runtime.make().execute(`
+    const Fork = Fx.op("fork")
+    return Fx.handle(() => {
+      let count = 0
+      class Item { value = ++count }
+      Fx.perform(Fork)
+      return [new Item().value, count]
+    }, { [Fork](_, k) { return [k.resume(), k.resume()] } })
+  `)
+  expect(result).toMatchObject({ ok: true, value: [[1, 1], [1, 1]] })
+})
+
+const adoption = `Fx.explorePromisesReport(async () => {
+  Promise.resolve().then(() => 0)
+  return Promise.reject(Array.from({ length: 2000 }, () => new Promise(() => {})))
+}, { order: "adversarial" })`
+const deferred = `Fx.explorePromisesReport(async () => {
+  const rejected = Promise.reject(Array.from({ length: 3400 }, () => new Promise(() => {})))
+  await new Promise(resolve => {
+    Fx.enqueueTask("first", resolve)
+    Fx.enqueueTask("second", resolve)
+  })
+  return await rejected
+})`
+
+for (const [name, code] of [
+  ["adopted", adoption],
+  ["nested adopted", `Fx.explorePromisesReport(async () => { ${adoption} })`],
+  ["awaited after competing arrivals", deferred],
+] as const) {
+  it(`releases discarded ${name} rejections without warnings`, async () => {
+    const result = await Runtime.make().execute(`
+      function discard() { ${code} }
+      discard()
+      const live = []
+      try { while (live.length <= 10000) live.push(new Promise(() => {})) }
+      catch (e) { return [live.length, e.name] }
+    `)
+    expect(result).toMatchObject({ ok: true, value: [10000, "RangeError"] })
+    if (result.ok) expect(result.warnings).toBeUndefined()
+  })
+}
+
+it("still charges both retained rejection payloads against the live limit", async () => {
+  const result = await Runtime.make().execute(`
+    const report = ${deferred}
+    const live = []
+    try { while (live.length <= 10000) live.push(new Promise(() => {})) }
+    catch (e) { return [report.outcomes.map(o => o.value.length), live.length, e.name] }
+  `)
+  expect(result).toMatchObject({ ok: true, value: [[3400, 3400], 3200, "RangeError"] })
+  if (result.ok) expect(result.warnings).toBeUndefined()
+})
+
+it("keeps genuine outer and inner warnings and forgets late-handled rejections", async () => {
+  const result = await Runtime.make().execute(`
+    Promise.reject(Error("outside"))
+    Fx.explorePromisesReport(async () => {
+      Promise.reject(Error("inside"))
+      Fx.runDelimited(() => Promise.reject("caught").catch(() => 0))
+    })
+    const item = Fx.runDelimited(() => ({ bad: Promise.reject("caught after return") }))
+    item.bad.catch(() => 0)
+    return 1
+  `)
+  expect(result).toMatchObject({ ok: true, value: 1 })
+  if (result.ok) expect(result.warnings?.map(w => w.message)).toEqual([
+    expect.stringContaining("Error: outside"), expect.stringContaining("Error: inside"),
+  ])
+})

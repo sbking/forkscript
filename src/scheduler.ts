@@ -13,14 +13,15 @@ import type { DelimitedSchedulerObj, HandlerEnv } from "./effects.js"
 // queue and the work it waits on can be read (and saved) between `run()`s.
 
 /** What the member reactions of one `Promise.all`/`allSettled`/`race`/`any` share. */
-export type Combination = {
-  readonly name: "all" | "allSettled" | "race" | "any"
-  /** Settles the combinator's result. */
-  readonly made: Resolving
-  readonly values: Array<Value>
-  readonly reasons: Array<Value>
+export class Combination {
+  readonly values: Array<Value> = []
+  readonly reasons: Array<Value> = []
   /** Members still to settle, plus one until iteration ends. */
-  remaining: number
+  remaining = 1
+  constructor(
+    readonly name: "all" | "allSettled" | "race" | "any",
+    readonly made: Resolving,
+  ) {}
 }
 
 /**

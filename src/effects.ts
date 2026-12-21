@@ -1,10 +1,10 @@
 import { Code, type CodeJson, hashCodeUnit, unitFromJson, unitToJson, validateCodeUnit } from "./code.js"
 import { openSealed, seal, SEAL_OVERHEAD } from "./runtime/seal.js"
 import { chargeObject, setActiveWorld } from "./world.js"
-import { Cell, CodeFlags, EMPTY_CELLS, HOLE, Op } from "./opcodes.js"
+import { Cell, CodeFlags, EMPTY_CELLS, HOLE, Op, UnloadedCell } from "./opcodes.js"
 import { getInternalPrelude, internalCode, VmIntrinsic } from "./prelude/internal.js"
 import { compiledPrelude } from "./prelude/prelude.js"
-import { type AstNode, PendingThrow, rangeError, sourceLocation, Throw, typeError } from "./runtime/model.js"
+import { type AstNode, type Diagnostic, HostFailure, Lost, PendingThrow, rangeError, sourceLocation, Throw, typeError } from "./runtime/model.js"
 import type { Interpreter } from "./runtime/interpreter.js"
 import { createErrorValue } from "./runtime/intrinsics.js"
 import { fn, methods, native, receiver } from "./runtime/native.js"
@@ -18,6 +18,7 @@ import {
   BoundFn,
   Bytes,
   Callable,
+  ClassInfo,
   type Cursor,
   type CustomIterator,
   DateObj,
@@ -56,9 +57,9 @@ import {
 } from "./runtime/objects.js"
 import { materialize } from "./runtime/errors.js"
 import { capability } from "./runtime/promises.js"
-import { type Completion, Convert, type GeneratorRequest, Interruption, MAX_CALL_DEPTH, Prefetch, Push } from "./runtime/signals.js"
+import { type Completion, Convert, type GeneratorRequest, Interruption, Invoke, MAX_CALL_DEPTH, Prefetch, Push } from "./runtime/signals.js"
 import { deleted, OrderedTable } from "./runtime/table.js"
-import { type Combination, type Job, Resolving, type Reaction } from "./scheduler.js"
+import { Combination, type Job, Resolving, type Reaction } from "./scheduler.js"
 import {
   type ClassSpec,
   decode,
@@ -315,6 +316,8 @@ export class ResourceGuardObj extends Opaque {
 export class DelimitedSchedulerObj extends Opaque {
   override readonly tag = "DelimitedScheduler"
   readonly queue: Array<Job> = []
+  // Pending observations are control state, just like the jobs that may handle them.
+  readonly unhandled = new Map<PromiseObj, Diagnostic>()
   readonly tasks: Array<{ label: string; run: Callable }> = []
   active = true
   constructor(
@@ -726,6 +729,34 @@ export const cloneWorldGraph = (
       if (existing !== undefined) return existing as T
 
       if (val instanceof Frame) return cloneFrame(val) as unknown as T
+      // $vmCombine holds the record before there is even a first reaction.
+      if (val instanceof Combination) return cloneCombination(val) as T
+      if (val instanceof ClassInfo) {
+        const copy = new ClassInfo(val.derived)
+        memo.set(val, copy)
+        fill(() => Object.assign(copy, { fields: cloneValue(val.fields), errorBase: cloneValue(val.errorBase) }))
+        return copy as T
+      }
+      if (val instanceof VmInternalFn) {
+        const copy = new VmInternalFn(val.code)
+        memo.set(val, copy)
+        fill(() => Object.assign(copy, { boundArgs: cloneValue(val.boundArgs) }))
+        return copy as T
+      }
+      if (val instanceof Invoke) {
+        const copy = new Invoke(val.callable, val.thisValue, [], val.site)
+        memo.set(val, copy)
+        fill(() => Object.assign(copy, {
+          callable: cloneValue(val.callable), thisValue: cloneValue(val.thisValue), args: cloneValue(val.args),
+        }))
+        return copy as T
+      }
+      if (val instanceof HostFailure) {
+        const copy = new HostFailure(val.kind, val.message, val.suggestions)
+        memo.set(val, copy)
+        Object.assign(copy, { node: val.node, trace: val.trace })
+        return copy as T
+      }
       if (val instanceof Cell) {
         if (!inWorld(val.world)) return val
         const copy = new Cell(HOLE)
@@ -741,8 +772,7 @@ export const cloneWorldGraph = (
         copy.done = val.done
         copy.rawGen = val.rawGen
         memo.set(val, copy)
-        ;(copy as { iterator: Obj }).iterator = cloneValue(val.iterator)
-        ;(copy as { next: Value }).next = cloneValue(val.next)
+        fill(() => Object.assign(copy, { iterator: cloneValue(val.iterator), next: cloneValue(val.next) }))
         return copy as unknown as T
       }
       // Every copy below is in the memo before anything it holds is cloned (a cycle reaches the one copy), and what it
@@ -921,7 +951,11 @@ export const cloneWorldGraph = (
         })
         return copy as unknown as T
       }
-      return val
+      // These are immutable descriptors or stateless sentinels. All mutable
+      // records must have an explicit copy path, including frame-only values.
+      if (val instanceof VmIntrinsic || val instanceof Code || val instanceof Interruption ||
+          val instanceof HostNamespace || val instanceof Lost || val instanceof UnloadedCell) return val
+      throw typeError(`Cannot clone unsupported internal record '${val.constructor?.name}' across transactional branches.`)
     }
 
     const copyObjProps = (src: Obj, dst: Obj): void => fill(() => fillObjProps(src, dst))
@@ -1004,7 +1038,7 @@ export const cloneWorldGraph = (
         ;(copy as { cells: ReadonlyArray<Cell> }).cells = cells.length === 0 ? EMPTY_CELLS : cells
         for (let i = 0; i < cells.length; i++) cells[i] = cloneValue(obj.cells[i]!)
         copy.home = obj.home === undefined ? undefined : cloneValue(obj.home)
-        copy.klass = obj.klass
+        copy.klass = cloneValue(obj.klass)
         copyObjProps(obj, copy)
         return copy
       }
@@ -1155,9 +1189,7 @@ export const cloneWorldGraph = (
         return copy
       }
       if (obj instanceof AsyncFromSyncIterator) {
-        // A program iterator's record is a plain object, which `cloneValue` hands back as is: `cloneCursor` copies it
-        // with its iterator (and so the iterator's own state), the same copy the adapter's close-on-rejection reaction
-        // gets through the memo.
+        // The adapter and its close-on-rejection reaction must share one cursor.
         const copy = new AsyncFromSyncIterator(baseProto, obj.sync, obj.site)
         memo.set(obj, copy)
         fill(() => Object.assign(copy, { sync: cloneCursor(obj.sync) }))
@@ -1228,6 +1260,7 @@ export const cloneWorldGraph = (
         memo.set(obj, copy)
         fill(() => {
           Object.assign(copy, { prevDelimited: cloneValue(obj.prevDelimited) })
+          for (const [promise, warning] of obj.unhandled) copy.unhandled.set(cloneValue(promise), warning)
           for (const job of obj.queue) copy.queue.push(cloneJob(job))
           for (const task of obj.tasks) copy.tasks.push({ label: task.label, run: cloneValue(task.run) })
         })
@@ -1302,13 +1335,8 @@ export const cloneWorldGraph = (
     const cloneCombination = (c: Combination): Combination => {
       const existing = memo.get(c)
       if (existing !== undefined) return existing as Combination
-      const copy: Combination = {
-        name: c.name,
-        made: c.made,
-        values: [],
-        reasons: [],
-        remaining: c.remaining,
-      }
+      const copy = new Combination(c.name, c.made)
+      copy.remaining = c.remaining
       memo.set(c, copy)
       fill(() => {
         Object.assign(copy, { made: cloneValue(c.made) })
@@ -1955,10 +1983,7 @@ export const handleEffectPush = (
     }
     case "Fx.delimitedClose": {
       const sched = slots[0] as DelimitedSchedulerObj
-      sched.active = false
-      if (vm.scheduler.activeDelimited === sched) {
-        vm.scheduler.activeDelimited = sched.prevDelimited
-      }
+      vm.scheduler.closeDelimited(sched)
       callerFrame.regs[callerFrame.sp++] = undefined
       return 0
     }
@@ -3138,7 +3163,7 @@ export const effectClassSpecs = (): ReadonlyArray<ClassSpec> => [
   {
     name: "DelimitedSchedulerObj",
     ctor: DelimitedSchedulerObj,
-    fields: ["queue", "tasks", "active", "prevDelimited"],
+    fields: ["queue", "tasks", "active", "prevDelimited", "unhandled"],
     obj: true,
     constants: { tag: "DelimitedScheduler" },
   },

@@ -4308,3 +4308,47 @@ fn case_rejected_schedules() {
         json!([outcomes, outcomes, "direct", "direct"]),
     );
 }
+
+#[test]
+fn case_combinator_forks_during_iteration() {
+    let first = json!({"status": "fulfilled", "value": 1});
+    let three = json!({"status": "fulfilled", "value": 3});
+    let five = json!({"status": "fulfilled", "value": 5});
+    let all = json!([[[1, 3], 3], [[1, 5], 5]]);
+    let single = json!([[1, 3], [1, 5]]);
+    let settled = json!([[[first, three], 3], [[first, five], 5]]);
+    case(
+        "multi-shot iterator before, after, and in return cleanup",
+        include_str!("../../../../test/fixtures/combinator-forks.js"),
+        json!([
+            [[[3], [5]], all, all],
+            [[3, 5], single, single],
+            [[3, 5], single, single],
+            [[[three], [five]], settled, settled]
+        ]),
+    );
+}
+
+#[test]
+fn delimited_warnings_follow_the_observing_shot() {
+    let out = Runtime::make().execute(
+        r#"
+        Promise.reject("outer")
+        Fx.explorePromisesReport(async () => {
+          Promise.reject("inner")
+          const bad = Promise.reject("awaited")
+          await new Promise(r => { Fx.enqueueTask("a", r); Fx.enqueueTask("b", r) })
+          return await bad
+        })
+        Fx.explorePromisesReport(async () => {
+          Promise.resolve().then(() => 0)
+          return Promise.reject("adopted")
+        }, { order: "adversarial" })
+        return 1
+        "#,
+    );
+    assert_eq!(out.json().unwrap(), json!(1));
+    assert_eq!(out.warnings.len(), 2, "{:?}", out.warnings);
+    assert!(out.warnings[0].message_lossy().contains("outer"));
+    assert!(out.warnings[1].message_lossy().contains("inner"));
+}
