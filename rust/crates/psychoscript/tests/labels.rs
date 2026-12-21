@@ -3221,3 +3221,60 @@ fn parked_native_label_state_survives_session_restore_and_repeated_shots() {
         assert_eq!(names(&value.all_labels()), ["secret:held"]);
     }
 }
+
+#[test]
+fn labeled_promise_arrivals_resume_in_both_orders() {
+    for order in ["fifo", "adversarial"] {
+        let (sunk, _, result) = sinks(
+            &[],
+            &format!(
+                r#"
+                const mark = known("number", 7)
+                const report = Fx.explorePromisesReport(async () => {{
+                    Fx.enqueueTask("a", () => {{}})
+                    Fx.enqueueTask("b", () => {{}})
+                }}, {{ order: "{order}" }})
+                sink(Math.abs(mark))
+                return report.outcomes.map(o => o.schedule)
+                "#
+            ),
+        );
+        assert_eq!(result, Ok(json!([[0], [1]])), "{order}");
+        assert_eq!(sunk, [(json!(7), vec!["from:number".to_owned()])]);
+    }
+}
+
+#[test]
+fn labeled_promise_race_resumes_both_winners() {
+    let (_, _, result) = sinks(
+        &[],
+        r#"
+        known("number", 7)
+        const report = Fx.explorePromisesReport(
+            async () => await Promise.race([Promise.resolve(1), Promise.resolve(2)]),
+            { order: "adversarial" })
+        return [1, 2].map(n => report.outcomes.some(o => o.value === n))
+        "#,
+    );
+    assert_eq!(result, Ok(json!([true, true])));
+}
+
+#[test]
+fn labeled_promise_capture_preserves_decision_failures() {
+    let (_, seen, result) = sinks(
+        &["from:"],
+        r#"
+        const mark = known("number", 7)
+        Fx.explorePromisesReport(async () => {
+            Fx.enqueueTask("a", () => {})
+            Fx.enqueueTask("b", () => {})
+        })
+        try { if (mark) return "missed" } catch (e) { return e.message }
+        "#,
+    );
+    assert_eq!(result, Ok(json!("Branch on from:number")));
+    assert_eq!(
+        seen,
+        [(DecisionKind::Branch, vec!["from:number".to_owned()])]
+    );
+}

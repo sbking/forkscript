@@ -263,15 +263,10 @@ pub(crate) struct Wrapped {
     pub allowed: u32,
     /// It runs as `new` of the built-in (`Mode::constructed`).
     pub constructed: bool,
-    /// While a step runs: the mode it entered from, to restore.
-    outer: Mode,
-    /// A step runs in label mode (`Vm::labeled_enter`): a frame wrapped while its step ran (`Vm::go_live`) finishes
-    /// that step outside it.
-    active: bool,
 }
 
 impl Wrapped {
-    /// A frame's entry as a snapshot saved it (`outer` is a step's only, never saved).
+    /// A frame's entry as a snapshot saved it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn restored(
         op: crate::native::NativeOp,
@@ -292,8 +287,6 @@ impl Wrapped {
             store,
             allowed,
             constructed,
-            outer: Mode::default(),
-            active: false,
         }
     }
 }
@@ -3381,13 +3374,13 @@ impl Vm {
     /// `Vm::native_op` runs it in its place, so the dispatch keeps one call of each step; `labeled_after` finishes it.
     #[cold]
     #[inline(never)]
-    pub(crate) fn labeled_enter(&mut self, sub: u16) -> Result<(NativeOp, u16), Value> {
-        let Some(mut w) = self.wrapped(sub) else {
+    pub(crate) fn labeled_enter(&mut self, sub: u16) -> Result<(NativeOp, u16, Mode), Value> {
+        let Some(w) = self.wrapped(sub) else {
             return Err(self.label_unsupported("A built-in's frame"));
         };
         // What it read in the steps before is what it carries too: a value it calls the program with may be made of it.
         let carry = self.union(w.carry, w.set);
-        w.outer = self.enter_mode(Mode {
+        let outer = self.enter_mode(Mode {
             acc: 0,
             carry,
             native: w.native,
@@ -3395,9 +3388,7 @@ impl Vm {
             allowed: w.allowed,
             constructed: w.constructed,
         });
-        w.active = true;
-        self.set_wrapped(sub, Some(w));
-        Ok((w.op, w.sub))
+        Ok((w.op, w.sub, outer))
     }
 
     /// After a native frame's step, with labels on: a labeled frame's result carries the labels its built-in met
@@ -3408,32 +3399,38 @@ impl Vm {
     pub(crate) fn labeled_after(
         &mut self,
         fi: usize,
+        op: NativeOp,
+        outer: Option<Mode>,
         r: Result<Step, Value>,
     ) -> Result<Step, Value> {
-        let crate::vm::FrameKind::Native(NativeOp::Labeled, sub) = self.frames[fi].kind else {
+        // The mode belongs to this dispatch, even if the continuation now owns the frame.
+        let mode = outer.map(|outer| self.leave_label_mode(outer));
+        // Effects are never wrapped. A scheduler choice can park its own frame and
+        // replace the handler below it, so fi may be gone or name a different frame.
+        let wrapped = match self.frames.get(fi).map(|f| f.kind) {
+            Some(crate::vm::FrameKind::Native(NativeOp::Labeled, sub)) => {
+                self.wrapped(sub).filter(|w| w.op == op).map(|w| (sub, w))
+            }
+            _ => None,
+        };
+        let Some((sub, w)) = wrapped else {
+            if let Some(m) = mode {
+                self.label_seen(m.acc);
+            }
             return match self.take_label_fault() {
                 Some(e) => Err(e),
                 None => r,
             };
         };
-        let Some(w) = self.wrapped(sub) else {
-            return r;
-        };
         // A frame wrapped while its step ran finishes it outside label mode: what that step read is its labels.
-        let (met, allowed) = if w.active {
-            let m = self.leave_label_mode(w.outer);
+        let (met, allowed) = if let Some(m) = mode {
             (m.acc, m.allowed)
         } else {
             let fault = self.labels.as_deref().map_or(0, |l| l.fault.replace(0));
             (fault, w.allowed)
         };
         let set = self.union(w.set, met);
-        let w = Wrapped {
-            set,
-            allowed,
-            active: false,
-            ..w
-        };
+        let w = Wrapped { set, allowed, ..w };
         match r {
             Ok(Step::Done(v)) => {
                 self.set_wrapped(sub, None);
@@ -3564,4 +3561,23 @@ impl Vm {
         saved.label_frames = Box::default();
         true
     }
+}
+
+#[test]
+fn a_captured_step_still_reports_a_label_fault_once() {
+    let mut vm = Vm::new(
+        crate::host::RunHost::bare(),
+        crate::Limits::default(),
+        crate::strings::Strings::fresh(),
+    );
+    vm.labels = Some(Box::new(LabelState::new(
+        Arc::new(|_| Ok(Verdict::Allow)),
+        None,
+    )));
+    let set = vm.intern_labels(&Labels::new(["fault"]));
+    vm.label_seen(set);
+    assert!(vm.label_fault_pending());
+    let result = vm.labeled_after(vm.frames.len(), NativeOp::Effects, None, Ok(Step::Pushed));
+    assert!(result.is_err());
+    assert!(!vm.label_fault_pending());
 }
