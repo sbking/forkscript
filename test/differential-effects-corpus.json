@@ -881,5 +881,20 @@
     "name": "142_pending_reject_from_shared_data_after_a_sibling_saves",
     "code": "return await Fx.handle(async () => {\n  const sibling = (async () => { await 0; await 0; return Fx.perform('save') })()\n  await 0\n  const gate = Promise.withResolvers()\n  const result = gate.promise.catch(e => e)\n  await 0\n  gate.reject('closed')\n  return [await sibling, await result]\n}, {\n  async save(_, k) {\n    const copy = Continuation.fromBytes(k.toBytes())\n    return [await copy.resume(1), await copy.resume(2)]\n  }\n}, { isolate: false })",
     "expected": [[1,"closed"],[2,"closed"]]
+  },
+  {
+    "name": "143_abort_outward_perform_keeps_every_pending_join",
+    "code": "const tree = await Fx.handle(async () => {\n  return await Fx.handle(() => {\n    Fx.perform('b', 1)\n    Fx.perform('b', 1)\n    Fx.perform('b', 1)\n    try { Fx.perform('a') } finally { Fx.perform('b', 9) }\n  }, {\n    a(_, k) { k.abort(); return 'ab' },\n    b(v, k) { return Promise.all([k.resume(v), k.resume(0)]) }\n  })\n}, { b(v, k) { return Promise.all([k.resume(v), k.resume(0)]) } })\nfunction count(node, depth) {\n  if (depth === 0) return node === 'ab' ? 1 : 0\n  if (!Array.isArray(node) || node.length !== 2) return 0\n  return count(node[0], depth - 1) + count(node[1], depth - 1)\n}\nreturn count(tree, 11)",
+    "expected": 2048
+  },
+  {
+    "name": "144_abort_allocations_after_cleanup_belong_to_the_resumed_handler",
+    "code": "const run = (isolate, save) => Fx.handle(() => {\n  Fx.handle(() => {\n    try { Fx.perform('stop') } finally { Fx.perform('cleanup') }\n  }, { stop(_, k) { k.abort() } })\n  const o = { n: 0 }\n  const next = () => ++o.n\n  Fx.perform('fork')\n  return next()\n}, {\n  cleanup(_, k) { return (save ? Continuation.fromBytes(k.toBytes()) : k).resume() },\n  fork(_, k) { return [k.resume(), k.resume(), k.clone().resume()] }\n}, { isolate })\nreturn [run(true, false), run(true, true), run(false, false), run(false, true)]",
+    "expected": [[1,1,1],[1,1,1],[1,2,3],[1,2,3]]
+  },
+  {
+    "name": "145_pending_shared_resolver_rebinds_through_every_enclosing_handler",
+    "code": "const run = (a, b, c) => Fx.handle(async () => await Fx.handle(async () => await Fx.handle(async () => {\n  Fx.perform('a')\n  let open\n  const opened = new Promise(resolve => { open = resolve }).then(() => Fx.perform('b', 6))\n  await (async () => Fx.perform('c'))()\n  open(1)\n  return await opened\n}, { async c(_, k) { return [await k.resume(), await k.resume()] } }, { isolate: c }),\n  { async b(v, k) { return await k.resume(v) } }, { isolate: b }),\n  { async a(_, k) { return await k.resume() } }, { isolate: a })\nconst all = []\nfor (const a of [true, false]) for (const b of [true, false]) for (const c of [true, false]) all.push(await run(a, b, c))\nreturn all",
+    "expected": [[6,6],[6,6],[6,6],[6,6],[6,6],[6,6],[6,6],[6,6]]
   }
 ]
