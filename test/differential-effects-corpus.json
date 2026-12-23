@@ -901,5 +901,10 @@
     "name": "146_pending_outside_observer_keeps_the_original_promise",
     "code": "const run = async isolate => {\n  let out\n  const inside = await Fx.handle(async () => {\n    out = (async () => { await 0; await 0; await 0; return 7 })()\n    Fx.perform('pick')\n    return await out\n  }, { pick(_, k) { return k.resume() } }, { isolate })\n  const outside = await Promise.race([out, Promise.resolve('pending')])\n  return [inside, outside]\n}\nreturn [await run(true), await run(false)]",
     "expected": [[7,"pending"],[7,"pending"]]
+  },
+  {
+    "name": "147_pending_promise_and_resolver_identity_in_guest_arguments",
+    "code": "const run = (isolate, save) => Fx.handle(async () => {\n  const {promise, resolve, reject} = Promise.withResolvers()\n  const box = [promise, resolve, reject]\n  return await (async function (p, yes, no, x = Fx.perform('a'), ...tail) {\n    const same = p === box[0] && yes === box[1] && no === box[2] && this === yes && tail.every((v, i) => v === box[i])\n    if (x === 1) yes(x)\n    else box[2](x)\n    return [same, await p.catch(v => -v)]\n  }).call(resolve, promise, resolve, reject, undefined, ...box)\n}, { async a(_, k) {\n  const c = save ? Continuation.fromBytes(k.toBytes()) : k\n  return [await c.resume(1), await c.resume(2)]\n} }, { isolate })\nreturn [await run(false, false), await run(false, true), await run(true, false)]",
+    "expected": [[[true,1],[true,-2]],[[true,1],[true,-2]],[[true,1],[true,-2]]]
   }
 ]

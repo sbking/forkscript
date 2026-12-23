@@ -341,6 +341,22 @@ impl Cloner {
         Ok(())
     }
 
+    // A guest can keep the same promise or resolver in a register and in a
+    // shared object. Copy its settlement state, but keep the original handle
+    // in the register. The handler routes operations to this shot's copy.
+    fn shared_handle(&self, vm: &Vm, id: Option<Id>) -> bool {
+        if self.isolate {
+            return false;
+        }
+        match id.map(|i| &vm.heap[i as usize].kind) {
+            Some(Kind::Promise(_)) => true,
+            Some(Kind::Native { data, .. }) => data
+                .obj()
+                .is_some_and(|d| matches!(vm.heap[d as usize].kind, Kind::Resolvers { .. })),
+            _ => false,
+        }
+    }
+
     fn upvals(&mut self, vm: &mut Vm, upvals: &mut Arc<[u32]>) -> Result<(), Value> {
         for index in 0..upvals.len() {
             let old = upvals[index];
@@ -362,7 +378,13 @@ impl Cloner {
         asyncs: &[(u32, Id)],
         made: Option<&mut Vec<(u32, Id)>>,
     ) -> Result<(), Value> {
-        self.vals(vm, &mut f.extra)?;
+        // A default parameter can perform before the rest array is built.
+        for arg in &mut f.extra {
+            let copy = self.val(vm, *arg)?;
+            if !self.shared_handle(vm, arg.as_obj()) {
+                *arg = copy;
+            }
+        }
         self.upvals(vm, &mut f.upvals)?;
         match f.kind {
             FrameKind::Generator(g, r) => {
@@ -504,17 +526,11 @@ impl Cloner {
         for (i, slot) in s.stack.iter_mut().enumerate() {
             if cell_at[i] == 1 && slot.0 < cells {
                 *slot = Slot(self.cell(vm, slot.0 as u32)? as u64);
-            } else if cell_at[i] == 0
-                && !self.isolate
-                && slot
-                    .obj()
-                    .is_some_and(|id| matches!(vm.heap[id as usize].kind, Kind::Promise(_)))
-            {
-                // The handle may also be stored in a shared object. Keep identity
-                // for guest comparisons and route operations through the marker.
-                self.slot(vm, *slot)?;
             } else {
-                *slot = self.slot(vm, *slot)?;
+                let copy = self.slot(vm, *slot)?;
+                if cell_at[i] != 0 || !self.shared_handle(vm, slot.obj()) {
+                    *slot = copy;
+                }
             }
         }
         Ok(())
