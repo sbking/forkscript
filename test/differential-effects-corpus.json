@@ -906,5 +906,10 @@
     "name": "147_pending_promise_and_resolver_identity_in_guest_arguments",
     "code": "const run = (isolate, save) => Fx.handle(async () => {\n  const {promise, resolve, reject} = Promise.withResolvers()\n  const box = [promise, resolve, reject]\n  return await (async function (p, yes, no, x = Fx.perform('a'), ...tail) {\n    const same = p === box[0] && yes === box[1] && no === box[2] && this === yes && tail.every((v, i) => v === box[i])\n    if (x === 1) yes(x)\n    else box[2](x)\n    return [same, await p.catch(v => -v)]\n  }).call(resolve, promise, resolve, reject, undefined, ...box)\n}, { async a(_, k) {\n  const c = save ? Continuation.fromBytes(k.toBytes()) : k\n  return [await c.resume(1), await c.resume(2)]\n} }, { isolate })\nreturn [await run(false, false), await run(false, true), await run(true, false)]",
     "expected": [[[true,1],[true,-2]],[[true,1],[true,-2]],[[true,1],[true,-2]]]
+  },
+  {
+    "name": "148_pending_shared_resolver_reaches_a_second_shot_held_by_an_isolating_handler",
+    "code": "return await Fx.handle(async () => {\n  const early = (async () => { await 0; return Fx.perform('a', 1) })()\n  return await Fx.handle(async () => await Fx.handle(async () => {\n    await 0\n    let open\n    const opened = new Promise(resolve => { open = resolve }).then(() => Fx.perform('a', 7))\n    Fx.perform('c')\n    open(1)\n    return await opened\n  }, { async c(_, k) { Fx.perform('b'); return [await k.resume(), await k.resume()] } }),\n    { async b(_, k) { return await k.resume() } })\n}, { async a(v, k) { return await k.resume(v) } }, { isolate: false })",
+    "expected": [7,7]
   }
 ]
