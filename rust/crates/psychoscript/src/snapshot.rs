@@ -1865,7 +1865,9 @@ impl Enc<'_> {
             s.handlers.iter().map(handler).collect::<Vec<_>>(),
             s.started
         ]);
-        if !s.above.is_empty()
+        // A generator alone has a GENERATOR_FIRST split and no child frames.
+        // It still needs to switch stacks when its caller resumes it.
+        if (!s.above.is_empty() || !s.splits.is_empty())
             && let J::Array(items) = &mut out
         {
             items.push(J::Array(
@@ -4729,9 +4731,7 @@ fn validate_saved_coroutine(
     }
     let first_generator = matches!(first.kind, FrameKind::Generator(..));
     let has_generator_first = saved.splits.first().is_some_and(|s| s.0 == GENERATOR_FIRST);
-    if !(first_generator && saved.above.is_empty() && saved.splits.is_empty())
-        && first_generator != has_generator_first
-    {
+    if first_generator != has_generator_first {
         return Err(invalid("a saved frame's splits don't match its frames."));
     }
     if first_generator && let FrameKind::Generator(g, _) = first.kind {
@@ -4842,7 +4842,6 @@ fn validate_saved_objects<'a>(
                         .frame
                         .as_ref()
                         .is_some_and(|f| matches!(f.kind, FrameKind::Generator(..)))
-                        && !saved.above.is_empty()
                         && !saved.splits.first().is_some_and(|s| s.0 == GENERATOR_FIRST)
                     {
                         return Err(invalid("a generator frame has no split."));
@@ -5019,9 +5018,21 @@ fn validate_active_frames(
         };
         let (stack_len, next_stack) = match heap_kind(vm, g) {
             Some(Kind::Generator(GenState::Running(s))) => (s.stack.len(), s.stack.as_slice()),
+            // Under a guest handler the async producer runs directly above
+            // its caller, keeping the resumer's stack just like a sync generator.
+            Some(Kind::AsyncGenerator(a))
+                if frames[start].func.is_async
+                    && frames[start].func.is_generator
+                    && frames[start].kind == FrameKind::Generator(g, Resume::Iter)
+                    && a.phase == AsyncPhase::Executing
+                    && !a.queue.is_empty()
+                    && let GenState::Running(s) = &a.state =>
+            {
+                (s.stack.len(), s.stack.as_slice())
+            }
             Some(Kind::AsyncGenerator(_)) => {
                 return Err(invalid(
-                    "a generator frame above the base is not a sync generator.",
+                    "a generator frame above the base is not a sync generator or an active async request.",
                 ));
             }
             _ => return Err(invalid("a generator frame's generator is not running.")),
@@ -7828,7 +7839,9 @@ impl<'v> ContEnc<'v> {
         }
         let handlers: Vec<J> = s.handlers.iter().map(handler).collect();
         let mut out = json!([frame, stack, handlers, s.started]);
-        if !s.above.is_empty()
+        // A generator alone has a GENERATOR_FIRST split and no child frames.
+        // It still needs to switch stacks when its caller resumes it.
+        if (!s.above.is_empty() || !s.splits.is_empty())
             && let J::Array(items) = &mut out
         {
             let mut above = Vec::with_capacity(s.above.len());
@@ -12133,6 +12146,52 @@ mod tests {
         "#,
         );
         rt.resume(&state).unwrap();
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn an_async_generator_can_suspend_above_a_guest_handler() {
+        let (rt, state) = suspended_state(
+            r#"
+            return await Fx.handle(async () => {
+                async function* gen() { await 0; while (true) tick() }
+                return await gen().next()
+            }, {})
+        "#,
+        );
+        rt.resume(&state).unwrap();
+        let tampered = tamper_state(&state, |st| {
+            let generator = st["heap"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|o| o[3][0] == "ag" && o[3][1][0] == "run")
+                .unwrap();
+            generator[3][3] = json!([]);
+        });
+        expect_restore_rejected(&rt, tampered, "active async request");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn a_generator_captured_alone_keeps_its_stack_boundary() {
+        let (rt, state) = suspended_state(
+            r#"
+            return await Fx.handle(async () => {
+                async function* gen() { await 0; yield Fx.perform('pick') }
+                return await gen().next()
+            }, { pick(_, k) { while (!k.used) tick() } })
+        "#,
+        );
+        rt.resume(&state).unwrap();
+        let tampered = tamper_state(&state, |st| {
+            let saved = &mut conts(st, 0)[0].1[1];
+            assert_eq!(saved[0][7][0], "g");
+            assert_eq!(saved[4], json!([]));
+            assert_eq!(saved[5], json!([[GENERATOR_FIRST, 0]]));
+            saved.as_array_mut().unwrap().truncate(4);
+        });
+        expect_restore_rejected(&rt, tampered, "has no split");
     }
 
     #[cfg(feature = "compiler")]

@@ -4503,3 +4503,22 @@ fn case_pending_abort_shared_producer() {
         json!(["halt", true]),
     );
 }
+
+#[test]
+fn case_pending_portable_generator_after_await() {
+    case(
+        "a generator is the only frame above its handler",
+        r#"
+        return await Fx.handle(async () => {
+          async function* g() { await 0; yield Fx.perform('pick'); yield '!' }
+          let out = ''
+          for await (const x of g()) out += x
+          return out
+        }, { async pick(_, k) {
+          const restored = Continuation.fromBytes(k.toBytes())
+          return [await restored.resume('A'), await restored.resume('B')]
+        } })
+    "#,
+        json!(["A!", "B!"]),
+    );
+}
