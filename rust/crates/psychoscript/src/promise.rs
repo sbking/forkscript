@@ -1184,8 +1184,12 @@ impl Vm {
                 {
                     a.queue.push_back(next);
                 }
-            } else if let Some(a) = self.async_gen(g) {
-                // A sibling already took the live head. Answer only our copy.
+            } else if let Some(a) = self.async_gen(g)
+                && a.queue.is_empty()
+            {
+                // A sibling took the live head. We can still serve our private
+                // requests, one of which might own the next live head. Never
+                // publish a stale yield after losing the last request.
                 a.shared = None;
             }
         }

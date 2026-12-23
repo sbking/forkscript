@@ -806,5 +806,10 @@
     "name": "127_pending_nested_save_refuses_a_real_outside_promise",
     "code": "const outside = new Promise(() => {})\nreturn await Fx.handle(async () => {\n  return await Fx.handle(async () => {\n    const x = Fx.perform('inner')\n    Fx.perform('outer', x)\n    return await outside\n  }, { inner(_, k) { return k.resume(1) } }, { isolate: false })\n}, {\n  outer(_, k) {\n    try { k.toBytes(); return false }\n    catch (e) { return e.message.includes('outside promise') }\n  }\n}, { isolate: false })",
     "expected": true
+  },
+  {
+    "name": "128_pending_shared_producer_can_reach_the_next_live_request",
+    "code": "const events = []\nawait Fx.handle(async () => {\n  async function* source() {\n    await 0\n    yield Fx.perform('p', 1)\n    await 0\n    yield Fx.perform('p', 2)\n  }\n  async function* delegate() {\n    try { yield* source() } finally { events.push('producer') }\n  }\n  const it = delegate()\n  Fx.perform('p', 0)\n  Fx.perform('p', 0)\n  for await (const x of it) events.push(x)\n  events.push('consumer')\n}, { p(v, k) { return [k.resume(v), k.resume(v + 1)] } }, { isolate: false })\nfor (let i = 0; i < 8; i++) await 0\nreturn events",
+    "expected": [1,2,"producer",2,"producer","consumer","consumer","consumer","consumer","consumer","producer","consumer"]
   }
 ]
