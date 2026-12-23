@@ -866,5 +866,10 @@
     "name": "139_abort_cleanup_can_save_with_only_its_live_scope",
     "code": "const save = k => Continuation.fromBytes(k.toBytes())\nreturn await Fx.handle(async () => {\n  return await Fx.handle(async () => {\n    try { await 0; Fx.perform('stop') }\n    finally { await 0; Fx.perform('report') }\n  }, { async report(_, k) { await save(k).resume() } })\n}, { async stop(_, k) { await save(k).abort(); return 'done' } })",
     "expected": "done"
+  },
+  {
+    "name": "140_pending_restored_shared_state_belongs_to_the_enclosing_handler",
+    "code": "return await Fx.handle(async () => {\n  return await Fx.handle(async () => {\n    const values = []\n    const read = () => values\n    Fx.perform('pause')\n    values.push(Fx.perform('choose'))\n    return read()\n  }, { pause(_, k) { return Continuation.fromBytes(k.toBytes()).resume() } }, { isolate: false })\n}, { async choose(_, k) { return [await k.resume(1), await k.resume(2)] } })",
+    "expected": [[1],[2]]
   }
 ]
