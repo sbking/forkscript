@@ -1,3 +1,4 @@
+import { inAllocationWorld } from "./world.js"
 import type { Diagnostic } from "./runtime/model.js"
 import { normalizeError, locate } from "./runtime/errors.js"
 import { checkLiveObjects } from "./snapshot.js"
@@ -47,17 +48,17 @@ export type SettlingTarget = {
  */
 export class FinallyTarget implements SettlingTarget {
   constructor(
-    readonly vm: Vm,
+    readonly scheduler: VmScheduler,
     readonly made: Resolving,
     readonly site: AstNode | undefined,
     readonly outcome: Completion,
   ) {}
 
   resolve(result: Value): void {
-    const after = this.vm.scheduler.promiseResolve(result)
-    const derived = capability(this.vm.ctx, this.site)
-    this.vm.scheduler.then(after, { kind: "finallyCleaned", target: derived })
-    this.vm.scheduler.then(derived.promise, {
+    const after = this.scheduler.promiseResolve(result)
+    const derived = capability(this.scheduler.vm.ctx, this.site)
+    this.scheduler.then(after, { kind: "finallyCleaned", target: derived })
+    this.scheduler.then(derived.promise, {
       kind: "finallyOutcome",
       target: this.made,
       outcome: this.outcome,
@@ -112,11 +113,9 @@ const orderedWarnings = (entries: Array<readonly [WarningKey, Diagnostic]>): Dia
 export class VmScheduler {
   intrinsicThen: Callable | undefined
   readonly parked = new Map<Frame, Parked>()
-  /**
-   * Parked awaits inside continuation templates (a captured continuation's frames never run; each resume runs a clone
-   * of them). A resumed clone's awaits are parked from these, and their entries leave `parked` when they wake.
-   */
-  readonly parkedTemplates = new WeakMap<Frame, Parked>()
+  // Reverse edges only for work under handlers. An await or a .then can be the only reference
+  // from a handled computation to an outside promise. Its reactions alone point the wrong way.
+  waiting?: Map<Reaction, PromiseObj>
   readonly queue: Array<Job> = []
   head = 0
   // An upper bound between graph walks. Recount at the boundary every time: a
@@ -190,13 +189,21 @@ export class VmScheduler {
     if (reaction.tag === undefined && this.vm.activeTag !== undefined) reaction.tag = this.vm.activeTag
     let attached = reaction
     if ((reaction.kind === "handler" || reaction.kind === "finally") && reaction.handlerEnv === undefined) {
-      const env = captureHandlerEnv(this.vm, this.vm.frames.length, undefined)
+      const env = captureHandlerEnv(this.vm, this.vm.frames.length)
       if (env !== undefined) attached = { ...reaction, handlerEnv: env }
     }
     // The delimited scheduler running now owns the reaction: its job runs there, whoever settles the promise.
     const owner = this.runningDelimited()
     if (owner !== undefined) attached.owner = owner
+    const world = attached.world ?? (attached.kind === "settle" ? attached.target.promise.world : this.vm.activeWorld)
+    if (world !== 0) attached.world = world
+    this.attach(promise, attached)
+  }
+
+  /** Reattach a cloned registration without capturing the resuming clause's handlers or scheduler. */
+  attach(promise: PromiseObj, attached: Reaction): void {
     if (promise.state === "pending") {
+      if (attached.world !== undefined) (this.waiting ??= new Map()).set(attached, promise)
       promise.reactions.push(attached)
     } else {
       const settled = promise.state === "fulfilled" ? normal(promise.result) : abrupt(promise.result)
@@ -230,6 +237,7 @@ export class VmScheduler {
   }
 
   detach(promise: PromiseObj, reaction: Reaction): void {
+    this.waiting?.delete(reaction)
     const index = promise.reactions.indexOf(reaction)
     if (index >= 0) promise.reactions.splice(index, 1)
   }
@@ -259,11 +267,11 @@ export class VmScheduler {
     // A program getter and a user-defined then run under the handlers in force at adoption. Neither the
     // eventual settlement context nor the current main queue determines which cell owns their jobs.
     if (then instanceof GetterCall) {
-      const handlerEnv = captureHandlerEnv(this.vm, this.vm.frames.length, undefined)
+      const handlerEnv = captureHandlerEnv(this.vm, this.vm.frames.length)
       return this.enqueue({ kind: "thenable-get", promise, thenable: resolution, handlerEnv })
     }
     if (typeofValue(then) !== "function") return this.settle(promise, normal(resolution))
-    const handlerEnv = then === this.intrinsicThen ? undefined : captureHandlerEnv(this.vm, this.vm.frames.length, undefined)
+    const handlerEnv = then === this.intrinsicThen ? undefined : captureHandlerEnv(this.vm, this.vm.frames.length)
     this.enqueue({ kind: "thenable", promise, thenable: resolution, then, handlerEnv, site })
   }
 
@@ -289,6 +297,7 @@ export class VmScheduler {
       else this.warn(promise, diagnostic)
     }
     for (const reaction of reactions) {
+      if (reaction.world !== undefined) this.waiting?.delete(reaction)
       this.queueReaction(reaction, completion)
     }
   }
@@ -296,7 +305,11 @@ export class VmScheduler {
   /** Queues a job made now: in the running delimited sub-scheduler, if there is one, else the main queue. */
   enqueue(job: Job): void {
     if (job.kind === "cell") this.queue.push(job)
-    else this.enqueueOwned(this.runningDelimited(), withTag(job, this.vm.activeTag))
+    else {
+      const world = job.kind === "reaction" ? this.vm.activeWorld : job.promise.world
+      if (world !== 0) job.world = world
+      this.enqueueOwned(this.runningDelimited(), withTag(job, this.vm.activeTag))
+    }
   }
 
   dequeue(): Job | undefined {
@@ -352,6 +365,9 @@ export class VmScheduler {
   }
 
   cancelTag(tag: number): void {
+    if (this.waiting) {
+      for (const [r, source] of this.waiting) if (r.tag === tag) this.detach(source, r)
+    }
     for (const [root, parked] of [...this.parked]) {
       if (parked.tag !== tag) continue
       const reaction = parked.promise.reactions.find((item) => item.kind === "await" && item.frames[0] === root)
@@ -399,7 +415,7 @@ export class VmScheduler {
     if (job.kind === "thenable-get") {
       const resolving = this.resolving(job.promise)
       const proto = vm.ctx.builtins.Function
-      if (job.handlerEnv !== undefined) restoreHandlerEnv(vm, job.handlerEnv, resolving)
+      if (job.handlerEnv !== undefined) restoreHandlerEnv(vm, job.handlerEnv)
       vm.pushInternal(
         internalCode("$vmThenableGet"),
         [job.thenable, new Resolver(proto, "", resolving, "resolve"), new Resolver(proto, "", resolving, "reject")],
@@ -410,9 +426,11 @@ export class VmScheduler {
       return
     }
     if (job.kind === "thenable") {
+      // Adoption creates the resolve and reject functions. They belong to the same
+      // world as the function that receives them, even when it performs immediately.
+      if (job.handlerEnv !== undefined) restoreHandlerEnv(vm, job.handlerEnv)
       const call = adoptThenable(vm.ctx, job.promise, job.thenable, job.then, job.site)
       if (call === undefined || call.kind !== "thenable") return
-      if (job.handlerEnv !== undefined) restoreHandlerEnv(vm, job.handlerEnv, call.resolving)
       this.enterSettlingCall(
         undefined,
         call.then,
@@ -470,11 +488,14 @@ export class VmScheduler {
       return
     }
 
-    const call = react(vm.ctx, reaction, job.settled)
+    // Combinators allocate their result array and member records in the registering branch.
+    const call = reaction.world === undefined
+      ? react(vm.ctx, reaction, job.settled)
+      : inAllocationWorld(reaction.world, () => react(vm.ctx, reaction, job.settled))
     if (call === undefined) return
     if (call.kind === "handler") {
       if (reaction.kind === "handler" && reaction.handlerEnv !== undefined) {
-        restoreHandlerEnv(vm, reaction.handlerEnv, call.derived)
+        restoreHandlerEnv(vm, reaction.handlerEnv)
       }
       this.enterSettlingCall(
         undefined,
@@ -489,9 +510,9 @@ export class VmScheduler {
       return
     }
     if (call.kind === "finally") {
-      const target = new FinallyTarget(vm, call.made, call.site, call.outcome)
+      const target = new FinallyTarget(this, call.made, call.site, call.outcome)
       if (reaction.kind === "finally" && reaction.handlerEnv !== undefined) {
-        restoreHandlerEnv(vm, reaction.handlerEnv, target)
+        restoreHandlerEnv(vm, reaction.handlerEnv)
       }
       this.enterSettlingCall(
         undefined,

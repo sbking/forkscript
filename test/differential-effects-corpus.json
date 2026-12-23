@@ -501,5 +501,55 @@
     "name": "66_abort_in_then_callback_finally_throws",
     "code": "const A = Fx.op('A')\nreturn await Fx.handle(async () => await Promise.resolve(1).then(() => {\n  try { Fx.perform(A, 1) } finally { null.x }\n}), { [A](v, k) { k.abort(); return 'aborted' } })",
     "expected": "aborted"
+  },
+  {
+    "name": "67_pending_all_two_performers",
+    "code": "const A = Fx.op('A')\nconst f = async n => { await 0; return Fx.perform(A, n) }\nreturn await Fx.handle(async () => await Promise.all([f(1), 5, f(2)]), {\n  [A](v, k) { return k.resume(v * 10) }\n}, { oneShot: true })",
+    "expected": [10,5,20]
+  },
+  {
+    "name": "68_pending_all_settled_and_any",
+    "code": "const A = Fx.op('A')\nreturn await Fx.handle(async () => {\n  const p = (async () => { await 0; return Fx.perform(A) })()\n  const any = Promise.any([Promise.reject(1), p])\n  const all = await Promise.allSettled([p, 7, Promise.reject(8)])\n  return [await any, all.map(x => x.value ?? x.reason)]\n}, { [A](_, k) { return Promise.all([k.resume(2), k.resume(3)]) } })",
+    "expected": [[2,[2,7,8]],[3,[3,7,8]]]
+  },
+  {
+    "name": "69_pending_start_now_await_later",
+    "code": "const f = async () => { await 0; return Fx.perform('pick') }\nreturn await Fx.handle(async () => {\n  const p = f()\n  await 0\n  await 0\n  return 10 + await p\n}, { async pick(_, k) { return [await k.resume(1), await k.clone().resume(2)] } })",
+    "expected": [11,12]
+  },
+  {
+    "name": "70_pending_background_pause_copy_drop",
+    "code": "const run = async drop => {\n  const events = []\n  const result = Fx.handle(() => {\n    Promise.resolve().then(() => events.push('a'))\n    ;(async () => { await 0; events.push('b') })()\n    return Fx.perform('pick')\n  }, { pick(_, k) {\n    events.push('clause')\n    return drop ? 0 : k.resume(1) + k.resume(2)\n  } })\n  events.push('outside')\n  await 0\n  return [result, events]\n}\nreturn [await run(false), await run(true)]",
+    "expected": [[3,["clause","outside","a","b","a","b"]],[0,["clause","outside"]]]
+  },
+  {
+    "name": "71_pending_external_gate_and_shared_objects",
+    "code": "const { promise, resolve } = Promise.withResolvers()\nconst events = []\npromise.then(v => events.push(v))\nconst result = Fx.handle(async () => {\n  const box = { n: 0 }\n  const task = promise.then(v => [v, ++box.n])\n  await 0\n  return [Fx.perform('pick'), await task]\n}, { async pick(_, k) {\n  const first = k.resume('a')\n  resolve(7)\n  const x = await first\n  return [x, await k.resume('b')]\n} }, { isolate: false })\nreturn [await result, events]",
+    "expected": [[["a",[7,1]],["b",[7,2]]],[7]]
+  },
+  {
+    "name": "72_pending_late_perform_after_answer",
+    "code": "const events = []\nconst { promise, resolve } = Promise.withResolvers()\nconst result = await Fx.handle(async () => {\n  ;(async () => { await promise; events.push(Fx.perform('pick')) })()\n  return 'ok'\n}, { async pick(_, k) { events.push(await k.resume(1), await k.resume(2)) } })\nresolve()\nfor (let i = 0; i < 6; i++) await 0\nreturn [result, events]",
+    "expected": ["ok",[1,2,"ok","ok"]]
+  },
+  {
+    "name": "73_pending_nested_handlers_and_then",
+    "code": "return await Fx.handle(async () => await Fx.handle(async () => {\n  const a = Promise.resolve(1).then(n => Fx.perform('outer', n))\n  const b = (async () => { await 0; return Fx.perform('inner', 2) })()\n  return (await a) + (await b)\n}, { inner(n, k) { return k.resume(10 * n) } }), {\n  async outer(n, k) { return [await k.resume(n), await k.resume(2 * n)] }\n})",
+    "expected": [21,22]
+  },
+  {
+    "name": "74_pending_generator_saved_and_restored",
+    "code": "const f = async () => { await 0; return Fx.perform('pick') }\nreturn await Fx.handle(async () => {\n  async function* g() { yield await Promise.all([f(), 5]) }\n  return (await g().next()).value\n}, { async pick(_, k) {\n  const other = Continuation.fromBytes(k.toBytes())\n  return [await other.resume(1), await other.resume(2)]\n} })",
+    "expected": [[1,5],[2,5]]
+  },
+  {
+    "name": "75_pending_delimited_handler_inside",
+    "code": "return Fx.explorePromises(async () => {\n  const events = []\n  Promise.resolve().then(() => events.push('outer'))\n  const x = await Fx.handle(async () => {\n    Promise.resolve().then(() => events.push('inner'))\n    return Fx.perform('stop')\n  }, { stop() { return 'stop' } })\n  return [x, events]\n})[0].value",
+    "expected": ["stop",["outer"]]
+  },
+  {
+    "name": "76_pending_delimited_handler_outside",
+    "code": "return Fx.handle(() => Fx.runDelimited(async () => {\n  const started = (async () => { await 0; return 2 })()\n  const n = Fx.perform('pick')\n  return n + await started\n}), { pick(_, k) { return [k.resume(1), k.resume(2)] } })",
+    "expected": [3,4]
   }
 ]

@@ -1,0 +1,74 @@
+import type { Parked } from "./async.js"
+import type { DelimitedSchedulerObj } from "./effects.js"
+import type { Callable, PromiseObj } from "./runtime/objects.js"
+import type { Job, Reaction } from "./scheduler.js"
+import type { Frame, Vm } from "./vm.js"
+
+export type Task = { label: string; run: Callable; world: number }
+
+/**
+ * Scheduler roots of a continuation. Keep registrations separate from their source promises.
+ * An outside promise stays live while this work is dormant, and can have other observers.
+ * A table entry and its job must reach exactly the same frame, combination and resolving functions.
+ */
+export class PendingWork {
+  readonly ready: Array<[DelimitedSchedulerObj | undefined, Job]> = []
+  readonly waiting: Array<[PromiseObj, Reaction]> = []
+  readonly parked: Array<[Frame, Parked]> = []
+  readonly tasks: Array<[DelimitedSchedulerObj, Task]> = []
+
+  static take(vm: Vm, owns: (world: number) => boolean): PendingWork | undefined {
+    const scheduler = vm.scheduler
+    let work: PendingWork | undefined
+    const takeQueue = (queue: Job[], start: number, owner?: DelimitedSchedulerObj) => {
+      let write = start
+      for (let i = start; i < queue.length; i++) {
+        const job = queue[i]!
+        const world = job.kind === "reaction" ? job.reaction.world ?? job.world : job.world
+        if (world !== undefined && owns(world)) (work ??= new PendingWork()).ready.push([owner, job])
+        else queue[write++] = job
+      }
+      queue.length = write
+    }
+    takeQueue(scheduler.queue, scheduler.head)
+    for (let scope = scheduler.activeDelimited; scope; scope = scope.prevDelimited) {
+      takeQueue(scope.queue, 0, scope)
+      let write = 0
+      for (const task of scope.tasks) {
+        if (owns(task.world)) (work ??= new PendingWork()).tasks.push([scope, task])
+        else scope.tasks[write++] = task
+      }
+      scope.tasks.length = write
+    }
+    if (scheduler.waiting) {
+      for (const [reaction, source] of scheduler.waiting) {
+        if (!owns(reaction.world!)) continue
+        ;(work ??= new PendingWork()).waiting.push([source, reaction])
+        scheduler.detach(source, reaction)
+      }
+    }
+    if (work) {
+      const park = (reaction: Reaction) => {
+        if (reaction.kind !== "await") return
+        const frame = reaction.frames[0]!
+        const entry = scheduler.parked.get(frame)
+        if (entry) {
+          work!.parked.push([frame, entry])
+          scheduler.parked.delete(frame)
+        }
+      }
+      for (const [, job] of work.ready) if (job.kind === "reaction") park(job.reaction)
+      for (const [, r] of work.waiting) park(r)
+    }
+    return work
+  }
+
+  resume(vm: Vm): void {
+    for (const [frame, entry] of this.parked) vm.scheduler.parked.set(frame, entry)
+    for (const [owner, task] of this.tasks) owner.tasks.push(task)
+    for (const [owner, job] of this.ready) vm.scheduler.enqueueOwned(owner, job)
+    // An outside source may have settled while the clause ran. In that case attach appends
+    // the newly ready job after the jobs which were already ready at the time of capture.
+    for (const [source, reaction] of this.waiting) vm.scheduler.attach(source, reaction)
+  }
+}

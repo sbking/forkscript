@@ -9,7 +9,7 @@ import { FORMAT, type Header, hash, hostsId, type Snapshot, validate } from "./s
 
 const utf8Encoder = new TextEncoder()
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true })
-import { AsyncFromSyncCloseTarget, FinallyTarget, VmScheduler } from "./async.js"
+import { VmScheduler } from "./async.js"
 import { HostCall, Resolving } from "./scheduler.js"
 import { Code, hashCodeUnit, hashOf, unitFromJson, unitToJson } from "./code.js"
 import { effectClassSpecs } from "./effects.js"
@@ -152,9 +152,8 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       name: "VmScheduler",
       ctor: VmScheduler,
       anchor: "scheduler",
-      fields: ["intrinsicThen", "parked", "queue", "head", "pending", "nextID", "unhandled", "unhandledTags", "activeDelimited"],
-      // Parked awaits inside continuation templates only name where a template's await waits, for diagnostics.
-      skip: ["vm", "parkedTemplates"],
+      fields: ["intrinsicThen", "parked", "waiting", "queue", "head", "pending", "nextID", "unhandled", "unhandledTags", "activeDelimited"],
+      skip: ["vm"],
     },
     {
       name: "HostCalls",
@@ -164,8 +163,6 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       skip: ["ctx", "promises"],
     },
     ...frameClassSpecs(),
-    { name: "FinallyTarget", ctor: FinallyTarget, fields: ["vm", "made", "site", "outcome"] },
-    { name: "AsyncFromSyncCloseTarget", ctor: AsyncFromSyncCloseTarget, fields: ["made", "reason"] },
     ...effectClassSpecs(),
   ])
 

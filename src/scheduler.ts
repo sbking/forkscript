@@ -38,6 +38,8 @@ export class Combination {
  *   synchronous iterator `close` first on a rejection when one is given.
  */
 export type Reaction = ReactionBody & {
+  /** Registration, independent of both the source promise's world and the job that settles it. */
+  world?: number
   /** The cell that registered this reaction, independent of the cell settling the promise. */
   tag?: number
   /**
@@ -101,7 +103,7 @@ export type Job = (
       readonly handlerEnv?: HandlerEnv | undefined
     }
   | { readonly kind: "cell"; readonly frame: Frame; readonly tag: number }
-) & { tag?: number }
+) & { tag?: number; world?: number }
 
 /**
  * How a host call runs, from its function's options (see `Host.Type`): `sync` and `sync-thenable` calls block the job
@@ -181,10 +183,6 @@ export class Resolving {
     this.scheduler.reject(this.promise, locate(reason, this.site))
   }
 
-  /** Resolves the promise without locking it: until it settles, another resolution can still settle it first. */
-  offer(resolution: Value): void {
-    if (this.promise.state === "pending") this.scheduler.resolveWith(this.promise, resolution, this.site)
-  }
 }
 
 type Settles = {

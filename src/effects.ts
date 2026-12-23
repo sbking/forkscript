@@ -1,6 +1,7 @@
 import { Code, type CodeJson, hashCodeUnit, unitFromJson, unitToJson, validateCodeUnit } from "./code.js"
 import { openSealed, seal, SEAL_OVERHEAD } from "./runtime/seal.js"
-import { chargeObject, setActiveWorld } from "./world.js"
+import { PendingWork, type Task } from "./continuation-work.js"
+import { chargeObject, inAllocationWorld, setActiveWorld } from "./world.js"
 import { Cell, CodeFlags, EMPTY_CELLS, HOLE, Op, UnloadedCell } from "./opcodes.js"
 import { getInternalPrelude, internalCode, VmIntrinsic } from "./prelude/internal.js"
 import { compiledPrelude } from "./prelude/prelude.js"
@@ -75,7 +76,7 @@ import { buildId, frameClassSpecs } from "./snapshot.js"
 import { AsyncFromSyncIterator } from "./generators.js"
 import { BufferObj } from "./stdlib/buffer.js"
 import { TextDecoderObj } from "./stdlib/bytes.js"
-import { AsyncFromSyncCloseTarget, FinallyTarget, type Parked, type SettlingTarget } from "./async.js"
+import { AsyncFromSyncCloseTarget, FinallyTarget } from "./async.js"
 import { ENTERED } from "./host.js"
 
 /** Wildcard key in a handler object: catches any named effect not matched by a specific clause. */
@@ -318,7 +319,7 @@ export class DelimitedSchedulerObj extends Opaque {
   readonly queue: Array<Job> = []
   // Pending observations are control state, just like the jobs that may handle them.
   readonly unhandled = new Map<PromiseObj, Diagnostic>()
-  readonly tasks: Array<{ label: string; run: Callable }> = []
+  readonly tasks: Array<Task> = []
   active = true
   constructor(
     proto: Obj,
@@ -387,8 +388,8 @@ export class HandlerTarget {
     readonly worldId: number,
     readonly parentWorldId: number,
     readonly savedDelimited: DelimitedSchedulerObj | undefined = undefined,
-    readonly asyncSettling: SettlingTarget | undefined = undefined,
-    readonly asyncInner: PromiseObj | undefined = undefined,
+    public asyncSettling: Resolving | undefined = undefined,
+    readonly syncBody: boolean = asyncSettling === undefined,
     readonly fromAsyncWake: boolean = false,
     /**
      * A resumed shot of a continuation captured after an `await` woke: the shot's cloned promise chain (the awaiting
@@ -405,25 +406,9 @@ export class HandlerEnv {
     readonly spec: HandlerSpec,
     readonly worldId: number,
     readonly parent: HandlerEnv | undefined,
-    readonly asyncSettling: SettlingTarget | undefined,
-    readonly asyncInner: PromiseObj | undefined,
+    readonly asyncSettling: Resolving | undefined,
+    readonly savedDelimited: DelimitedSchedulerObj | undefined,
   ) {}
-}
-
-/** Settling target for an op handler clause invoked from a woken async job. */
-export class AsyncOpClauseTarget implements SettlingTarget {
-  constructor(readonly settling: SettlingTarget) {}
-
-  // The clause's result does not lock the handler's answer: an async call nobody awaits can perform after the body has
-  // returned, and its shots never reach that answer, so the body's own result must still be able to settle it.
-  resolve(value: Value): void {
-    if (this.settling instanceof Resolving) this.settling.offer(value)
-    else this.settling.resolve(value)
-  }
-
-  reject(reason: unknown): void {
-    this.settling.reject(reason)
-  }
 }
 
 /**
@@ -450,8 +435,8 @@ export class ContinuationObj extends Opaque {
     readonly worldParents: Array<readonly [number, number]>,
     readonly opName: string,
     readonly savedDelimited: DelimitedSchedulerObj | undefined = undefined,
-    readonly asyncSettling: SettlingTarget | undefined = undefined,
-    readonly asyncInner: PromiseObj | undefined = undefined,
+    readonly asyncSettling: Resolving | undefined = undefined,
+    readonly work: PendingWork | undefined = undefined,
     readonly guards: Array<ResourceGuardObj> = [],
     readonly shotState: { count: number } = { count: 0 },
     /**
@@ -520,15 +505,13 @@ const parentLookup = (vm: Vm, extra: ReadonlyArray<readonly [number, number]> | 
 // --- Transactional World Graph Cloner (Bijective Subtree Remapping + Exhaustive Subclass Support) ---
 
 /**
- * Where a graph clone takes fresh worlds, promise ids and pending-promise counts from, and where it parks the cloned
- * awaits. The live sink allocates straight from the VM; an import stages everything (`StagedCloneSink`) and commits only
+ * Where a graph clone takes fresh worlds, promise ids and pending-promise counts from. The live sink allocates straight from the VM; an import stages everything (`StagedCloneSink`) and commits only
  * once the whole continuation is known good.
  */
 export type CloneSink = {
   allocateWorld(parent: number): number
   nextPromiseId(): number
   pendingPromises(count: number): void
-  park(frame: Frame, parked: Parked, template: boolean): void
   /** Registers a cloned Map/Set iterator position with its table, so the table moves it when it compacts. */
   track(table: OrderedTable, cursor: Position): void
 }
@@ -537,10 +520,6 @@ const liveSink = (vm: Vm): CloneSink => ({
   allocateWorld: (parent) => vm.allocateWorld(parent),
   nextPromiseId: () => vm.scheduler.nextID++,
   pendingPromises: (count) => vm.scheduler.chargePending(count),
-  park: (frame, parked, template) => {
-    if (template) vm.scheduler.parkedTemplates.set(frame, parked)
-    else vm.scheduler.parked.set(frame, parked)
-  },
   track: (table, cursor) => {
     table.track(cursor)
   },
@@ -554,7 +533,6 @@ class StagedCloneSink implements CloneSink {
   readonly worlds: Array<readonly [number, number]> = []
   private promises = 0
   private pending = 0
-  private readonly parks: Array<readonly [Frame, Parked, boolean]> = []
   private readonly cursors: Array<readonly [OrderedTable, Position]> = []
   constructor(private readonly vm: Vm) {}
   allocateWorld(parent: number): number {
@@ -568,9 +546,6 @@ class StagedCloneSink implements CloneSink {
   pendingPromises(count: number): void {
     this.pending += count
   }
-  park(frame: Frame, parked: Parked, template: boolean): void {
-    this.parks.push([frame, parked, template])
-  }
   /** A cursor on a live table (a host global's Map) is registered only on commit, so a failed import leaves none. */
   track(table: OrderedTable, cursor: Position): void {
     this.cursors.push([table, cursor])
@@ -581,10 +556,6 @@ class StagedCloneSink implements CloneSink {
     for (const [id, parent] of this.worlds) vm.recordWorld(id, parent)
     vm.worldCounter += this.worlds.length
     vm.scheduler.nextID += this.promises
-    for (const [frame, parked, template] of this.parks) {
-      if (template) vm.scheduler.parkedTemplates.set(frame, parked)
-      else vm.scheduler.parked.set(frame, parked)
-    }
     for (const [table, cursor] of this.cursors) table.track(cursor)
   }
 }
@@ -609,22 +580,12 @@ export type CloneOptions = {
   /** Where fresh ids come from; the live VM by default. */
   readonly sink?: CloneSink | undefined
   /**
-   * The clone is a continuation template (its frames never run, only clones of them): its parked awaits are recorded
-   * as templates, and parked awaits it takes over from the live stack stop being live.
-   */
-  readonly template?: boolean | undefined
-  /**
    * Import mode: the frames were just decoded from another VM's bytes, and `donorParents` is that VM's record of the
    * continuation's worlds. Donor world ids live in their own namespace (a receiver's world with the same number is
    * unrelated), so ancestry is read from `donorParents` only, every decoded object is copied, worlds inside the donor
    * subtree get fresh receiver worlds, and worlds outside it become the root world.
    */
   readonly donorParents?: ReadonlyMap<number, number> | undefined
-  /**
-   * A promise the live program still settles (a captured `.then` callback's derived promise, which the op clause
-   * settles): the frames awaiting it stay live, so a template does not take over their parked entries.
-   */
-  readonly liveAnswer?: PromiseObj | undefined
 }
 
 /** How many fills `cloneWorldGraph` nests before it queues the next (see `fill` there). */
@@ -658,14 +619,8 @@ export const cloneWorldGraph = (
   const extraRoots = options.extraRoots
   const sink = options.sink ?? liveSink(vm)
   let pendingCopies = 0
-  // Keep new awaits off the live scheduler until their whole graph fits the promise budget.
-  const parks: Array<readonly [Frame, Parked]> = []
-  const template = options.template === true
   const donorParents = options.donorParents
   const importing = donorParents !== undefined
-  const liveAnswer = options.liveAnswer
-  // Inside the reactions of `liveAnswer` (at any depth), parked entries stay live.
-  let insideLiveAnswer = 0
   const parents: WorldParents = importing ? donorParents : parentLookup(vm, options.extraParents)
   const inSubtree = (w: number): boolean => w === rootWorld || isWorldInSubtree(w, rootWorld, parents)
   // `inControl`: async control flow (promises, resolving functions, delimited schedulers) made in the subtree, copied
@@ -698,12 +653,12 @@ export const cloneWorldGraph = (
   // what it holds. Past `CLONE_NESTING` nested fills the fill is queued instead, to run once the current one unwinds:
   // a long chain (a linked list thousands deep) clones in bounded stack, as the serializer walks it. Each copy is in the
   // memo before it is filled, so every reference still reaches the one copy, and the queue is drained before anything
-  // reads the clone. A queued fill keeps the live-answer depth it was queued under.
+  // reads the clone.
   let nesting = 0
-  const queued: Array<readonly [() => void, number]> = []
+  const queued: Array<() => void> = []
   const fill = (task: () => void): void => {
     if (nesting >= CLONE_NESTING) {
-      queued.push([task, insideLiveAnswer])
+      queued.push(task)
       return
     }
     nesting++
@@ -715,13 +670,7 @@ export const cloneWorldGraph = (
   }
   const drainQueued = (): void => {
     for (let next = queued.pop(); next !== undefined; next = queued.pop()) {
-      const outer = insideLiveAnswer
-      insideLiveAnswer = next[1]
-      try {
-        fill(next[0])
-      } finally {
-        insideLiveAnswer = outer
-      }
+      fill(next)
     }
   }
   const prevWorld = setActiveWorld(newRootWorld)
@@ -808,14 +757,8 @@ export const cloneWorldGraph = (
         }))
         return copy as unknown as T
       }
-      if (val instanceof AsyncOpClauseTarget) {
-        const copy = new AsyncOpClauseTarget(val.settling)
-        memo.set(val, copy)
-        fill(() => Object.assign(copy, { settling: cloneValue(val.settling) }))
-        return copy as unknown as T
-      }
       if (val instanceof FinallyTarget) {
-        const copy = new FinallyTarget(vm, val.made, val.site, val.outcome)
+        const copy = new FinallyTarget(vm.scheduler, val.made, val.site, val.outcome)
         memo.set(val, copy)
         fill(() => Object.assign(copy, { made: cloneValue(val.made), outcome: cloneCompletion(val.outcome) }))
         return copy as unknown as T
@@ -836,6 +779,25 @@ export const cloneWorldGraph = (
           : { reads: cloneValue(val.reads) }))
         return copy as unknown as T
       }
+      if (val instanceof PendingWork) {
+        const copy = new PendingWork()
+        memo.set(val, copy)
+        fill(() => {
+          for (const [owner, job] of val.ready) copy.ready.push([cloneValue(owner), cloneJob(job)])
+          for (const [source, r] of val.waiting) copy.waiting.push([cloneValue(source), cloneReaction(r)])
+          for (const [frame, entry] of val.parked) {
+            const tag = importing ? vm.activeTag : entry.tag
+            copy.parked.push([cloneValue(frame), {
+              promise: cloneValue(entry.promise), result: cloneValue(entry.result), node: entry.node,
+              ...(tag !== undefined ? { tag } : {}),
+            }])
+          }
+          for (const [owner, task] of val.tasks) {
+            copy.tasks.push([cloneValue(owner), { ...task, world: remapWorld(task.world), run: cloneValue(task.run) }])
+          }
+        })
+        return copy as T
+      }
       if (val instanceof HandlerTarget) {
         if (!inControl(val.worldId)) return val
         const copy = new HandlerTarget(
@@ -844,7 +806,7 @@ export const cloneWorldGraph = (
           remapWorld(val.parentWorldId),
           val.savedDelimited,
           val.asyncSettling,
-          val.asyncInner,
+          val.syncBody,
           val.fromAsyncWake,
           val.chained,
         )
@@ -854,20 +816,19 @@ export const cloneWorldGraph = (
             spec: cloneValue(val.spec),
             savedDelimited: cloneValue(val.savedDelimited),
             asyncSettling: cloneValue(val.asyncSettling),
-            asyncInner: cloneValue(val.asyncInner),
           }),
         )
         return copy as unknown as T
       }
       if (val instanceof HandlerEnv) {
-        const copy = new HandlerEnv(val.spec, remapWorld(val.worldId), val.parent, val.asyncSettling, val.asyncInner)
+        const copy = new HandlerEnv(val.spec, remapWorld(val.worldId), val.parent, val.asyncSettling, val.savedDelimited)
         memo.set(val, copy)
         fill(() =>
           Object.assign(copy, {
             spec: cloneValue(val.spec),
             parent: cloneValue(val.parent),
             asyncSettling: cloneValue(val.asyncSettling),
-            asyncInner: cloneValue(val.asyncInner),
+            savedDelimited: cloneValue(val.savedDelimited),
           }),
         )
         return copy as unknown as T
@@ -1104,16 +1065,8 @@ export const cloneWorldGraph = (
         fill(() => {
           copy.result = cloneValue(obj.result)
         })
-        // Queued, the reactions' fill keeps the live-answer depth it was queued under.
-        const live = obj === liveAnswer
-        if (live) insideLiveAnswer++
-        try {
-          fill(() => {
-            copy.reactions = obj.reactions.map((r) => cloneReaction(r))
-          })
-        } finally {
-          if (live) insideLiveAnswer--
-        }
+        // PendingWork carries the registrations of this computation. Observers registered
+        // outside it (possibly in another session cell) stay on the source promise.
         if (copy.state === "pending") pendingCopies++
         copyObjProps(obj, copy)
         return copy
@@ -1265,7 +1218,7 @@ export const cloneWorldGraph = (
           Object.assign(copy, { prevDelimited: cloneValue(obj.prevDelimited) })
           for (const [promise, warning] of obj.unhandled) copy.unhandled.set(cloneValue(promise), warning)
           for (const job of obj.queue) copy.queue.push(cloneJob(job))
-          for (const task of obj.tasks) copy.tasks.push({ label: task.label, run: cloneValue(task.run) })
+          for (const task of obj.tasks) copy.tasks.push({ label: task.label, run: cloneValue(task.run), world: remapWorld(task.world) })
         })
         copyObjProps(obj, copy)
         return copy
@@ -1305,7 +1258,7 @@ export const cloneWorldGraph = (
           obj.opName,
           obj.savedDelimited,
           obj.asyncSettling,
-          obj.asyncInner,
+          obj.work,
           [],
           obj.shotState,
           obj.asyncChained,
@@ -1322,7 +1275,7 @@ export const cloneWorldGraph = (
             spec: cloneValue(obj.spec),
             savedDelimited: cloneValue(obj.savedDelimited),
             asyncSettling: cloneValue(obj.asyncSettling),
-            asyncInner: cloneValue(obj.asyncInner),
+            work: cloneValue(obj.work),
           })
         })
         copyObjProps(obj, copy)
@@ -1370,6 +1323,7 @@ export const cloneWorldGraph = (
       const copy = { ...r } as Reaction & Record<string, unknown>
       const tag = tagOf(r)
       if (tag !== undefined) copy.tag = tag
+      if (r.world !== undefined) copy.world = remapWorld(r.world)
       memo.set(r, copy)
       fill(() => {
         switch (r.kind) {
@@ -1377,19 +1331,6 @@ export const cloneWorldGraph = (
             const frames = r.frames.map((f) => cloneValue(f))
             Object.assign(copy, { frames })
             if (r.handlerEnv !== undefined) Object.assign(copy, { handlerEnv: cloneValue(r.handlerEnv) })
-            // The cloned frames are parked on the cloned promise: park them, so waking them clears their own entry. A
-            // template takes over the live entry of frames that only it can wake now.
-            const first = r.frames[0]
-            if (first !== undefined && frames[0] !== undefined) {
-              const live = vm.scheduler.parked.get(first)
-              const info = live ?? vm.scheduler.parkedTemplates.get(first)
-              if (info !== undefined) {
-                if (template && live !== undefined && !importing && insideLiveAnswer === 0) {
-                  vm.scheduler.parked.delete(first)
-                }
-                parks.push([frames[0], { ...info, promise: cloneValue(info.promise), result: cloneValue(info.result) }])
-              }
-            }
             break
           }
           case "settle":
@@ -1491,7 +1432,10 @@ export const cloneWorldGraph = (
 
     const cloneJob = (job: Job): Job => {
       const tag = tagOf(job)
-      const owner = tag === undefined ? {} : { tag }
+      const owner = {
+        ...(tag === undefined ? {} : { tag }),
+        ...(job.world === undefined ? {} : { world: remapWorld(job.world) }),
+      }
       switch (job.kind) {
         case "cell":
           throw new SnapshotError("A session root cannot belong to a delimited queue.")
@@ -1561,11 +1505,10 @@ export const cloneWorldGraph = (
     // Every loop's working state is known before any frame is cloned: a frame below the loop's may hold the same object
     // (a constructor's caller holds the collection a prelude loop fills), and must reach the loop's copy.
     for (const frame of frames) for (const state of eachLoopState(frame)) loopState.add(state)
-    const clonedFrames = frames.map((f) => cloneFrame(f))
+    const clonedFrames = frames.map((f) => cloneValue(f))
     const clonedExtra = extraRoots === undefined ? [] : extraRoots.map((x) => cloneValue(x))
     drainQueued()
     if (pendingCopies) sink.pendingPromises(pendingCopies)
-    for (const [frame, parked] of parks) sink.park(frame, parked, template)
     for (const [source, cursor] of cursors) sink.track(source instanceof MapObj ? source.map : source.set, cursor)
     return { frames: clonedFrames, extra: clonedExtra, worldMap, remap: remapWorld, running: [...runningShared] }
   } finally {
@@ -1579,7 +1522,6 @@ export const cloneWorldGraph = (
 export const captureHandlerEnv = (
   vm: Vm,
   endExclusive: number,
-  inner: Resolving | undefined,
 ): HandlerEnv | undefined => {
   if (vm.handlerDepth === 0) return undefined
   let env: HandlerEnv | undefined = undefined
@@ -1587,43 +1529,41 @@ export const captureHandlerEnv = (
     const f = vm.frames[i]!
     if (f.mode === Mode.HANDLE) {
       const t = f.target as HandlerTarget
-      // A synchronous body can return an async call directly. Its caller is gone on wake,
-      // so a later operation clause must settle that call when there is no outer answer.
-      env = new HandlerEnv(t.spec, t.worldId, env, t.asyncSettling ?? inner, t.asyncInner ?? inner?.promise)
+      // A sync body can start several jobs before returning a promise or a plain value.
+      // They all need the same answer. A purely synchronous handler needs no allocation.
+      t.asyncSettling ??= inAllocationWorld(t.parentWorldId, () => capability(vm.ctx, f.origin))
+      env = new HandlerEnv(t.spec, t.worldId, env, t.asyncSettling, t.savedDelimited)
     }
   }
   return env
 }
 
-const isHandlerSpecActiveOnStack = (vm: Vm, spec: HandlerSpec): boolean => {
+const isHandlerActiveOnStack = (vm: Vm, world: number): boolean => {
   if (vm.handlerDepth === 0) return false
   for (let i = 0; i < vm.frames.length; i++) {
     const f = vm.frames[i]!
-    if (f.mode === Mode.HANDLE && (f.target as HandlerTarget).spec === spec) return true
+    if (f.mode === Mode.HANDLE && (f.target as HandlerTarget).worldId === world) return true
   }
   return false
 }
 
-/**
- * Re-installs a `HandlerEnv`'s marker frames (outermost first, skipping handlers already on the stack) for a job that
- * runs under it: an `await` waking (each marker settles what its handler's body settled), or a `.then`/`.catch`/
- * `.finally` callback or thenable job (`settling`: each marker settles what the callback settles).
- */
-export const restoreHandlerEnv = (vm: Vm, env: HandlerEnv, settling?: SettlingTarget): void => {
+/** Restore handlers for a job. The callback settles its derived promise. Only an operation
+ * clause answers the whole computation, exactly as for a woken await. */
+export const restoreHandlerEnv = (vm: Vm, env: HandlerEnv): void => {
   const chain: Array<HandlerEnv> = []
   for (let cur: HandlerEnv | undefined = env; cur !== undefined; cur = cur.parent) chain.push(cur)
   const markerCode = internalCode("$vmHandleMarker")
   const markerReturnPc = findMarkerReturnPc(markerCode)
   for (let i = chain.length - 1; i >= 0; i--) {
     const item = chain[i]!
-    if (isHandlerSpecActiveOnStack(vm, item.spec)) continue
+    if (isHandlerActiveOnStack(vm, item.worldId)) continue
     const target = new HandlerTarget(
       item.spec,
       item.worldId,
       vm.activeWorld,
-      vm.scheduler.activeDelimited,
-      settling ?? item.asyncSettling,
-      settling === undefined ? item.asyncInner : undefined,
+      item.savedDelimited,
+      item.asyncSettling,
+      false,
       true,
     )
     const f = vm.pushInternal(markerCode, [undefined], undefined, Mode.HANDLE, target)
@@ -1836,8 +1776,7 @@ export const handleEffectPush = (
       const cloned = cloneWorldGraph(vm, k.frames, k.worldId, newWorld, {
         extraParents: k.worldParents,
         isolate: k.spec.isolate,
-        extraRoots: [k.savedDelimited, k.guards, k.asyncSettling],
-        template: true,
+        extraRoots: [k.savedDelimited, k.guards, k.asyncSettling, k.work, k.spec],
       })
       const owners = k.guards.map((g, i) => cloned.remap(guardOwnerOf(k, i)))
       const cont = new ContinuationObj(
@@ -1846,13 +1785,13 @@ export const handleEffectPush = (
         k.markerCode,
         k.markerPc,
         k.markerSp,
-        k.spec,
+        cloned.extra[4] as HandlerSpec,
         newWorld,
         collectWorldSubtreeParents(vm, newWorld),
         k.opName,
         cloned.extra[0] as DelimitedSchedulerObj | undefined,
-        cloned.extra[2] as SettlingTarget | undefined,
-        k.asyncInner,
+        cloned.extra[2] as Resolving | undefined,
+        cloned.extra[3] as PendingWork | undefined,
         cloned.extra[1] as Array<ResourceGuardObj>,
         k.shotState,
         k.asyncChained,
@@ -2154,6 +2093,7 @@ const execPerform = (
   }
 
   // Capture current delimited scheduler before restoring outer handler's delimited scheduler!
+  const work = PendingWork.take(vm, (world) => isWorldInSubtree(world, target.worldId, vm.worldParents))
   const capturedDelimited = vm.scheduler.activeDelimited
   vm.scheduler.activeDelimited = target.savedDelimited
 
@@ -2172,14 +2112,21 @@ const execPerform = (
 
   // Snapshot the slice (and its active delimited scheduler + active guards) into an immutable template world.
   const templateWorld = vm.allocateWorld(target.parentWorldId)
+  // Keep outside observers and the clause's answer out of the template. Saving k after
+  // the clause returns must not turn a pending answer into the clause's value.
+  const live = target.asyncSettling
+  const answer = live && inAllocationWorld(templateWorld, () => capability(vm.ctx, site))
   const snap = cloneWorldGraph(vm, rawSlice, target.worldId, templateWorld, {
     isolate: target.spec.isolate,
-    // The answer target goes through the same memo: when the frames' promise chain reaches it (a `.then` callback's
-    // derived promise, made inside the handler), the template's copy is the one each shot replaces.
-    extraRoots: [capturedDelimited, activeGuards, target.asyncSettling],
-    template: true,
-    liveAnswer: target.asyncSettling instanceof Resolving ? target.asyncSettling.promise : undefined,
+    extraRoots: [capturedDelimited, activeGuards, live?.promise.result, work, target.spec],
+    substitutions: live && answer ? answerSubstitutions(live, answer) : undefined,
   })
+  if (live && answer && live.promise.state !== "pending") {
+    answer.done = true
+    answer.promise.state = live.promise.state
+    answer.promise.result = snap.extra[2]
+    vm.scheduler.pending--
+  }
   const guardOwners = activeOwners.map((w) => snap.remap(w))
   const worldParents = collectWorldSubtreeParents(vm, templateWorld)
 
@@ -2189,13 +2136,13 @@ const execPerform = (
     markerFrame.code,
     target.fromAsyncWake ? findMarkerReturnPc(markerFrame.code) - 1 : markerFrame.pc,
     target.fromAsyncWake ? markerFrame.code.locals : markerFrame.sp,
-    target.spec,
+    snap.extra[4] as HandlerSpec,
     templateWorld,
     worldParents,
     op.name,
     snap.extra[0] as DelimitedSchedulerObj | undefined,
-    snap.extra[2] as SettlingTarget | undefined,
-    target.asyncInner,
+    answer,
+    snap.extra[3] as PendingWork | undefined,
     snap.extra[1] as Array<ResourceGuardObj>,
     { count: 0 },
     // Performed in an async job: the frames' cloned promise chain leads on to the body's answer (see `chained`).
@@ -2209,7 +2156,6 @@ const execPerform = (
 
   // If this Mode.HANDLE was re-installed on a woken async job or .then() callback, settle the outer target directly!
   if (target.fromAsyncWake && target.asyncSettling !== undefined) {
-    const settleTarget = new AsyncOpClauseTarget(target.asyncSettling)
     // The clause takes the marker's place, so it also hands on the answer a resumed shot's marker still owes.
     const answer = markerFrame.answer as Value
     const entered = vm.scheduler.enterSettlingCall(
@@ -2218,7 +2164,7 @@ const execPerform = (
       undefined,
       clauseArgs,
       Mode.SETTLE,
-      settleTarget,
+      target.asyncSettling,
       answer,
       site,
     )
@@ -2253,11 +2199,8 @@ const findInnermostHandleWorld = (frames: ReadonlyArray<Frame>, fallback: number
 }
 
 /** Replaces a continuation's answer target, and the promise it settles, with a branch's own in the branch's clone. */
-const answerSubstitutions = (
-  answer: SettlingTarget,
-  own: Resolving,
-): ReadonlyArray<readonly [unknown, unknown]> =>
-  answer instanceof Resolving ? [[answer, own], [answer.promise, own.promise]] : [[answer, own]]
+const answerSubstitutions = (answer: Resolving, own: Resolving): Array<readonly [unknown, unknown]> =>
+  [[answer, own], [answer.promise, own.promise]]
 
 const execResumeContinuation = (
   vm: Vm,
@@ -2311,23 +2254,41 @@ const execResumeContinuation = (
   const branchWorld = vm.allocateWorld(parentWorld)
   const prevDelimited = vm.scheduler.activeDelimited
 
-  // Captured in an async job (after an `await` woke, or in a `.then` callback): the frames' promise chain runs on
-  // through the callers awaiting them to the handled body, which settles the handler's answer target. This shot clones
-  // that whole chain with its own answer target in place of the handler's, so every shot runs the callers' work after
-  // their `await`s and settles an answer of its own.
+  // Shallow handler (or resumeShallow): keep return/throw clauses, strip op clauses so ops bubble outward.
+  const activeSpec =
+    shallowOverride || k.spec.shallow
+      ? new HandlerSpec(
+          new Map(),
+          undefined,
+          k.spec.returnClause,
+          k.spec.throwClause,
+          true,
+          k.spec.isolate,
+          k.spec.oneShot,
+        )
+      : k.spec
+
   const chained = k.asyncChained && k.asyncSettling !== undefined
   const rootMode = k.frames[0]?.mode
   const asyncRoot = rootMode === Mode.ASYNC || rootMode === Mode.SETTLE
-  const shotOuter = chained || asyncRoot ? capability(vm.ctx, site) : undefined
+  const shotOuter = k.asyncSettling || asyncRoot ? capability(vm.ctx, site) : undefined
+  const substitutions = k.asyncSettling ? answerSubstitutions(k.asyncSettling, shotOuter!) : []
+  substitutions.push([k.spec, activeSpec])
   const cloned = cloneWorldGraph(vm, k.frames, k.worldId, branchWorld, {
     extraParents: k.worldParents,
     isolate: k.spec.isolate,
-    extraRoots: [k.savedDelimited, k.guards],
-    // The handler's answer target and its promise both become this shot's (a resumed shot's frames may already hold
-    // the previous shot's answer promise to hand back).
-    substitutions: chained ? answerSubstitutions(k.asyncSettling!, shotOuter!) : undefined,
+    extraRoots: [k.savedDelimited, k.guards, k.work, k.asyncSettling?.promise.result],
+    substitutions,
   })
+  if (k.asyncSettling && k.asyncSettling.promise.state !== "pending") {
+    // A detached job performed after the handler answered. Its own result is irrelevant.
+    shotOuter!.done = true
+    vm.scheduler.settle(shotOuter!.promise, k.asyncSettling.promise.state === "fulfilled"
+      ? { ok: true, value: cloned.extra[3] }
+      : { ok: false, error: cloned.extra[3] })
+  }
   const clonedSlice = cloned.frames
+  ;(cloned.extra[2] as PendingWork | undefined)?.resume(vm)
   const clonedDelimited = cloned.extra[0] as DelimitedSchedulerObj | undefined
   const clonedGuards = cloned.extra[1] as Array<ResourceGuardObj>
   // A generator this shot shares, captured mid-body, runs this shot's copy of the body now: an earlier shot may have
@@ -2349,42 +2310,14 @@ const execResumeContinuation = (
     else if (!list.includes(g)) list.push(g)
   }
 
-  // Shallow handler (or resumeShallow): keep return/throw clauses, strip op clauses so ops bubble outward.
-  const activeSpec =
-    shallowOverride || k.spec.shallow
-      ? new HandlerSpec(
-          new Map(),
-          undefined,
-          k.spec.returnClause,
-          k.spec.throwClause,
-          true,
-          k.spec.isolate,
-          k.spec.oneShot,
-        )
-      : k.spec
-
-  let shotInner: PromiseObj | undefined
   const rootFrame = clonedSlice[0]
   if (chained) {
     // The root frame already handed its answer to its caller before the capture: hand this shot's answer to the marker
     // instead, the moment the root frame returns or awaits.
     if (rootFrame !== undefined && rootFrame.answer === undefined) rootFrame.answer = shotOuter!.promise
-  } else if (asyncRoot && rootFrame !== undefined) {
-    // An async body (or settling callback) that has not awaited yet: an INDEPENDENT promise + resolving per shot, so
-    // multi-shot async resumes never collide on the same answer promise. It is made in the shot's own world: when the
-    // body performs again after an `await`, that capture must copy this promise, whose reaction settles the shot's
-    // answer. Made in the caller's world it would be shared, and the next shot's answer would never settle.
-    let innerRes: Resolving
-    vm.setWorld(branchWorld)
-    try {
-      innerRes = capability(vm.ctx, site)
-    } finally {
-      vm.setWorld(parentWorld)
-    }
-    shotInner = innerRes.promise
-    rootFrame.target = innerRes
-    rootFrame.answer = shotInner
   }
+  // Before the first await the async root already carries a branch-owned resolving pair.
+  // Preserve it: another captured job can refer to the same promise.
 
   const target = new HandlerTarget(
     activeSpec,
@@ -2392,7 +2325,7 @@ const execResumeContinuation = (
     parentWorld,
     prevDelimited,
     shotOuter,
-    shotInner,
+    !asyncRoot && !chained,
     false,
     chained,
   )
@@ -2442,7 +2375,7 @@ const execAbortContinuation = (
   if (
     (k.spec.oneShot && k.shotState.count > 0) ||
     (k.spec.isolate && k.guards.length === 0 && k.savedDelimited === undefined &&
-      k.asyncSettling === undefined && k.asyncInner === undefined &&
+      k.asyncSettling === undefined && k.work === undefined &&
       k.frames.every((frame) => frame.mode === Mode.CALLER && frame.code.handlers.length === 0))
   ) {
     callerFrame.regs[callerFrame.sp++] = undefined
@@ -2459,10 +2392,8 @@ const execAbortContinuation = (
   const cloned = cloneWorldGraph(vm, k.frames, k.worldId, abortWorld, {
     extraParents: k.worldParents,
     isolate: k.spec.isolate,
-    extraRoots: [k.savedDelimited, k.guards],
+    extraRoots: [k.savedDelimited, k.guards, k.work],
     substitutions: abandoned === undefined ? undefined : answerSubstitutions(k.asyncSettling!, abandoned),
-    // An aborted branch only unwinds: awaits in its promise chain may never wake, so they are not parked as live.
-    template: true,
   })
   const clonedSlice = cloned.frames
   // As in a resumed shot: a generator the branch shares, captured mid-body, runs the branch's copy of the body while
@@ -2630,19 +2561,20 @@ export const handleEffectReturn = (vm: Vm, frame: Frame, v: Value): boolean => {
   if (target.fromAsyncWake) return vm.frames.length > 0
 
   // Async `bodyFn` (or resumed async shot) returned its inner `PromiseObj`: wire settlement -> outer promise!
-  if (target.asyncSettling instanceof Resolving && v instanceof PromiseObj) {
+  if (target.asyncSettling && v instanceof PromiseObj && (!target.syncBody || !target.spec.returnClause)) {
     const outer = target.asyncSettling
     const spec = target.spec
     const inner = v
-    if (spec.returnClause !== undefined || spec.throwClause !== undefined) {
+    if (!target.syncBody && (spec.returnClause !== undefined || spec.throwClause !== undefined)) {
       vm.scheduler.then(inner, {
+        world: target.worldId,
         kind: "handler",
         onFulfilled: spec.returnClause,
         onRejected: spec.throwClause,
         derived: outer,
       })
     } else {
-      vm.scheduler.then(inner, { kind: "settle", target: outer })
+      vm.scheduler.then(inner, { kind: "settle", target: outer, world: target.worldId })
     }
     const caller = vm.frames[vm.frames.length - 1]
     if (caller !== undefined) {
@@ -2651,6 +2583,11 @@ export const handleEffectReturn = (vm: Vm, frame: Frame, v: Value): boolean => {
       return true
     }
     return false
+  }
+
+  if (target.asyncSettling) {
+    target.asyncSettling.done = true
+    vm.scheduler.settle(target.asyncSettling.promise, { ok: true, value: v })
   }
 
   // Synchronous normal completion: run `returnClause(v)` if present, else pass `v` directly to caller.
@@ -3034,9 +2971,8 @@ export const deserializeContinuation = (vm: Vm, sealed: Uint8Array): Continuatio
   try {
     remapped = cloneWorldGraph(vm, k.frames, k.worldId, freshRootWorld, {
       donorParents,
-      extraRoots: [k.savedDelimited, k.guards, k.asyncSettling, k.spec],
+      extraRoots: [k.savedDelimited, k.guards, k.asyncSettling, k.spec, k.work],
       sink,
-      template: true,
     })
   } catch (err) {
     if (err instanceof SnapshotError) throw err
@@ -3061,8 +2997,8 @@ export const deserializeContinuation = (vm: Vm, sealed: Uint8Array): Continuatio
     sink.worlds.map(([child, parent]) => [child, parent] as const),
     k.opName,
     remapped.extra[0] as DelimitedSchedulerObj | undefined,
-    remapped.extra[2] as SettlingTarget | undefined,
-    undefined,
+    remapped.extra[2] as Resolving | undefined,
+    remapped.extra[4] as PendingWork | undefined,
     importedGuards,
     { count: k.shotState.count },
     k.asyncChained === true,
@@ -3140,6 +3076,9 @@ export const effectClassSpecs = (): ReadonlyArray<ClassSpec> => [
     obj: true,
     constants: { tag: "SharedCell" },
   },
+  { name: "FinallyTarget", ctor: FinallyTarget, fields: ["scheduler", "made", "site", "outcome"] },
+  { name: "AsyncFromSyncCloseTarget", ctor: AsyncFromSyncCloseTarget, fields: ["made", "reason"] },
+  { name: "PendingWork", ctor: PendingWork, fields: ["ready", "waiting", "parked", "tasks"] },
   {
     name: "HandlerSpec",
     ctor: HandlerSpec,
@@ -3154,7 +3093,7 @@ export const effectClassSpecs = (): ReadonlyArray<ClassSpec> => [
       "parentWorldId",
       "savedDelimited",
       "asyncSettling",
-      "asyncInner",
+      "syncBody",
       "fromAsyncWake",
       "chained",
     ],
@@ -3162,12 +3101,7 @@ export const effectClassSpecs = (): ReadonlyArray<ClassSpec> => [
   {
     name: "HandlerEnv",
     ctor: HandlerEnv,
-    fields: ["spec", "worldId", "parent", "asyncSettling", "asyncInner"],
-  },
-  {
-    name: "AsyncOpClauseTarget",
-    ctor: AsyncOpClauseTarget,
-    fields: ["settling"],
+    fields: ["spec", "worldId", "parent", "asyncSettling", "savedDelimited"],
   },
   {
     name: "ContinuationAbort",
@@ -3209,7 +3143,7 @@ export const effectClassSpecs = (): ReadonlyArray<ClassSpec> => [
       "opName",
       "savedDelimited",
       "asyncSettling",
-      "asyncInner",
+      "work",
       "guards",
       "shotState",
       "asyncChained",
@@ -3416,7 +3350,7 @@ export const fxGlobal = <R>(ctx: Interpreter<R>): Obj => {
       if (!sched?.active || typeof label !== "string" || !(run instanceof Callable)) {
         throw typeError("Fx.enqueueTask expects a label and callback inside a delimited scheduler.")
       }
-      sched.tasks.push({ label, run })
+      sched.tasks.push({ label, run, world: ctx.vm.activeWorld })
       return undefined
     }],
   ])

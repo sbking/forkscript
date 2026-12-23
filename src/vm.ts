@@ -568,6 +568,7 @@ export class Vm {
       if (reaction !== undefined) scheduler.detach(parked.promise, reaction)
     }
     scheduler.parked.clear()
+    scheduler.waiting?.clear()
     scheduler.queue.length = 0
     scheduler.head = 0
     scheduler.unhandled.clear()
