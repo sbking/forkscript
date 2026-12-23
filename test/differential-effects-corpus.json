@@ -751,5 +751,15 @@
     "name": "116_pending_nested_one_shot_background_abort",
     "code": "const opts = { oneShot: true }\nconst log = []\nasync function run(v, k) {\n  if (v !== 3) return k.resume(v)\n  try { await k.abort(); log.push('done') } catch (e) { log.push(e.name) }\n}\nawait Fx.handle(async () => {\n  await Fx.handle(async () => {\n    Promise.resolve().catch(() => {})\n    Fx.perform('inner', 1)\n    const task = async () => { await 0; Fx.perform('inner', 2) }\n    try { await task().then(() => Fx.perform('outer', 3)) }\n    finally { log.push('body') }\n  }, { async inner(v, k) { return await run(v, k) } }, opts)\n}, { async outer(v, k) { return run(v, k) } }, opts)\nreturn log",
     "expected": ["body","done"]
+  },
+  {
+    "name": "117_pending_shared_outer_recaptures_inner_promise",
+    "code": "return await Fx.handle(async () => await Fx.handle(async () => {\n  const p = (async () => { await 0; return 42 })()\n  const first = (async () => Fx.perform('outer'))()\n  const second = (async () => { Fx.perform('inner'); return Fx.perform('outer') })()\n  return await Promise.all([p, first, second])\n}, { inner(_, k) { return k.resume(0) } }), {\n  outer(_, k) { return k.resume(1) }\n}, { isolate: false })",
+    "expected": [42,1,1]
+  },
+  {
+    "name": "118_pending_shared_outer_across_inner_shots",
+    "code": "return await Fx.handle(async () => await Fx.handle(async () => {\n  function* values() {\n    for (let i = 0; i < 2; i++) yield Fx.perform('outer', i)\n  }\n  const n = Fx.perform('inner')\n  return [n, ...values()]\n}, { inner(_, k) { return Promise.all([k.resume(1), k.resume(2)]) } }), {\n  async outer(v, k) { return k.resume(v + 3) }\n}, { isolate: false })",
+    "expected": [[1,3,4],[2,3,4]]
   }
 ]

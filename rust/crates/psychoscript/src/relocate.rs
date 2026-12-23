@@ -603,18 +603,6 @@ impl Cloner {
         }
         *m = OrderedMap::restore(end, entries, keys)
             .ok_or_else(|| unsupported(vm, "an invalid map"))?;
-        if aliases && self.isolate {
-            // An enclosing isolated fork may also copy the original handle
-            // through a closure, while a shared box keeps the original.
-            for (key, value) in m.iter().collect::<Vec<_>>() {
-                if let Value::Obj(old) = key {
-                    let id = self.obj(vm, old)?;
-                    if id != old {
-                        m.set(MapKey::Obj(id), Value::Obj(id), value);
-                    }
-                }
-            }
-        }
         Ok(())
     }
 
@@ -1088,6 +1076,23 @@ impl Cloner {
                 continue;
             }
             break;
+        }
+        // A nested binding must accept the handle delivered by an enclosing
+        // marker as well as the one kept in shared guest data. Even a shared
+        // shot copies promise state. Wait for the complete relocation map so
+        // we never copy a handle solely because it was a key.
+        for &id in &self.bindings {
+            if let Kind::Map(m) = &mut vm.heap[id as usize].kind {
+                let extra: Vec<_> = m
+                    .iter()
+                    .filter_map(|(key, value)| self.objs.get(&key.as_obj()?).map(|&k| (k, value)))
+                    .collect();
+                let before = m.live;
+                for (key, value) in extra {
+                    m.set(MapKey::Obj(key), Value::Obj(key), value);
+                }
+                self.payload += (m.live - before) as u64 * crate::heap::ENTRY_BYTES;
+            }
         }
         admit_objects(vm, self.tail_objects)?;
         vm.charge_heap(self.payload);
