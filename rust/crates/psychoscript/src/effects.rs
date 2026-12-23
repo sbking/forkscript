@@ -3195,8 +3195,16 @@ fn release_template(vm: &mut Vm, k: Id) {
     let hid = c.handler;
     let old_asyncs = std::mem::take(&mut c.asyncs);
     if let Kind::Handler(h) = &mut vm.heap[hid as usize].kind {
-        h.work = None;
+        let work = h.work.take();
         h.aliases = None;
+        // Earlier markers of this same scope can still be reachable from
+        // the clause of a consumed one-shot. They share the registration
+        // index, whose parked frames refer to the records released below.
+        if let Some(index) = work
+            && let Kind::Map(m) = &mut vm.heap[index as usize].kind
+        {
+            **m = Default::default();
+        }
     }
     for (c, _) in old_asyncs {
         if vm

@@ -741,5 +741,15 @@
     "name": "114_handler_inside_async_iterator_close",
     "code": "const log = []\nasync function* source() {\n  try { yield 1 }\n  finally {\n    log.push(await Fx.handle(async () => Fx.perform('close'), {\n      close(_, k) { return k.resume('closed') }\n    }))\n  }\n}\nfor await (const item of source()) { log.push(item); break }\nreturn log",
     "expected": [1,"closed"]
+  },
+  {
+    "name": "115_pending_nested_one_shot_background_resume",
+    "code": "const opts = { oneShot: true }\nconst log = []\nasync function run(v, k) { log.push(v); return k.resume(v) }\nawait Fx.handle(async () => {\n  await Fx.handle(async () => {\n    ;(async () => { await 0; await 0; Fx.perform('outer', 3) })()\n    ;(async () => { await 0; Fx.perform('inner', 2) })()\n    ;(async () => Fx.perform('inner', 1))()\n  }, { async inner(v, k) { return await run(v, k) } }, opts)\n}, { async outer(v, k) { return run(v, k) } }, opts)\nreturn log",
+    "expected": [1,2,3]
+  },
+  {
+    "name": "116_pending_nested_one_shot_background_abort",
+    "code": "const opts = { oneShot: true }\nconst log = []\nasync function run(v, k) {\n  if (v !== 3) return k.resume(v)\n  try { await k.abort(); log.push('done') } catch (e) { log.push(e.name) }\n}\nawait Fx.handle(async () => {\n  await Fx.handle(async () => {\n    Promise.resolve().catch(() => {})\n    Fx.perform('inner', 1)\n    const task = async () => { await 0; Fx.perform('inner', 2) }\n    try { await task().then(() => Fx.perform('outer', 3)) }\n    finally { log.push('body') }\n  }, { async inner(v, k) { return await run(v, k) } }, opts)\n}, { async outer(v, k) { return run(v, k) } }, opts)\nreturn log",
+    "expected": ["body","done"]
   }
 ]
