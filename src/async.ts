@@ -526,8 +526,8 @@ export class VmScheduler {
       for (const f of frames) {
         if (f.counted) vm.depth++
         vm.frames.push(f)
+        vm.countFrame(f, 1)
       }
-      vm.countFrames(frames, 1)
       const top = frames[frames.length - 1]!
       if (job.settled.ok) {
         top.regs[top.sp++] = job.settled.value

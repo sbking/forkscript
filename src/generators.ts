@@ -332,11 +332,13 @@ export const execAwait = (vm: Vm, frame: Frame, a: number, pc: number, sp: numbe
     while (driver >= 0 && vm.frames[driver]!.mode === Mode.HANDLE) driver--
     if (driver >= 0 && vm.frames[driver]!.mode === Mode.ABORT_BARRIER) bIdx = driver
   }
-  const cut = vm.frames.splice(bIdx)
+  // Most awaits park just the current activation. Avoid shifting the stack
+  // and walking the suspended frames a second time for handler accounting.
+  const cut = bIdx === vm.frames.length - 1 ? [vm.frames.pop()!] : vm.frames.splice(bIdx)
   for (const f of cut) {
     if (f.counted) vm.depth--
+    vm.countFrame(f, -1)
   }
-  vm.countFrames(cut, -1)
   const root = cut[0]!
   const resolving =
     root.mode === Mode.ASYNC || root.mode === Mode.REJECT_ONLY
