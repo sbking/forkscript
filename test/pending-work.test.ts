@@ -125,3 +125,20 @@ describe("host work pending at a guest perform", () => {
     })
   }
 })
+
+test("a live handler keeps pending cleanup while completed handlers release unreachable reactions", async () => {
+  const rt = Runtime.make({ limits: { maxLiveObjects: 500 } })
+  const result = await rt.execute(`
+    const log = []
+    function discard() {
+      Fx.handle(() => { new Promise(() => {}).then(() => 0) }, {})
+    }
+    for (let i = 0; i < 200; i++) discard()
+    Fx.handle(() => {
+      new Promise(() => {}).finally(() => log.push('cleanup'))
+      for (let i = 0; i < 1000; i++) ({ i })
+      Fx.perform('stop')
+    }, { stop(_, k) { k.abort() } })
+    return log`)
+  expect(result).toMatchObject({ ok: true, value: ["cleanup"] })
+})

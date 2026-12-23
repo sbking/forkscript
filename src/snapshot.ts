@@ -12,7 +12,7 @@ const utf8Decoder = new TextDecoder("utf-8", { fatal: true })
 import { VmScheduler } from "./async.js"
 import { HostCall, Resolving } from "./scheduler.js"
 import { Code, hashCodeUnit, hashOf, unitFromJson, unitToJson } from "./code.js"
-import { effectClassSpecs } from "./effects.js"
+import { effectClassSpecs, HandlerEnv, HandlerTarget } from "./effects.js"
 import { COMPILER_VERSION, compileCell, compileSource } from "./compiler/compile.js"
 import type { CellBindingKind } from "./compiler/scope.js"
 import { HostCalls } from "./host.js"
@@ -166,17 +166,55 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
     ...effectClassSpecs(),
   ])
 
+// The reverse registration index is not itself a GC root. Keep a wait if the
+// source is reachable, or if its handler can still capture it (including an
+// otherwise unreachable .finally that an abort would run). Trace those edges
+// in the same walk, since a callback can itself reach another handler.
+const waitingRoots = (vm: Vm) => {
+  const waiting = vm.scheduler.waiting!
+  const byWorld = new Map<number, PromiseObj[]>()
+  const unseen = new Set(waiting.values())
+  const traced = new Set<number>()
+  for (const [reaction, source] of waiting) {
+    const group = byWorld.get(reaction.world!)
+    if (group) group.push(source)
+    else byWorld.set(reaction.world!, [source])
+  }
+  return {
+    trace(world: number, push: (value: unknown) => void) {
+      const stack = [world]
+      while (stack.length) {
+        const id = stack.pop()!
+        if (traced.has(id)) continue
+        traced.add(id)
+        for (const promise of byWorld.get(id) ?? []) push(promise)
+        for (const child of vm.worldChildren.get(id) ?? []) stack.push(child)
+      }
+    },
+    unseen,
+    sweep() {
+      for (const [reaction, source] of waiting) if (unseen.has(source)) waiting.delete(reaction)
+    },
+  }
+}
+
 // TS delegates collection to the host. Use the snapshot graph's precise frame and queue
 // roots to count live guest objects independently of host GC timing or process memory.
 export const checkLiveObjects = (vm: Vm, budget?: ObjectBudget, extra: readonly unknown[] = []): void => {
   let pending = 0
   vm.compact()
   let live = 0
+  const waits = vm.scheduler.waiting?.size ? waitingRoots(vm) : undefined
   walkGraph([vm, vm.ctx, vm.sessionCells, ...vm.ctx.intrinsics.changed(), ...extra], {
     specs: vmSpecs(),
     hosts: vm.ctx.hosts,
-    enter(item) {
+    enter(item, push) {
       if (typeof item === "symbol" || item instanceof Code) return false
+      if (waits) {
+        if (item === vm.scheduler.waiting) return false
+        if (item instanceof HandlerEnv || item instanceof HandlerTarget) waits.trace(item.worldId, push)
+        if (item instanceof PromiseObj) waits.unseen.delete(item)
+      }
       if (!(item instanceof Obj)) return nodeId(item as AstNode) === undefined
       if (item.intrinsic !== 0) return !unchanged(item)
       if (item instanceof PromiseObj && item.state === "pending") pending++
@@ -191,6 +229,7 @@ export const checkLiveObjects = (vm: Vm, budget?: ObjectBudget, extra: readonly 
       return true
     },
   })
+  waits?.sweep()
   vm.scheduler.pending = pending
   if (budget) budget.remaining = budget.limit - live + 1
 }

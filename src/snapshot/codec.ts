@@ -488,7 +488,7 @@ export const walkGraph = (
     readonly specs?: ReadonlyArray<ClassSpec> | undefined
     readonly hosts?: HostBridge | undefined
     /** Return `false` to stop descending into `value` (it is not passed to `visit`). */
-    readonly enter?: (value: object | symbol) => boolean
+    readonly enter?: (value: object | symbol, push: (edge: unknown) => void) => boolean
     readonly visit?: (value: object | symbol) => void
   },
 ): void => {
@@ -505,11 +505,11 @@ export const walkGraph = (
     seen.add(item)
     if (typeof item === "symbol") {
       if (symbolNames.has(item)) continue
-      if (options.enter?.(item) === false) continue
+      if (options.enter?.(item, push) === false) continue
       options.visit?.(item)
       continue
     }
-    if (options.enter?.(item) === false) continue
+    if (options.enter?.(item, push) === false) continue
     options.visit?.(item)
     if (Array.isArray(item)) {
       if (item.length > 1024 && isSparseSample(item)) {
