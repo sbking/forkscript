@@ -71,6 +71,7 @@ import {
   type Json,
   type Record as CodecRecord,
   SnapshotError,
+  walkGraph,
 } from "./snapshot/codec.js"
 import { CustomIter, eachLoopState, Frame, Mode, VmInternalFn, type Vm } from "./vm.js"
 import { buildId, frameClassSpecs } from "./snapshot.js"
@@ -348,6 +349,7 @@ export class HandlerSpec {
   // A shared object or closure can still hold the original handle for a job
   // after its settlement moved into a shot. Resolve such handles in this scope.
   declare aliases?: Map<PromiseObj | Resolving, PromiseObj | Resolving>
+  declare exposedResolvers?: boolean
   constructor(
     readonly clauses: Map<string, Callable>,
     readonly wildcardClause: Callable | undefined,
@@ -835,6 +837,7 @@ export const cloneWorldGraph = (
         const copy = new HandlerSpec(clauses, undefined, undefined, undefined, val.shallow, val.isolate, val.oneShot)
         memo.set(val, copy)
         fill(() => {
+          if (val.exposedResolvers) copy.exposedResolvers = true
           for (const [k, c] of val.clauses) clauses.set(k, cloneValue(c))
           if (val.aliases) {
             copy.aliases = new Map()
@@ -1516,6 +1519,20 @@ export const cloneWorldGraph = (
     const clonedFrames = frames.map((f) => cloneValue(f))
     const clonedExtra = extraRoots === undefined ? [] : extraRoots.map((x) => cloneValue(x))
     drainQueued()
+    if (options.capture?.exposedResolvers) {
+      // A pending promise can have no job or observer yet. Its only resolver may be
+      // inside a shared box which the ordinary copy deliberately leaves untouched.
+      // Follow guest references without running getters or following outside observers.
+      walkGraph([frames, extraRoots, vm.globalCell, ...vm.ctx.intrinsics.changed()], {
+        specs: continuationOnlySpecs(),
+        enter(item) {
+          if (item instanceof Code || item instanceof Resolving || item instanceof PromiseObj) return false
+          if (item instanceof Resolver && !item.resolving.done) cloneValue(item.resolving)
+          return !(item instanceof Obj && item.intrinsic > 0)
+        },
+      })
+      drainQueued()
+    }
     if (options.capture) {
       const spec = memo.get(options.capture) as HandlerSpec
       // A later perform remaps the same handles, without retaining a chain of
@@ -1591,7 +1608,7 @@ export const restoreHandlerEnv = (vm: Vm, env: HandlerEnv, cleanup = false): voi
     const target = new HandlerTarget(
       cleanup ? Object.assign(
         new HandlerSpec(spec.clauses, spec.wildcardClause, undefined, undefined, spec.shallow, spec.isolate, spec.oneShot),
-        { aliases: spec.aliases },
+        { aliases: spec.aliases, exposedResolvers: spec.exposedResolvers },
       ) : spec,
       item.worldId,
       vm.activeWorld,
@@ -3047,7 +3064,7 @@ export const effectClassSpecs = (): ReadonlyArray<ClassSpec> => [
   {
     name: "HandlerSpec",
     ctor: HandlerSpec,
-    fields: ["clauses", "wildcardClause", "returnClause", "throwClause", "shallow", "isolate", "oneShot", "aliases"],
+    fields: ["clauses", "wildcardClause", "returnClause", "throwClause", "shallow", "isolate", "oneShot", "aliases", "exposedResolvers"],
   },
   {
     name: "HandlerTarget",

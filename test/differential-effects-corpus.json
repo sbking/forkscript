@@ -656,5 +656,10 @@
     "name": "97_pending_portable_shared_answer_boundary",
     "code": "const answer = Fx.handle(async () => {\n  await 0\n  return Fx.perform('pick')\n}, { pick(_, k) {\n  return Continuation.fromBytes(k.toBytes()).resume(5)\n} }, { isolate: false })\nreturn await Promise.all([answer, 1])",
     "expected": [5,1]
+  },
+  {
+    "name": "98_pending_resolver_only_in_outside_box",
+    "code": "const run = isolate => {\n  const box = {}\n  return Fx.handle(async () => {\n    box.gate = Promise.withResolvers()\n    const n = Fx.perform('fork')\n    box.gate.resolve(n)\n    return await box.gate.promise\n  }, { fork(_, k) {\n    const other = Continuation.fromBytes(k.toBytes())\n    return Promise.all([k.resume(1), k.resume(2), other.resume(3), other.resume(4)])\n  } }, { isolate })\n}\nreturn [await run(true), await run(false)]",
+    "expected": [[1,2,3,4],[1,2,3,4]]
   }
 ]

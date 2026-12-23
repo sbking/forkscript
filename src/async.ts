@@ -23,7 +23,7 @@ import {
   type Value,
 } from "./runtime/objects.js"
 import { builtinCursor, isThenable } from "./runtime/operations.js"
-import { adoptThenable, capability, finishCombination, react } from "./runtime/promises.js"
+import { adoptThenable, capability, finishCombination, react, resolvingFunctions } from "./runtime/promises.js"
 import { describeValue, typeofValue } from "./runtime/references.js"
 import { abrupt, type Completion, Interruption, Invoke, MAX_CALL_DEPTH, normal } from "./runtime/signals.js"
 import { Combination, type Job, type Reaction, Resolving } from "./scheduler.js"
@@ -201,31 +201,13 @@ export class VmScheduler {
     return handle
   }
 
-  guestResolver(handle: Resolving): Resolving {
-    const current = this.bound(handle)
-    // Before capture these entries only root a pending capability. Once it has
-    // been invoked, the live promise or its adoption job carries its own state.
-    if (current === handle && !handle.done && this.vm.handlerDepth !== 0) {
-      for (const f of this.vm.frames) {
-        if (f.mode !== Mode.HANDLE) continue
-        const aliases = (f.target as HandlerTarget).spec.aliases
-        aliases?.delete(handle)
-        aliases?.delete(handle.promise)
-      }
-    }
-    return current
-  }
-
-  /** An executor can stash both functions in a shared object before any observer exists. */
-  expose(made: Resolving): void {
+  /** An executor can put both functions in a shared object before any observer exists.
+   * Remember to look for them at capture without rooting discarded capabilities. */
+  exposeResolvers(): void {
     if (this.vm.handlerDepth === 0) return
     for (const f of this.vm.frames) {
       if (f.mode !== Mode.HANDLE) continue
-      const spec = (f.target as HandlerTarget).spec
-      if (spec.isolate) continue
-      const aliases = spec.aliases ??= new Map()
-      aliases.set(made, made)
-      aliases.set(made.promise, made.promise)
+      ;(f.target as HandlerTarget).spec.exposedResolvers = true
     }
   }
 
@@ -483,11 +465,11 @@ export class VmScheduler {
     }
     if (job.kind === "thenable-get") {
       const resolving = this.resolving(job.promise)
-      const proto = vm.ctx.builtins.Function
       if (job.handlerEnv !== undefined) restoreHandlerEnv(vm, job.handlerEnv)
+      const { resolve, reject } = resolvingFunctions(vm.ctx, resolving)
       vm.pushInternal(
         internalCode("$vmThenableGet"),
-        [job.thenable, new Resolver(proto, "", resolving, "resolve"), new Resolver(proto, "", resolving, "reject")],
+        [job.thenable, resolve, reject],
         undefined,
         Mode.REJECT_ONLY,
         resolving,

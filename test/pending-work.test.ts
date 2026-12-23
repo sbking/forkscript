@@ -142,3 +142,13 @@ test("a live handler keeps pending cleanup while completed handlers release unre
     return log`)
   expect(result).toMatchObject({ ok: true, value: ["cleanup"] })
 })
+
+test("unreferenced resolving functions do not keep discarded promises alive in a handler", async () => {
+  const rt = Runtime.make({ limits: { maxLiveObjects: 500 } })
+  const result = await rt.execute(`
+    return Fx.handle(() => {
+      for (let i = 0; i < 1000; i++) Promise.withResolvers()
+      return Fx.perform('pick')
+    }, { pick(_, k) { return k.resume(1) } }, { isolate: false })`)
+  expect(result).toMatchObject({ ok: true, value: 1 })
+})

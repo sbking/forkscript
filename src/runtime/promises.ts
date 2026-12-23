@@ -10,8 +10,8 @@ import type { Combination, Reaction, Resolving } from "../scheduler.js"
 import { finishAwaitReturn } from "../generators.js"
 
 // A `resolve`/`reject` handed to an executor or thenable: calling it settles the capability.
-const resolvingFunctions = <R>(ctx: Interpreter<R>, resolving: Resolving) => {
-  if (resolving.promise.world !== 0) ctx.vm.scheduler.expose(resolving)
+export const resolvingFunctions = <R>(ctx: Interpreter<R>, resolving: Resolving) => {
+  if (resolving.promise.world !== 0) ctx.vm.scheduler.exposeResolvers()
   return {
     resolve: new Resolver(ctx.builtins.Function, "", resolving, "resolve"),
     reject: new Resolver(ctx.builtins.Function, "", resolving, "reject"),
@@ -98,9 +98,7 @@ export const adoptThenable = <R>(
     vm.scheduler.then(thenable, { kind: "settle", target: resolving })
     return
   }
-  const proto = ctx.builtins.Function
-  const resolve = new Resolver(proto, "", resolving, "resolve")
-  const reject = new Resolver(proto, "", resolving, "reject")
+  const { resolve, reject } = resolvingFunctions(ctx, resolving)
   return { kind: "thenable", resolving, then, thenable, functions: [resolve, reject] }
 }
 
