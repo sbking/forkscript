@@ -580,7 +580,8 @@ export type CloneOptions = {
    * Import mode: the frames were just decoded from another VM's bytes, and `donorParents` is that VM's record of the
    * continuation's worlds. Donor world ids live in their own namespace (a receiver's world with the same number is
    * unrelated), so ancestry is read from `donorParents` only, every decoded object is copied, worlds inside the donor
-   * subtree get fresh receiver worlds, and worlds outside it become the root world.
+   * subtree get fresh receiver worlds, and worlds outside it become the importing one: a handler around the import
+   * isolates what its shots do to those objects, as it does for anything else made in its body.
    */
   readonly donorParents?: ReadonlyMap<number, number> | undefined
   /**
@@ -648,7 +649,7 @@ export const cloneWorldGraph = (
   // Lazily allocates a fresh mirrored world preserving parent-child ancestry inside `rootWorld`'s subtree. Worlds are
   // remapped whether or not objects are isolated: handler targets, guards and a shot's new objects live in its worlds.
   const remapWorld = (oldWorld: number): number => {
-    if (importing ? !inSubtree(oldWorld) : !inControl(oldWorld)) return importing ? 0 : oldWorld
+    if (importing ? !inSubtree(oldWorld) : !inControl(oldWorld)) return importing ? vm.activeWorld : oldWorld
     const mapped = worldMap.get(oldWorld)
     if (mapped !== undefined) return mapped
     const oldParent = parents.get(oldWorld) ?? 0
@@ -3040,8 +3041,8 @@ export const deserializeContinuation = (vm: Vm, sealed: Uint8Array): Continuatio
   const importedGuards = remapped.extra[1] as Array<ResourceGuardObj>
   const importedOwners = k.guards.map((_, i) => {
     const owner = (guardOwners as ReadonlyArray<number> | undefined)?.[i]
-    const mapped = owner === undefined ? 0 : remapped.remap(owner)
-    return mapped !== 0 ? mapped : importedGuards[i]!.world
+    const mapped = owner === undefined ? vm.activeWorld : remapped.remap(owner)
+    return mapped !== vm.activeWorld ? mapped : importedGuards[i]!.world
   })
   const stagedParents = new Map(sink.worlds)
   const cont = new ContinuationObj(

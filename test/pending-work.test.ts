@@ -193,6 +193,33 @@ for (const trips of [1, 2]) {
   })
 }
 
+for (const trips of [0, 1, 2]) {
+  test(`an outer handler isolates what a restored continuation shares (${trips} round trips)`, async () => {
+    const result = await Runtime.make().execute(`
+      const through = k => { for (let i = 0; i < ${trips}; i++) k = Continuation.fromBytes(k.toBytes()); return k }
+      const under = (outer, body) => Fx.handle(async () => await Fx.handle(body, {
+        async inner(v, k) { Fx.perform('note'); return await through(k).resume(v) }
+      }, { isolate: false }), { outer, async note(_, k) { return await k.resume() } })
+      const counted = await under(async (v, k) => [await k.resume(1), await k.resume(2), await k.resume(3)], async () => {
+        const seen = []
+        const keep = () => seen
+        Fx.perform('inner')
+        seen.push(Fx.perform('outer'))
+        return keep()
+      })
+      const settled = await under((_, k) => k.resume(), async () => {
+        let open
+        Fx.perform('inner')
+        const gate = new Promise(resolve => { open = resolve })
+        Fx.perform('inner')
+        open(7)
+        return await gate
+      })
+      return [counted, settled]`)
+    expect(result).toMatchObject({ ok: true, value: [[[1], [2], [3]], 7] })
+  })
+}
+
 for (const inner of [true, false]) for (const outer of [true, false]) {
   test(`paused work answers to the handler around the resume (isolate: ${inner}, ${outer})`, async () => {
     const result = await Runtime.make().execute(`
