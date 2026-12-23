@@ -51,7 +51,12 @@ export type Reaction = ReactionBody & {
 
 type ReactionBody =
   | { readonly kind: "await"; readonly frames: Array<Frame>; readonly handlerEnv?: HandlerEnv | undefined }
-  | { readonly kind: "settle"; readonly target: Resolving }
+  | {
+      readonly kind: "settle"
+      readonly target: Resolving
+      /** A branch listening to one retained host result. True copies the delivered data. */
+      readonly host?: boolean
+    }
   | {
       readonly kind: "handler"
       readonly onFulfilled: Callable | undefined
@@ -119,6 +124,8 @@ export type HostPolicy = "sync" | "sync-thenable" | "async" | "idempotent" | "du
  * what it returned, are never saved: a resumed run finds the function again by `path`.
  */
 export class HostCall {
+  /** The original host promise now supplies results to shots, even across another outer capture. */
+  declare captured?: boolean
   /**
    * Where the call is: `queued` (written ahead, not started), `running` (or in `start` for a durable call),
    * `started` (a durable call whose `start` returned its `data`, now in `wait`), or `completed`.

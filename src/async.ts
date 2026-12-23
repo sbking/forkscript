@@ -30,6 +30,7 @@ import { internalCode, VmIntrinsic } from "./prelude/internal.js"
 import { CodeFlags } from "./opcodes.js"
 import {
   captureHandlerEnv,
+  cloneWorldGraph,
   ContinuationAbort,
   type DelimitedSchedulerObj,
   type HandlerEnv,
@@ -207,7 +208,7 @@ export class VmScheduler {
       promise.reactions.push(attached)
     } else {
       const settled = promise.state === "fulfilled" ? normal(promise.result) : abrupt(promise.result)
-      this.queueReaction(attached, settled)
+      this.queueReaction(promise, attached, settled)
     }
     this.markHandled(promise)
   }
@@ -229,10 +230,22 @@ export class VmScheduler {
     else this.queue.push(job)
   }
 
-  private queueReaction(reaction: Reaction, settled: Completion): void {
+  private queueReaction(source: PromiseObj, reaction: Reaction, settled: Completion): void {
     // A promise retained by a sibling can settle after this cell finished or was cancelled.
     // Its detached jobs must never run against a later cell's bindings or the base run id.
     if (reaction.tag !== undefined && !this.vm.hosts.cellRunIds.has(reaction.tag)) return
+    if (reaction.kind === "settle" && reaction.host !== undefined) {
+      // Publish the already adopted outcome directly. Re-resolving a thenable or
+      // invoking the host again would run user code a second time.
+      const target = reaction.target.promise
+      const data = settled.ok ? settled.value : settled.error
+      const value = reaction.host && data !== null && typeof data === "object"
+        ? cloneWorldGraph(this.vm, [], source.world, target.world, { extraRoots: [data] }).extra[0]
+        : data
+      reaction.target.done = true
+      this.settle(target, settled.ok ? normal(value) : abrupt(value))
+      return
+    }
     this.enqueueOwned(reaction.owner, withTag({ kind: "reaction", reaction, settled }, reaction.tag))
   }
 
@@ -298,7 +311,7 @@ export class VmScheduler {
     }
     for (const reaction of reactions) {
       if (reaction.world !== undefined) this.waiting?.delete(reaction)
-      this.queueReaction(reaction, completion)
+      this.queueReaction(promise, reaction, completion)
     }
   }
 

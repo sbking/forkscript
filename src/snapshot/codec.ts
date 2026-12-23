@@ -363,6 +363,7 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
     ctor: HostCall,
     fields: [
       "status",
+      "captured",
       "data",
       "id",
       "key",

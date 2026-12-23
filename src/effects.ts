@@ -784,7 +784,10 @@ export const cloneWorldGraph = (
         memo.set(val, copy)
         fill(() => {
           for (const [owner, job] of val.ready) copy.ready.push([cloneValue(owner), cloneJob(job)])
-          for (const [source, r] of val.waiting) copy.waiting.push([cloneValue(source), cloneReaction(r)])
+          for (const [source, r] of val.waiting) {
+            const host = r.kind === "settle" && r.host !== undefined
+            copy.waiting.push([host && !importing ? source : cloneValue(source), cloneReaction(r)])
+          }
           for (const [frame, entry] of val.parked) {
             const tag = importing ? vm.activeTag : entry.tag
             copy.parked.push([cloneValue(frame), {
@@ -2093,7 +2096,7 @@ const execPerform = (
   }
 
   // Capture current delimited scheduler before restoring outer handler's delimited scheduler!
-  const work = PendingWork.take(vm, (world) => isWorldInSubtree(world, target.worldId, vm.worldParents))
+  const work = PendingWork.take(vm, target.spec.isolate, (world) => isWorldInSubtree(world, target.worldId, vm.worldParents))
   const capturedDelimited = vm.scheduler.activeDelimited
   vm.scheduler.activeDelimited = target.savedDelimited
 
@@ -2719,6 +2722,17 @@ export const serializeContinuation = (vm: Vm, k: ContinuationObj): Uint8Array =>
     external: (value): Json | undefined => {
       if (value === HOLE) return "hole"
       if (value === vm.scheduler) return "sched"
+      if (value instanceof ContinuationObj && value.work) {
+        for (const [source, r] of value.work.waiting) {
+          if (source.state !== "pending") continue
+          if (r.kind === "settle" && r.host !== undefined) {
+            throw typeError("Cannot serialize a continuation with a host call still in flight.")
+          }
+          if (!isWorldInSubtree(source.world, value.worldId, parentLookup(vm, value.worldParents))) {
+            throw typeError("Cannot serialize a continuation waiting on a pending outside promise.")
+          }
+        }
+      }
       if (typeof value === "object" && "kind" in value && "tag" in value && typeof value.tag === "number") {
         throw typeError("A portable continuation cannot carry pending work bound to a session cell.")
       }
@@ -2960,6 +2974,16 @@ export const deserializeContinuation = (vm: Vm, sealed: Uint8Array): Continuatio
   if (guardOwners !== undefined) {
     if (!Array.isArray(guardOwners) || guardOwners.length !== k.guards.length || !guardOwners.every(isWorldId)) {
       fail("continuation resource guard owners are invalid.")
+    }
+  }
+
+  // A delivered host result is now data. Import it as an owned world so future shots can
+  // copy it even though the original call was deliberately kept outside the template.
+  if (k.work instanceof PendingWork) {
+    for (const [source, r] of k.work.waiting) {
+      if (r.kind !== "settle" || r.host === undefined) continue
+      if (source.state === "pending") fail("a host result is still pending.")
+      if (source.world !== 0 && !donorParents.has(source.world)) donorParents.set(source.world, k.worldId)
     }
   }
 

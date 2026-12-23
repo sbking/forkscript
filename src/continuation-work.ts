@@ -1,7 +1,7 @@
 import type { Parked } from "./async.js"
 import type { DelimitedSchedulerObj } from "./effects.js"
 import type { Callable, PromiseObj } from "./runtime/objects.js"
-import type { Job, Reaction } from "./scheduler.js"
+import type { HostCall, Job, Reaction } from "./scheduler.js"
 import type { Frame, Vm } from "./vm.js"
 
 export type Task = { label: string; run: Callable; world: number }
@@ -17,7 +17,7 @@ export class PendingWork {
   readonly parked: Array<[Frame, Parked]> = []
   readonly tasks: Array<[DelimitedSchedulerObj, Task]> = []
 
-  static take(vm: Vm, owns: (world: number) => boolean): PendingWork | undefined {
+  static take(vm: Vm, isolate: boolean, owns: (world: number) => boolean): PendingWork | undefined {
     const scheduler = vm.scheduler
     let work: PendingWork | undefined
     const takeQueue = (queue: Job[], start: number, owner?: DelimitedSchedulerObj) => {
@@ -47,6 +47,22 @@ export class PendingWork {
         scheduler.detach(source, reaction)
       }
     }
+    // A call that has crossed the host boundary cannot be replayed. Leave its one
+    // promise with the driver and make the copy reached by the frames a subscriber.
+    // The inbox already has a completion but has not yet delivered it to this VM.
+    const retain = (call: HostCall) => {
+      const target = call.resolving
+      if (!target || call.captured || !owns(target.promise.world)) return
+      call.captured = true
+      scheduler.markHandled(target.promise)
+      ;(work ??= new PendingWork()).waiting.push([target.promise, {
+        kind: "settle", target, world: target.promise.world, host: isolate,
+        ...(call.tag === undefined ? {} : { tag: call.tag }),
+      }])
+    }
+    for (const call of vm.hosts.running.values()) retain(call)
+    for (const { call } of vm.hosts.inbox) retain(call)
+    for (const call of vm.hosts.queued) retain(call)
     if (work) {
       const park = (reaction: Reaction) => {
         if (reaction.kind !== "await") return
