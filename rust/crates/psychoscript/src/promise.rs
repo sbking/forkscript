@@ -720,8 +720,13 @@ impl Vm {
                 if let Some(f) = saved.frame.as_deref_mut() {
                     f.is_base = false;
                 }
+                let cleanup = crate::effects::abort::is_parked(&saved);
                 let restored = self.restore_frame_as(&mut saved, false);
-                self.coroutines[c as usize].saved = Some(saved);
+                if cleanup {
+                    crate::effects::abort::wake(self, c);
+                } else {
+                    self.coroutines[c as usize].saved = Some(saved);
+                }
                 if !restored {
                     if let Some(rb) = wake {
                         crate::effects::rollback_handler_env_wake(self, rb);

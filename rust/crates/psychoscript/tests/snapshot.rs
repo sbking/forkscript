@@ -236,7 +236,7 @@ fn published_rejection_markers_survive_suspend_and_late_handling() {
             suspend_soon(&s, &gate, None)
         });
         let state = suspended(outcome).state;
-        assert_eq!(state.0["format"], json!(26));
+        assert_eq!(state.0["format"], json!(34));
         let result = done(fresh().resume(&state).unwrap().run_resumable().unwrap());
         assert_eq!(result.result.unwrap(), json!([2, true]));
         assert_eq!(result.warnings.len(), usize::from(handlers != 3));

@@ -33,14 +33,14 @@ use crate::vm::{
 };
 use crate::{DiagnosticKind, Json, Limits};
 
-/// Handler environments now own detached registrations, including parked stacks.
+/// Abort steps now retain the executing generator and their completion while parked.
 /// Each layout reserves its +4 variant for shared rejection markers.
-pub const FORMAT: u64 = 22;
-const DETERMINISTIC_FORMAT: u64 = 23;
+pub const FORMAT: u64 = 30;
+const DETERMINISTIC_FORMAT: u64 = 31;
 #[cfg(feature = "labels")]
-pub const LABELED_FORMAT: u64 = 24;
+pub const LABELED_FORMAT: u64 = 32;
 #[cfg(feature = "labels")]
-const LABELED_DETERMINISTIC_FORMAT: u64 = 25;
+const LABELED_DETERMINISTIC_FORMAT: u64 = 33;
 
 fn snapshot_format(state: &J) -> Option<u64> {
     let base = match (
@@ -4791,7 +4791,7 @@ fn valid_pending_work(vm: &Vm, kind: &Kind) -> bool {
             };
             match pending.reaction().map(Reaction::inner) {
                 Some(Reaction::Await(c)) => e.parked.as_deref().is_some_and(|s|
-                    s.frame.as_ref().is_some_and(|f| f.kind == FrameKind::Async(*c))),
+                    s.frame.as_ref().is_some_and(|f| f.kind == FrameKind::Async(*c)) || crate::effects::abort::is_parked(s)),
                 Some(Reaction::AwaitGen(g) | Reaction::GenReturn(g)) =>
                     e.parked.is_none() && matches!(heap_kind(vm, *g), Some(Kind::AsyncGenerator(_))),
                 Some(Reaction::Host(p, _)) => e.parked.is_none() && promise(*p),
@@ -7216,9 +7216,9 @@ const MAX_CONTINUATION_COROS: usize = 50_000;
 const MAX_CONTINUATION_WORLDS: usize = 50_000;
 const STD_SLOT_COUNT: usize = 34;
 
-/// Version 4 includes pending guest work and per-shot promise bindings.
+/// Version 5 keeps suspended cleanup steps with their driver.
 /// The outer FRKSEAL1 guest and host domains remain v2.
-pub(crate) const CONTINUATION_VERSION: u64 = 4;
+pub(crate) const CONTINUATION_VERSION: u64 = 5;
 
 /// Error returned by [`serialize_continuation`]: distinguishes `TypeError` from `RangeError`.
 pub(crate) enum ContSerErr {

@@ -237,6 +237,9 @@ pub(crate) fn empty_source() -> std::sync::Arc<crate::bytecode::SourceCode> {
 pub(crate) fn loop_state(vm: &Vm, op: NativeOp, sub: u16, slots: &[Slot], own: &mut FxHashSet<Id>) {
     use crate::builtins::{array, bytes, iterator, object, sets};
     let (made, for_of): (&[usize], bool) = match op {
+        NativeOp::Effects if sub == crate::effects::ABORT_DRIVER => {
+            (&[crate::effects::abort::STEPS], false)
+        }
         NativeOp::ArrayEach => (&[array::EACH_OUT], false),
         NativeOp::FlatMap => (&[array::FLAT_MAP_OUT], false),
         NativeOp::ArrayFromLike => (&[array::FROM_LIKE_OUT], false),

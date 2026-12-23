@@ -771,5 +771,30 @@
     "name": "120_pending_recapture_includes_queued_generator_request",
     "code": "const log = []\nconst result = Fx.handle(async () => {\n  async function* source() {\n    try { for (let i = 0; i < 2; i++) yield Fx.perform('pick', i) }\n    finally { log.push('closed') }\n  }\n  async function more() { await 0; Fx.perform('pick', 3) }\n  for await (const item of source()) more()\n}, { pick(v, k) { k.resume(v); return [k.resume(0)] } }, { isolate: false })\nreturn [result, log]",
     "expected": [[[null]],["closed","closed","closed","closed"]]
+  },
+  {
+    "name": "121_abort_keeps_generator_running_until_cleanup_ends",
+    "code": "const log = []\nFx.handle(() => {\n  function* values() {\n    try { Fx.perform('stop') }\n    finally {\n      try { it.throw(0) } catch (error) { log.push(String(error)) }\n      yield 1\n      log.push('finished')\n    }\n  }\n  const it = values()\n  it.next()\n}, { stop(_, k) { k.abort() } })\nreturn log",
+    "expected": ["TypeError: Generator is already running.","finished"]
+  },
+  {
+    "name": "122_abort_async_generator_cannot_await_its_own_next_request",
+    "code": "const log = []\nawait Fx.handle(async () => {\n  async function* source() { Fx.perform('stop') }\n  async function* delegate() {\n    try { yield* source() }\n    finally {\n      log.push('before')\n      await it.next()\n      log.push('after')\n    }\n  }\n  const it = delegate()\n  for await (const item of it) log.push(item)\n}, { stop(_, k) { k.abort() } })\nreturn log",
+    "expected": ["before"]
+  },
+  {
+    "name": "123_abort_waits_for_inner_async_operation_clause",
+    "code": "const log = []\nconst answer = Fx.handle(async () => {\n  Fx.handle(async () => {\n    function* values() {\n      try { Fx.perform('stop') } finally { Fx.perform('report') }\n    }\n    try { values().next() } finally { log.push('body') }\n  }, { async report() { log.push('report') } })\n}, { stop(_, k) { return k.abort() } })\nlog.push('outside')\nawait answer\nreturn log",
+    "expected": ["report","outside","body"]
+  },
+  {
+    "name": "124_abort_starts_next_cleanup_in_the_same_turn",
+    "code": "const log = []\nconst answer = await Fx.handle(async () => {\n  Fx.handle(async () => {\n    async function task() {\n      try { Fx.perform('stop') }\n      finally { await 0; log.push('task') }\n    }\n    try { await task() } finally { log.push('body'); Fx.perform('report') }\n  }, { stop(_, k) { k.abort() } })\n  return 8\n}, { report() { log.push('handled'); return 1 } })\nreturn [answer, log]",
+    "expected": [1,["task","body","handled"]]
+  },
+  {
+    "name": "125_abort_ignores_generator_yields_during_async_cleanup",
+    "code": "const log = []\nawait Fx.handle(async () => {\n  async function* source() {\n    try { Fx.perform('stop') }\n    finally {\n      log.push('start')\n      yield 1\n      await 0\n      log.push('end')\n    }\n  }\n  try { await source().next() } finally { log.push('caller') }\n}, { async stop(_, k) { await k.abort(); log.push('done') } })\nreturn log",
+    "expected": ["start","end","caller","done"]
   }
 ]

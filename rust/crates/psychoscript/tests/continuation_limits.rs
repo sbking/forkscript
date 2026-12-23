@@ -248,7 +248,7 @@ fn saved_state_and_guest_import_bind_aliases_scope_and_boot_code() {
     let (session, start) = rt.session("return { next: () => answer + 2 }", &ProgramOptions::new());
     start.result.unwrap();
     let saved = session.save().unwrap();
-    assert_eq!(saved.0["format"], 22);
+    assert_eq!(saved.0["format"], 30);
     for old in [4, 7, 9] {
         let mut changed = saved.clone();
         changed.0["format"] = json!(old);

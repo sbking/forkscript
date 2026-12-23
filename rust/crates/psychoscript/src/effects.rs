@@ -28,7 +28,7 @@
 //!   `DelimitedScheduler` (`Fx.runDelimited`, `Fx.explorePromises`), the native 3-level progressive SDK
 //!   (`Fx.define`, `Fx.intercept`/`handler`/`collector`, `Fx.use`/`provide`/`stack`/`run`), and `HostEffect` bridges.
 
-mod abort;
+pub(crate) mod abort;
 pub(crate) mod work;
 
 use std::collections::VecDeque;
@@ -63,8 +63,9 @@ pub const SDK_PIPELINE: u16 = 10;
 pub const HOST_EFFECT_WAIT: u16 = 11;
 pub const SUSPEND_SERIALIZE: u16 = 12;
 const EXPLORE_REPORT: u16 = 13;
-const ABORT_DRIVER: u16 = 14;
+pub(crate) const ABORT_DRIVER: u16 = 14;
 const ABORT_CALLBACK: u16 = 15;
+const ABORT_STEP: u16 = 16;
 
 /// `HandlerSpec::flags` and `Cont::flags`.
 pub const SHALLOW: u8 = 1;
@@ -596,6 +597,7 @@ pub(crate) const SHAPE: &[(&str, u64)] = &[
     ("ABORT_BARRIER", ABORT_BARRIER as u64),
     ("ABORT_DRIVER", ABORT_DRIVER as u64),
     ("ABORT_CALLBACK", ABORT_CALLBACK as u64),
+    ("ABORT_STEP", ABORT_STEP as u64),
     ("FORK_RESUME", FORK_RESUME as u64),
     ("DELIMITED_RUN", DELIMITED_RUN as u64),
     ("DR_FIFO", DR_FIFO as u64),
@@ -1428,6 +1430,7 @@ pub(crate) fn valid_frame(sub: u16, slots: &[Slot], marker: u32, vm: &Vm) -> boo
         ABORT_BARRIER => AB_PENDING_ASYNC + 1,
         ABORT_DRIVER => abort::SLOTS,
         ABORT_CALLBACK => 1,
+        ABORT_STEP => abort::STEP_SLOTS,
         FORK_RESUME => FR_DONE + 1,
         DELIMITED_RUN => DR_CONTENTION + 1,
         EXPLORE_SCHEDULE => ES_RANDOM + 1,
@@ -1446,6 +1449,9 @@ pub(crate) fn valid_frame(sub: u16, slots: &[Slot], marker: u32, vm: &Vm) -> boo
     };
     if slots.len() < min {
         return false;
+    }
+    if sub == ABORT_STEP {
+        return abort::valid_step(vm, slots);
     }
     if sub == ABORT_DRIVER {
         return abort::valid_driver(vm, slots);
@@ -1474,6 +1480,7 @@ pub(crate) fn step(vm: &mut Vm, sub: u16, fr: Slots, input: Input) -> Result<Ste
         DELIVER => deliver_step(vm, fr, input),
         ABORT_BARRIER => abort_barrier_step(vm, fr, input),
         ABORT_DRIVER => abort::drive(vm, fr, input),
+        ABORT_STEP => abort::finish_step(vm, fr, input),
         ABORT_CALLBACK => match input {
             Input::Start => fr.call_slots(vm, fr.slot(vm, 0), Slot::UNDEF, []),
             Input::Returned(r) | Input::Finished(r) => Ok(Step::Done(r.get())),

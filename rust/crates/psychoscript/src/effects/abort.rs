@@ -5,11 +5,39 @@ use super::*;
 use crate::vm::{Job, Reaction};
 use work::Pending;
 
-const STEPS: usize = 7;
+pub(crate) const STEPS: usize = 7;
 const SCHEDULER: usize = 8;
 const ASYNC_ROOT: usize = 9;
-const CALLBACK: usize = 10;
-pub(super) const SLOTS: usize = CALLBACK + 1;
+const DONE: usize = 10;
+pub(super) const SLOTS: usize = DONE + 1;
+
+// Slots on the boundary between a cleanup and the operation handlers it
+// may perform to. A resumed cleanup can outlive its original driver.
+const GENERATOR: usize = 0;
+const SCOPE: usize = 1;
+const STEP_DONE: usize = 2;
+pub(super) const STEP_SLOTS: usize = STEP_DONE + 1;
+
+fn completion(vm: &Vm, slot: Slot) -> bool {
+    slot == Slot::UNDEF
+        || matches!(
+            slot.obj()
+                .and_then(|id| vm.heap.get(id as usize))
+                .map(|o| &o.kind),
+            Some(Kind::Promise(_))
+        )
+}
+
+pub(super) fn valid_step(vm: &Vm, slots: &[Slot]) -> bool {
+    completion(vm, slots[STEP_DONE])
+        && matches!(
+            slots[SCOPE]
+                .obj()
+                .and_then(|id| vm.heap.get(id as usize))
+                .map(|o| &o.kind),
+            Some(Kind::HandlerEnv(_))
+        )
+}
 
 pub(super) struct Root {
     pub chained: bool,
@@ -38,7 +66,7 @@ pub(super) fn valid_driver(vm: &Vm, slots: &[Slot]) -> bool {
         })
         && array(slots[AB_GUARDS]).is_some()
         && matches!(slots[ASYNC_ROOT].get(), Value::Bool(_))
-        && matches!(slots[CALLBACK].get(), Value::Bool(_))
+        && completion(vm, slots[DONE])
 }
 
 #[derive(Default)]
@@ -88,6 +116,7 @@ impl Plan {
         first.hbase = 0;
         let mut frames = Vec::with_capacity(s.above.len() + 1);
         for f in std::iter::once(first).chain(s.above.drain(..)) {
+            let mut generator = None;
             let result = match f.kind {
                 FrameKind::Native(NativeOp::Effects, HANDLE) if f.yield_pc != NO_YIELD => {
                     let handler = f.yield_pc;
@@ -124,41 +153,38 @@ impl Plan {
                 }
                 FrameKind::Generator(g, _) => {
                     let p = vm.generator_request(g).as_obj();
-                    // A private producer may still own the head of a shared
-                    // queue. Leave live shots alone when aborting a template.
-                    if !self.resumed
-                        && let Kind::AsyncGenerator(a) = &vm.heap[g as usize].kind
-                        && let Some(shared) = a.shared
-                        && let Some(ticket) = a.queue.front().map(|r| r.ticket)
-                        && let Kind::AsyncGenerator(live) = &mut vm.heap[shared as usize].kind
-                        && live.queue.front().is_some_and(|r| r.ticket == ticket)
-                    {
-                        live.phase = AsyncPhase::Completed;
-                        live.state = GenState::Done;
-                        live.queue.clear();
-                    }
-                    match &mut vm.heap[g as usize].kind {
-                        Kind::Generator(state) => *state = GenState::Done,
-                        Kind::AsyncGenerator(a) => {
-                            a.phase = AsyncPhase::Completed;
-                            a.state = GenState::Done;
-                            a.queue.clear();
+                    // A private producer may own the head of a shared queue.
+                    // Leave requests already taken by a live shot alone.
+                    generator = match &vm.heap[g as usize].kind {
+                        Kind::AsyncGenerator(a) if a.shared.is_some() => a.shared.filter(|&shared| {
+                            !self.resumed && matches!(&vm.heap[shared as usize].kind,
+                                Kind::AsyncGenerator(live) if live.queue.front().is_some_and(|r| a.queue.front().is_some_and(|own| own.ticket == r.ticket)))
+                        }),
+                        _ => Some(g),
+                    };
+                    if let Some(id) = generator {
+                        match &mut vm.heap[id as usize].kind {
+                            Kind::Generator(state) => *state = GenState::Running(blank_saved()),
+                            Kind::AsyncGenerator(a) => {
+                                a.phase = AsyncPhase::Executing;
+                                a.state = GenState::Running(blank_saved());
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                     p
                 }
                 _ => None,
             };
             self.follow(result);
-            frames.push((f, env));
+            frames.push((f, env, generator));
         }
         // park_range has already flattened stacks across generator boundaries.
-        for (mut frame, scope) in frames.into_iter().rev() {
+        for (mut frame, scope, generator) in frames.into_iter().rev() {
             let base = frame.base;
             let hbase = frame.hbase as usize;
             if !matches!(frame.kind, FrameKind::Native(..))
-                && s.handlers[hbase..].iter().any(|h| h.is_finally())
+                && (generator.is_some() || s.handlers[hbase..].iter().any(|h| h.is_finally()))
             {
                 let mut step = empty_saved();
                 step.stack = s.stack.split_off(base);
@@ -171,7 +197,12 @@ impl Plan {
                 frame.is_base = false;
                 frame.yield_pc = NO_YIELD;
                 step.frame = Some(frame);
-                self.step(vm, scope, Some(step), None);
+                self.step(
+                    vm,
+                    scope,
+                    Some(step),
+                    generator.map(|g| Slot::pack(Value::Obj(g))),
+                );
             } else {
                 s.stack.truncate(base);
                 s.handlers.truncate(hbase);
@@ -194,8 +225,11 @@ impl Plan {
             return;
         };
         let result = match *r.inner() {
-            Reaction::Await(_) => {
+            Reaction::Await(c) => {
                 if let Some(mut s) = frame {
+                    if is_parked(&s) {
+                        vm.free_coroutine(c);
+                    }
                     self.stack(vm, &mut s, id);
                 }
                 None
@@ -309,7 +343,7 @@ pub(super) fn begin(
             steps,
             scheduler.map_or(Value::Undef, Value::Obj),
             Value::Bool(async_root),
-            Value::Bool(false),
+            Value::Undef,
         ],
     )
 }
@@ -356,8 +390,6 @@ fn advance(vm: &mut Vm, fr: Slots) -> Result<Step, Value> {
         && let Some(callback) = a.pop()
         && let Some(id) = a.pop().and_then(|s| s.obj())
     {
-        let is_callback = callback != Slot::UNINIT;
-        fr.set_slot(vm, CALLBACK, Slot::pack(Value::Bool(is_callback)));
         vm.frames.last_mut().expect("driver").pc = crate::native::RETURNED;
         vm.handlers_mut().push(Handler::new(
             crate::native::THREW as u32,
@@ -370,12 +402,19 @@ fn advance(vm: &mut Vm, fr: Slots) -> Result<Step, Value> {
             return Err(Value::Undef);
         };
         if let Some(mut s) = e.parked.take() {
-            if let Some(f) = s.frame.as_mut()
-                && f.func.is_async
-            {
-                let p = vm.new_promise();
-                f.kind = FrameKind::Async(vm.new_coroutine(Some(p)));
-            }
+            vm.enter_native_with(
+                NativeOp::Effects,
+                ABORT_STEP,
+                Value::Undef,
+                Value::Undef,
+                &[callback.get(), Value::Obj(id), Value::Undef],
+            )?;
+            vm.frames.last_mut().expect("step").pc = crate::native::RETURNED;
+            vm.handlers_mut().push(Handler::new(
+                crate::native::THREW as u32,
+                STEP_SLOTS as u32,
+                true,
+            ));
             vm.restore_frame_as(&mut s, false);
             vm.enter_native_with(
                 NativeOp::Effects,
@@ -407,37 +446,34 @@ fn record(vm: &mut Vm, fr: Slots, e: Value) {
 }
 
 pub(super) fn drive(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
+    let done = fr.get(vm, DONE).as_obj();
+    let result = drive_inner(vm, fr, input);
+    finish(vm, done, result)
+}
+
+fn drive_inner(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
     let guards = fr.index(vm, AB_PHASE) != 0;
     vm.heap.world = fr.index(vm, AB_PARENT_WORLD) as u32;
     vm.delimited = fr.get(vm, AB_SAVED_DELIMITED).as_obj();
     match input {
         Input::Threw(e) => record(vm, fr, e),
         Input::Returned(r) | Input::Finished(r) if !guards => {
-            let callback = matches!(fr.get(vm, CALLBACK), Value::Bool(true));
             if let Some(p) = vm.as_promise(&r.get()) {
-                if callback || vm.is_pending(p) {
-                    // Save the driver itself in the callbacks' data. A pause
-                    // between steps is then an ordinary durable promise wait.
-                    let data = vm.new_array((0..SLOTS).map(|i| fr.get(vm, i)).collect());
-                    let on_ful = Slot::pack(vm.native_fn("", 1, next, data));
-                    let on_rej = Slot::pack(vm.native_fn("", 1, failed, data));
-                    let derived = vm.new_promise();
-                    vm.perform_then(
-                        p,
-                        Reaction::Then {
-                            on_ful,
-                            on_rej,
-                            derived,
-                        },
-                    );
-                    return Ok(Step::Done(Value::Obj(derived)));
-                }
-                if let Kind::Promise(d) = &vm.heap[p as usize].kind
-                    && let PromiseState::Rejected(e) = d.reactions
-                {
-                    record(vm, fr, e.get());
-                    crate::host::handled(vm, p);
-                }
+                // A callback or an inner clause returned a promise. Even an
+                // already settled one resumes the driver on the next turn.
+                let data = vm.new_array((0..SLOTS).map(|i| fr.get(vm, i)).collect());
+                let on_ful = Slot::pack(vm.native_fn("", 1, next, data));
+                let on_rej = Slot::pack(vm.native_fn("", 1, failed, data));
+                let derived = vm.new_promise();
+                vm.perform_then(
+                    p,
+                    Reaction::Then {
+                        on_ful,
+                        on_rej,
+                        derived,
+                    },
+                );
+                return Ok(Step::Done(Value::Obj(derived)));
             }
         }
         _ => {}
@@ -466,6 +502,7 @@ fn restart(vm: &mut Vm, callee: Id, err: Option<Value>) -> Res {
     values[AB_PARENT_WORLD] = Value::Num(vm.heap.world as f64);
     values[AB_SAVED_DELIMITED] = vm.delimited.map_or(Value::Undef, Value::Obj);
     values[ASYNC_ROOT] = Value::Bool(false);
+    values[DONE] = Value::Undef;
     if let Some(e) = err
         && !vm.is_abort(e)
         && matches!(values[AB_ERR], Value::Uninit)
@@ -486,4 +523,105 @@ pub(super) fn next(vm: &mut Vm, _: Value, _: &[Value], callee: Id) -> Res {
 }
 pub(super) fn failed(vm: &mut Vm, _: Value, args: &[Value], callee: Id) -> Res {
     restart(vm, callee, Some(arg(args, 0)))
+}
+
+// The generator remains executing inside its own finally. Its caller can
+// close or advance it only after the cleanup (including any awaits) ends.
+pub(super) fn finish_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
+    if let Some(g) = fr.slot(vm, GENERATOR).obj() {
+        match &mut vm.heap[g as usize].kind {
+            Kind::Generator(state) => *state = GenState::Done,
+            Kind::AsyncGenerator(a) => {
+                a.phase = AsyncPhase::Completed;
+                a.state = GenState::Done;
+                a.queue.clear();
+            }
+            _ => {}
+        }
+    }
+    let result = match input {
+        Input::Threw(e) if !vm.is_abort(e) => Err(e),
+        _ => Ok(Step::Done(Value::Undef)),
+    };
+    finish(vm, fr.slot(vm, STEP_DONE).obj(), result)
+}
+
+fn finish(vm: &mut Vm, done: Option<Id>, result: Result<Step, Value>) -> Result<Step, Value> {
+    let Some(p) = done else { return result };
+    match result {
+        Ok(Step::Done(v)) => vm.resolve_promise(p, v),
+        Err(e) => vm.reject(p, e),
+        other => return other,
+    }
+    Ok(Step::Done(Value::Obj(p)))
+}
+
+pub(crate) fn is_parked(s: &SavedFrame) -> bool {
+    s.frame.as_ref().is_some_and(|f| {
+        matches!(
+            f.kind,
+            FrameKind::Native(NativeOp::Effects, ABORT_DRIVER | ABORT_STEP)
+        )
+    })
+}
+
+pub(crate) fn in_step(vm: &Vm, fi: usize) -> bool {
+    fi > 0 && vm.frames[fi - 1].kind == FrameKind::Native(NativeOp::Effects, ABORT_STEP)
+}
+
+/// An await in a finally parks the cleanup loop itself. Resuming a separate
+/// promise chain for each step would let other jobs run between a cleanup
+/// finishing and its caller's finally starting.
+pub(crate) fn suspend(vm: &mut Vm, fi: usize, pc: usize, value: Value) -> Option<Value> {
+    let step = fi - 1;
+    let mut root = step;
+    while root > 0 && vm.frames[root - 1].kind == FrameKind::Native(NativeOp::Effects, HANDLE) {
+        root -= 1;
+    }
+    let (root, slot) = if root > 0
+        && vm.frames[root - 1].kind == FrameKind::Native(NativeOp::Effects, ABORT_DRIVER)
+    {
+        (root - 1, DONE)
+    } else {
+        (step, STEP_DONE)
+    };
+    let base = vm.frames[root].base;
+    let source = vm.promise_resolve(value);
+    let done = vm.stack[base + slot].obj().unwrap_or_else(|| {
+        let p = vm.new_promise();
+        vm.stack[base + slot] = Slot::pack(Value::Obj(p));
+        p
+    });
+    let env = capture_handler_env(vm, root);
+    if slot == DONE {
+        vm.heap.world = vm.stack[base + AB_PARENT_WORLD].f() as u32;
+        vm.delimited = vm.stack[base + AB_SAVED_DELIMITED].obj();
+    }
+    vm.frames[fi].pc = pc;
+    let (saved, is_base) = vm.park_range(root, None);
+    let c = vm.new_coroutine(Some(done));
+    vm.coroutines[c as usize].saved = Some(saved);
+    vm.coroutines[c as usize].handler_env = env;
+    vm.register_reaction(source, Reaction::Await(c), env);
+    if is_base {
+        return Some(Value::Obj(done));
+    }
+    vm.push(Value::Obj(done));
+    None
+}
+
+pub(crate) fn wake(vm: &mut Vm, c: u32) {
+    // This record represents only the wait. Completion belongs to the
+    // driver (or the standalone step), including across subsequent awaits.
+    vm.free_coroutine(c);
+    let Some(index) = vm.frames.len().checked_sub(2) else {
+        return;
+    };
+    let step = &vm.frames[index];
+    if step.kind == FrameKind::Native(NativeOp::Effects, ABORT_STEP)
+        && let Some(id) = vm.stack[step.base + SCOPE].obj()
+        && let Kind::HandlerEnv(e) = &vm.heap[id as usize].kind
+    {
+        vm.heap.world = e.world;
+    }
 }

@@ -21,7 +21,7 @@
 - The TypeScript VM checks host built-in brands, including cross-realm views, and handles more erasable TypeScript syntax. Host effects use the same checks for returned promises and values.
 - Rust now maps positions in transformed JavaScript back to the original source. It enforces string and heap limits during built-in and effect operations, locates more limit failures, and fixes string marking during incremental collection. Compiler limits agree with the module decoder.
 - Rust preserves labels through class construction, iterators, accessors, sorting, Promise combinators, callbacks and `Array.fromAsync`. Restore checks cover live frames, captured continuations, scheduler queues and copy-on-write images. Invalid portable imports roll back.
-- **Persistence.** Both VM build IDs changed. Finish saved work on its original build and regenerate Rust modules as PSBC v5. Rust uses 22 and 23 for plain and deterministic snapshots, or 24 and 25 with labels. Pending shared rejection markers add 4 to each format. Rust guest continuations use payload format 4. TypeScript retains snapshot 5 and compiler 8. Both engines keep their authenticated v2 continuation envelopes.
+- **Persistence.** Both VM build IDs changed. Finish saved work on its original build and regenerate Rust modules as PSBC v5. Rust uses 30 and 31 for plain and deterministic snapshots, or 32 and 33 with labels. Pending shared rejection markers add 4 to each format. Rust guest continuations use payload format 5. TypeScript retains snapshot 5 and compiler 8. Both engines keep their authenticated v2 continuation envelopes.
 
 ## [0.2.0] - 2026-12-20
 

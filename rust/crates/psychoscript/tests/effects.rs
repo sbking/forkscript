@@ -4522,3 +4522,22 @@ fn case_pending_portable_generator_after_await() {
         json!(["A!", "B!"]),
     );
 }
+
+#[test]
+fn case_pending_resume_inside_awaited_cleanup() {
+    case(
+        "resuming an operation in suspended abort cleanup returns the outer body answer",
+        r#"
+        let log = []
+        const answer = await Fx.handle(async () => {
+          Fx.handle(async () => {
+            try { Fx.perform("stop") }
+            finally { await 0; Fx.perform("report"); log.push("continued") }
+          }, { stop(_, k) { k.abort() } })
+          return 8
+        }, { async report(_, k) { log.push("handled"); return [await k.resume(1)] } })
+        return [answer, log]
+        "#,
+        json!([[8], ["handled", "continued"]]),
+    );
+}

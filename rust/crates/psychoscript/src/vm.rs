@@ -5080,8 +5080,13 @@ impl Vm {
         if let Some(f) = saved.frame.as_deref_mut() {
             f.is_base = !pushed_markers;
         }
+        let cleanup = crate::effects::abort::is_parked(&saved);
         let restored = self.restore_frame_as(&mut saved, !pushed_markers);
-        self.coroutines[c as usize].saved = Some(saved);
+        if cleanup {
+            crate::effects::abort::wake(self, c);
+        } else {
+            self.coroutines[c as usize].saved = Some(saved);
+        }
         if !restored {
             if let Some(rollback) = wake {
                 crate::effects::rollback_handler_env_wake(self, rollback);
@@ -8330,6 +8335,14 @@ impl Vm {
                         let v = self.pop();
                         let c = match self.frames[fi].kind {
                             FrameKind::Async(c) => c,
+                            FrameKind::Normal if crate::effects::abort::in_step(self, fi) => {
+                                if let Some(result) =
+                                    crate::effects::abort::suspend(self, fi, pc, v)
+                                {
+                                    return Ok(Exit::Return(Slot::pack(result)));
+                                }
+                                continue 'outer;
+                            }
                             FrameKind::Generator(g, _) if self.is_async_generator(g) => {
                                 self.frames[fi].pc = pc;
                                 let frame = self.frames.pop().expect("frame");
@@ -8366,6 +8379,14 @@ impl Vm {
                     Op::Yield(after) | Op::YieldDrop(after) | Op::YieldStar(after) => {
                         let v = self.stack.pop().unwrap_or_default();
                         let FrameKind::Generator(g, resume) = self.frames[fi].kind else {
+                            if crate::effects::abort::in_step(self, fi) {
+                                // A yield inside an abandoned generator has no consumer.
+                                if !matches!(op, Op::YieldDrop(_)) {
+                                    self.stack.push(Slot::UNDEF);
+                                }
+                                pc = after as usize;
+                                continue;
+                            }
                             throw!(self.syntax_error("yield is only valid in generators"));
                         };
                         let pushes = !matches!(op, Op::YieldDrop(_));
