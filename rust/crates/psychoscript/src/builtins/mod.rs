@@ -406,6 +406,34 @@ fn budget_point_slow(vm: &mut Vm) -> Res {
     Ok(Value::Undef)
 }
 
+/// `budget_point` for a native loop whose partial results live only in Rust locals: when the heap measurement runs,
+/// `push_roots` briefly puts those values on the VM stack so the walk sees them as live.
+#[inline(always)]
+pub(crate) fn budget_point_rooted(
+    vm: &mut Vm,
+    iter: usize,
+    mask: usize,
+    push_roots: impl FnOnce(&mut Vm),
+) -> Res {
+    if (iter & mask) != mask {
+        return Ok(Value::Undef);
+    }
+    budget_point_rooted_slow(vm, push_roots)
+}
+
+#[cold]
+#[inline(never)]
+fn budget_point_rooted_slow(vm: &mut Vm, push_roots: impl FnOnce(&mut Vm)) -> Res {
+    vm.check_time()?;
+    if vm.heap_meter.is_some() && vm.replay_meter.is_none() {
+        vm.heap_point_rooted(push_roots);
+        if vm.fatal.is_some() {
+            return Err(Value::Undef);
+        }
+    }
+    Ok(Value::Undef)
+}
+
 impl Vm {
     // Inlined into `method`; see there.
     #[inline(always)]
@@ -734,6 +762,17 @@ pub fn builtin_integer(vm: &mut Vm, v: &Value) -> Result<f64, Value> {
 
 /// How diagnostics refer to a value, as the reference's `describeValue` does: `a number`, `an array`, `a Date`.
 pub fn describe_value(vm: &Vm, v: &Value) -> String {
+    // A diagnostic must not see a labeled value as a built-in read: it describes its value, without latching a
+    // label fault or adding to a built-in's result labels.
+    #[cfg(feature = "labels")]
+    let inner;
+    #[cfg(feature = "labels")]
+    let v = if v.is_lbl() {
+        inner = vm.unlabel(v).0;
+        &inner
+    } else {
+        v
+    };
     let tag = match v {
         Value::Undef | Value::Uninit => return "undefined".into(),
         Value::Null => return "null".into(),
@@ -879,7 +918,7 @@ fn arguments_values(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     let n = crate::value::to_integer(vm.number_of(&len)?).max(0.0) as usize;
     let mut items = Vec::with_capacity(n.min(1 << 16));
     for i in 0..n {
-        let k = vm.atoms.intern(&i.to_string());
+        let k = vm.intern_key(&i.to_string())?;
         items.push(vm.get_calling(id, k)?);
     }
     let proto = vm.realm.iter_proto;
@@ -920,4 +959,33 @@ fn every_lazy_group_is_root_owned_even_when_a_shot_loads_it_first() {
         assert_eq!(vm.obj_world(next), branch);
     }
     assert_eq!(seen, (LAZY_EFFECTS << 1) - 1);
+}
+
+#[cfg(all(test, feature = "labels"))]
+mod label_descriptions {
+    use std::sync::Arc;
+
+    use crate::Limits;
+    use crate::host::RunHost;
+    use crate::label_vm::LabelState;
+    use crate::labels::{LabelHook, Labels, Verdict};
+    use crate::strings::Strings;
+    use crate::value::Value;
+    use crate::vm::Vm;
+
+    /// A diagnostic of a labeled value a caller like `Vm::describe_data` hands straight to `describe_value` must
+    /// not latch a label fault.
+    #[test]
+    fn a_diagnostic_of_a_labeled_value_latches_no_label_fault() {
+        let mut vm = Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+        let hook: Arc<LabelHook> = Arc::new(|_| Ok(Verdict::Allow));
+        vm.labels = Some(Box::new(LabelState::new(hook, None)));
+        let set = vm.intern_labels(&Labels::new(["from:test"]));
+        let v = vm.relabel(Value::Num(1.0), set);
+        assert_eq!(vm.describe_data(&v), "a number");
+        if let Some(e) = vm.take_label_fault() {
+            let d = crate::run::diagnose_plain(&mut vm, &e, "");
+            panic!("{:?}: {}", d.kind, d.message);
+        }
+    }
 }

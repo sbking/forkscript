@@ -35,6 +35,9 @@ pub(crate) struct Reads {
     pub fault: Option<Atom>,
 }
 
+/// One own enumerable property as display shows it: its key and its value, or a program accessor's label.
+pub(crate) type ShownEntry = (Atom, Result<Value, &'static str>);
+
 /// One own property as the descriptor built-ins see it.
 #[derive(Clone, Copy)]
 pub(crate) struct OwnSlot {
@@ -104,7 +107,8 @@ impl Vm {
         )))
     }
 
-    /// Whether `v` is the companion of a built-in's accessor half.
+    /// Whether `v` is the companion of a built-in's accessor half. A labeled half is never a companion: it is
+    /// called as a program half, through `Callee`.
     pub(crate) fn is_companion(&self, v: &Value) -> bool {
         matches!(v, Value::Obj(id) if matches!(&self.heap[*id as usize].kind,
             Kind::Native { f, .. } if std::ptr::fn_addr_eq(*f, companion_get as crate::vm::NativeFn)
@@ -114,14 +118,36 @@ impl Vm {
 
     /// Whether `v` is a half of `Function.prototype`'s `caller` or `arguments`, which always throws.
     pub(crate) fn is_restricted(&self, v: &Value) -> bool {
+        #[cfg(feature = "labels")]
+        if v.is_lbl() {
+            return self.is_restricted_labeled(v);
+        }
         matches!(v, Value::Obj(id) if matches!(&self.heap[*id as usize].kind,
             Kind::Native { f, .. } if std::ptr::fn_addr_eq(*f, crate::builtins::object::restricted as crate::vm::NativeFn)))
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn is_restricted_labeled(&self, v: &Value) -> bool {
+        self.is_restricted(&self.see_through(*v))
     }
 
     /// Whether an accessor half is a program function, which only program code may call.
     #[inline]
     pub(crate) fn is_program_half(&self, v: &Value) -> bool {
+        #[cfg(feature = "labels")]
+        if v.is_lbl() {
+            return self.is_program_half_labeled(v);
+        }
         matches!(v, Value::Obj(_)) && !self.is_companion(v)
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn is_program_half_labeled(&self, v: &Value) -> bool {
+        matches!(self.see_through(*v), Value::Obj(_))
     }
 
     /// Whether an accessor property's value has a program half.
@@ -360,17 +386,18 @@ impl Vm {
 
     /// Own enumerable string entries for display, which runs no program code: a program accessor shows as its label
     /// (the reference's `shownEntries`), `Err` here.
-    pub(crate) fn shown_entries(&mut self, id: Id) -> Vec<(Atom, Result<Value, &'static str>)> {
+    pub(crate) fn shown_entries(&mut self, id: Id) -> Result<Vec<ShownEntry>, Value> {
         let has_accessors = self.heap[id as usize].flags & ACCESSORS != 0;
         if !has_accessors {
-            return self
-                .own_entries(id)
+            return Ok(self
+                .own_entries(id)?
                 .into_iter()
                 .map(|(k, v)| (k, Ok(v)))
-                .collect();
+                .collect());
         }
-        let keys = self.own_keys(id);
-        keys.into_iter()
+        let keys = self.own_keys(id)?;
+        Ok(keys
+            .into_iter()
             .map(|k| {
                 let label = self.heap[id as usize]
                     .props
@@ -384,7 +411,7 @@ impl Vm {
                     None => (k, Ok(self.peek(id, k))),
                 }
             })
-            .collect()
+            .collect())
     }
 
     /// A property as display shows it, own or inherited: a program accessor by its label (`shownProperty`).
@@ -532,7 +559,7 @@ pub(crate) fn copy_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
         };
         if matches!(fr.get(vm, C_KEYS), Value::Undef) {
             let keys: Vec<Value> = vm
-                .own_property_keys(s)
+                .own_property_keys(s)?
                 .into_iter()
                 .map(|k| crate::conversion::key_value(vm, k))
                 .collect();
@@ -765,13 +792,28 @@ impl Vm {
     /// program getter reaches (the results of a native `next`). Native frames read with `get_stepping`, and built-ins
     /// called from frames read ahead (`Vm::reading`).
     pub(crate) fn get_calling(&mut self, id: Id, key: Atom) -> Res {
+        self.get_calling_with(id, key, Value::Obj(id))
+    }
+
+    /// `get_calling` with `receiver` as the `this` a program getter is called with (labeled when the read came
+    /// through a labeled value).
+    pub(crate) fn get_calling_with(&mut self, id: Id, key: Atom, receiver: Value) -> Res {
         // Restored after, for the instruction whose read this is part of (a key's conversion).
         let outer = self.op_access;
         self.op_access = true;
-        let v = self.get_obj(id, key);
+        let v = self.get_obj_with_receiver(id, key, receiver);
         self.op_access = false;
         let r = match self.getter_hit.take() {
-            Some(g) => self.call(&g, Value::Obj(id), &[]),
+            Some(g) => {
+                #[cfg(feature = "labels")]
+                {
+                    self.call_through(&g, receiver, &[])
+                }
+                #[cfg(not(feature = "labels"))]
+                {
+                    self.call(&g, receiver, &[])
+                }
+            }
             None => Ok(v),
         };
         self.op_access = outer;
@@ -779,6 +821,7 @@ impl Vm {
     }
 
     /// `get_calling` for any value: a primitive's read through its prototype, an object's own.
+    #[inline(never)]
     pub(crate) fn get_calling_value(&mut self, v: &Value, key: Atom) -> Res {
         let outer = self.op_access;
         self.op_access = true;
@@ -787,7 +830,16 @@ impl Vm {
         let r = match r {
             Err(e) => Err(e),
             Ok(x) => match self.getter_hit.take() {
-                Some(g) => self.call(&g, *v, &[]),
+                Some(g) => {
+                    #[cfg(feature = "labels")]
+                    {
+                        self.call_through(&g, *v, &[])
+                    }
+                    #[cfg(not(feature = "labels"))]
+                    {
+                        self.call(&g, *v, &[])
+                    }
+                }
                 None => Ok(x),
             },
         };
@@ -814,6 +866,31 @@ impl Vm {
         let r = self.get(v, key);
         self.op_access = outer;
         Ok(self.got(r?, *v))
+    }
+
+    /// `get_stepping_value` for a labeled array-like element: a program getter is called with `v` relabeled with
+    /// `set` as its receiver (`this`), so what it reads from `this` carries the labels.
+    #[cfg(feature = "labels")]
+    pub(crate) fn get_stepping_value_relabeled(
+        &mut self,
+        v: &Value,
+        key: Atom,
+        set: u32,
+    ) -> Result<Got, Value> {
+        let outer = self.op_access;
+        self.op_access = true;
+        let r = self.get(v, key);
+        self.op_access = outer;
+        let r = r?;
+        match self.getter_hit.take() {
+            Some(g) => {
+                self.stack.push(Slot::pack(g));
+                let receiver = self.relabel(*v, set);
+                self.stack.push(Slot::pack(receiver));
+                Ok(Got::Call(Step::CallUncounted(0)))
+            }
+            None => Ok(Got::Value(r)),
+        }
     }
 
     fn got(&mut self, v: Value, receiver: Value) -> Got {
@@ -1157,26 +1234,24 @@ impl Vm {
 
     /// Every own key of `id`, in the reference's `ownKeys` order: elements, an array's `length`, a function's `length`
     /// and `name`, then integer keys ascending, other strings in insertion order, and the iterator symbols.
-    pub(crate) fn own_property_keys(&mut self, id: Id) -> Vec<Atom> {
+    pub(crate) fn own_property_keys(&mut self, id: Id) -> Result<Vec<Atom>, Value> {
         if self.is_namespace(id) {
-            return self.namespace_names(id).unwrap_or_default();
+            return self.namespace_names(id);
         }
         let flags = self.heap[id as usize].flags;
         let (name, length) = (self.names.name, self.names.length);
         let mut out = Vec::new();
         let mut leading = Vec::new();
+        let mut present = Vec::new();
+        let mut sparse = Vec::new();
+        let mut exotic_len = 0;
         match &self.heap[id as usize].kind {
             Kind::Array(items) | Kind::Arguments(items) => {
                 let n = items.len();
-                let present: Vec<usize> = (0..n).filter(|i| !items[*i].is_uninit()).collect();
-                for i in present {
-                    out.push(self.atoms.intern(&i.to_string()));
-                }
+                present = (0..n).filter(|i| !items[*i].is_uninit()).collect();
                 if matches!(self.heap[id as usize].kind, Kind::Array(_)) {
                     if flags & SPARSE != 0 {
-                        for (i, _) in self.sparse_tail(id) {
-                            out.push(self.atoms.intern(&i.to_string()));
-                        }
+                        sparse = self.sparse_tail(id).into_iter().map(|(i, _)| i).collect();
                     }
                     leading.push(length);
                 }
@@ -1191,11 +1266,31 @@ impl Vm {
                 }
             }
             k if crate::builtins::exotic::is_exotic(k) => {
-                for i in 0..crate::builtins::exotic::index_len(self, id) {
-                    out.push(self.atoms.intern(&i.to_string()));
-                }
+                exotic_len = crate::builtins::exotic::index_len(self, id);
             }
             _ => {}
+        }
+        for (iter, i) in present.into_iter().chain(sparse).enumerate() {
+            crate::builtins::budget_point_rooted(self, iter, 255, |vm| {
+                vm.stack.push(crate::value::Slot::pack(Value::Obj(id)));
+                for &a in &out {
+                    let s = vm.atoms.atom_str(a);
+                    vm.stack.push(crate::value::Slot::pack(Value::Str(s)));
+                }
+            })?;
+            let a = self.intern_key(&i.to_string())?;
+            out.push(a);
+        }
+        for (iter, i) in (0..exotic_len).enumerate() {
+            crate::builtins::budget_point_rooted(self, iter, 255, |vm| {
+                vm.stack.push(crate::value::Slot::pack(Value::Obj(id)));
+                for &a in &out {
+                    let s = vm.atoms.atom_str(a);
+                    vm.stack.push(crate::value::Slot::pack(Value::Str(s)));
+                }
+            })?;
+            let a = self.intern_key(&i.to_string())?;
+            out.push(a);
         }
         let is_array = matches!(self.heap[id as usize].kind, Kind::Array(_));
         let is_fn = matches!(
@@ -1233,7 +1328,7 @@ impl Vm {
         }
         out.extend(strs);
         out.extend(syms);
-        out
+        Ok(out)
     }
 }
 
@@ -1265,7 +1360,11 @@ impl Vm {
 
     /// ToPropertyDescriptor, under `with_reads`: each field through the chain, in the spec's order.
     pub(crate) fn property_descriptor(&mut self, v: &Value) -> Result<Descriptor, Value> {
-        let Value::Obj(id) = *v else {
+        #[cfg(not(feature = "labels"))]
+        let inner = *v;
+        #[cfg(feature = "labels")]
+        let inner = self.see_through(*v);
+        let Value::Obj(id) = inner else {
             let d = crate::builtins::describe_value(self, v);
             return Err(self.type_error(&format!("Property description must be an object: {d}")));
         };
@@ -1287,11 +1386,17 @@ impl Vm {
             if !self.has_key(id, key) {
                 continue;
             }
-            let x = self.get_obj(id, key);
+            let x = self.get_obj_with_receiver(id, key, *v);
             let x = if let Value::Uninit = x {
                 crate::builtins::accessor_read(self, id, key)?
             } else {
                 x
+            };
+            #[cfg(feature = "labels")]
+            let x = if self.reads_pending() {
+                x
+            } else {
+                self.relabel_from(v, x)
             };
             match i {
                 0 => desc.enumerable = Some(self.truthy_kept(&x)?),
@@ -1299,7 +1404,26 @@ impl Vm {
                 2 => desc.value = Some(x),
                 3 => desc.writable = Some(self.truthy_kept(&x)?),
                 _ => {
-                    let callable = matches!(x, Value::Obj(f) if self.heap[f as usize].is_callable() && !self.is_namespace(f));
+                    // A labeled undefined is the descriptor field's undefined, kept as plain undefined.
+                    let x = lbl!(x.is_lbl() => {
+                        match self.see_through(x) {
+                            Value::Undef => Value::Undef,
+                            _ => x,
+                        }
+                    } else { x });
+                    let callable = match x {
+                        Value::Obj(f) => {
+                            self.heap[f as usize].is_callable() && !self.is_namespace(f)
+                        }
+                        #[cfg(feature = "labels")]
+                        Value::Lbl(_) => match self.see_through(x) {
+                            Value::Obj(f) => {
+                                self.heap[f as usize].is_callable() && !self.is_namespace(f)
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
                     if !matches!(x, Value::Undef) && !callable {
                         let d = crate::builtins::describe_value(self, &x);
                         let what = if i == 4 { "Getter" } else { "Setter" };
@@ -1440,8 +1564,10 @@ impl Vm {
     }
 
     /// The property `desc` makes: a new one from what it gives (false or undefined for what it leaves out), or an
-    /// existing one with its fields applied, where a change of kind keeps only the attributes.
-    fn applied(&self, current: Option<&OwnSlot>, desc: &Descriptor) -> OwnSlot {
+    /// existing one with its fields applied, where a change of kind keeps only the attributes. A non-configurable
+    /// slot keeps the union of its existing labels and the new value's when the underlying value is unchanged, so
+    /// redefining a property with the same value never strips its labels.
+    fn applied(&mut self, current: Option<&OwnSlot>, desc: &Descriptor) -> OwnSlot {
         let created = |desc: &Descriptor, enumerable: bool, configurable: bool| {
             if desc.is_accessor() {
                 OwnSlot {
@@ -1474,19 +1600,52 @@ impl Vm {
         match c.value {
             SlotValue::Data(_) if desc.is_accessor() => created(desc, enumerable, configurable),
             SlotValue::Accessor(..) if desc.is_data() => created(desc, enumerable, configurable),
-            SlotValue::Data(v) => OwnSlot {
-                value: SlotValue::Data(desc.value.unwrap_or(v)),
-                writable: desc.writable.unwrap_or(c.writable),
-                enumerable,
-                configurable,
-            },
-            SlotValue::Accessor(g, s) => OwnSlot {
-                value: SlotValue::Accessor(desc.get.unwrap_or(g), desc.set.unwrap_or(s)),
-                writable: false,
-                enumerable,
-                configurable,
-            },
+            SlotValue::Data(v) => {
+                let value = match desc.value {
+                    Some(x) => {
+                        let same = !c.configurable && !c.writable && self.same_value(&x, &v);
+                        if same { self.keep_labels(v, x) } else { x }
+                    }
+                    None => v,
+                };
+                OwnSlot {
+                    value: SlotValue::Data(value),
+                    writable: desc.writable.unwrap_or(c.writable),
+                    enumerable,
+                    configurable,
+                }
+            }
+            SlotValue::Accessor(g, s) => {
+                let get = match desc.get {
+                    Some(x) if !c.configurable && self.strict_eq(&x, &g) => self.keep_labels(g, x),
+                    Some(x) => x,
+                    None => g,
+                };
+                let set = match desc.set {
+                    Some(x) if !c.configurable && self.strict_eq(&x, &s) => self.keep_labels(s, x),
+                    Some(x) => x,
+                    None => s,
+                };
+                OwnSlot {
+                    value: SlotValue::Accessor(get, set),
+                    writable: false,
+                    enumerable,
+                    configurable,
+                }
+            }
         }
+    }
+
+    /// `new` with the labels of `old` and `new` united, so a no-op redefinition never strips a label.
+    #[cfg(feature = "labels")]
+    fn keep_labels(&mut self, old: Value, new: Value) -> Value {
+        let set = self.union(self.set_of(&old), self.set_of(&new));
+        self.relabel(new, set)
+    }
+
+    #[cfg(not(feature = "labels"))]
+    fn keep_labels(&mut self, _old: Value, new: Value) -> Value {
+        new
     }
 
     /// Stores a property as an ordinary one.
@@ -1547,8 +1706,15 @@ impl Vm {
             ));
         }
         if current.is_none() || desc.value.is_some() {
-            let key = self.atoms.intern(&i.to_string());
-            self.define(id, key, desc.value.unwrap_or_default());
+            let key = self.intern_key(&i.to_string())?;
+            let val = match (current, desc.value) {
+                (Some(c), Some(x)) if !c.configurable && !c.writable => match c.value {
+                    SlotValue::Data(old) if self.same_value(&x, &old) => self.keep_labels(old, x),
+                    _ => x,
+                },
+                (_, v) => v.unwrap_or_default(),
+            };
+            self.define(id, key, val);
         }
         Ok(true)
     }

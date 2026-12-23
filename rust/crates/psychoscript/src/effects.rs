@@ -658,8 +658,8 @@ fn make_op(vm: &mut Vm, name: String, named: bool) -> Res {
     } else {
         lexical_capability(vm)?
     };
-    let name = vm.atoms.intern(&name);
-    let key = vm.atoms.intern(&key);
+    let name = vm.intern_key(&name)?;
+    let key = vm.intern_key(&key)?;
     let proto = vm.realm.std.effect_op;
     // An op is the program's for the whole run: no world owns it.
     let world = std::mem::take(&mut vm.heap.world);
@@ -698,8 +698,8 @@ fn make_namespace(vm: &mut Vm, name: String, lexical: bool) -> Res {
     } else {
         name.clone()
     };
-    let name = vm.atoms.intern(&name);
-    let prefix = vm.atoms.intern(&prefix);
+    let name = vm.intern_key(&name)?;
+    let prefix = vm.intern_key(&prefix)?;
     let proto = vm.realm.object_proto;
     let world = std::mem::take(&mut vm.heap.world);
     let id = vm.alloc(Obj::new(
@@ -747,8 +747,8 @@ pub(crate) fn namespace_member(vm: &mut Vm, id: Id, key: Atom) -> Option<Value> 
     }
     let name = format!("{}.{member}", vm.atoms.text(ns.name));
     let op_key = format!("{}.{member}", vm.atoms.text(ns.prefix));
-    let name = vm.atoms.intern(&name);
-    let op_key = vm.atoms.intern(&op_key);
+    let name = vm.intern_key(&name).ok()?;
+    let op_key = vm.intern_key(&op_key).ok()?;
     let op_proto = vm.realm.std.effect_op;
     let fn_proto = vm.realm.function_proto;
     let world = std::mem::take(&mut vm.heap.world);
@@ -775,6 +775,7 @@ pub(crate) fn namespace_member(vm: &mut Vm, id: Id, key: Atom) -> Option<Value> 
     vm.heap.edit(id as usize, |o, shapes| {
         o.props.insert(key, Value::Obj(perform), FIXED, shapes)
     });
+    vm.charge_heap(crate::heap::PROPERTY_BYTES);
     Some(Value::Obj(perform))
 }
 
@@ -958,7 +959,7 @@ fn effect_guard(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     if allow_serialize {
         flags |= GUARD_ALLOW_SERIALIZE;
     }
-    let name = vm.atoms.intern(&name);
+    let name = vm.intern_key(&name)?;
     let proto = vm.realm.std.resource_guard;
     let world = vm.heap.world;
     let id = vm.alloc(Obj::new(
@@ -1436,6 +1437,49 @@ fn body_done(vm: &mut Vm, h: &HandlerData) {
     vm.delimited = h.saved_delimited;
 }
 
+/// Required slots for a restored effect activation, excluding a child call.
+/// SDK dispatch stores a variable-length argument list after the fixed header.
+pub(crate) fn valid_frame(sub: u16, slots: &[Slot], marker: u32, vm: &Vm) -> bool {
+    let min = match sub {
+        HANDLE => H_PHASE + 1,
+        CLAUSE => 5,
+        DELIVER => 2,
+        ABORT_BARRIER => AB_PENDING_ASYNC + 1,
+        FORK_RESUME => FR_DONE + 1,
+        DELIMITED_RUN => DR_CONTENTION + 1,
+        EXPLORE_SCHEDULE => ES_RANDOM + 1,
+        EXPLORE_REPORT | SDK_APPLY => 6,
+        SDK_CALL | SDK_INTERCEPT => {
+            let header = if sub == SDK_CALL { 2 } else { 4 };
+            let Some(Value::Num(argc)) = slots.get(header - 1).map(|s| s.get()) else {
+                return false;
+            };
+            return argc >= 0.0
+                && argc.fract() == 0.0
+                && argc <= slots.len().saturating_sub(header) as f64;
+        }
+        SDK_PIPELINE | HOST_EFFECT_WAIT | SUSPEND_SERIALIZE => 4,
+        _ => return false,
+    };
+    if slots.len() < min {
+        return false;
+    }
+    if sub == HANDLE {
+        let Some(id) = slots[H_HANDLER].get().as_obj() else {
+            return false;
+        };
+        if (marker != NO_YIELD && id != marker)
+            || !matches!(
+                vm.heap.get(id as usize).map(|o| &o.kind),
+                Some(Kind::Handler(_))
+            )
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// The steps of `NativeOp::Effects` frames.
 pub(crate) fn step(vm: &mut Vm, sub: u16, fr: Slots, input: Input) -> Result<Step, Value> {
     match sub {
@@ -1900,8 +1944,8 @@ fn trace_job(vm: &mut Vm, fr: Slots, job: &crate::vm::Job, idx: usize) {
     let key = vm.atoms.intern_static("jobIndex");
     vm.define(step, key, Value::Num(idx as f64));
     if let Some(site) = job_site(vm, job)
-        && let Some((offset, base, code)) = vm.call_site_code(Some(site))
-        && !code.is_empty()
+        && let Some((offset, source)) = vm.call_site_code(Some(site))
+        && !source.text.is_empty()
     {
         let index = vm
             .effects
@@ -1909,7 +1953,7 @@ fn trace_job(vm: &mut Vm, fr: Slots, job: &crate::vm::Job, idx: usize) {
             .lines
             .entry(site.source())
             .or_default();
-        let (line, column) = index.lookup(code, offset, base);
+        let (line, column) = index.lookup(source, offset);
         for (name, number) in [("line", line), ("column", column)] {
             let key = vm.atoms.intern_static(name);
             vm.define(step, key, Value::Num(number as f64));
@@ -1918,6 +1962,7 @@ fn trace_job(vm: &mut Vm, fr: Slots, job: &crate::vm::Job, idx: usize) {
     vm.heap.mark_contained_id(step);
     if let Kind::Array(items) = &mut vm.heap[steps as usize].kind {
         items.push(Slot::pack(Value::Obj(step)));
+        vm.charge_elements(1);
     }
 }
 
@@ -1976,6 +2021,7 @@ fn enqueue_task(vm: &mut Vm, _: Value, args: &[Value], _: Id) -> Res {
             vm.heap.mark_contained(entry);
             if let Kind::Array(items) = &mut vm.heap[id as usize].kind {
                 items.push(Slot::pack(entry));
+                vm.charge_elements(1);
                 return Ok(Value::Undef);
             }
         }
@@ -2229,6 +2275,7 @@ fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
                         vm.heap.mark_contained_id(step);
                         if let Kind::Array(items) = &mut vm.heap[steps as usize].kind {
                             items.push(Slot::pack(Value::Obj(step)));
+                            vm.charge_elements(1);
                         }
                     }
                     return fr.call_slots(vm, Slot::pack(callback), Slot::UNDEF, []);
@@ -2554,6 +2601,7 @@ fn explore_schedule_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, V
                         && let Kind::Array(out_items) = &mut vm.heap[out_id as usize].kind
                     {
                         out_items.push(Slot::pack(Value::Obj(entry)));
+                        vm.charge_elements(1);
                     }
                 }
             }
@@ -4195,7 +4243,7 @@ fn enter_pipeline_run(
             };
             if !matches!(cap_key, Value::Undef) && !matches!(eff, Value::Undef) {
                 let s = crate::builtins::builtin_string(vm, &cap_key)?;
-                let key = vm.atoms.intern(&s);
+                let key = vm.intern_key(&s)?;
                 vm.define(caps, key, eff);
             }
             if let Some(ns) = namespace_id(vm, &eff)

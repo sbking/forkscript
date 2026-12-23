@@ -1,0 +1,68 @@
+/// `ps.os_abi`: internal service decoupling the VM and `psychoscript-std` from host OS layers and
+/// the C-ABI `extern service PsHostAbi`.
+///
+/// - `ps.NoOs`: zero OS capabilities (used by `ps.run_pure*`).
+/// - `ps.StdSysOs` (in `psychoscript.host`): pure Blood over `std.sys.*` (zero FFI, used by `ps.run*`).
+/// - `ps.CAbiOs` (in `psychoscript.ffi`): C-ABI callback bridge over `psychoscript.host`'s OS leaves.
+namespace ps
+pub service ps.OsAbi {
+    fn invoke(
+        fp: u64,
+        user_data: u64,
+        call_id: u64,
+        path: [u8],
+        args_json: [u8],
+        lent_bytes: [u8],
+        lent_elem_kind: u32,
+        mut out_buf: [u8],
+    ) -> i64
+    fn ns_keys(fp: u64, user_data: u64, path: [u8], mut out_buf: [u8]) -> i64
+    fn label_decide(fp: u64, user_data: u64, decision_json: [u8], mut out_buf: [u8]) -> i64
+    fn label_derive(fp: u64, user_data: u64, derivation_json: [u8], mut out_buf: [u8]) -> i64
+    fn fetch_hook(fp: u64, user_data: u64, req_json: [u8], mut out_buf: [u8]) -> i64
+    fn module_hook(fp: u64, user_data: u64, name: [u8], mut out_buf: [u8]) -> i64
+    fn reply_len() -> i64
+    fn take_reply(mut out_buf: [u8]) -> i64
+    fn sys_random(mut out_buf: [u8]) -> i64
+    fn sys_env_get(name: [u8], mut out_buf: [u8]) -> i64
+    fn sys_fs_read_bounded(path: [u8], max_bytes: u64, mut out_buf: [u8]) -> i64
+    fn sys_fs_write_atomic(path: [u8], data: [u8], mode: i32) -> i64
+    fn sys_fs_stat(path: [u8], mut out_buf: [u8]) -> i64
+    fn sys_fs_list(path: [u8], mut out_buf: [u8]) -> i64
+    fn sys_fs_remove(path: [u8], recursive: i32) -> i64
+    fn sys_proc_exec(
+        argv_buf: [u8], argv_count: u32,
+        env_buf: [u8], env_count: u32,
+        cwd: [u8],
+        stdin_buf: [u8], has_stdin: i32,
+        timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
+        mut out_buf: [u8],
+    ) -> i64
+    fn sys_dns_resolve(host: [u8], mut out_buf: [u8]) -> i64
+    fn sys_http_exchange(
+        ip: [u8], port: u32, is_ipv6: i32,
+        req: [u8], timeout_ms: u32, max_resp: u64,
+        mut out_buf: [u8],
+    ) -> i64
+}
+
+pub layer ps.NoOs: ps.OsAbi {
+    fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
+    fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
+    fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
+    fn label_derive(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
+    fn fetch_hook(_fp: u64, _ud: u64, _r: [u8], mut _out: [u8]) -> i64 { -1i64 }
+    fn module_hook(_fp: u64, _ud: u64, _n: [u8], mut _out: [u8]) -> i64 { -3i64 }
+    fn reply_len() -> i64 { 0i64 }
+    fn take_reply(mut _out: [u8]) -> i64 { 0i64 }
+    fn sys_random(mut _out: [u8]) -> i64 { -1i64 }
+    fn sys_env_get(_name: [u8], mut _out: [u8]) -> i64 { -1i64 }
+    fn sys_fs_read_bounded(_path: [u8], _max: u64, mut _out: [u8]) -> i64 { -1013i64 }
+    fn sys_fs_write_atomic(_path: [u8], _data: [u8], _mode: i32) -> i64 { 13i64 }
+    fn sys_fs_stat(_path: [u8], mut _out: [u8]) -> i64 { -1013i64 }
+    fn sys_fs_list(_path: [u8], mut _out: [u8]) -> i64 { -1013i64 }
+    fn sys_fs_remove(_path: [u8], _rec: i32) -> i64 { -1013i64 }
+    fn sys_proc_exec(_ab: [u8], _ac: u32, _eb: [u8], _ec: u32, _c: [u8], _sb: [u8], _hs: i32, _tm: u64, _cb: u64, _lb: u64, mut _out: [u8]) -> i64 { -1i64 }
+    fn sys_dns_resolve(_host: [u8], mut _out: [u8]) -> i64 { -1i64 }
+    fn sys_http_exchange(_ip: [u8], _port: u32, _v6: i32, _req: [u8], _tm: u32, _mr: u64, mut _out: [u8]) -> i64 { -1i64 }
+}

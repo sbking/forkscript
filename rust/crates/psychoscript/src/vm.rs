@@ -46,6 +46,13 @@ pub(crate) const NATIVE_FUEL: i32 = 50;
 const PROTO_HINT_BIT: u32 = 0x8000_0000;
 const HINT_MASK: u32 = 0x7fff_ffff;
 
+/// Internal `ProtoMeta::callees` markers for tagged templates whose tag is a template literal or another
+/// tagged template. They start with `` ` ``, which can never start a JavaScript callee name.
+pub(crate) const TEMPLATE_TAG_CALLEE: &str = "`";
+pub(crate) const TAGGED_TEMPLATE_TAG_CALLEE: &str = "``";
+const TEMPLATE_TAG_ERROR: &str = r"A template literal is not a function (an unescaped backtick closed the template; write \` for a literal backtick).";
+const TAGGED_TEMPLATE_TAG_ERROR: &str = r"The result of a tagged template is not a function (an unescaped backtick may have closed the template; write \` for a literal backtick).";
+
 enum ElemOffRead {
     Value(Value),
     Getter(Value, Value),
@@ -486,8 +493,8 @@ pub struct Vm {
     /// The array-iteration protector: true until a program changes `Array.prototype[Symbol.iterator]` or the built-in
     /// iterators' `next` (see `Vm::guard`). Saved with the run.
     pub(crate) arrays_walked: bool,
-    /// The program's source, which `stack` lines locate sites in.
-    pub(crate) code: std::sync::Arc<str>,
+    /// The program's source text, line offset, and optional position map, behind one thin `Arc`.
+    pub(crate) source: Arc<crate::bytecode::SourceCode>,
     /// The byte offsets `[start, end)` of the program's own lines (`Runtime::program_lines`), the rest being the host's.
     pub(crate) program: Option<(u32, u32)>,
     /// The host's locale provider (`Runtime::locale`), not saved with the run.
@@ -558,8 +565,7 @@ pub struct Vm {
     /// The `console` lines past `max_output_bytes` that `logs` no longer keeps, for the final truncation report.
     /// Derived from `logs`, not saved with the run.
     pub(crate) log_dropped: usize,
-    /// Wrapper lines a lowered program (or loaded source) was prepended with, subtracted when reporting a position.
-    pub(crate) line_offset: u32,
+
     /// Immutable `BootImage` prefix lengths in `protos` and `consts`, skipped by `reach::roots_but`
     /// because all boot atoms, strings, and heap objects live in the permanent boot prefix.
     pub(crate) boot_protos_len: u32,
@@ -776,7 +782,7 @@ impl Vm {
             no_upvals: crate::native::empty_upvals(),
             entered: false,
             arrays_walked: true,
-            code: crate::native::empty_code(),
+            source: crate::native::empty_source(),
             program: None,
             locale: None,
             convert_ok: false,
@@ -818,7 +824,7 @@ impl Vm {
             effects: None,
             log_bytes: 0,
             log_dropped: 0,
-            line_offset: 0,
+
             boot_protos_len: 0,
             boot_consts_len: 0,
             #[cfg(feature = "labels")]
@@ -956,53 +962,71 @@ impl Vm {
         }
     }
 
-    /// Source name, text and line offset for `source` (`0` = `Vm::code`, `1..` = loaded module).
+    /// Source name, text, line offset and position map for `source` (`0` = `Vm::source`, `1..` = loaded module).
     #[inline]
-    pub(crate) fn source_info(&self, source: u32) -> (&str, &str, u32) {
+    pub(crate) fn source_info(
+        &self,
+        source: u32,
+    ) -> (&str, &str, u32, Option<&crate::PositionMap>) {
         if source == 0 {
-            return ("<program>", &self.code, self.line_offset);
+            return (
+                "<program>",
+                &self.source.text,
+                self.source.line_offset,
+                self.source.positions.as_deref(),
+            );
         }
         match self
             .loaded_code
             .as_deref()
             .and_then(|m| m.sources.get(source as usize - 1))
         {
-            Some(src) => (&src.name, &src.code, src.line_offset),
-            None => ("<program>", &self.code, self.line_offset),
+            Some(src) => (
+                &src.name,
+                &src.source.text,
+                src.source.line_offset,
+                src.source.positions.as_deref(),
+            ),
+            None => (
+                "<program>",
+                &self.source.text,
+                self.source.line_offset,
+                self.source.positions.as_deref(),
+            ),
         }
     }
 
-    /// Source text for `source` (`0` = `Vm::code`, `1..` = loaded module).
+    /// Source text for `source` (`0` = `Vm::source`, `1..` = loaded module).
     #[inline]
     pub(crate) fn source_code(&self, source: u32) -> &str {
         self.source_info(source).1
     }
 
-    /// Cloned `Arc<str>` of source text and line offset for a `CallSite`.
+    /// Cloned `Arc<SourceCode>` and byte offset for a `CallSite`.
     #[inline(always)]
     pub(crate) fn call_site_code(
         &self,
         site: Option<crate::bytecode::CallSite>,
-    ) -> Option<(u32, u32, Arc<str>)> {
+    ) -> Option<crate::host_function::SiteCode> {
         let s = site?;
-        let (code, line_offset) = if s.is_program() {
-            (self.code.clone(), self.line_offset)
+        let source = if s.is_program() {
+            self.source.clone()
         } else {
             self.module_source_code_arc(s.source())
         };
-        Some((s.offset(), line_offset, code))
+        Some((s.offset(), source))
     }
 
     #[cold]
     #[inline(never)]
-    fn module_source_code_arc(&self, source: u32) -> (Arc<str>, u32) {
+    fn module_source_code_arc(&self, source: u32) -> Arc<crate::bytecode::SourceCode> {
         match self
             .loaded_code
             .as_deref()
             .and_then(|m| m.sources.get(source as usize - 1))
         {
-            Some(src) => (src.code.clone(), src.line_offset),
-            None => (self.code.clone(), self.line_offset),
+            Some(src) => src.source.clone(),
+            None => self.source.clone(),
         }
     }
 
@@ -1632,10 +1656,37 @@ impl Vm {
         self.alloc_checked(Obj::new_contained(Some(proto), Kind::Array(items), false))
     }
 
+    /// `new_array` for inline dispatch-loop instructions whose `pc` has not been flushed: returns `Id::MAX` only when
+    /// this allocation raises `ObjectLimitExceeded`, so `throw!` records the exact instruction site.
+    #[inline(never)]
+    fn new_array_op(&mut self, items: Vec<Value>) -> Id {
+        if !items.is_empty() {
+            self.heap.mark_contained_slice(&items);
+        }
+        let mut slots = Vec::with_capacity(items.len());
+        slots.extend(items.into_iter().map(Slot::pack));
+        if let Some(m) = self.heap_meter.as_deref_mut() {
+            m.debt += crate::heap::ELEMENT_BYTES * slots.len() as u64;
+        }
+        let proto = self.realm.array_proto;
+        self.alloc_checked(Obj::new_contained(Some(proto), Kind::Array(slots), false))
+    }
+
     pub fn char_str(&mut self, c: u16) -> Value {
         match self.char_strs.get(c as usize) {
             Some(s) => Value::Str(*s),
             None => self.string_val(crate::strings::from_units(&[c])),
+        }
+    }
+
+    /// `char_str` for a built-in returning `Res`: an ASCII character comes from the cached table, and any other
+    /// character is checked against `max_strings` and the heap meter, failing when this call raises the limit so the
+    /// built-in stops at once.
+    #[inline]
+    pub(crate) fn char_str_checked(&mut self, c: u16) -> Result<Value, Value> {
+        match self.char_strs.get(c as usize) {
+            Some(s) => Ok(Value::Str(*s)),
+            None => Ok(Value::Str(self.string_id_units_checked(&[c])?)),
         }
     }
 
@@ -1691,6 +1742,72 @@ impl Vm {
             m.debt += 2 * s.len() as u64;
         }
         Value::Str(self.atoms.alloc(s))
+    }
+
+    /// A string made from program text for a built-in returning `Res`: checked against
+    /// [`Limits::max_strings`](crate::Limits::max_strings) and charged to the heap meter, failing when this call
+    /// raises the limit so the built-in stops at once.
+    #[inline]
+    pub(crate) fn string_id_checked(&mut self, s: String) -> Result<StrId, Value> {
+        self.check_string_room()?;
+        if let Some(m) = self.heap_meter.as_deref_mut() {
+            m.debt += 2 * s.len() as u64;
+        }
+        Ok(self.atoms.alloc(s))
+    }
+
+    /// `string_id_checked` for UTF-16 code units that may hold lone surrogates (`Strings::alloc_units`).
+    #[inline]
+    pub(crate) fn string_id_units_checked(&mut self, units: &[u16]) -> Result<StrId, Value> {
+        self.check_string_room()?;
+        if let Some(m) = self.heap_meter.as_deref_mut() {
+            m.debt += 2 * units.len() as u64;
+        }
+        Ok(self.atoms.alloc_units(units))
+    }
+
+    /// The max-string check a program string allocation makes before it starts; cold when full.
+    #[inline]
+    fn check_string_room(&mut self) -> Result<(), Value> {
+        if self.atoms.bufs_len() >= self.gc.max_strings as usize {
+            self.strings_full_err()?;
+            if self.fatal.is_some() {
+                return Err(Value::Undef);
+            }
+        }
+        Ok(())
+    }
+
+    /// The atom for a key text a program made: an atom already in the interner costs nothing; a new one counts against
+    /// [`Limits::max_strings`](crate::Limits::max_strings) and the heap meter as a program string does, failing when
+    /// this call raises the limit so the instruction or built-in stops at once.
+    #[inline]
+    pub(crate) fn intern_key(&mut self, s: &str) -> Result<Atom, Value> {
+        if let Some(a) = self.atoms.lookup_found(s) {
+            return Ok(a);
+        }
+        self.intern_key_slow(s)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn intern_key_slow(&mut self, s: &str) -> Result<Atom, Value> {
+        self.check_string_room()?;
+        if let Some(m) = self.heap_meter.as_deref_mut() {
+            m.debt += 2 * s.len() as u64;
+        }
+        Ok(self.atoms.intern(s))
+    }
+
+    /// `string_of_str` for a built-in returning `Res`: checked against `max_strings` and the heap meter, failing
+    /// when this call raises the limit so the built-in stops at once.
+    #[inline]
+    pub(crate) fn string_of_str_checked(&mut self, s: &str) -> Result<StrId, Value> {
+        self.check_string_room()?;
+        if let Some(m) = self.heap_meter.as_deref_mut() {
+            m.debt += 2 * s.len() as u64;
+        }
+        Ok(self.atoms.alloc_inline_str(s))
     }
 
     /// `string_val` of borrowed text (`Strings::alloc_str`).
@@ -2169,6 +2286,36 @@ impl Vm {
         Ok((it, next))
     }
 
+    /// `open_record` for a labeled source whose `[Symbol.iterator]` getter gets the source's labels on `this`.
+    #[cfg(feature = "labels")]
+    pub(crate) fn open_record_labeled(
+        &mut self,
+        v: &Value,
+        ctx: u8,
+        set: u32,
+    ) -> Result<(Value, Value), Value> {
+        let it = self.get_iterator_in_labeled(v, ctx, set)?;
+        let cost = self.open_fuel(v, ctx);
+        self.spend(cost);
+        let next = self.record_next_of(v, &it)?;
+        Ok((it, next))
+    }
+
+    /// `open_record` with an iterator method already read from `v` (with a labeled receiver when needed).
+    #[cfg(feature = "labels")]
+    pub(crate) fn open_record_with_method(
+        &mut self,
+        v: &Value,
+        ctx: u8,
+        method: &Value,
+    ) -> Result<(Value, Value), Value> {
+        let it = self.open_with(method, v)?;
+        let cost = self.open_fuel(v, ctx);
+        self.spend(cost);
+        let next = self.record_next_of(v, &it)?;
+        Ok((it, next))
+    }
+
     /// Starts a native `JSON.stringify` walk that stamps the objects it visits, unless one runs already: its stamp.
     pub(crate) fn start_json_walk(&mut self) -> Option<u32> {
         if self.json_walk != 0 {
@@ -2222,8 +2369,8 @@ impl Vm {
     /// returned has its `next` read and called each step, as bytecode calls it.
     /// `record_next_of` once the caller read the iterator's `next` as `read`: a getter is not called again.
     pub(crate) fn record_next_read(&mut self, source: &Value, it: &Value, read: Value) -> Res {
-        let reads = match it {
-            Value::Obj(id) => match self.heap[*id as usize].kind {
+        let reads = match self.obj_through(*it) {
+            Some(id) => match self.heap[id as usize].kind {
                 Kind::ArrayIter { .. }
                 | Kind::MapIter { .. }
                 | Kind::StrIter { .. }
@@ -2232,7 +2379,7 @@ impl Vm {
                 Kind::ListIter { .. } | Kind::Generator(_) | Kind::AsyncFromSync { .. } => false,
                 _ => true,
             },
-            _ => false,
+            None => false,
         };
         if reads {
             Ok(read)
@@ -2241,15 +2388,33 @@ impl Vm {
         }
     }
 
+    /// `record_next` for a possibly labeled iterator: a labeled custom iterator's `next` is read through its
+    /// labels.
+    #[inline]
+    pub fn record_next_any(&mut self, it: &Value) -> Res {
+        #[cfg(feature = "labels")]
+        if it.is_lbl() {
+            return self.record_next_labeled(it);
+        }
+        self.record_next(it)
+    }
+
     pub(crate) fn record_next_of(&mut self, source: &Value, it: &Value) -> Res {
-        if let (Some((opened, next)), Value::Obj(id)) = (self.opened_next.take(), it)
-            && opened == *id
+        let opened = self.opened_next.take();
+        let obj = match it {
+            Value::Obj(id) => Some(*id),
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => return self.record_next_of_labeled(source, it, opened),
+            _ => None,
+        };
+        if let (Some((oid, next)), Some(id)) = (opened, obj)
+            && oid == id
         {
             return self.record_next_read(source, it, next);
         }
-        if let Value::Obj(id) = it
+        if let Some(id) = obj
             && matches!(
-                self.heap[*id as usize].kind,
+                self.heap[id as usize].kind,
                 Kind::ArrayIter { .. }
                     | Kind::MapIter { .. }
                     | Kind::StrIter { .. }
@@ -2261,6 +2426,37 @@ impl Vm {
             return self.get_calling_value(it, nk);
         }
         self.record_next(it)
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn record_next_of_labeled(
+        &mut self,
+        source: &Value,
+        it: &Value,
+        opened: Option<(crate::value::Id, Value)>,
+    ) -> Res {
+        let obj = self.obj_through(*it);
+        if let (Some((oid, next)), Some(id)) = (opened, obj)
+            && oid == id
+        {
+            return self.record_next_read(source, it, next);
+        }
+        if let Some(id) = obj
+            && matches!(
+                self.heap[id as usize].kind,
+                Kind::ArrayIter { .. }
+                    | Kind::MapIter { .. }
+                    | Kind::StrIter { .. }
+                    | Kind::ExoticIter { .. }
+            )
+            && !self.walks(source)
+        {
+            let nk = self.names.next;
+            return self.calling_member(it, nk);
+        }
+        self.record_next_any(it)
     }
 
     /// What closing `it` early costs the reference: the call of a generator's or custom iterator's native `return`.
@@ -3564,7 +3760,12 @@ impl Vm {
                 self.stack.truncate(fpos);
                 let message = format!("{} is not a function.", self.atoms.text(ns.name));
                 let e = self.type_error(&message);
-                Err(self.at_site(e, crate::bytecode::Site::Object))
+                let e = if self.raw_call_site().is_some_and(|s| s.starts_with('`')) {
+                    e
+                } else {
+                    self.at_site(e, crate::bytecode::Site::Object)
+                };
+                Err(e)
             }
             Kind::Namespace(_) => {
                 let callee = self.stack[fpos].get();
@@ -3625,14 +3826,20 @@ impl Vm {
         self.call_site().unwrap_or("The called value").to_owned()
     }
 
-    /// The name of the callee of the call or `new` the running code is in, natives included, when it has one. A
-    /// native frame makes its calls for the bytecode below it, as a built-in that called from Rust did.
-    pub(crate) fn call_site(&self) -> Option<&str> {
+    /// The raw `callees` entry of the innermost non-native call or `new` instruction, including internal
+    /// template-tag markers (which start with `` ` ``, never a JS identifier).
+    fn raw_call_site(&self) -> Option<&str> {
         self.frames
             .iter()
             .rev()
             .find(|f| !matches!(f.kind, FrameKind::Native(..)))
             .and_then(|f| f.func.callee(f.pc.wrapping_sub(1)))
+    }
+
+    /// The name of the callee of the call or `new` the running code is in, natives included, when it has one. A
+    /// native frame makes its calls for the bytecode below it, as a built-in that called from Rust did.
+    pub(crate) fn call_site(&self) -> Option<&str> {
+        self.raw_call_site().filter(|s| !s.starts_with('`'))
     }
 
     /// The source offset of that call, where an error about what it returns points.
@@ -3689,8 +3896,14 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn not_a_function(&mut self) -> Value {
-        let name = self.callee_name();
-        let e = self.type_error(&format!("{name} is not a function."));
+        let e = match self.raw_call_site() {
+            Some(TEMPLATE_TAG_CALLEE) => self.type_error(TEMPLATE_TAG_ERROR),
+            Some(TAGGED_TEMPLATE_TAG_CALLEE) => self.type_error(TAGGED_TEMPLATE_TAG_ERROR),
+            name => {
+                let name = name.unwrap_or("The called value");
+                self.type_error(&format!("{name} is not a function."))
+            }
+        };
         self.at_site(e, crate::bytecode::Site::Object)
     }
 
@@ -3807,7 +4020,7 @@ impl Vm {
                     .map(|k| Value::Str(self.atoms.atom_str(k)))
                     .collect())
             }
-            _ => Ok(self.for_in_keys(v)),
+            _ => self.for_in_keys(v),
         }
     }
 
@@ -3982,7 +4195,20 @@ impl Vm {
             }
             op => (op, sub, None),
         };
-        let stepped = crate::native::step(self, op, sub, base, input);
+        // Use the specialized loop step without losing the identity of the
+        // wrapped activation that owns the mode and parked continuation.
+        #[cfg(feature = "labels")]
+        let (step_op, step_sub) =
+            match outer.and_then(|_| crate::native::for_of_labeled_tag(op, sub)) {
+                Some(tag) => (
+                    crate::native::NativeOp::Iteration,
+                    crate::iteration::FOR_OF_LABELED + tag,
+                ),
+                None => (op, sub),
+            };
+        #[cfg(not(feature = "labels"))]
+        let (step_op, step_sub) = (op, sub);
+        let stepped = crate::native::step(self, step_op, step_sub, base, input);
         #[cfg(feature = "labels")]
         let stepped = if self.labels_live() {
             self.labeled_after(fi, op, outer, stepped)
@@ -4882,28 +5108,32 @@ impl Vm {
     /// resumer's stack waits in the generator until it yields or finishes. Nothing is copied. Returns whether a
     /// `next(v)` request must push `v`: the generator waits at a `yield` whose result is used.
     fn enter_generator(&mut self, g: Id, resume: Resume, is_base: bool) -> bool {
-        self.enter_generator_at(g, resume, is_base, true)
+        self.enter_generator_at(g, resume, is_base, true) == Some(true)
     }
 
-    /// `enter_generator`, resuming the generator at its last `yield` (`from_yield`) or after an `await`.
+    /// `enter_generator`, resuming the generator at its last `yield` (`from_yield`) or after an `await`. Returns
+    /// `None` when the generator is not `Suspended` or holds no frame, or `Some(wants)` indicating whether a
+    /// `next(v)` request must push `v`.
     fn enter_generator_at(
         &mut self,
         g: Id,
         resume: Resume,
         is_base: bool,
         from_yield: bool,
-    ) -> bool {
+    ) -> Option<bool> {
         let state = match &mut self.heap[g as usize].kind {
             Kind::Generator(s) => s,
             Kind::AsyncGenerator(a) => &mut a.state,
-            _ => return false,
+            _ => return None,
         };
-        let GenState::Suspended(mut saved) = std::mem::replace(state, GenState::Done) else {
-            return false;
+        let mut saved = match std::mem::replace(state, GenState::Done) {
+            GenState::Suspended(saved) => saved,
+            other => {
+                *state = other;
+                return None;
+            }
         };
-        let Some(frame) = saved.frame.take() else {
-            return false;
-        };
+        let frame = saved.frame.take()?;
         std::mem::swap(&mut self.stack, &mut saved.stack);
         let hbase = self.handlers.len() as u32;
         if !saved.handlers.is_empty() {
@@ -4916,15 +5146,18 @@ impl Vm {
         f.kind = FrameKind::Generator(g, resume);
         f.is_base = is_base;
         f.hbase = hbase;
-        let at = f.func.code.get(f.yield_pc as usize);
-        let pushes = f.yield_pc != NO_YIELD && !matches!(at, Some(Op::YieldDrop(_)));
-        let delegated = from_yield && matches!(at, Some(Op::YieldStar(_)));
+        // Before the first yield, NO_YIELD is outside the code array.
+        let (wants, delegated) = match f.func.code.get(f.yield_pc as usize) {
+            None | Some(Op::YieldDrop(_)) => (false, false),
+            Some(Op::YieldStar(_)) => (true, from_yield),
+            Some(_) => (true, false),
+        };
         self.push_frame(f);
         // The reference's `yield*` loops back through a back-edge each time it is resumed there.
         if delegated {
             self.spend(1);
         }
-        pushes
+        Some(wants)
     }
 
     /// Switches back to the resumer's stack after the generator's frame was popped: suspended again with `frame`,
@@ -5143,7 +5376,9 @@ impl Vm {
         outcome: Result<Value, Value>,
         awaited: bool,
     ) -> Result<(), Value> {
-        let wants = self.enter_generator_at(g, Resume::Iter, true, !awaited);
+        let Some(wants) = self.enter_generator_at(g, Resume::Iter, true, !awaited) else {
+            return Ok(());
+        };
         let r = match (outcome, awaited) {
             (Ok(v), true) => {
                 self.push(v);
@@ -6366,7 +6601,10 @@ impl Vm {
                         let proto = self.realm.object_proto;
                         let len = Value::Num(items.len() as f64);
                         self.heap.mark_contained_slots(&items);
-                        let id = self.alloc(Obj::new(Some(proto), Kind::Arguments(items)));
+                        let id = self.alloc_checked(Obj::new(Some(proto), Kind::Arguments(items)));
+                        if id == Id::MAX {
+                            throw!(Value::Undef);
+                        }
                         let lk = self.names.length;
                         self.define_hidden(id, lk, len);
                         let values = Value::Obj(self.realm.arguments_values);
@@ -6375,8 +6613,11 @@ impl Vm {
                     }
                     Op::Rest(_) => {
                         let extra = self.frames[fi].extra.to_vec();
-                        let a = self.new_array(extra);
-                        self.push(a);
+                        let id = self.new_array_op(extra);
+                        if id == Id::MAX {
+                            throw!(Value::Undef);
+                        }
+                        self.push(Value::Obj(id));
                     }
 
                     Op::GetProp(a, slot) => {
@@ -8380,7 +8621,7 @@ impl Vm {
                         if std::mem::take(&mut self.entered) {
                             continue 'outer;
                         }
-                        let next = tri!(self.record_next(&it));
+                        let next = tri!(self.record_next_any(&it));
                         self.stack[base + slot as usize] = Slot::pack(it);
                         self.stack[base + slot as usize + 1] = Slot::pack(next);
                     }
@@ -8399,7 +8640,12 @@ impl Vm {
                     Op::CheckObject => {
                         let v = self.top();
                         if !matches!(v, Value::Obj(_)) {
-                            throw!(self.type_error("Iterator return() result must be an object."));
+                            let seen = lbl!(v.is_lbl() => { self.obj_through(v).is_some() } else { false });
+                            if !seen {
+                                throw!(
+                                    self.type_error("Iterator return() result must be an object.")
+                                );
+                            }
                         }
                     }
                     Op::IterStep(slot) => {
@@ -8488,6 +8734,7 @@ impl Vm {
                         }
                     }
                     Op::ForIn(slot) => {
+                        self.frames[fi].pc = pc;
                         let v = self.pop();
                         tri!(self.for_in_source(&v));
                         let keys = tri!(self.for_in_list(&v));
@@ -9362,6 +9609,7 @@ mod layout {
             assert_eq!(std::mem::size_of::<crate::object::Obj>(), 64);
             assert_eq!(std::mem::size_of::<crate::strings::StrBuf>(), 24);
             assert!(std::mem::size_of::<crate::object::PromiseData>() <= 32);
+            assert!(std::mem::size_of::<crate::Call>() <= 64);
         }
         #[cfg(target_pointer_width = "32")]
         assert!(std::mem::size_of::<crate::strings::StrBuf>() <= 16);
@@ -9591,6 +9839,7 @@ mod string_ic_tests {
             "string_ic.js",
             false,
             0,
+            None,
             1024,
         )
         .expect("compile failed");
@@ -9652,8 +9901,8 @@ mod string_ic_tests {
             return { pureMath, propOps, makeZeroCapture, makeWithCapture };
         "#;
 
-        let compiled =
-            crate::run::compile_module(src, "shared_meta.js", false, 0, 1 << 20).expect("compile");
+        let compiled = crate::run::compile_module(src, "shared_meta.js", false, 0, None, 1 << 20)
+            .expect("compile");
         let psbc = compiled.to_bytes();
         let decoded = crate::CompiledModule::from_bytes(&psbc).expect("from_bytes");
         assert_eq!(decoded.to_bytes(), psbc);
@@ -10030,7 +10279,7 @@ mod string_ic_tests {
         let vm_b = super::Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
         assert!(Arc::ptr_eq(&vm_a.native_proto, &vm_b.native_proto));
         assert!(Arc::ptr_eq(&vm_a.no_upvals, &vm_b.no_upvals));
-        assert!(Arc::ptr_eq(&vm_a.code, &vm_b.code));
+        assert!(Arc::ptr_eq(&vm_a.source, &vm_b.source));
         assert!(matches!(vm_a.char_strs, std::borrow::Cow::Borrowed(_)));
         assert!(matches!(vm_b.char_strs, std::borrow::Cow::Borrowed(_)));
     }

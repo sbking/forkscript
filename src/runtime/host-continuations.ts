@@ -6,6 +6,7 @@ import { fromJson, type Json } from "../data.js"
 import { inAllocationWorld } from "../world.js"
 import { header, type Snapshot, SnapshotError, stringifyHolding } from "../snapshot/snapshot.js"
 import { type Call, Fn as HostFn, type HostContinuation, HostWork } from "./contract.js"
+import { instanceOf, isError, isPromise, promiseThen } from "./extensions.js"
 import { normalizeError } from "./errors.js"
 import {
   checkDurableCalls,
@@ -174,7 +175,7 @@ const prepareRestored = <R>(
       fresh.vm.resumeFromHostEffect(val)
     } else if (action.kind === "throw") {
       const errVal =
-        action.error instanceof Error
+        isError(action.error)
           ? action.error
           : new Throw(
               fresh.hosts !== undefined
@@ -230,7 +231,8 @@ export const abortHostContinuation = async <R>(
 const promiseToHostWork = (promise: Promise<unknown>): HostWork =>
   new HostWork((_context, done) => {
     let cancelled = false
-    promise.then(
+    promiseThen.call(
+      promise,
       (value) => {
         if (!cancelled) done({ ok: true, value })
       },
@@ -250,7 +252,7 @@ export const wrapHostEffect = (
 ): HostFn<unknown> => {
   const invoke = (args: ReadonlyArray<unknown>, call: Call): unknown => {
     let res: unknown
-    if (entry instanceof HostFn) {
+    if (instanceOf(entry, HostFn)) {
       res = entry.run(args, call)
     } else if (typeof entry === "function") {
       res = (entry as (arg: unknown, call: Call) => unknown)(args[0], call)
@@ -258,7 +260,7 @@ export const wrapHostEffect = (
       throw new TypeError("Host effect handler must be a function or Host.fn.")
     }
     if (adapt !== undefined) res = adapt(res, call)
-    if (res instanceof Promise) return promiseToHostWork(res)
+    if (isPromise(res)) return promiseToHostWork(res)
     return res
   }
   return new HostFn(invoke, "sync", false, undefined, false, false)

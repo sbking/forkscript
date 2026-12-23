@@ -12,7 +12,7 @@ import {
 import { fromBytes, type Header, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
 import { normalizeError } from "./errors.js"
 import { globalObjectNameProblem } from "./options.js"
-import { hostGlobals } from "./extensions.js"
+import { hostGlobals, instanceOf, isPromise, promiseThen } from "./extensions.js"
 import { createBuiltins } from "./intrinsics.js"
 import { type AttachOptions, Interpreter } from "./interpreter.js"
 import { isPlainObject, type Value } from "./objects.js"
@@ -497,7 +497,7 @@ const runOptions = <R>(
       // comodel, a blocking host call converted along with the globals (and kept apart from them).
       const tailEffects: Record<string, unknown> = Object.create(null)
       for (const [name, handler] of Object.entries(userEffects ?? {})) {
-        if (handler instanceof EffectHandler) effectHandlers.push([name, handler])
+        if (instanceOf(handler, EffectHandler)) effectHandlers.push([name, handler])
         else tailEffects[name] = wrapHostEffect(handler, setup.adapt)
       }
       const converted = hostGlobals(
@@ -757,7 +757,7 @@ export class Running<R> {
       })
       const raw = stop.handler.handle(stop.arg, k, call)
       let workPromise: Promise<unknown>
-      if (raw instanceof HostWork) {
+      if (instanceOf(raw, HostWork)) {
         // Cancelled while the handler ran: its work never starts.
         if (linked.signal.aborted) return CANCELLED
         workPromise = new Promise<unknown>((resolve, reject) => {
@@ -771,8 +771,8 @@ export class Running<R> {
             else linked.signal.addEventListener("abort", () => stopWork(), { once: true })
           }
         })
-      } else if (raw instanceof Promise) {
-        workPromise = raw
+      } else if (isPromise(raw)) {
+        workPromise = new Promise((resolve, reject) => promiseThen.call(raw, resolve, reject))
       } else {
         return this.finishHostEffect(raw)
       }

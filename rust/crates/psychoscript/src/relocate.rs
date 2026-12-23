@@ -888,7 +888,7 @@ impl Cloner {
                         }
                     }
                     #[cfg(feature = "labels")]
-                    HelperOp::Label(_) => {}
+                    HelperOp::Label(_) | HelperOp::ArrayLike(_) => {}
                     HelperOp::Wrap | HelperOp::Take(_) | HelperOp::Drop(_) => {}
                 }
             }

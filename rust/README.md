@@ -6,7 +6,7 @@
 
 Upstream PsychoScript already pauses a running script and serializes its stack and heap. On top of that foundation, ForkScript adds algebraic effects with swappable handlers, multi-shot copy-on-write transactional worlds, deterministic `async`/`await` race exploration, and authenticated portable continuations.
 
-The Rust VM is checked against ForkScript's TypeScript VM on a shared differential suite of 49 programs (normal and round-trip modes), on top of the language conformance recordings and test262 suite inherited from PsychoScript.
+The Rust VM is checked against ForkScript's TypeScript VM on a shared differential suite of 58 programs (normal and round-trip modes), on top of the language conformance recordings and test262 suite inherited from PsychoScript.
 
 ## Install
 
@@ -22,9 +22,9 @@ The default features are `compiler`, `locale` and `preserve-order`. For JavaScri
 forkscript = { version = "0.2.0", default-features = false, features = ["compiler", "preserve-order"] }
 ```
 
-Disabling all defaults gives a bytecode-only reader for `CompiledModule::from_bytes` and `LiveSession::start_boot_only`. Generate full or stripped PSBC with the matching compiler build. The Rust compiler accepts JavaScript. Hosts must erase TypeScript before passing it to this crate.
+Disabling all defaults gives a bytecode-only reader for `CompiledModule::from_bytes` and `LiveSession::start_boot_only`. Generate full or stripped PSBC v4 with the matching compiler build. Regenerate older modules. Hosts that transform source can supply a `PositionMap` via `Runtime::compile_with_positions` or `Runtime::compile_module_with_positions` to preserve written line and column numbers in diagnostics, stack traces and call sites. The Rust compiler accepts JavaScript. Hosts must erase TypeScript before passing it to this crate.
 
-For a path dependency use `rust/crates/psychoscript` in the ForkScript checkout. This matches the upstream source directory at PsychoScript v0.20.0 (Rust 0.9.0). The Cargo package and library name remain `forkscript`.
+For a path dependency use `rust/crates/psychoscript` in the ForkScript checkout. This matches the upstream source directory at PsychoScript `02a95454` (Rust 0.10.3 plus subsequent fixes). The Cargo package and library name remain `forkscript`.
 
 ## Quick Example
 
@@ -68,7 +68,7 @@ let outcome = runtime.execute(r#"
 
 Inside guest JavaScript, the unified `Fx` API (`Fx.define`, `Fx.intercept`, `Fx.collector`, `Fx.handler`, `Fx.use`, `Fx.provide`, `Fx.stack`, `Fx.run`, `Fx.runWith`, `Fx.shared`, `Fx.guard`, `Fx.explorePromises`, `Fx.explorePromisesReport`) works identically to the TypeScript runtime — see the [root README](../README.md) for guided examples. Promise reports retain rejected schedules and their reasons for replay. Each schedule tracks rejected promises until its jobs finish. Only rejections that remain unhandled produce warnings.
 
-Use `Runtime::make().deterministic(0, 42)` to freeze guest time at the Unix epoch and start each run with seed 42 for `Math.random()`. Resume under the same settings to continue the stream. Snapshots with pending rejection markers use formats 12–15, corresponding to formats 8–11 with the marker saved for each published copy. Other deterministic snapshots use format 10 (11 with labels) and keep the guest cursor separate from the fallback randomness used for byte generation. `Limits::default().with_max_live_objects(4_000_000)` sets `max_objects` and names `maxLiveObjects` in the limit diagnostic. See [Promise schedules and replay](../docs/reference.md#promise-schedules-and-replay) for FIFO task arrivals, adversarial exploration, direct schedule replay, and branch-local random cursors.
+Use `Runtime::make().deterministic(0, 42)` to freeze guest time at the Unix epoch and start each run with seed 42 for `Math.random()`. Resume under the same settings to continue the stream. Snapshots with pending shared rejection markers use formats 12 and 14, or 20 and 21 with labels. Other deterministic snapshots use format 10 (17 with labels) and keep the guest cursor separate from the fallback randomness used for byte generation. `Limits::default().with_max_live_objects(4_000_000)` sets `max_objects` and names `maxLiveObjects` in the limit diagnostic. See [Promise schedules and replay](../docs/reference.md#promise-schedules-and-replay) for FIFO task arrivals, adversarial exploration, direct schedule replay, and branch-local random cursors.
 
 When `Limits::max_output_bytes` cuts a return value short, `Outcome.value_truncated` is set to `true` (matching TypeScript's `Result.valueTruncated`) and `Outcome.result` holds the truncated JSON prefix plus a size note instead of the full value.
 
@@ -107,13 +107,13 @@ In addition to matching the TypeScript reference's language semantics (including
 - **Resource limits & metering:**
   - `Limits::max_heap_bytes` (including CoW trail and before-image accounting; fails with `MemoryLimitExceeded`) and live `Run::heap_bytes` (available with `max_heap_bytes` or `Runtime::measure_heap(true)`, without `gc-stats`).
   - `Limits::clock: Clock::ThreadCpu` for CPU-time `timeout_ms` budgets (plus public `thread_clock` utilities) and `Limits::slice_ms` to cap each stretch between host awaits (`SliceExceeded`).
-  - `Limits::max_source_bytes` (default `DEFAULT_MAX_SOURCE_BYTES` = 256 KiB) and `Limits::max_value_depth` (default 32, max `MAX_VALUE_DEPTH_LIMIT` = 256).
+  - `Limits::max_source_bytes` (default `DEFAULT_MAX_SOURCE_BYTES` = 256 KiB) and `Limits::max_value_depth` (default 256, max `MAX_VALUE_DEPTH_LIMIT` = 256).
 - **Optional `locale` feature & pluggable `LocaleProvider`:** the default `locale` feature uses ICU4X compiled CLDR tables. Disabling `locale` (`default-features = false`) drops ~5 MB of CLDR data and falls back to UTC ISO-8601 dates, decimal `toString` for numbers/BigInts, and NFC UTF-16 `localeCompare` while still validating locale tags and options. `Runtime::locale(...)` plugs in any `Send + Sync` `LocaleProvider` (for example, delegating to browser `Intl` via `wasm-bindgen` on `wasm32`); it is host configuration and not hashed into `build_id()` or saved in snapshots.
 - **Additional Rust host helpers:** `HostError::located` (`HostValue::Located`) for host errors caught with custom fields at the guest call site; `Runtime::program_lines` to map prelude-wrapped errors back to user lines; cheaply cloneable `Runtime`, `'static` `Program`, and `Runtime::offload(false)` to keep async runs on the polling thread.
 
 ## Persistence and compatibility
 
-Ordinary Rust snapshots use format **8**, snapshots containing value labels use **9**, and portable guest continuations use **3** inside the authenticated envelope. A labels build can read compatible plain snapshots. A plain reader refuses label-bearing state. Restore requires the same build and compatible program, globals and options. The TypeScript VM has a separate payload format. Drain or finish existing work on its original build before upgrading.
+Ordinary Rust snapshots use format **8**, snapshots containing value labels use **16**, and portable guest continuations use **3** inside the authenticated envelope. A labels build can read compatible plain snapshots. A plain reader refuses label-bearing state. Restore requires the same build and compatible program, globals and options. The TypeScript VM has a separate payload format. Drain or finish existing work on its original build before upgrading.
 
 Use `HostContinuation::try_to_bytes()` to handle export failure. A durable call changes owner only after a successful export or replacement. Sealing requires a secure source of entropy and cross-process use requires the same 32-byte key. Set up entropy explicitly on targets that lack it. Opening an existing envelope and executing a precompiled module do not require new randomness.
 
@@ -134,7 +134,7 @@ Use `HostContinuation::try_to_bytes()` to handle export failure. A durable call 
 
 ## Parity & Known Issues
 
-Apart from the intentional differences above, Rust is held to parity with `src/` via conformance recordings (`conformance/cases/*.js`, `host.json`, `boundary.json`, `streaming.json`), the 49-program effects differential suite (`tests/differential_effects.rs`), Rust-only feature suites (`heap.rs`, `clock.rs`, `typed.rs`, `value_depth.rs`, `session.rs`, `live_session.rs`, `modules.rs`, `readme.rs`), and `test262`.
+Apart from the intentional differences above, Rust is held to parity with `src/` via conformance recordings (`conformance/cases/*.js`, `host.json`, `boundary.json`, `streaming.json`), the 58-program effects differential suite (`tests/differential_effects.rs`), Rust-only feature suites (`heap.rs`, `clock.rs`, `typed.rs`, `value_depth.rs`, `session.rs`, `live_session.rs`, `modules.rs`, `readme.rs`), and `test262`.
 
 Known limitations:
 - Backtracking inside a single `regress` regex match cannot be interrupted mid-match; bound untrusted patterns or inputs.

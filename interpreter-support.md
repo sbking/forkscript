@@ -19,7 +19,7 @@ The default sparse Rust checkout omits 1,017 files that need source harnesses.
 ## ForkScript extensions
 
 - [x] Lexical and named effect operations, guest and host handlers, multi-shot continuations, shared cells,
-      abort and resource guards. The two engines run the same 49 frozen effects cases.
+      abort and resource guards. The two engines run the same 58 frozen effects cases.
 - [x] Typed arrays and overlapping `DataView` slices retain one backing store per isolated shot.
       `Array.fromAsync` resumes a suspended mapper on iterable and array-like inputs in both isolation modes.
 - [x] Persistent cells in the TypeScript runtime retain declarations and closures across evaluations,
@@ -72,7 +72,7 @@ The default sparse Rust checkout omits 1,017 files that need source harnesses.
       and an import below the top level throws.
 - [x] Cooperative timeout, output bounding, and unrestricted host-call concurrency.
 - [x] Optional `limits.maxLiveObjects` in TypeScript and `Limits::with_max_live_objects` in Rust. A limit stop reports `ObjectLimitExceeded`.
-- [x] `limits.maxValueDepth` (32 by default, 1 to 256): how deep a value may nest where it crosses between the program
+- [x] `limits.maxValueDepth` (256 by default, 1 to 256): how deep a value may nest where it crosses between the program
       and the host, in either direction, and where `JSON.stringify` copies it. Deeper fails with a `TypeError` naming
       where (`Argument 1 to f`), a `RangeError` for the result and `JSON.stringify`. The walk a result takes when it
       holds a promise or a program `toJSON` (and `JSON.stringify` with a replacer) allows the larger of the limit and
@@ -885,6 +885,9 @@ Host functions a host opts in through `Host.fn`, `Host.getter`, `Host.durableFn`
 - [x] Source locations on unsupported-syntax diagnostics. The diagnostic names the rejected node type and attaches a
       short orientation to the supported subset; this matrix is the full reference.
 - [x] Host failure messages and underlying causes reach the diagnostic.
+- [x] A template literal used as a tag, or a chained tag whose result is not callable, raises a catchable
+      `TypeError` at the following opening backtick and suggests escaping a literal backtick. Other non-callable
+      tags and dead branches retain their previous behavior.
 - [x] Caught errors do not distinguish user throws, interpreter failures, and host failures; a program sees one
       Error-shaped value in `catch`, rejection handlers, and `Promise.allSettled` reasons. It always has `name` and
       `message`, plus `cause` and own data when the failure carried them. This is deliberate: the program should

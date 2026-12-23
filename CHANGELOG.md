@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### PsychoScript integration
+
+- Merged [`02a954549d25e0fe9feaaa66fe1cdd1566300155`](https://github.com/anomalyco/psychoscript/commit/02a954549d25e0fe9feaaa66fe1cdd1566300155) after `0dec2e31`. This includes the Rust 0.10.3 core and the subsequent template-tag diagnostic. ForkScript package names and versions are unchanged. The new `blood/` tree is the unmodified upstream implementation.
+- Both engines now default to a maximum value depth of 256. Set the limit to 32 to retain the previous boundary. A stray backtick that turns a template into a non-callable tag now points to the following template and explains escaping.
+- The TypeScript VM checks host built-in brands, including cross-realm views, and handles more erasable TypeScript syntax. Host effects use the same checks for returned promises and values.
+- Rust now maps positions in transformed JavaScript back to the original source. It enforces string and heap limits during built-in and effect operations, locates more limit failures, and fixes string marking during incremental collection. Compiler limits agree with the module decoder.
+- Rust preserves labels through class construction, iterators, accessors, sorting, Promise combinators, callbacks and `Array.fromAsync`. Restore checks cover live frames, captured continuations, scheduler queues and copy-on-write images. Invalid portable imports roll back.
+- **Persistence.** Both VM build IDs changed. Finish saved work on its original build and regenerate Rust modules as PSBC v4. Rust uses 8 and 10 for plain and deterministic snapshots, or 16 and 17 with labels. Pending shared rejection markers add 4 to each format. TypeScript retains snapshot 5 and compiler 8. Rust guest payload 3 and both engines’ authenticated v2 continuation envelopes are unchanged.
+
 ## [0.2.0] - 2026-12-20
 
 - Rust Promise exploration now preserves active value labels across scheduler choices. Competing tasks and adversarial races no longer trigger an internal interpreter error.

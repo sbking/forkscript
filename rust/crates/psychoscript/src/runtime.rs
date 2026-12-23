@@ -889,11 +889,23 @@ impl Runtime {
         code: &str,
         options: &CompileOptions,
     ) -> Result<Compiled, Diagnostic> {
+        self.compile_with_positions(code, options, crate::PositionMap::default())
+    }
+
+    /// Like [`Runtime::compile_with`], with positions mapped back to the written source.
+    /// The compiled code retains the map for diagnostics, stack traces and host calls.
+    pub fn compile_with_positions(
+        &self,
+        code: &str,
+        options: &CompileOptions,
+        positions: crate::PositionMap,
+    ) -> Result<Compiled, Diagnostic> {
         std::panic::catch_unwind(AssertUnwindSafe(|| {
             crate::run::compile_program(
                 code,
                 false,
                 options.line_offset,
+                (!positions.is_empty()).then(|| Arc::new(positions)),
                 self.setup.limits.source_limit(),
                 self.setup.compile_stack_bytes,
             )
@@ -917,11 +929,24 @@ impl Runtime {
         name: &str,
         options: &CompileOptions,
     ) -> Result<CompiledModule, Diagnostic> {
+        self.compile_module_with_positions(source, name, options, crate::PositionMap::default())
+    }
+
+    /// Like [`Runtime::compile_module_with`], with positions mapped back to the written source.
+    /// The compiled code retains the map for diagnostics, stack traces and host calls.
+    pub fn compile_module_with_positions(
+        &self,
+        source: &str,
+        name: &str,
+        options: &CompileOptions,
+        positions: crate::PositionMap,
+    ) -> Result<CompiledModule, Diagnostic> {
         crate::run::compile_module_guarded(
             source,
             name,
             false,
             options.line_offset,
+            (!positions.is_empty()).then(|| Arc::new(positions)),
             self.setup.limits.source_limit(),
             self.setup.compile_stack_bytes,
         )

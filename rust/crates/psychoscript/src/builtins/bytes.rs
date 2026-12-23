@@ -887,7 +887,7 @@ pub fn json_value(vm: &mut Vm, id: Id, boundary: bool) -> Res {
     let o = vm.new_object();
     for i in 0..len {
         let v = b.value(vm, i).unwrap_or(Value::Undef);
-        let k = vm.atoms.intern(&i.to_string());
+        let k = vm.intern_key(&i.to_string())?;
         vm.define(o, k, v);
     }
     Ok(Value::Obj(o))
@@ -1361,7 +1361,7 @@ const COL_K: usize = FOR_OF_SLOTS + 5;
 
 /// The reference's `collectBytes` over an iterable: every value is read first, then each is mapped, with a back-edge
 /// after each call.
-struct Collect;
+pub(crate) struct Collect;
 
 impl ForOf for Collect {
     fn item(vm: &mut Vm, fr: Frame, x: Value) -> Result<Flow, Value> {

@@ -95,14 +95,45 @@ describe("a Host.fx handler's answer to the run", () => {
 
   for (const op of ["Deep.sync", "Deep.async"]) {
     it(`is held to limits.maxValueDepth (${op})`, async () => {
-      expect(await runtime().execute(`return Fx.perform("${op}", 32)`)).toMatchObject({ ok: true, value: deep(32) })
-      const over = await runtime().execute(`return Fx.perform("${op}", 33)`)
-      expect(over.ok).toBe(false)
-      if (!over.ok) expect(over.error.message).toContain("exceeds the maximum value depth of 32.")
+      for (const [rt, limit] of [[runtime(), 256], [runtime(32), 32]] as const) {
+        expect(await rt.execute(`return Fx.perform("${op}", ${limit})`)).toMatchObject({ ok: true, value: deep(limit) })
+        const over = await rt.execute(`return Fx.perform("${op}", ${limit + 1})`)
+        expect(over.ok).toBe(false)
+        if (!over.ok) expect(over.error.message).toContain(`exceeds the maximum value depth of ${limit}.`)
+      }
       expect(await runtime(4).execute(`return Fx.perform("${op}", 4)`)).toMatchObject({ ok: true, value: deep(4) })
       const overSet = await runtime(4).execute(`return Fx.perform("${op}", 5)`)
       expect(overSet.ok).toBe(false)
       if (!overSet.ok) expect(overSet.error.message).toContain("exceeds the maximum value depth of 4.")
+    })
+  }
+
+  for (const handler of [false, true]) {
+    const run = (answer: () => unknown) =>
+      ForkScript.make({ fx: () => ({ ask: handler ? Host.fx(answer) : Host.fn(answer) }) }).execute(
+        'return Fx.perform("ask", null)',
+      )
+
+    it(`checks the promise brand before dispatching a ${handler ? "Host.fx" : "Host.fn"} answer`, async () => {
+      let reads = 0
+      const forged = Object.create(Promise.prototype, { then: { get() { reads++; throw new Error("forged") } } })
+      expect((await run(() => forged)).ok).toBe(false)
+      const real = Object.defineProperty(Promise.resolve(42), "then", { get() { reads++; throw new Error("own then") } })
+      expect(await run(() => real)).toMatchObject({ ok: true, value: 42 })
+      expect(reads).toBe(0)
+    })
+
+    it(`copies a branded view in a ${handler ? "Host.fx" : "Host.fn"} answer without reading its iterator`, async () => {
+      const view = new Uint8Array([7, 8])
+      Object.defineProperty(view, Symbol.iterator, { get() { throw new Error("own iterator") } })
+      const ask = handler
+        ? Host.fx(async (_, k) => {
+            const shot = await k.resume(view)
+            return shot.ok ? shot.value : shot.error.message
+          })
+        : Host.fn(() => view)
+      const result = await ForkScript.make({ fx: () => ({ ask }) }).execute('return Array.from(Fx.perform("ask", null))')
+      expect(result).toMatchObject({ ok: true, value: [7, 8] })
     })
   }
 

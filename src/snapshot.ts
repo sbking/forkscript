@@ -312,7 +312,7 @@ let build: string | undefined
 export const buildId = (): string =>
   (build ??= hash(
     [
-      "forkscript:effects-v2:1",
+      "forkscript:effects-v2:2",
       FORMAT,
       JSON.stringify(Object.entries(Op)),
       JSON.stringify(Object.entries(Mode)),

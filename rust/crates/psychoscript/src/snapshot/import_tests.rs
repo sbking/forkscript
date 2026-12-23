@@ -61,7 +61,7 @@ fn observe(vm: &Vm) -> J {
     let snap = capture(
         vm,
         &Capture {
-            code: &vm.code,
+            code: &vm.source.text,
             typescript: false,
             active: Default::default(),
             carried: Default::default(),
@@ -166,6 +166,23 @@ fn malformed_and_incompatible_guests_never_change_the_recipient() {
     refused(vm, &wrong_table, "handler is invalid");
     // Authenticated bytes still need the same logical checks as ordinary
     // snapshots. Neither a narrowing cast nor fix-up during install can repair them.
+    for (index, bad_value) in [(1, json!([])), (2, json!([[0, u32::MAX]]))] {
+        let bad = edited(&good, |j| {
+            let root = j["root"].as_u64().unwrap() as usize;
+            j["objs"][root][1][3][1][index] = bad_value;
+        });
+        refused(vm, &bad, "out of range");
+    }
+    let bad_yield = edited(&good, |j| {
+        let root = j["root"].as_u64().unwrap() as usize;
+        j["objs"][root][1][3][1][0][9] = json!(u32::MAX - 1);
+    });
+    refused(vm, &bad_yield, "yield point");
+    let bad_proto = edited(&good, |j| {
+        let root = j["root"].as_u64().unwrap() as usize;
+        j["objs"][root][1][0] = json!(root);
+    });
+    refused(vm, &bad_proto, "prototype forms a cycle");
     let high_flags = edited(&good, |j| {
         let root = j["root"].as_u64().unwrap() as usize;
         let flags = &mut j["objs"][root][1][3][8];

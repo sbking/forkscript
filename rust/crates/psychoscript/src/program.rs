@@ -43,7 +43,7 @@ pub(crate) enum HostContAction {
 
 pub(crate) struct Running {
     pub vm: Vm,
-    pub code: Arc<str>,
+    pub source: Arc<crate::bytecode::SourceCode>,
     /// The prototype of the program's body: `0` for a fresh run, past the boot modules' protos when the runtime
     /// has them.
     pub entry_proto: usize,
@@ -441,7 +441,7 @@ impl Program {
             Some(_) => unreachable!("a session's run is neither suspended nor dropped"),
             None => {
                 r.vm.fatal = Some((crate::DiagnosticKind::ExecutionFailure, CANNOT_WAIT.into()));
-                run::outcome(&mut r.vm, &r.code)
+                run::outcome(&mut r.vm, &r.source.text)
             }
         };
         // The run now waits for its next call: where a run that waits collects.
@@ -510,7 +510,7 @@ impl Program {
             )));
         }
         let capture = snapshot::Capture {
-            code: &r.code,
+            code: &r.source.text,
             typescript: r.typescript,
             active: Duration::ZERO,
             carried: Default::default(),
@@ -909,7 +909,7 @@ impl Program {
             };
             return Poll::Ready(Ok(RunOutcome::Done(run::outcome_for(
                 &mut r.vm,
-                &r.code,
+                &r.source.text,
                 !self.session_starting,
             ))));
         }
@@ -956,7 +956,7 @@ impl Program {
         let captured = snapshot::capture(
             &r.vm,
             &snapshot::Capture {
-                code: &r.code,
+                code: &r.source.text,
                 typescript: r.typescript,
                 active,
                 carried,
@@ -1131,7 +1131,7 @@ impl Program {
         let captured = snapshot::capture(
             &r.vm,
             &snapshot::Capture {
-                code: &r.code,
+                code: &r.source.text,
                 typescript: r.typescript,
                 active,
                 carried,
@@ -1330,7 +1330,7 @@ impl Program {
             panic!("not running");
         };
         let c = snapshot::Capture {
-            code: &r.code,
+            code: &r.source.text,
             typescript: r.typescript,
             active: Duration::ZERO,
             carried: Default::default(),
@@ -1449,15 +1449,20 @@ pub(crate) fn decode_host_continuation(
 }
 
 impl Running {
-    pub fn new(vm: Vm, code: Arc<str>, typescript: bool) -> Self {
-        Self::new_with_entry(vm, code, 0, typescript)
+    pub fn new(vm: Vm, source: Arc<crate::bytecode::SourceCode>, typescript: bool) -> Self {
+        Self::new_with_entry(vm, source, 0, typescript)
     }
 
     /// A run whose body is prototype `entry_proto` of the VM's tables.
-    pub fn new_with_entry(vm: Vm, code: Arc<str>, entry_proto: usize, typescript: bool) -> Self {
+    pub fn new_with_entry(
+        vm: Vm,
+        source: Arc<crate::bytecode::SourceCode>,
+        entry_proto: usize,
+        typescript: bool,
+    ) -> Self {
         Self {
             vm,
-            code,
+            source,
             entry_proto,
             typescript,
             started: false,
@@ -1582,7 +1587,10 @@ fn a_return_between_clock_polls_still_respects_the_wall_deadline() {
     r.vm.start = Instant::now() - Duration::from_millis(1001);
     r.vm.outcome = Some(Ok(crate::value::Value::Num(1.0)));
     assert_eq!(
-        run::outcome(&mut r.vm, &r.code).result.unwrap_err().kind,
+        run::outcome(&mut r.vm, &r.source.text)
+            .result
+            .unwrap_err()
+            .kind,
         crate::DiagnosticKind::TimeoutExceeded,
     );
 }

@@ -78,7 +78,7 @@ impl Session {
         let limit = vm.limits.source_limit();
         let metadata = vm.host.run.metadata();
         let budget = self.program.compile_stack_bytes();
-        match crate::run::compile_module_guarded(source, name, false, 0, limit, budget) {
+        match crate::run::compile_module_guarded(source, name, false, 0, None, limit, budget) {
             Ok(compiled) => self.eval_compiled(&compiled),
             Err(diag) => Outcome {
                 result: Err(diag),
@@ -598,7 +598,7 @@ impl<'a> HostCtx<'a> {
 
     /// `typeof v`.
     pub fn type_of(&self, v: Val<'a>) -> &'static str {
-        self.vm.type_of(&v.v)
+        self.vm.type_of(&self.plain(v))
     }
 
     /// The labels of `v` itself, with [`Runtime::labels`](crate::Runtime::labels) on: `None` when it has none. The
@@ -1186,7 +1186,10 @@ impl<'a> HostCtx<'a> {
         let Value::Obj(id) = self.plain(o) else {
             return Vec::new();
         };
-        let keys = self.vm.own_keys(id);
+        let keys = match self.vm.own_keys(id) {
+            Ok(keys) => keys,
+            Err(_) => return Vec::new(),
+        };
         keys.into_iter()
             .map(|k| Val::of(self.vm.atom_val(k)))
             .collect()
@@ -1244,7 +1247,7 @@ impl<'a> HostCtx<'a> {
         let limit = self.vm.limits.source_limit();
         let budget = self.vm.stack_remaining();
         let compiled =
-            crate::run::compile_module_with_budget(source, name, false, 0, limit, budget);
+            crate::run::compile_module_with_budget(source, name, false, 0, None, limit, budget);
         let compiled = match compiled {
             Ok(c) => c,
             Err(e) => {
@@ -1481,7 +1484,7 @@ impl<'a> HostCtx<'a> {
             }
         }
         let is_ns = self.vm.is_namespace(id);
-        let keys = self.vm.own_keys(id);
+        let keys = self.vm.own_keys(id).map_err(|e| self.failure(e))?;
         for key in keys {
             if !is_ns && !self.vm.own_slot(id, key).is_some_and(|s| s.enumerable) {
                 continue;

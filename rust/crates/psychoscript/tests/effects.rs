@@ -4042,7 +4042,11 @@ fn host_fx_answers_are_held_to_the_value_depth() {
             })
     };
     for op in ["Deep.sync", "Deep.async"] {
-        for (rt, limit) in [(make(None), 32usize), (make(Some(4)), 4)] {
+        for (rt, limit) in [
+            (make(None), 256usize),
+            (make(Some(32)), 32),
+            (make(Some(4)), 4),
+        ] {
             let ok = rt.execute(&format!("return Fx.perform({op:?}, {limit})"));
             assert!(ok.result.is_ok(), "{op} at {limit}: {:?}", ok.result.err());
             let over = rt.execute(&format!("return Fx.perform({op:?}, {})", limit + 1));

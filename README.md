@@ -106,6 +106,8 @@ forkscript = "0.2.0"
 
 Both engines run JavaScript; the TypeScript engine also parses erasable TypeScript directly (including in browsers) while preserving source text for stack traces and `Function.prototype.toString`.
 
+Both engines default to a maximum value depth of 256 at the host boundary. Set `limits.maxValueDepth` in TypeScript or `Limits::max_value_depth` in Rust to keep a smaller limit. See [upstream synchronization](docs/reference.md#upstream-synchronization) for the current engine revision and snapshot compatibility.
+
 ---
 
 ## Core primitives
