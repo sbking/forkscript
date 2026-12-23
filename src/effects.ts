@@ -349,6 +349,9 @@ export class HandlerSpec {
   // A shared object or closure can still hold the original handle for a job
   // after its settlement moved into a shot. Resolve such handles in this scope.
   declare aliases?: Map<PromiseObj | Resolving, PromiseObj | Resolving>
+  // The keys that name an isolating scope's copy of a handle. The handle itself keeps its own entry, since a
+  // variable that scope does not own still holds it. Copies are replaced each time, so the table does not grow.
+  declare copiedAliases?: Set<PromiseObj | Resolving>
   declare exposedResolvers?: boolean
   constructor(
     readonly clauses: Map<string, Callable>,
@@ -903,7 +906,13 @@ export const cloneWorldGraph = (
           if (val.aliases) {
             copy.aliases = new Map()
             for (const [key, target] of val.aliases) {
-              copy.aliases.set(isolate ? cloneValue(key) : key, cloneValue(target))
+              const own = isolate ? cloneValue(key) : key
+              const settlement = cloneValue(target)
+              const copied = val.copiedAliases?.has(key)
+              // An import copies every holder, so nothing can still have the decoded handle.
+              if (own !== key && !copied && !importing) copy.aliases.set(key, settlement)
+              copy.aliases.set(own, settlement)
+              if (copied || (own !== key && !importing)) (copy.copiedAliases ??= new Set()).add(own)
             }
           }
           ;(copy as { wildcardClause: Callable | undefined }).wildcardClause = cloneValue(val.wildcardClause)
@@ -3162,7 +3171,7 @@ export const effectClassSpecs = (): ReadonlyArray<ClassSpec> => [
   {
     name: "HandlerSpec",
     ctor: HandlerSpec,
-    fields: ["clauses", "wildcardClause", "returnClause", "throwClause", "shallow", "isolate", "oneShot", "aliases", "exposedResolvers"],
+    fields: ["clauses", "wildcardClause", "returnClause", "throwClause", "shallow", "isolate", "oneShot", "aliases", "copiedAliases", "exposedResolvers"],
   },
   {
     name: "HandlerTarget",
