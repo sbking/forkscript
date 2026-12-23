@@ -1266,16 +1266,26 @@ pub(crate) fn shot(vm: &mut Vm, k: Id, shallow: bool) -> Result<Shot, Value> {
     Ok((saved, hid, active, guards, branch_delimited))
 }
 
-/// An abort's copy of multi-shot continuation `k`: its frames, the active world to unwind in, the branch's guards,
-/// and the branch's delimited scheduler.
+/// An abort's copy of continuation `k` (multi-shot, or captured in an async job): its frames, the active world to
+/// unwind in, the branch's guards, and the branch's delimited scheduler.
 pub(crate) type AbortCopy = (Box<SavedFrame>, u32, Vec<Id>, Option<Id>);
 
 pub(crate) fn abort_copy(vm: &mut Vm, k: Id) -> Result<AbortCopy, Value> {
     let Some(src) = source(vm, k)? else {
         return Err(vm.type_error("The continuation has no frames to abort."));
     };
+    // Captured in an async job, the frames' promise chain runs on to the handler's answer, which the clause settles.
+    // The branch gets an answer of its own that nobody reads, so a `finally` that awaits (or throws) later cannot
+    // settle the live one with the abort.
+    let abandoned = match src.async_settling {
+        Some(answer) if src.flags & ASYNC_CHAINED != 0 => {
+            admit_objects(vm, 1)?;
+            Some((answer, vm.new_promise()))
+        }
+        _ => None,
+    };
     let (saved, _, _, active, _, guards, branch_delimited, _, _) =
-        copy(vm, k, src, false, None, 0)?;
+        copy(vm, k, src, false, abandoned, 0)?;
     let gids = guards.into_iter().map(|(g, _)| g).collect();
     Ok((saved, active, gids, branch_delimited))
 }

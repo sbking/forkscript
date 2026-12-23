@@ -4,6 +4,10 @@
 
 ### Fixes
 
+- TypeScript: an async handler body can perform an effect, `await`, and perform again. The second effect used to stop the program with "waiting on a promise that can never settle", including in a loop and with `oneShot` or `isolate: false`.
+- TypeScript: performing an outer handler's effect after an `await` under nested handlers no longer fails with "k.resume is not a function". Aborting after an `await`, when a `finally` block throws or awaits, no longer fails with "k.abort is not a function".
+- TypeScript: an async call that nobody awaits can perform an effect after the handled body has returned without stopping the program.
+- Both engines: aborting a branch after an `await` no longer settles the live handler's answer when a `finally` block in that branch throws or awaits later. The whole program could end early, in Rust with "Uncaught a non-data value".
 - Rust: a function written inside a `finally` block keeps its own local variables on every way out of the `try`. The block compiles once for each way out, and from the second copy on such a function had no room for the locals it declared. A program could get a wrong result, a false "is not a function" error or an internal interpreter error, for example when a callback in `finally` ran while an exception was pending. Regenerate precompiled Rust modules that contain such a function.
 
 ### PsychoScript integration

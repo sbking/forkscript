@@ -414,8 +414,11 @@ export class HandlerEnv {
 export class AsyncOpClauseTarget implements SettlingTarget {
   constructor(readonly settling: SettlingTarget) {}
 
+  // The clause's result does not lock the handler's answer: an async call nobody awaits can perform after the body has
+  // returned, and its shots never reach that answer, so the body's own result must still be able to settle it.
   resolve(value: Value): void {
-    this.settling.resolve(value)
+    if (this.settling instanceof Resolving) this.settling.offer(value)
+    else this.settling.resolve(value)
   }
 
   reject(reason: unknown): void {
@@ -2207,16 +2210,19 @@ const execPerform = (
   // If this Mode.HANDLE was re-installed on a woken async job or .then() callback, settle the outer target directly!
   if (target.fromAsyncWake && target.asyncSettling !== undefined) {
     const settleTarget = new AsyncOpClauseTarget(target.asyncSettling)
-    vm.scheduler.enterSettlingCall(
+    // The clause takes the marker's place, so it also hands on the answer a resumed shot's marker still owes.
+    const answer = markerFrame.answer as Value
+    const entered = vm.scheduler.enterSettlingCall(
       undefined,
       matched!.clause,
       undefined,
       clauseArgs,
       Mode.SETTLE,
       settleTarget,
-      undefined,
+      answer,
       site,
     )
+    if (entered === 0) vm.deliverAnswer(markerFrame)
     return 1
   }
 
@@ -2245,6 +2251,13 @@ const findInnermostHandleWorld = (frames: ReadonlyArray<Frame>, fallback: number
   }
   return fallback
 }
+
+/** Replaces a continuation's answer target, and the promise it settles, with a branch's own in the branch's clone. */
+const answerSubstitutions = (
+  answer: SettlingTarget,
+  own: Resolving,
+): ReadonlyArray<readonly [unknown, unknown]> =>
+  answer instanceof Resolving ? [[answer, own], [answer.promise, own.promise]] : [[answer, own]]
 
 const execResumeContinuation = (
   vm: Vm,
@@ -2312,14 +2325,7 @@ const execResumeContinuation = (
     extraRoots: [k.savedDelimited, k.guards],
     // The handler's answer target and its promise both become this shot's (a resumed shot's frames may already hold
     // the previous shot's answer promise to hand back).
-    substitutions: chained
-      ? k.asyncSettling instanceof Resolving
-        ? [
-            [k.asyncSettling, shotOuter],
-            [k.asyncSettling.promise, shotOuter!.promise],
-          ]
-        : [[k.asyncSettling, shotOuter]]
-      : undefined,
+    substitutions: chained ? answerSubstitutions(k.asyncSettling!, shotOuter!) : undefined,
   })
   const clonedSlice = cloned.frames
   const clonedDelimited = cloned.extra[0] as DelimitedSchedulerObj | undefined
@@ -2365,8 +2371,16 @@ const execResumeContinuation = (
     if (rootFrame !== undefined && rootFrame.answer === undefined) rootFrame.answer = shotOuter!.promise
   } else if (asyncRoot && rootFrame !== undefined) {
     // An async body (or settling callback) that has not awaited yet: an INDEPENDENT promise + resolving per shot, so
-    // multi-shot async resumes never collide on the same answer promise.
-    const innerRes = capability(vm.ctx, site)
+    // multi-shot async resumes never collide on the same answer promise. It is made in the shot's own world: when the
+    // body performs again after an `await`, that capture must copy this promise, whose reaction settles the shot's
+    // answer. Made in the caller's world it would be shared, and the next shot's answer would never settle.
+    let innerRes: Resolving
+    vm.setWorld(branchWorld)
+    try {
+      innerRes = capability(vm.ctx, site)
+    } finally {
+      vm.setWorld(parentWorld)
+    }
     shotInner = innerRes.promise
     rootFrame.target = innerRes
     rootFrame.answer = shotInner
@@ -2438,10 +2452,15 @@ const execAbortContinuation = (
   const parentWorld = vm.activeWorld
   const abortWorld = vm.allocateWorld(parentWorld)
   const prevDelimited = vm.scheduler.activeDelimited
+  // Captured in an async job, the frames' promise chain runs on to the handler's answer, which the clause settles. The
+  // aborted branch gets an answer of its own that nobody reads, so a `finally` that awaits (or throws) later cannot
+  // settle the live one with the abort.
+  const abandoned = k.asyncChained && k.asyncSettling !== undefined ? capability(vm.ctx, site) : undefined
   const cloned = cloneWorldGraph(vm, k.frames, k.worldId, abortWorld, {
     extraParents: k.worldParents,
     isolate: k.spec.isolate,
     extraRoots: [k.savedDelimited, k.guards],
+    substitutions: abandoned === undefined ? undefined : answerSubstitutions(k.asyncSettling!, abandoned),
     // An aborted branch only unwinds: awaits in its promise chain may never wake, so they are not parked as live.
     template: true,
   })
@@ -2462,6 +2481,13 @@ const execAbortContinuation = (
   marker.sp = k.markerCode.locals
   vm.setWorld(abortWorld)
   vm.scheduler.activeDelimited = cloned.extra[0] as DelimitedSchedulerObj | undefined
+
+  // A root frame an `await` already woke has handed over its answer, but the barrier's marker waits for one: without it
+  // a `finally` that throws, returns or awaits would run the marker on with nothing on its stack.
+  const rootFrame = clonedSlice[0]
+  if (rootFrame !== undefined && rootFrame.answer === undefined) {
+    rootFrame.answer = rootFrame.target instanceof Resolving ? rootFrame.target.promise : null
+  }
 
   for (const f of clonedSlice) {
     if (f.counted) vm.depth++
@@ -2583,6 +2609,7 @@ export const handleEffectReturn = (vm: Vm, frame: Frame, v: Value): boolean => {
   const target = frame.target as HandlerTarget
   vm.frames.pop()
   vm.handlerDepth--
+  if (target.fromAsyncWake) vm.deliverAnswer(frame)
   vm.release(frame)
   vm.setWorld(target.parentWorldId)
   vm.scheduler.activeDelimited = target.savedDelimited
@@ -2598,10 +2625,9 @@ export const handleEffectReturn = (vm: Vm, frame: Frame, v: Value): boolean => {
     return false
   }
 
-  // Woken async handler frame: inner async frame already settled its promise; nothing to deliver to a caller.
-  if (target.fromAsyncWake) {
-    return vm.frames.length > 0
-  }
+  // Woken async handler frame: the inner async frame already settled its promise. Only a marker at the root of a
+  // resumed shot (an outer handler captured it) has something to hand on: the shot's answer.
+  if (target.fromAsyncWake) return vm.frames.length > 0
 
   // Async `bodyFn` (or resumed async shot) returned its inner `PromiseObj`: wire settlement -> outer promise!
   if (target.asyncSettling instanceof Resolving && v instanceof PromiseObj) {

@@ -180,6 +180,11 @@ export class Resolving {
     this.done = true
     this.scheduler.reject(this.promise, locate(reason, this.site))
   }
+
+  /** Resolves the promise without locking it: until it settles, another resolution can still settle it first. */
+  offer(resolution: Value): void {
+    if (this.promise.state === "pending") this.scheduler.resolveWith(this.promise, resolution, this.site)
+  }
 }
 
 type Settles = {

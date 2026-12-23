@@ -3180,19 +3180,21 @@ fn effect_deserialize(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
 fn k_abort(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let k = this_cont(vm, &this, "abort")?;
     let reason = arg(args, 0);
-    let (aborted, one_shot, consumed, frames, counted) = match &vm.heap[k as usize].kind {
-        Kind::Continuation(c) => {
-            let (frames, counted) = c.saved.as_deref().map_or((0, 0), saved_depth);
-            (
-                c.aborted(),
-                c.flags & ONE_SHOT != 0,
-                c.consumed(vm),
-                frames,
-                counted,
-            )
-        }
-        _ => return Ok(Value::Undef),
-    };
+    let (aborted, one_shot, async_chained, consumed, frames, counted) =
+        match &vm.heap[k as usize].kind {
+            Kind::Continuation(c) => {
+                let (frames, counted) = c.saved.as_deref().map_or((0, 0), saved_depth);
+                (
+                    c.aborted(),
+                    c.flags & ONE_SHOT != 0,
+                    c.flags & ASYNC_CHAINED != 0,
+                    c.consumed(vm),
+                    frames,
+                    counted,
+                )
+            }
+            _ => return Ok(Value::Undef),
+        };
     if aborted {
         return Ok(Value::Undef);
     }
@@ -3213,7 +3215,7 @@ fn k_abort(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     }
     let parent_world = vm.heap.world;
     let prev_delimited = vm.delimited;
-    let (mut saved, active_world, branch_guards, branch_delimited) = if one_shot {
+    let (mut saved, active_world, branch_guards, branch_delimited) = if one_shot && !async_chained {
         let (saved, active, guards, asyncs, saved_delimited, shot_state) =
             match &mut vm.heap[k as usize].kind {
                 Kind::Continuation(c) => {
@@ -3246,6 +3248,13 @@ fn k_abort(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         )
     } else {
         let (saved, active, gids, branch_delimited) = crate::relocate::abort_copy(vm, k)?;
+        if one_shot {
+            let shot_state = match &vm.heap[k as usize].kind {
+                Kind::Continuation(c) => c.shot_state,
+                _ => 0,
+            };
+            inc_shot_state(vm, shot_state);
+        }
         vm.heap.disarm(k);
         let old_asyncs = match &mut vm.heap[k as usize].kind {
             Kind::Continuation(c) => {

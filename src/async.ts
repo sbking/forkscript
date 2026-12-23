@@ -29,6 +29,7 @@ import { internalCode, VmIntrinsic } from "./prelude/internal.js"
 import { CodeFlags } from "./opcodes.js"
 import {
   captureHandlerEnv,
+  ContinuationAbort,
   type DelimitedSchedulerObj,
   type HandlerEnv,
   restoreHandlerEnv,
@@ -273,7 +274,11 @@ export class VmScheduler {
     promise.result = completion.ok ? completion.value : completion.error
     const reactions = promise.reactions
     promise.reactions = []
-    if (!completion.ok && !promise.handled && !(completion.error instanceof Interruption)) {
+    if (
+      !completion.ok && !promise.handled && !(completion.error instanceof Interruption) &&
+      // The end of a branch `k.abort()` abandoned, not a failure of the program.
+      !(completion.error instanceof ContinuationAbort)
+    ) {
       const failure = normalizeError(completion.error)
       const diagnostic = {
         ...failure,

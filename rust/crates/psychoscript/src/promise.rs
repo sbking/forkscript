@@ -311,7 +311,8 @@ impl Vm {
             if let Kind::Promise(d) = &mut self.heap[p as usize].kind {
                 d.thrown = Some(thrown.clone());
             }
-            if !prev.has_reactions() {
+            // The end of a branch `k.abort()` abandoned is not a failure of the program.
+            if !prev.has_reactions() && !self.is_abort(e) {
                 crate::host::unhandled(self, p, e);
             }
             Some(thrown)
