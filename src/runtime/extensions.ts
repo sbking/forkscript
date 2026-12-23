@@ -294,12 +294,14 @@ export const hostGlobals = <R>(
     }
     if (seen.has(value as object)) throw typeError(`${label} contains a circular value.`)
     if (waiting !== undefined && value instanceof PromiseObj) {
-      if (value.state !== "fulfilled") {
-        waiting.push(value)
+      // Shared data can hold the promise from before a capture. This run settles its own copy.
+      const promise = ctx.vm.scheduler.bound(value)
+      if (promise.state !== "fulfilled") {
+        waiting.push(promise)
         return undefined
       }
       seen.add(value)
-      const copied = toHost(value.result as Value, label, depth + 1, seen, waiting, back)
+      const copied = toHost(promise.result as Value, label, depth + 1, seen, waiting, back)
       seen.delete(value)
       return copied
     }
