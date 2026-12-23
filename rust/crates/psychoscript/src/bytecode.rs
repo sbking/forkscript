@@ -268,6 +268,8 @@ pub enum Op {
     Throw,
     PushCatch(u32),
     PushFinally(u32),
+    /// Propagate the private abort signal when control leaves a finally early.
+    CheckAbort(u32),
     PopTry,
 
     /// Opens an iterator into a slot; the context (`ITER_*`) words the error for a value that is not iterable.
@@ -666,6 +668,7 @@ pub(crate) fn rebase_op(
         | Op::Throw
         | Op::PushCatch(_)
         | Op::PushFinally(_)
+        | Op::CheckAbort(_)
         | Op::PopTry
         | Op::GetIter(_, _)
         | Op::IterNext(_, _)

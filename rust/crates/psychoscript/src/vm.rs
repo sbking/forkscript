@@ -4550,7 +4550,11 @@ impl Vm {
                     let result = match self.coroutines[c as usize].promise {
                         Some(p) => {
                             self.free_coroutine(c);
-                            self.reject(p, e);
+                            if aborting {
+                                self.fulfill(p, Value::Undef);
+                            } else {
+                                self.reject(p, e);
+                            }
                             Value::Obj(p)
                         }
                         None => {
@@ -4567,7 +4571,12 @@ impl Vm {
                 FrameKind::Generator(g, _) => {
                     self.leave_generator(g, None);
                     if self.is_async_generator(g) && !fatal && !aborting {
+                        let request = self.generator_request(g);
                         self.async_generator_finish(g, Err(e));
+                        if !frame.is_base {
+                            self.push(request);
+                            return Ok(());
+                        }
                         return Err(Ok(Exit::Return(Slot::pack(Value::Undef))));
                     }
                     if frame.is_base {
@@ -4705,7 +4714,7 @@ impl Vm {
                 let own = flat[start..end(region + 1)].to_vec();
                 let resumer = std::mem::replace(&mut self.stack, own);
                 if let FrameKind::Generator(g, _) = f.kind
-                    && let Kind::Generator(GenState::Running(s)) = &mut self.heap[g as usize].kind
+                    && let Some(s) = self.running_saved(g)
                 {
                     s.stack = resumer;
                 }
@@ -4920,9 +4929,9 @@ impl Vm {
             .collect();
         let mut regions: Vec<Vec<Slot>> = gens
             .iter()
-            .map(|(_, g)| match &mut self.heap[*g as usize].kind {
-                Kind::Generator(GenState::Running(s)) => std::mem::take(&mut s.stack),
-                _ => Vec::new(),
+            .map(|(_, g)| {
+                self.running_saved(*g)
+                    .map_or_else(Vec::new, |s| std::mem::take(&mut s.stack))
             })
             .collect();
         regions.push(std::mem::take(&mut self.stack));
@@ -5114,7 +5123,7 @@ impl Vm {
     /// `enter_generator`, resuming the generator at its last `yield` (`from_yield`) or after an `await`. Returns
     /// `None` when the generator is not `Suspended` or holds no frame, or `Some(wants)` indicating whether a
     /// `next(v)` request must push `v`.
-    fn enter_generator_at(
+    pub(crate) fn enter_generator_at(
         &mut self,
         g: Id,
         resume: Resume,
@@ -8244,8 +8253,13 @@ impl Vm {
                                 let is_base = frame.is_base;
                                 self.retire_frame(frame);
                                 if self.is_async_generator(g) {
+                                    let request = self.generator_request(g);
                                     self.async_generator_finish(g, Ok(v));
-                                    return Ok(Exit::Return(Slot::pack(Value::Undef)));
+                                    if is_base {
+                                        return Ok(Exit::Return(Slot::pack(Value::Undef)));
+                                    }
+                                    self.push(request);
+                                    continue 'outer;
                                 }
                                 if is_base {
                                     return Ok(Exit::Return(Slot::pack(v)));
@@ -8314,13 +8328,17 @@ impl Vm {
                         let c = match self.frames[fi].kind {
                             FrameKind::Async(c) => c,
                             FrameKind::Generator(g, _) if self.is_async_generator(g) => {
-                                // An async generator is always resumed from native code, so `run` returns here.
                                 self.frames[fi].pc = pc;
                                 let frame = self.frames.pop().expect("frame");
+                                let base = frame.is_base;
                                 self.leave_generator(g, Some(frame));
                                 let p = self.promise_resolve(v);
                                 self.perform_then(p, Reaction::AwaitGen(g));
-                                return Ok(Exit::Return(Slot::pack(Value::Undef)));
+                                if base {
+                                    return Ok(Exit::Return(Slot::pack(Value::Undef)));
+                                }
+                                self.push(self.generator_request(g));
+                                continue 'outer;
                             }
                             _ => {
                                 throw!(self.syntax_error("await is only valid in async functions"))
@@ -8367,6 +8385,7 @@ impl Vm {
                         self.frames[fi].yield_pc = at as u32;
                         if self.is_async_generator(g) {
                             // Answer the oldest request, then take the next queued one at once if there is one.
+                            let request = self.generator_request(g);
                             match self.async_generator_yielded(g, v.get()) {
                                 Some((REQ_NEXT, rv)) => {
                                     if pushes {
@@ -8387,8 +8406,13 @@ impl Vm {
                                 }
                                 None => {
                                     let frame = self.frames.pop().expect("frame");
+                                    let base = frame.is_base;
                                     self.leave_generator(g, Some(frame));
-                                    return Ok(Exit::Yield(v));
+                                    if base {
+                                        return Ok(Exit::Yield(v));
+                                    }
+                                    self.push(request);
+                                    continue 'outer;
                                 }
                             }
                             continue;
@@ -8433,6 +8457,12 @@ impl Vm {
                         let sp = (self.stack.len() - base) as u32;
                         self.handlers
                             .push(Handler::new(t, sp, matches!(op, Op::PushFinally(_))));
+                    }
+                    Op::CheckAbort(i) => {
+                        let e = self.stack[base + i as usize].get();
+                        if self.is_abort(e) {
+                            throw!(e);
+                        }
                     }
                     Op::PopTry => {
                         if self.handlers.len() > self.frames[fi].hbase as usize {

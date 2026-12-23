@@ -1353,6 +1353,8 @@ enum Control<'a> {
         breaks: Vec<usize>,
     },
     Try,
+    /// A jump out of an exceptional finally must propagate an outstanding abort.
+    Cleanup(u32),
     /// Array destructuring, guarded by a handler that closes its iterator.
     Iter(u32),
     Finally {
@@ -3937,6 +3939,10 @@ impl<'a, 's> Compiler<'a, 's> {
     fn unwind_to(&mut self, from: usize, to: usize) -> R<()> {
         for i in (from..to).rev() {
             match &self.f().controls[i] {
+                Control::Cleanup(exc) => {
+                    let exc = *exc;
+                    self.emit(Op::CheckAbort(exc));
+                }
                 Control::Try => {
                     self.emit(Op::PopTry);
                 }
@@ -4482,7 +4488,9 @@ impl<'a, 's> Compiler<'a, 's> {
             self.patch(h);
             let exc = self.new_local()?;
             self.emit(Op::SetLocal(exc));
+            self.f().controls.push(Control::Cleanup(exc));
             self.block(fb)?;
+            self.f().controls.pop();
             self.emit(Op::GetLocal(exc));
             self.emit(Op::Throw);
             self.patch(end);

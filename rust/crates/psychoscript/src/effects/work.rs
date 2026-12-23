@@ -85,7 +85,7 @@ fn update(vm: &mut Vm, leaf: Id, mut env: Option<Id>, value: Option<Value>) {
     }
 }
 
-fn entries(vm: &Vm, index: Id) -> Vec<(Id, Option<Id>)> {
+pub(super) fn entries(vm: &Vm, index: Id) -> Vec<(Id, Option<Id>)> {
     match &vm.heap[index as usize].kind {
         Kind::Map(m) => m
             .iter()

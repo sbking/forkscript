@@ -592,6 +592,18 @@ impl Cloner {
         }
         *m = OrderedMap::restore(end, entries, keys)
             .ok_or_else(|| unsupported(vm, "an invalid map"))?;
+        if aliases && self.isolate {
+            // An enclosing isolated fork may also copy the original handle
+            // through a closure, while a shared box keeps the original.
+            for (key, value) in m.iter().collect::<Vec<_>>() {
+                if let Value::Obj(old) = key {
+                    let id = self.obj(vm, old)?;
+                    if id != old {
+                        m.set(MapKey::Obj(id), Value::Obj(id), value);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1340,7 +1352,7 @@ pub(crate) fn shot(vm: &mut Vm, k: Id, shallow: bool) -> Result<Shot, Value> {
 
 /// An abort's copy of continuation `k` (multi-shot, or captured in an async job): its frames, the active world to
 /// unwind in, the branch's guards, and the branch's delimited scheduler.
-pub(crate) type AbortCopy = (Box<SavedFrame>, u32, Vec<Id>, Option<Id>);
+pub(crate) type AbortCopy = (Box<SavedFrame>, HandlerData, Vec<Id>, Option<Id>);
 
 pub(crate) fn abort_copy(vm: &mut Vm, k: Id) -> Result<AbortCopy, Value> {
     let Some(src) = source(vm, k)? else {
@@ -1356,10 +1368,10 @@ pub(crate) fn abort_copy(vm: &mut Vm, k: Id) -> Result<AbortCopy, Value> {
         }
         _ => None,
     };
-    let (saved, _, _, active, _, guards, branch_delimited, _, _) =
+    let (saved, h, _, _, _, guards, branch_delimited, _, _) =
         copy(vm, k, src, false, abandoned, 0)?;
     let gids = guards.into_iter().map(|(g, _)| g).collect();
-    Ok((saved, active, gids, branch_delimited))
+    Ok((saved, h, gids, branch_delimited))
 }
 
 /// `k.clone()`: a new continuation over a copy of `k`'s worlds, as captured, sharing `k`'s `shot_state`.

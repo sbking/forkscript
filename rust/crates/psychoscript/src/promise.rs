@@ -782,6 +782,32 @@ impl Vm {
                 }
                 Ok(false)
             }
+            Reaction::AwaitGen(g) if env.is_some() => {
+                let wake =
+                    env.and_then(|e| crate::effects::restore_handler_env_on_wake(self, e, !inline));
+                if self
+                    .enter_generator_at(g, crate::vm::Resume::Iter, false, false)
+                    .is_none()
+                {
+                    if let Some(rb) = wake {
+                        crate::effects::rollback_handler_env_wake(self, rb);
+                    }
+                    return Ok(false);
+                }
+                let (value, mode) = match outcome {
+                    Ok(v) => (v, 0.0),
+                    Err(e) => (e, 1.0),
+                };
+                self.enter_native_with(
+                    crate::native::NativeOp::Effects,
+                    crate::effects::DELIVER,
+                    Value::Undef,
+                    Value::Undef,
+                    &[value, Value::Num(mode)],
+                )?;
+                self.entered = false;
+                self.finish_job(inline, wake.is_some())
+            }
             Reaction::AwaitGen(g) => {
                 let outer = std::mem::replace(&mut self.resumable_run, !inline);
                 let r = self.run_async_generator(g, REQ_NEXT, outcome, true);
@@ -993,6 +1019,16 @@ impl Vm {
         });
     }
 
+    pub(crate) fn generator_request(&self, g: Id) -> Value {
+        match &self.heap[g as usize].kind {
+            Kind::AsyncGenerator(a) => a
+                .queue
+                .front()
+                .map_or(Value::Undef, |r| Value::Obj(r.promise)),
+            _ => Value::Undef,
+        }
+    }
+
     fn async_gen(&mut self, g: Id) -> Option<&mut AsyncGen> {
         match &mut self.heap[g as usize].kind {
             Kind::AsyncGenerator(a) => Some(a),
@@ -1050,7 +1086,40 @@ impl Vm {
             return Ok(Value::Obj(p));
         }
         a.phase = AsyncPhase::Executing;
-        self.run_async_generator(g, kind, Ok(v), false)?;
+        if self.active_handlers != 0 && !self.rust_native {
+            // Keep the request on the VM stack. Nesting a Rust run here would
+            // put a native boundary between a perform and its handler.
+            if let Some(wants) = self.enter_generator_at(g, crate::vm::Resume::Iter, false, true) {
+                self.entered = true;
+                if kind == REQ_NEXT {
+                    if wants {
+                        self.push(v);
+                    }
+                } else {
+                    let frame = self.frames.last_mut().expect("entered generator");
+                    let at = frame.yield_pc as usize;
+                    if kind == REQ_RETURN
+                        || matches!(
+                            frame.func.code.get(at),
+                            Some(crate::bytecode::Op::YieldStar(_))
+                        )
+                    {
+                        frame.pc = at + if kind == REQ_RETURN { 1 } else { 2 };
+                        self.push(v);
+                    } else {
+                        self.enter_native_with(
+                            crate::native::NativeOp::Effects,
+                            crate::effects::DELIVER,
+                            Value::Undef,
+                            Value::Undef,
+                            &[v, Value::Num(1.0)],
+                        )?;
+                    }
+                }
+            }
+        } else {
+            self.run_async_generator(g, kind, Ok(v), false)?;
+        }
         Ok(Value::Obj(p))
     }
 

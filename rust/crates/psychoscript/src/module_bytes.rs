@@ -9,7 +9,7 @@
 //! must only load host-trusted artifacts and always compile untrusted JavaScript from source via
 //! [`Runtime::compile_module`](crate::Runtime::compile_module).
 //!
-//! Format (`PSBC` v4):
+//! Format (`PSBC` v5):
 //! - Header (24 bytes): 4-byte magic (`"PSBC"`), `u32` LE version, `u64` LE `bytecode_format_id()`
 //!   (hashes `snapshot::module_build_id()`, `builtins::image().atoms`, and the exhaustive `Op`/`Arith`
 //!   codec schema; never includes `Runtime::locale`), and `u64` LE FNV-1a checksum over the
@@ -37,7 +37,7 @@ use crate::strings::{Atom, ModuleStrings, SYM_LAST, StrId};
 use crate::value::{Slot, Value};
 
 const MAGIC: [u8; 4] = *b"PSBC";
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 /// Header length in bytes: magic (4) + version (4) + format_id (8) + payload_checksum (8).
 const HEADER_LEN: usize = 24;
 /// Maximum upfront `Vec::with_capacity` reservation while decoding untrusted counts.
@@ -696,6 +696,7 @@ define_op_codec! {
     172 => Dot2Locals u32_u32,
     173 => ForLoopLt u32_u32,
     174 => ForLoopLe u32_u32,
+    175 => CheckAbort u32,
 }
 
 // ---------- encode ----------
@@ -1588,7 +1589,10 @@ fn validate_program(program: &Program, atoms: &ModuleStrings, source_code_len: u
                     slot_flags[l as usize] |= SLOT_NON_CELL_WRITE;
                 }
 
-                Op::GetLocal(l) | Op::ArithLocalR(_, l) | Op::ArithLocalL(_, l) => check_local(l)?,
+                Op::GetLocal(l)
+                | Op::CheckAbort(l)
+                | Op::ArithLocalR(_, l)
+                | Op::ArithLocalL(_, l) => check_local(l)?,
 
                 Op::GetLocal2(a, b) | Op::ArithLocals(_, a, b) => {
                     check_local(a)?;

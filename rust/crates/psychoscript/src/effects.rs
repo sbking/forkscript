@@ -28,6 +28,7 @@
 //!   `DelimitedScheduler` (`Fx.runDelimited`, `Fx.explorePromises`), the native 3-level progressive SDK
 //!   (`Fx.define`, `Fx.intercept`/`handler`/`collector`, `Fx.use`/`provide`/`stack`/`run`), and `HostEffect` bridges.
 
+mod abort;
 pub(crate) mod work;
 
 use std::collections::VecDeque;
@@ -62,6 +63,8 @@ pub const SDK_PIPELINE: u16 = 10;
 pub const HOST_EFFECT_WAIT: u16 = 11;
 pub const SUSPEND_SERIALIZE: u16 = 12;
 const EXPLORE_REPORT: u16 = 13;
+const ABORT_DRIVER: u16 = 14;
+const ABORT_CALLBACK: u16 = 15;
 
 /// `HandlerSpec::flags` and `Cont::flags`.
 pub const SHALLOW: u8 = 1;
@@ -559,7 +562,7 @@ pub fn setup(vm: &mut Vm) {
 
 /// Internal native functions created at run time by `Fx.explorePromises`, `Fx.runDelimited`, `k.abort()`,
 /// `HostEffect`, and the 3-level progressive SDK (`Fx.intercept`/`handler`/`collector`, `Fx.use` pipelines).
-pub(crate) fn snapshot_natives() -> [(&'static str, crate::vm::NativeFn); 18] {
+pub(crate) fn snapshot_natives() -> [(&'static str, crate::vm::NativeFn); 20] {
     [
         ("fx.explore_body", explore_body),
         ("fx.explore_return", explore_return),
@@ -579,6 +582,8 @@ pub(crate) fn snapshot_natives() -> [(&'static str, crate::vm::NativeFn); 18] {
         ("fx.host_effect_fn_retry", host_effect_fn_retry),
         ("fx.abort_deferred_fulfill", abort_deferred_fulfill),
         ("fx.abort_deferred_reject", abort_deferred_reject),
+        ("fx.abort_next", abort::next),
+        ("fx.abort_failed", abort::failed),
     ]
 }
 
@@ -591,6 +596,8 @@ pub(crate) const SHAPE: &[(&str, u64)] = &[
     ("CLAUSE", CLAUSE as u64),
     ("DELIVER", DELIVER as u64),
     ("ABORT_BARRIER", ABORT_BARRIER as u64),
+    ("ABORT_DRIVER", ABORT_DRIVER as u64),
+    ("ABORT_CALLBACK", ABORT_CALLBACK as u64),
     ("FORK_RESUME", FORK_RESUME as u64),
     ("DELIMITED_RUN", DELIMITED_RUN as u64),
     ("DR_FIFO", DR_FIFO as u64),
@@ -1421,6 +1428,8 @@ pub(crate) fn valid_frame(sub: u16, slots: &[Slot], marker: u32, vm: &Vm) -> boo
         CLAUSE => 5,
         DELIVER => 2,
         ABORT_BARRIER => AB_PENDING_ASYNC + 1,
+        ABORT_DRIVER => abort::SLOTS,
+        ABORT_CALLBACK => 1,
         FORK_RESUME => FR_DONE + 1,
         DELIMITED_RUN => DR_CONTENTION + 1,
         EXPLORE_SCHEDULE => ES_RANDOM + 1,
@@ -1463,6 +1472,12 @@ pub(crate) fn step(vm: &mut Vm, sub: u16, fr: Slots, input: Input) -> Result<Ste
         CLAUSE => clause_step(vm, fr, input),
         DELIVER => deliver_step(vm, fr, input),
         ABORT_BARRIER => abort_barrier_step(vm, fr, input),
+        ABORT_DRIVER => abort::drive(vm, fr, input),
+        ABORT_CALLBACK => match input {
+            Input::Start => fr.call_slots(vm, fr.slot(vm, 0), Slot::UNDEF, []),
+            Input::Returned(r) | Input::Finished(r) => Ok(Step::Done(r.get())),
+            Input::Threw(e) => Err(e),
+        },
         FORK_RESUME => fork_resume_step(vm, fr, input),
         DELIMITED_RUN => delimited_run_step(vm, fr, input),
         EXPLORE_SCHEDULE => explore_schedule_step(vm, fr, input),
@@ -3199,15 +3214,14 @@ fn k_abort(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         return Ok(Value::Undef);
     }
     let parent_world = vm.heap.world;
-    let prev_delimited = vm.delimited;
-    let (mut saved, active_world, branch_guards, branch_delimited) = if one_shot && !async_chained {
-        let (saved, active, guards, asyncs, saved_delimited, shot_state) =
+    let (saved, h, branch_guards, branch_delimited) = if one_shot && !async_chained {
+        let (saved, hid, guards, asyncs, saved_delimited, shot_state) =
             match &mut vm.heap[k as usize].kind {
                 Kind::Continuation(c) => {
                     c.flags |= ABORTED;
                     (
                         c.saved.take(),
-                        c.active,
+                        c.handler,
                         std::mem::take(&mut c.guards),
                         std::mem::take(&mut c.asyncs),
                         c.saved_delimited.take(),
@@ -3227,12 +3241,12 @@ fn k_abort(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         let gids: Vec<Id> = guards.into_iter().map(|(g, _)| g).collect();
         (
             saved.unwrap_or_else(empty_saved),
-            active,
+            handler_data(vm, hid),
             gids,
             saved_delimited,
         )
     } else {
-        let (saved, active, gids, branch_delimited) = crate::relocate::abort_copy(vm, k)?;
+        let (saved, h, gids, branch_delimited) = crate::relocate::abort_copy(vm, k)?;
         if one_shot {
             let shot_state = match &vm.heap[k as usize].kind {
                 Kind::Continuation(c) => c.shot_state,
@@ -3260,46 +3274,17 @@ fn k_abort(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
                 vm.free_coroutine(c);
             }
         }
-        (saved, active, gids, branch_delimited)
+        (saved, h, gids, branch_delimited)
     };
-    take_over_generators(vm, &saved);
-    let world = std::mem::take(&mut vm.heap.world);
-    let guard_vals: Vec<Value> = branch_guards.into_iter().map(Value::Obj).collect();
-    let guards_arr = vm.new_array(guard_vals);
-    vm.heap.world = world;
-    let saved_del_val = prev_delimited.map_or(Value::Undef, Value::Obj);
-    let _ = vm.enter_native_with(
-        NativeOp::Effects,
-        ABORT_BARRIER,
-        Value::Undef,
-        Value::Undef,
-        &[
-            Value::Num(parent_world as f64),
-            guards_arr,
-            reason,
-            Value::Num(0.0),
-            Value::Num(0.0),
-            Value::Uninit,
-            saved_del_val,
-            Value::Undef,
-        ],
-    );
-    if let Some(f) = vm.frames.last_mut() {
-        f.pc = crate::native::RETURNED;
-    }
-    vm.handlers_mut()
-        .push(Handler::new(crate::native::THREW as u32, 8, true));
-    vm.heap.world = active_world;
-    vm.delimited = branch_delimited;
-    vm.restore_frame_as(&mut saved, false);
-    let _ = vm.enter_native_with(
-        NativeOp::Effects,
-        DELIVER,
-        Value::Undef,
-        Value::Undef,
-        &[reason, Value::Num(2.0)],
-    );
-    Ok(Value::Undef)
+    abort::begin(
+        vm,
+        saved,
+        h,
+        branch_guards,
+        branch_delimited,
+        reason,
+        async_chained,
+    )
 }
 
 /// Pushes a marker for handler `hid` whose body is running (as the one a capture popped was).
