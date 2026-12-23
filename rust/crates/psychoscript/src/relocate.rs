@@ -487,12 +487,15 @@ impl Cloner {
                 s.above.first().map_or(s.stack.len(), |next| next.base),
                 &mut cell_at,
             );
+            crate::effects::abort::remap_parent(f.kind, &mut s.stack, start, |w| self.world(vm, w));
             self.frame(vm, f, asyncs, made.as_deref_mut())?;
         }
         for i in 0..s.above.len() {
             let end = s.above.get(i + 1).map_or(s.stack.len(), |next| next.base);
             let f = &mut s.above[i];
-            mark(f, f.base + 2, end, &mut cell_at);
+            let start = f.base + 2;
+            mark(f, start, end, &mut cell_at);
+            crate::effects::abort::remap_parent(f.kind, &mut s.stack, start, |w| self.world(vm, w));
             self.frame(vm, f, asyncs, made.as_deref_mut())?;
         }
         // The copy and its source now both hold these strings: neither may grow one in place.

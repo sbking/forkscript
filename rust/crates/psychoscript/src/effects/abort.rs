@@ -18,6 +18,24 @@ const SCOPE: usize = 1;
 const STEP_DONE: usize = 2;
 pub(super) const STEP_SLOTS: usize = STEP_DONE + 1;
 
+/// A cleanup can perform to a handler outside the abort. The driver then
+/// belongs to the captured stack. Its return world is a number, so copying
+/// the object references in the stack alone would leave it in the old shot.
+pub(crate) fn remap_parent(
+    kind: FrameKind,
+    stack: &mut [Slot],
+    base: usize,
+    map: impl FnOnce(u32) -> u32,
+) {
+    if matches!(
+        kind,
+        FrameKind::Native(NativeOp::Effects, ABORT_DRIVER | ABORT_BARRIER)
+    ) && let Some(slot) = stack.get_mut(base + AB_PARENT_WORLD)
+    {
+        *slot = Slot::num(map(slot.f() as u32) as f64);
+    }
+}
+
 fn completion(vm: &Vm, slot: Slot) -> bool {
     slot == Slot::UNDEF
         || matches!(

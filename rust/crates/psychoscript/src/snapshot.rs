@@ -9138,13 +9138,22 @@ impl ContDec<'_> {
                 })
             })
             .collect::<R<Vec<Handler>>>()?;
-        let stack = self.slots(at(j, 1)?)?;
+        let mut stack = self.slots(at(j, 1)?)?;
         for f in &above {
             if f.base > stack.len() || f.hbase as usize > handlers.len() {
                 return Err(invalid(
                     "a saved frame's stack or handler base is out of range.",
                 ));
             }
+        }
+        for (f, start) in frame
+            .iter()
+            .map(|f| (f, 2))
+            .chain(above.iter().map(|f| (f, f.base + 2)))
+        {
+            crate::effects::abort::remap_parent(f.kind, &mut stack, start, |w| {
+                self.world_map.get(&w).copied().unwrap_or(self.caller_world)
+            });
         }
         if j.get(6).is_some() {
             return Err(invalid(
