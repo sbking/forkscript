@@ -820,6 +820,9 @@ export const cloneWorldGraph = (
         return copy as unknown as T
       }
       if (val instanceof HandlerEnv) {
+        // Jobs parked on either side of an inner perform must still point
+        // at one outer handler, including the bindings it acquires later.
+        if (!inControl(val.worldId)) return val
         const copy = new HandlerEnv(val.spec, remapWorld(val.worldId), val.parent, val.asyncSettling, val.savedDelimited)
         memo.set(val, copy)
         fill(() =>
@@ -1473,6 +1476,9 @@ export const cloneWorldGraph = (
       }
     }
 
+    // A later perform already routes the original handles. Avoid keeping a
+    // chain of private settlements from every intervening shot.
+    const privateCopies = options.capture && new Set(options.capture.aliases?.values())
     const cloneFrame = (frame: Frame): Frame => {
       const size = frame.code.locals + frame.code.maxStack
       const regs = new Array<unknown>(size)
@@ -1499,6 +1505,10 @@ export const cloneWorldGraph = (
       copy.args = frame.args === undefined ? undefined : frame.args.map(register)
       copy.mode = frame.mode
       copy.target = cloneValue(frame.target)
+      // Until an async call first awaits or returns, its answer is private.
+      // The caller will receive this shot's promise then. Only a subsequent
+      // perform can find it in a guest register, shared object or closure.
+      if (frame.answer instanceof PromiseObj) privateCopies?.add(frame.answer)
       copy.answer = cloneValue(frame.answer)
       copy.origin = frame.origin
       copy.counted = frame.counted
@@ -1533,22 +1543,36 @@ export const cloneWorldGraph = (
       })
       drainQueued()
     }
-    if (options.capture) {
+    if (options.capture && privateCopies) {
       const spec = memo.get(options.capture) as HandlerSpec
-      // A later perform remaps the same handles, without retaining a chain of
-      // intermediate settlements from every previous shot.
-      const bound = new Set(options.capture.aliases?.values())
+      // An outer shot may already route a shared handle to control owned
+      // by this inner handler. Move the binding with that control, even
+      // when the only reference to a resolver lives in a shared object.
+      for (let i = vm.frames.length - 1; i >= 0; i--) {
+        const frame = vm.frames[i]!
+        if (frame.mode !== Mode.HANDLE && frame.mode !== Mode.ABORT_BARRIER) continue
+        const inherited = (frame.target as HandlerTarget | AbortBarrierTarget).spec?.aliases
+        if (!inherited) continue
+        for (const [handle, current] of inherited) {
+          const promise = current instanceof PromiseObj ? current : current.promise
+          if (inControl(promise.world) && !spec.aliases?.has(handle)) {
+            ;(spec.aliases ??= new Map()).set(handle, cloneValue(current))
+          }
+        }
+      }
+      drainQueued()
       for (const [source, target] of memo) {
         // Isolated guest registers already hold the copies. A shared box can
         // still hold a handle for a settling job. Index only its capability,
         // never every unresolved promise in the isolated object graph.
         if (source instanceof Resolving) {
-          if (bound.has(source) || source.promise.state !== "pending" || !inControl(source.promise.world)) continue
+          if (source.promise.state !== "pending" || !inControl(source.promise.world)) continue
           const aliases = spec.aliases ??= new Map()
-          aliases.set(source, target as Resolving)
-          aliases.set(source.promise, (target as Resolving).promise)
+          // An executor can expose its resolver before the call hands back its promise.
+          if (!privateCopies.has(source)) aliases.set(source, target as Resolving)
+          if (!privateCopies.has(source.promise)) aliases.set(source.promise, (target as Resolving).promise)
         } else if (!isolate && source instanceof PromiseObj && source.state === "pending" &&
-            !bound.has(source) && inControl(source.world)) {
+            !privateCopies.has(source) && inControl(source.world)) {
           // The memo also contains substitutions for the caller's answer. That
           // outside promise and its observers must never enter the template.
           ;(spec.aliases ??= new Map()).set(source, target as PromiseObj)

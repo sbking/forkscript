@@ -34,6 +34,36 @@ describe("host work pending at a guest perform", () => {
     })
   }
 
+  test("two performers share one host call across successive captures", async () => {
+    const gate = Promise.withResolvers<number>()
+    let calls = 0
+    const rt = Runtime.make({
+      globals: () => ({
+        read: Host.fn(() => { calls++; return gate.promise }, { type: "async" }),
+        release: Host.fn(() => gate.resolve(10)),
+      }),
+    })
+    const result = await rt.execute(`
+      return await Fx.handle(async () => {
+        const first = async () => {
+          const p = read()
+          const n = Fx.perform('first')
+          return n + await p
+        }
+        return await Promise.all([first(), (async () => Fx.perform('second'))()])
+      }, {
+        first(_, k) { return k.resume(1) },
+        second(_, k) {
+          const a = k.resume(2)
+          const b = k.clone().resume(3)
+          release()
+          return Promise.all([a, b])
+        }
+      }, { isolate: false })`)
+    expect(result).toMatchObject({ ok: true, value: [[11, 2], [11, 3]] })
+    expect(calls).toBe(1)
+  })
+
   test("a later resume, a clone and a portable copy see the original result", async () => {
     let calls = 0
     const rt = Runtime.make({

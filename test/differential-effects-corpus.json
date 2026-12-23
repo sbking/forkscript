@@ -661,5 +661,55 @@
     "name": "98_pending_resolver_only_in_outside_box",
     "code": "const run = isolate => {\n  const box = {}\n  return Fx.handle(async () => {\n    box.gate = Promise.withResolvers()\n    const n = Fx.perform('fork')\n    box.gate.resolve(n)\n    return await box.gate.promise\n  }, { fork(_, k) {\n    const other = Continuation.fromBytes(k.toBytes())\n    return Promise.all([k.resume(1), k.resume(2), other.resume(3), other.resume(4)])\n  } }, { isolate })\n}\nreturn [await run(true), await run(false)]",
     "expected": [[1,2,3,4],[1,2,3,4]]
+  },
+  {
+    "name": "99_pending_shared_two_performers",
+    "code": "return await Fx.handle(async () => {\n  const later = async () => { await 0; return 1 }\n  const first = async () => {\n    const p = later()\n    const a = Fx.perform('a')\n    return a + 'h' + await p\n  }\n  return await Promise.all([first(), (async () => Fx.perform('a'))()])\n}, { a(_, k) { return k.resume(1) } }, { isolate: false })",
+    "expected": ["1h1",1]
+  },
+  {
+    "name": "100_pending_shared_four_performers_saved",
+    "code": "const f = async n => {\n  const p = (async () => { await 0; return n })()\n  return Fx.perform('pick', n) + await p\n}\nreturn await Fx.handle(async () => await Promise.all([f(1), f(2), f(3), f(4)]), {\n  pick(n, k) {\n    if (n === 4) k = Continuation.fromBytes(k.toBytes())\n    return k.resume(n * 10)\n  }\n}, { isolate: false })",
+    "expected": [11,22,33,44]
+  },
+  {
+    "name": "101_pending_shared_sequential_second_resume",
+    "code": "const f = async n => {\n  const p = Promise.resolve(n)\n  return Fx.perform('pick', n) + await p\n}\nreturn await Fx.handle(async () => await Promise.all([f(1), f(2)]), {\n  async pick(n, k) { return [await k.resume(n), await k.resume(n * 10)] }\n}, { isolate: false })",
+    "expected": [[[2,4],[2,22]],[[11,4],[11,22]]]
+  },
+  {
+    "name": "102_pending_shared_concurrent_second_resume",
+    "code": "const f = async n => {\n  const p = (async () => { await 0; return n })()\n  return Fx.perform('pick', n) + await p\n}\nreturn await Fx.handle(async () => await Promise.all([f(1), f(2)]), {\n  pick(n, k) { return Promise.all([k.resume(n), k.resume(n * 10)]) }\n}, { isolate: false })",
+    "expected": [[[2,4],[2,22]],[[11,4],[11,22]]]
+  },
+  {
+    "name": "103_pending_shared_clone_after_delivery",
+    "code": "return await Fx.handle(async () => {\n  const first = async () => { const n = Fx.perform('first'); await 0; return n }\n  const p = first()\n  const box = { p }\n  const n = Fx.perform('second')\n  return [p === box.p, n, await box.p, await p]\n}, {\n  first(_, k) { return k.resume(3) },\n  async second(_, k) {\n    const other = k.clone()\n    return [await k.resume(4), await other.resume(5)]\n  }\n}, { isolate: false })",
+    "expected": [[true,4,3,3],[true,5,3,3]]
+  },
+  {
+    "name": "104_pending_shared_throw_second_performer",
+    "code": "return await Fx.handle(async () => {\n  const first = async () => { const n = Fx.perform('first'); await 0; return n }\n  const second = async () => Fx.perform('second')\n  const r = await Promise.allSettled([first(), second()])\n  return r.map(x => x.value ?? x.reason)\n}, {\n  first(_, k) { return k.resume(7) },\n  second(_, k) { return k.throw('failed') }\n}, { isolate: false, oneShot: true })",
+    "expected": [7,"failed"]
+  },
+  {
+    "name": "105_abort_shared_second_performer",
+    "code": "const log = []\nconst answer = await Fx.handle(async () => {\n  const first = async () => {\n    try { Fx.perform('first'); await 0; log.push('ran') }\n    finally { await 0; log.push('first') }\n  }\n  const second = async () => {\n    try { Fx.perform('second') } finally { log.push('second') }\n  }\n  try { await Promise.all([first(), second()]) } finally { log.push('body') }\n}, {\n  first(_, k) { return k.resume(1) },\n  async second(_, k) { await k.abort(); log.push('done'); return 2 }\n}, { isolate: false })\nreturn [answer, log]",
+    "expected": [2,["second","body","first","done"]]
+  },
+  {
+    "name": "106_pending_shared_outer_then_inner_adoption",
+    "code": "return await Fx.handle(async () => await Fx.handle(async () => {\n  const p = (async () => { await 0; return 42 })()\n  Fx.perform('outer')\n  Fx.perform('inner')\n  return p\n}, { inner(_, k) { return k.resume(1) } }), {\n  outer(_, k) { return k.resume(2) }\n}, { isolate: false })",
+    "expected": 42
+  },
+  {
+    "name": "107_pending_shared_inner_then_outer_wake",
+    "code": "return await Fx.handle(async () => await Fx.handle(async () => {\n  const p = (async () => { await 0; return Fx.perform('outer') })()\n  Fx.perform('inner')\n  await 0\n  return p\n}, { inner(_, k) { return k.resume(1) } }), {\n  outer(_, k) { return Promise.all([k.resume(2), k.resume(3)]) }\n}, { isolate: false })",
+    "expected": [2,3]
+  },
+  {
+    "name": "108_pending_shared_nested_resolvers",
+    "code": "return await Fx.handle(async () => await Fx.handle(async () => {\n  const gate = Promise.withResolvers()\n  let finish\n  const p = new Promise(resolve => { finish = resolve; Fx.perform('outer') })\n  const n = Fx.perform('inner')\n  gate.resolve(n)\n  finish(n + 1)\n  return [await gate.promise, await p]\n}, { inner(_, k) { return Promise.all([k.resume(1), k.resume(2)]) } }), {\n  outer(_, k) { return k.resume(3) }\n}, { isolate: false })",
+    "expected": [[1,2],[2,3]]
   }
 ]
