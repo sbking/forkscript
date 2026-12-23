@@ -392,16 +392,25 @@ pub(super) fn exposed(vm: &mut Vm, hid: Id) {
 /// A handle reached through shared guest data keeps its identity, but waiting
 /// on it or invoking its resolver selects this shot's private state.
 #[cold]
-pub(crate) fn bound(vm: &Vm, mut id: Id) -> Id {
+pub(crate) fn bound(vm: &Vm, handle: Id) -> Id {
+    let mut id = handle;
     for f in &vm.frames {
         if f.kind == FrameKind::Native(NativeOp::Effects, HANDLE)
             && f.yield_pc != NO_YIELD
             && let Kind::Handler(h) = &vm.heap[f.yield_pc as usize].kind
             && let Some(a) = h.aliases
             && let Kind::Map(m) = &vm.heap[a as usize].kind
-            && let Some(Value::Obj(target)) = m.get(MapKey::Obj(id))
         {
-            id = target;
+            // A shared inner continuation can be resumed again after an outer
+            // shot copied the same handle. Its own binding takes precedence.
+            // A nested capture may instead have seen only the enclosing copy.
+            if let Some(Value::Obj(target)) = m.get(MapKey::Obj(handle)) {
+                id = target;
+            } else if id != handle
+                && let Some(Value::Obj(target)) = m.get(MapKey::Obj(id))
+            {
+                id = target;
+            }
         }
     }
     id

@@ -821,5 +821,20 @@
     "name": "130_pending_running_generator_copies_positions_but_shares_idle_helpers",
     "code": "function* values(source) {\n  for (const x of source) {\n    yield x\n    if (x === 1) yield Fx.perform('choose')\n  }\n}\nfunction run(it, outside) {\n  if (outside) it.next()\n  return Fx.handle(() => {\n    if (!outside) it.next()\n    it.next()\n    return it.next().value ?? 0\n  }, {\n    choose(_, k) { return [k.resume(3), k.resume(4)] }\n  }, { isolate: outside })\n}\nreturn [run(values([1, 2]), true), run(values([1, 2].values().map(x => x)), false)]",
     "expected": [[2,2],[2,0]]
+  },
+  {
+    "name": "131_pending_each_inner_shot_awaits_its_own_helper",
+    "code": "return await Fx.handle(async () => {\n  return await Fx.handle(async () => {\n    const p = (async () => { await 0; return Fx.perform('b', 1) })()\n    const x = Fx.perform('a')\n    return [x, await p]\n  }, { async a(_, k) { return [await k.resume(1), await k.resume(2)] } }, { isolate: false })\n}, { async b(v, k) { return [await k.resume(v + 10)] } }, { isolate: false })",
+    "expected": [[[[1,11],[2,11]]]]
+  },
+  {
+    "name": "132_pending_shared_resolver_wakes_each_shots_background_callback",
+    "code": "return await Fx.handle(async () => {\n  return await Fx.handle(async () => {\n    let open\n    const gate = new Promise(resolve => { open = resolve })\n    gate.then(() => Fx.perform('notify'))\n    const x = Fx.perform('choose')\n    open()\n    return x\n  }, {\n    async choose(_, k) { return [await k.resume(1), await k.resume(2)] }\n  }, { isolate: false })\n}, { async notify(_, k) { return [await k.resume()] } }, { isolate: false })",
+    "expected": [[[1,2]]]
+  },
+  {
+    "name": "133_pending_shared_shots_perform_after_awaiting_a_helper",
+    "code": "return await Fx.handle(async () => {\n  return await Fx.handle(async () => {\n    const p = (async () => { await 0; return 1 })()\n    const x = Fx.perform('choose')\n    const y = await p\n    return [x, y, Fx.perform('add', x)]\n  }, {\n    async choose(_, k) { return [await k.resume(1), await k.resume(2), await k.resume(3)] }\n  }, { isolate: false })\n}, { async add(v, k) { return [await k.resume(v + 10)] } }, { isolate: false })",
+    "expected": [[[[[1,1,11],[2,1,12],[3,1,13]]]]]
   }
 ]
