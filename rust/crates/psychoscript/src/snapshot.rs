@@ -7429,6 +7429,9 @@ struct ContEnc<'v> {
     /// Coroutine ownership derived from serialized `Cont::asyncs` (avoiding live `vm.coroutines` races).
     coro_owners: FxHashMap<u32, Id>,
     owned_worlds: rustc_hash::FxHashSet<u32>,
+    pending: Vec<Id>,
+    bound: rustc_hash::FxHashSet<Id>,
+    captured: rustc_hash::FxHashSet<u32>,
 }
 
 impl<'v> ContEnc<'v> {
@@ -7894,12 +7897,7 @@ impl<'v> ContEnc<'v> {
             if o.proto().is_none() {
                 return Err(self.refuse("has a host call still in flight."));
             }
-            let bound = matches!(&self.vm.heap[c.handler as usize].kind, Kind::Handler(h)
-                if h.aliases.is_some_and(|m| matches!(&self.vm.heap[m as usize].kind,
-                    Kind::Map(aliases) if aliases.get(MapKey::Obj(id)).is_some())));
-            if !bound {
-                return Err(self.refuse("holds an unsettled outside promise."));
-            }
+            self.pending.push(id);
         }
         let mut props = Vec::with_capacity(o.props.len(&self.vm.heap.shapes));
         for p in o.props.iter(&self.vm.heap.shapes) {
@@ -8162,6 +8160,15 @@ impl<'v> ContEnc<'v> {
                 if h.world != 0 {
                     self.owned_worlds.insert(h.world);
                 }
+                if let Some(id) = h.aliases {
+                    let table = self
+                        .root_trail
+                        .and_then(|t| t.objs.get(&id).map(|o| &**o))
+                        .unwrap_or(&self.vm.heap[id as usize]);
+                    if let Kind::Map(m) = &table.kind {
+                        self.bound.extend(m.iter().filter_map(|(k, _)| k.as_obj()));
+                    }
+                }
                 json!([
                     "hd",
                     self.id_ref(h.spec)?,
@@ -8218,6 +8225,10 @@ impl<'v> ContEnc<'v> {
                 self.val_ref(&g.on_abort)?
             ]),
             Kind::Continuation(c) => {
+                self.captured.extend(c.worlds.iter().copied());
+                // Each shot substitutes its own completion. The original may
+                // live in the enclosing world even for a fully captured body.
+                self.bound.extend(c.async_settling);
                 if c.world != 0 {
                     self.owned_worlds.insert(c.world);
                 }
@@ -8406,6 +8417,9 @@ pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, Con
         work_coros: Vec::new(),
         coro_owners: FxHashMap::default(),
         owned_worlds: rustc_hash::FxHashSet::default(),
+        pending: Vec::new(),
+        bound: rustc_hash::FxHashSet::default(),
+        captured: rustc_hash::FxHashSet::default(),
     };
 
     let root_idx = match enc.obj_slot(root_k)? {
@@ -8459,6 +8473,17 @@ pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, Con
                 enc.opt_id_ref(env)?
             ]);
         }
+    }
+
+    // A shared outer shot may refer to an inner continuation beside its
+    // own subtree. Only the complete graph tells us which pending handles
+    // belong to such a continuation or are rebound by a nested handler.
+    if enc
+        .pending
+        .iter()
+        .any(|id| !enc.bound.contains(id) && !enc.captured.contains(&vm.obj_world(*id)))
+    {
+        return Err(enc.refuse("holds an unsettled outside promise."));
     }
 
     // Resolve coroutine owners deterministically after the entire object graph is known (from serialized `Cont::asyncs`).

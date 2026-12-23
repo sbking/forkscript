@@ -796,5 +796,15 @@
     "name": "125_abort_ignores_generator_yields_during_async_cleanup",
     "code": "const log = []\nawait Fx.handle(async () => {\n  async function* source() {\n    try { Fx.perform('stop') }\n    finally {\n      log.push('start')\n      yield 1\n      await 0\n      log.push('end')\n    }\n  }\n  try { await source().next() } finally { log.push('caller') }\n}, { async stop(_, k) { await k.abort(); log.push('done') } })\nreturn log",
     "expected": ["start","end","caller","done"]
+  },
+  {
+    "name": "126_pending_save_shared_outer_with_an_inner_continuation",
+    "code": "return await Fx.handle(async () => {\n  return await Fx.handle(async () => {\n    const x = Fx.perform('inner', 3)\n    return Fx.perform('outer', x)\n  }, {\n    inner(v, k) { return Promise.all([k.resume(v), k.clone().resume(v + 1), k.resume(v + 2)]) }\n  }, { isolate: false })\n}, {\n  outer(v, k) {\n    const saved = Continuation.fromBytes(k.toBytes())\n    return Continuation.fromBytes(saved.toBytes()).resume(v + 10)\n  }\n}, { isolate: false })",
+    "expected": [13,14,15]
+  },
+  {
+    "name": "127_pending_nested_save_refuses_a_real_outside_promise",
+    "code": "const outside = new Promise(() => {})\nreturn await Fx.handle(async () => {\n  return await Fx.handle(async () => {\n    const x = Fx.perform('inner')\n    Fx.perform('outer', x)\n    return await outside\n  }, { inner(_, k) { return k.resume(1) } }, { isolate: false })\n}, {\n  outer(_, k) {\n    try { k.toBytes(); return false }\n    catch (e) { return e.message.includes('outside promise') }\n  }\n}, { isolate: false })",
+    "expected": true
   }
 ]
