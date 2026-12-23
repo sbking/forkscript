@@ -578,6 +578,12 @@ export type CloneOptions = {
    * subtree get fresh receiver worlds, and worlds outside it become the root world.
    */
   readonly donorParents?: ReadonlyMap<number, number> | undefined
+  /**
+   * Import mode: the worlds of continuations the imported one refers to but does not own. An `isolate: false` handler
+   * shares a `k` its body holds, so that `k` keeps worlds of its own beside the imported subtree. Each gets a fresh
+   * world under `parent`: without one, its shots could no longer tell their own control flow from anyone else's.
+   */
+  readonly detached?: { readonly roots: ReadonlySet<number>; readonly parent: number } | undefined
 }
 
 /** How many fills `cloneWorldGraph` nests before it queues the next (see `fill` there). */
@@ -616,7 +622,12 @@ export const cloneWorldGraph = (
   const donorParents = options.donorParents
   const importing = donorParents !== undefined
   const parents: WorldParents = importing ? donorParents : parentLookup(vm, options.extraParents)
-  const inSubtree = (w: number): boolean => w === rootWorld || isWorldInSubtree(w, rootWorld, parents)
+  const detached = options.detached
+  const inSubtree = (w: number): boolean => {
+    if (w === rootWorld || isWorldInSubtree(w, rootWorld, parents)) return true
+    if (detached) for (const root of detached.roots) if (isWorldInSubtree(w, root, parents)) return true
+    return false
+  }
   // `inControl`: async control flow (promises, resolving functions, delimited schedulers) made in the subtree, copied
   // per shot even under `isolate: false`. `inWorld`: the program's own objects, copied only when isolating.
   const inControl = (w: number): boolean => (importing ? true : isWorldInSubtree(w, rootWorld, parents))
@@ -636,7 +647,10 @@ export const cloneWorldGraph = (
     const mapped = worldMap.get(oldWorld)
     if (mapped !== undefined) return mapped
     const oldParent = parents.get(oldWorld) ?? 0
-    const newParent = oldParent !== 0 && inSubtree(oldParent) ? remapWorld(oldParent) : newRootWorld
+    const newParent =
+      oldParent !== 0 && inSubtree(oldParent) ? remapWorld(oldParent)
+      : detached?.roots.has(oldWorld) ? detached.parent
+      : newRootWorld
     const fresh = sink.allocateWorld(newParent)
     worldMap.set(oldWorld, fresh)
     return fresh
@@ -2889,6 +2903,7 @@ export const deserializeContinuation = (vm: Vm, sealed: Uint8Array): Continuatio
   const preludeCodes = compiledPrelude().codes
   const internalCodes = getInternalPrelude().codes
   const badOps: Array<string> = []
+  const continuations: Array<ContinuationObj> = []
 
   let decoded: ReadonlyArray<unknown>
   try {
@@ -2903,7 +2918,7 @@ export const deserializeContinuation = (vm: Vm, sealed: Uint8Array): Continuatio
         specs: continuationOnlySpecs((op) => {
           const problem = op instanceof EffectNamespaceObj ? effectNamespaceProblem(op) : effectOpProblem(op)
           if (problem !== undefined) badOps.push(problem)
-        }),
+        }, (k) => continuations.push(k)),
         external: (data) => {
           if (data === "hole") return HOLE
           if (data === "sched") return vm.scheduler
@@ -2961,14 +2976,21 @@ export const deserializeContinuation = (vm: Vm, sealed: Uint8Array): Continuatio
   if (!isCount(k.used) || typeof k.shotState !== "object" || k.shotState === null || !isCount(k.shotState.count)) {
     fail("continuation shot counts are invalid.")
   }
-  if (!isWorldId(k.worldId) || k.worldId === 0) fail("continuation world is invalid.")
-  if (!Array.isArray(k.worldParents)) fail("continuation world ancestry is invalid.")
   const donorParents = new Map<number, number>()
-  for (const pair of k.worldParents as ReadonlyArray<unknown>) {
-    if (!Array.isArray(pair) || pair.length !== 2 || !isWorldId(pair[0]) || !isWorldId(pair[1]) || pair[0] === 0) {
-      fail("continuation world ancestry is invalid.")
+  // The imported continuation's own record comes first; one it refers to only adds worlds that record doesn't have.
+  for (const each of [k, ...continuations]) {
+    if (!isWorldId(each.worldId) || each.worldId === 0) fail("continuation world is invalid.")
+    if (!Array.isArray(each.worldParents)) fail("continuation world ancestry is invalid.")
+    for (const pair of each.worldParents as ReadonlyArray<unknown>) {
+      if (!Array.isArray(pair) || pair.length !== 2 || !isWorldId(pair[0]) || !isWorldId(pair[1]) || pair[0] === 0) {
+        fail("continuation world ancestry is invalid.")
+      }
+      if (!donorParents.has(pair[0])) donorParents.set(pair[0], pair[1])
     }
-    donorParents.set(pair[0], pair[1])
+  }
+  const detachedRoots = new Set<number>()
+  for (const { worldId } of continuations) {
+    if (!isWorldInSubtree(worldId, k.worldId, donorParents)) detachedRoots.add(worldId)
   }
   if (!Array.isArray(k.guards) || k.guards.some((g) => !(g instanceof ResourceGuardObj))) {
     fail("continuation resource guards are invalid.")
@@ -2998,6 +3020,7 @@ export const deserializeContinuation = (vm: Vm, sealed: Uint8Array): Continuatio
   try {
     remapped = cloneWorldGraph(vm, k.frames, k.worldId, freshRootWorld, {
       donorParents,
+      detached: { roots: detachedRoots, parent: vm.activeWorld },
       extraRoots: [k.savedDelimited, k.guards, k.asyncSettling, k.spec, k.work],
       sink,
     })
@@ -3012,6 +3035,7 @@ export const deserializeContinuation = (vm: Vm, sealed: Uint8Array): Continuatio
     const mapped = owner === undefined ? 0 : remapped.remap(owner)
     return mapped !== 0 ? mapped : importedGuards[i]!.world
   })
+  const stagedParents = new Map(sink.worlds)
   const cont = new ContinuationObj(
     vm.ctx.builtins.Continuation,
     remapped.frames,
@@ -3020,8 +3044,8 @@ export const deserializeContinuation = (vm: Vm, sealed: Uint8Array): Continuatio
     k.markerSp,
     remapped.extra[3] as HandlerSpec,
     freshRootWorld,
-    // Every staged world is inside the imported continuation's subtree: it is the continuation's ancestry record.
-    sink.worlds.map(([child, parent]) => [child, parent] as const),
+    // The staged worlds in the imported continuation's subtree are its ancestry record.
+    sink.worlds.filter(([child]) => isWorldInSubtree(child, freshRootWorld, stagedParents)),
     k.opName,
     remapped.extra[0] as DelimitedSchedulerObj | undefined,
     remapped.extra[2] as Resolving | undefined,
@@ -3067,16 +3091,20 @@ const LEXICAL_OP_KEY_PATTERN = /^\0eff-cap:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[
 /**
  * Restricted class specs safe for untrusted guest continuation deserialization: a job stack's own classes (checked as a
  * full snapshot checks them) and the effect classes, and nothing that reaches the VM, its scheduler, the interpreter or
- * the host bridge. `checkOp` sees every decoded effect op.
+ * the host bridge. `checkOp` sees every decoded effect op, and
+ * `sawContinuation` every decoded continuation, before the graph is complete.
  */
 const continuationOnlySpecs = (
   checkOp?: (op: EffectOpObj | EffectNamespaceObj) => void,
+  sawContinuation?: (k: ContinuationObj) => void,
 ): ReadonlyArray<ClassSpec> => [
   ...frameClassSpecs(),
   ...effectClassSpecs().map((spec) =>
     checkOp !== undefined && (spec.name === "EffectOpObj" || spec.name === "EffectNamespaceObj")
       ? { ...spec, reset: (op: never) => checkOp(op as EffectOpObj | EffectNamespaceObj) }
-      : spec,
+      : sawContinuation !== undefined && spec.name === "ContinuationObj"
+        ? { ...spec, reset: (k: never) => sawContinuation(k as ContinuationObj) }
+        : spec,
   ),
 ]
 

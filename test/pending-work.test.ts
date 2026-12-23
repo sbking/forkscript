@@ -171,6 +171,28 @@ for (const inner of [true, false]) {
   })
 }
 
+for (const trips of [1, 2]) {
+  test(`a restored continuation keeps a nested one's shots apart (${trips} round trip${trips > 1 ? "s" : ""})`, async () => {
+    const result = await Runtime.make().execute(`
+      const through = k => { for (let i = 0; i < ${trips}; i++) k = Continuation.fromBytes(k.toBytes()); return k }
+      const outer = { outer(v, k) { return through(k).resume(v + 10) } }
+      const joined = await Fx.handle(async () => await Fx.handle(async () => {
+        const seen = { n: Fx.perform('inner', 3) }
+        seen.n += Fx.perform('outer', seen.n)
+        return seen.n
+      }, { inner(v, k) { return Promise.all([k.resume(v), k.clone().resume(v + 1), k.resume(v + 2)]) } }), outer, { isolate: false })
+      const later = await Fx.handle(async () => {
+        let held
+        await Fx.handle(async () => { const x = Fx.perform('inner', 3); await 0; return x },
+          { inner(v, k) { held = k; return k.resume(v) } })
+        const y = Fx.perform('outer', 1)
+        return [y, await held.resume(6), await held.resume(7)]
+      }, outer, { isolate: false })
+      return [joined, later]`)
+    expect(result).toMatchObject({ ok: true, value: [[16, 18, 20], [11, 6, 7]] })
+  })
+}
+
 test("a live handler keeps pending cleanup while completed handlers release unreachable reactions", async () => {
   const rt = Runtime.make({ limits: { maxLiveObjects: 500 } })
   const result = await rt.execute(`
