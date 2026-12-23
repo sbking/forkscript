@@ -1304,10 +1304,10 @@ pub(crate) fn handler_data(vm: &Vm, hid: Id) -> HandlerData {
     }
 }
 
-pub(crate) fn handler_spec(vm: &Vm, sid: Id) -> HandlerSpec {
+fn handler_spec(vm: &Vm, sid: Id) -> Option<&HandlerSpec> {
     match vm.heap.get(sid as usize).map(|o| &o.kind) {
-        Some(Kind::HandlerSpec(s)) => (**s).clone(),
-        _ => HandlerSpec::default(),
+        Some(Kind::HandlerSpec(s)) => Some(s),
+        _ => None,
     }
 }
 
@@ -1325,8 +1325,7 @@ pub(crate) fn capture_handler_env(vm: &mut Vm, end_exclusive: usize) -> Option<I
             continue;
         }
         let handler = f.yield_pc;
-        work::ensure_scope(vm, handler);
-        let world = handler_data(vm, handler).world;
+        let world = work::ensure_scope(vm, handler);
         vm.heap.world = world;
         parent = Some(vm.alloc(Obj::new(
             None,
@@ -1523,11 +1522,12 @@ fn handle_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
                     return Ok(Step::Done(Value::Undef));
                 }
             }
-            let spec = handler_spec(vm, h.spec);
+            let spec = handler_spec(vm, h.spec).ok_or(Value::Undef)?;
+            let (ret, throw) = (spec.ret, spec.throw);
             let asynchronous = spec.flags & ASYNC != 0 && phase == 0;
-            if phase == 0 && (!asynchronous || inner.is_none()) && vm.is_callable(&spec.ret) {
+            if phase == 0 && (!asynchronous || inner.is_none()) && vm.is_callable(&ret) {
                 fr.set_index(vm, H_PHASE, 1);
-                return fr.catching(vm, Slot::pack(spec.ret), Slot::UNDEF, [r]);
+                return fr.catching(vm, Slot::pack(ret), Slot::UNDEF, [r]);
             }
             let Some(outer) = h.async_settling else {
                 return Ok(Step::Done(v));
@@ -1550,6 +1550,21 @@ fn handle_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
                 }
                 return Ok(Step::Done(v));
             }
+            let reaction = if asynchronous && (vm.is_callable(&ret) || vm.is_callable(&throw)) {
+                crate::vm::Reaction::Then {
+                    on_ful: Slot::pack(ret),
+                    on_rej: Slot::pack(throw),
+                    derived: outer,
+                }
+            } else {
+                crate::vm::Reaction::Resolve(outer)
+            };
+            // A finished body with no other work cannot perform again.
+            // Keep the bridge's turn without creating a registration index.
+            if h.work.is_none() && vm.active_handlers == 0 && !vm.is_pending(inner) {
+                vm.perform_then(inner, reaction);
+                return Ok(Step::Done(Value::Obj(outer)));
+            }
             // The bridge belongs to the handled computation. Its transformation
             // callback, if any, runs in the enclosing scope.
             work::ensure_scope(vm, hid);
@@ -1564,27 +1579,17 @@ fn handle_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
                 })),
             ));
             vm.tag_obj(env, h.world);
-            let reaction =
-                if asynchronous && (vm.is_callable(&spec.ret) || vm.is_callable(&spec.throw)) {
-                    crate::vm::Reaction::Then {
-                        on_ful: Slot::pack(spec.ret),
-                        on_rej: Slot::pack(spec.throw),
-                        derived: outer,
-                    }
-                } else {
-                    crate::vm::Reaction::Resolve(outer)
-                };
             vm.register_reaction(inner, reaction, Some(env));
             Ok(Step::Done(Value::Obj(outer)))
         }
         Input::Threw(e) => {
             if phase == 0 {
                 body_done(vm, &h);
-                let spec = handler_spec(vm, h.spec);
-                if vm.is_callable(&spec.throw) {
+                let throw = handler_spec(vm, h.spec).ok_or(Value::Undef)?.throw;
+                if vm.is_callable(&throw) {
                     vm.receive_host_failure(&e);
                     fr.set_index(vm, H_PHASE, 2);
-                    return fr.catching(vm, Slot::pack(spec.throw), Slot::UNDEF, [Slot::pack(e)]);
+                    return fr.catching(vm, Slot::pack(throw), Slot::UNDEF, [Slot::pack(e)]);
                 }
             }
             if let Some(outer) = h.async_settling {
@@ -2879,20 +2884,24 @@ fn capture(
     is_tuple: bool,
 ) {
     let active = vm.heap.world;
-    work::capture_bindings(vm, hid, fi);
     let h = handler_data(vm, hid);
-    let spec = handler_spec(vm, h.spec);
+    let flags = handler_spec(vm, h.spec).map_or(0, |s| s.flags);
+    if vm.active_handlers > 1 || flags & HAS_RESOLVERS != 0 {
+        work::capture_bindings(vm, hid, fi, &h, flags);
+    }
     let guards = vm.collect_active_guards(h.world, active);
-    let mut asyncs = work::detach(vm, &h);
+    let mut asyncs = work::detach(vm, &h, flags);
     let captured_delimited = vm.delimited;
     let mut saved = if fi + 1 < vm.frames.len() {
         vm.park_range(fi + 1, None).0
     } else {
         empty_saved()
     };
-    for f in saved.frame.iter_mut().chain(&mut saved.above) {
-        if let FrameKind::Generator(g, _) = &mut f.kind {
-            *g = work::capture_generator(vm, *g, &h);
+    if !saved.splits.is_empty() {
+        for f in saved.frame.iter_mut().chain(&mut saved.above) {
+            if let FrameKind::Generator(g, _) = &mut f.kind {
+                *g = work::capture_generator(vm, *g, &h, flags);
+            }
         }
     }
     // A continuation's frames may run again from more than one place (a shot, a clone): none grows a string in place.
@@ -2903,7 +2912,7 @@ fn capture(
     let worlds = vm.worlds_mut().subtree(h.world);
     // A reclamation in progress may have judged these worlds before the continuation named them: it keeps them.
     vm.note_live_worlds(&worlds);
-    let one_shot = spec.flags & ONE_SHOT != 0;
+    let one_shot = flags & ONE_SHOT != 0;
     asyncs.extend(vm.parked_coroutines(&saved));
     let shot_state = new_shot_state(vm);
     let wake_target = h.async_settling;
@@ -2919,7 +2928,7 @@ fn capture(
     } else {
         None
     };
-    let mut cflags = spec.flags & (ONE_SHOT | ISOLATE | SHALLOW);
+    let mut cflags = flags & (ONE_SHOT | ISOLATE | SHALLOW);
     if async_chained {
         cflags |= ASYNC_CHAINED;
     }
@@ -3480,8 +3489,14 @@ fn resume_with_hooks(
     }
     // A generator the copy shares (one made outside its worlds, or any under `isolate: false`) may have been left
     // suspended or done by an earlier shot: it runs its body here again, and must keep this caller's stack.
-    take_over_generators(vm, &saved);
-    work::resume(vm, &handler_data(vm, hid))?;
+    if !saved.splits.is_empty() {
+        take_over_generators(vm, &saved);
+    }
+    if let Kind::Handler(h) = &vm.heap[hid as usize].kind
+        && let Some(index) = h.work
+    {
+        work::resume(vm, index, h.world)?;
+    }
     push_marker(vm, hid);
     vm.heap.world = active;
     vm.delimited = branch_delimited;

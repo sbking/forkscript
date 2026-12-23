@@ -526,7 +526,10 @@ impl Vm {
     }
 
     /// The coroutine records of the async frames in `saved`, a continuation's being made, with their promises.
-    pub(crate) fn parked_coroutines(&self, saved: &crate::vm::SavedFrame) -> Vec<(u32, Id)> {
+    pub(crate) fn parked_coroutines(
+        &self,
+        saved: &crate::vm::SavedFrame,
+    ) -> impl Iterator<Item = (u32, Id)> {
         saved
             .frame
             .iter()
@@ -539,16 +542,14 @@ impl Vm {
                     .map(|p| (c, p)),
                 _ => None,
             })
-            .collect()
     }
 
     /// Continuation `k` takes the coroutine records its `asyncs` lists: they are its own until its frames run again.
     pub(crate) fn own_coroutines(&mut self, k: Id) {
-        let records: Vec<u32> = match &self.heap[k as usize].kind {
-            Kind::Continuation(c) => c.asyncs.iter().map(|(r, _)| *r).collect(),
-            _ => return,
+        let Kind::Continuation(c) = &self.heap[k as usize].kind else {
+            return;
         };
-        for r in records {
+        for &(r, _) in &c.asyncs {
             if let Some(co) = self.coroutines.get_mut(r as usize) {
                 co.owner = Some(k);
             }

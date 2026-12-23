@@ -46,10 +46,10 @@ fn table(vm: &mut Vm, world: u32) -> Id {
     id
 }
 
-pub(super) fn ensure_scope(vm: &mut Vm, hid: Id) {
+pub(super) fn ensure_scope(vm: &mut Vm, hid: Id) -> u32 {
     let h = handler_data(vm, hid);
     if h.work.is_some() {
-        return;
+        return h.world;
     }
     let index = table(vm, h.world);
     let outer = h.async_settling.unwrap_or_else(|| {
@@ -62,6 +62,7 @@ pub(super) fn ensure_scope(vm: &mut Vm, hid: Id) {
         h.work = Some(index);
         h.async_settling = Some(outer);
     }
+    h.world
 }
 
 pub(crate) fn register(vm: &mut Vm, leaf: Id, source: Option<Id>) {
@@ -163,7 +164,7 @@ fn detach_queue(vm: &mut Vm, sched: Option<Id>, owned: &FxHashSet<Id>) {
 }
 
 /// Partition each source once, regardless of the number of waiters on it.
-pub(super) fn detach(vm: &mut Vm, h: &HandlerData) -> Vec<(u32, Id)> {
+pub(super) fn detach(vm: &mut Vm, h: &HandlerData, flags: u8) -> Vec<(u32, Id)> {
     let Some(index) = h.work else { return vec![] };
     let list = entries(vm, index);
     if list.is_empty() {
@@ -179,7 +180,7 @@ pub(super) fn detach(vm: &mut Vm, h: &HandlerData) -> Vec<(u32, Id)> {
         };
         queue = d.prev;
     }
-    let isolate = handler_spec(vm, h.spec).flags & ISOLATE != 0;
+    let isolate = flags & ISOLATE != 0;
     let mut sources = FxHashSet::default();
     let mut asyncs = Vec::new();
     for (leaf, source) in list {
@@ -226,7 +227,7 @@ pub(super) fn detach(vm: &mut Vm, h: &HandlerData) -> Vec<(u32, Id)> {
             }
             Some(Reaction::AwaitGen(g) | Reaction::GenReturn(g)) => {
                 let g = *g;
-                let id = capture_generator(vm, g, h);
+                let id = capture_generator(vm, g, h, flags);
                 if let Kind::HandlerEnv(e) = &mut vm.heap[leaf as usize].kind
                     && let Some(Reaction::AwaitGen(g) | Reaction::GenReturn(g)) =
                         e.pending.as_deref_mut().and_then(Pending::inner_mut)
@@ -280,8 +281,7 @@ pub(super) fn reattach(vm: &mut Vm, source: Id, reaction: Reaction) -> Result<()
     Ok(())
 }
 
-pub(super) fn resume(vm: &mut Vm, h: &HandlerData) -> Result<(), Value> {
-    let Some(index) = h.work else { return Ok(()) };
+pub(super) fn resume(vm: &mut Vm, index: Id, world: u32) -> Result<(), Value> {
     let mut ready = Vec::new();
     let mut waiting = Vec::new();
     for (leaf, source) in entries(vm, index) {
@@ -312,7 +312,7 @@ pub(super) fn resume(vm: &mut Vm, h: &HandlerData) -> Result<(), Value> {
                     break;
                 };
                 cur = e.parent;
-                if e.world == h.world {
+                if e.world == world {
                     e.parent = parent;
                     update(
                         vm,
@@ -368,8 +368,7 @@ pub(crate) fn note_resolvers(vm: &mut Vm) {
 /// A shared object can still hold the original handle after an enclosing
 /// resume copied the promise. Keep that binding with the computation that
 /// now owns the completion, even if it resumes elsewhere.
-pub(super) fn capture_bindings(vm: &mut Vm, hid: Id, fi: usize) {
-    let h = handler_data(vm, hid);
+pub(super) fn capture_bindings(vm: &mut Vm, hid: Id, fi: usize, h: &HandlerData, flags: u8) {
     let mut additions = Vec::new();
     let owned = |p| {
         vm.heap
@@ -395,8 +394,7 @@ pub(super) fn capture_bindings(vm: &mut Vm, hid: Id, fi: usize) {
     }
     // A resolver may be reachable only through a shared closure. Discover
     // it here without rooting every pair created since the handler started.
-    if matches!(&vm.heap[h.spec as usize].kind, Kind::HandlerSpec(s) if s.flags & HAS_RESOLVERS != 0)
-    {
+    if flags & HAS_RESOLVERS != 0 {
         for (id, live) in crate::snapshot::reachable(vm).into_iter().enumerate() {
             if live
                 && let Kind::Resolvers {
@@ -458,7 +456,7 @@ pub(crate) fn bound(vm: &Vm, handle: Id) -> Id {
 
 /// A generator paused at yield remains a shared guest object. While running,
 /// its stack and in-flight requests are control state, even in a shared shot.
-pub(super) fn capture_generator(vm: &mut Vm, g: Id, h: &HandlerData) -> Id {
+pub(super) fn capture_generator(vm: &mut Vm, g: Id, h: &HandlerData, flags: u8) -> Id {
     let Kind::AsyncGenerator(a) = &vm.heap[g as usize].kind else {
         return g;
     };
@@ -467,7 +465,7 @@ pub(super) fn capture_generator(vm: &mut Vm, g: Id, h: &HandlerData) -> Id {
         .worlds
         .as_ref()
         .is_some_and(|w| w.within(vm.obj_world(g), h.world));
-    if owned && a.shared.is_none() && handler_spec(vm, h.spec).flags & ISOLATE != 0 {
+    if owned && a.shared.is_none() && flags & ISOLATE != 0 {
         return g;
     }
     let shared = a.shared;

@@ -294,6 +294,20 @@ pub(super) fn begin(
     reason: Value,
     root: Root,
 ) -> Res {
+    // With no pending registrations, guards, generators or finally blocks,
+    // discarding the frames only needs to release their coroutine records.
+    if h.work.is_none()
+        && guards.is_empty()
+        && saved.splits.is_empty()
+        && !saved.handlers.iter().any(|h| h.is_finally())
+    {
+        for frame in saved.frame.iter().chain(&saved.above) {
+            if let FrameKind::Async(c) = frame.kind {
+                vm.free_coroutine(c);
+            }
+        }
+        return Ok(Value::Undef);
+    }
     let async_root = root.chained
         || saved
             .frame
@@ -344,6 +358,9 @@ pub(super) fn begin(
     let mut rest = entries.into_iter();
     while let Some(id) = plan.todo.pop().or_else(|| rest.next().map(|(id, _)| id)) {
         plan.job(vm, id);
+    }
+    if plan.steps.is_empty() && guards.is_empty() {
+        return Ok(Value::Undef);
     }
     plan.steps.reverse();
     let steps = vm.new_array(plan.steps);
@@ -397,7 +414,7 @@ fn install(vm: &mut Vm, id: Id) -> Option<Id> {
         };
         h.work = None;
         h.async_settling = None;
-        let mut spec = handler_spec(vm, h.spec);
+        let mut spec = handler_spec(vm, h.spec)?.clone();
         spec.ret = Value::Undef;
         spec.throw = Value::Undef;
         h.spec = vm.alloc(Obj::new(None, Kind::HandlerSpec(Box::new(spec))));
