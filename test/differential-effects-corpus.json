@@ -896,5 +896,10 @@
     "name": "145_pending_shared_resolver_rebinds_through_every_enclosing_handler",
     "code": "const run = (a, b, c) => Fx.handle(async () => await Fx.handle(async () => await Fx.handle(async () => {\n  Fx.perform('a')\n  let open\n  const opened = new Promise(resolve => { open = resolve }).then(() => Fx.perform('b', 6))\n  await (async () => Fx.perform('c'))()\n  open(1)\n  return await opened\n}, { async c(_, k) { return [await k.resume(), await k.resume()] } }, { isolate: c }),\n  { async b(v, k) { return await k.resume(v) } }, { isolate: b }),\n  { async a(_, k) { return await k.resume() } }, { isolate: a })\nconst all = []\nfor (const a of [true, false]) for (const b of [true, false]) for (const c of [true, false]) all.push(await run(a, b, c))\nreturn all",
     "expected": [[6,6],[6,6],[6,6],[6,6],[6,6],[6,6],[6,6],[6,6]]
+  },
+  {
+    "name": "146_pending_outside_observer_keeps_the_original_promise",
+    "code": "const run = async isolate => {\n  let out\n  const inside = await Fx.handle(async () => {\n    out = (async () => { await 0; await 0; await 0; return 7 })()\n    Fx.perform('pick')\n    return await out\n  }, { pick(_, k) { return k.resume() } }, { isolate })\n  const outside = await Promise.race([out, Promise.resolve('pending')])\n  return [inside, outside]\n}\nreturn [await run(true), await run(false)]",
+    "expected": [[7,"pending"],[7,"pending"]]
   }
 ]
