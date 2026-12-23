@@ -12,7 +12,7 @@ use crate::accessors::Got;
 use crate::native::{Frame, Input, NativeOp, Step};
 use crate::object::*;
 use crate::value::{Id, Slot, Value};
-use crate::vm::{REQ_RETURN, Reaction, Res, Vm};
+use crate::vm::{REQ_NEXT, REQ_RETURN, Reaction, Res, Vm};
 
 /// A label-mode `ForOf` frame routed here (`for_of_labeled_step`), plus its tag.
 #[cfg(feature = "labels")]
@@ -354,6 +354,25 @@ impl Vm {
     #[inline(never)]
     fn calls_program_labeled(&self, f: &Value) -> bool {
         self.calls_program(&self.see_through(*f))
+    }
+
+    // Even a native iterator method can enter bytecode that installs its own
+    // handler. Give it the same call boundary as an explicit `it.next()`.
+    pub(crate) fn delegate_needs_frame(&mut self, it: Value, method: Value, kind: u8) -> bool {
+        if self.calls_program(&method) {
+            return true;
+        }
+        if self
+            .obj_through(it)
+            .is_some_and(|id| self.is_async_generator(id))
+        {
+            // DelegateCall charges next itself. The frame calls uncounted.
+            if kind != REQ_NEXT {
+                self.fuel(crate::vm::NATIVE_FUEL);
+            }
+            return true;
+        }
+        false
     }
 
     /// `DelegateCall` or `AsyncClose` calling the iterator's method `m` (see `calls_program`) on `it`, with `arg` if
@@ -774,7 +793,7 @@ fn method_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
         let name = vm.atoms.text(name).to_owned();
         return Err(vm.type_error(&format!("Iterator {name} must be a function.")));
     }
-    if vm.calls_program(&m) {
+    if vm.delegate_needs_frame(it, m, kind) {
         fr.set_index(vm, M_CALLED, 1);
         // As `delegate_by_call`'s frame calls it.
         let mode = Step::CallUncounted;

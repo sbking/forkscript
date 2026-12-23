@@ -3451,10 +3451,7 @@ impl Vm {
             let name = self.atoms.text(name).to_owned();
             return Err(self.type_error(&format!("Iterator {name} must be a function.")));
         }
-        if self.calls_program(&m)
-            || (self.active_handlers != 0
-                && it.as_obj().is_some_and(|g| self.is_async_generator(g)))
-        {
+        if self.delegate_needs_frame(it, m, kind) {
             self.delegate_by_call(m, it, arg)?;
             return Ok(Some(Value::Undef));
         }
@@ -3787,8 +3784,7 @@ impl Vm {
             if !self.callable_through(&m) {
                 return Err(self.type_error("Iterator return must be a function."));
             }
-            if self.calls_program(&m) || (self.active_handlers != 0 && self.is_async_generator(id))
-            {
+            if self.delegate_needs_frame(it, m, REQ_RETURN) {
                 self.delegate_by_call(m, it, None)?;
                 return Ok(Some(Value::Undef));
             }

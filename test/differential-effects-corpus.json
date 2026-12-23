@@ -731,5 +731,15 @@
     "name": "112_abort_shared_generator_after_resume",
     "code": "const run = async wait => {\n  let it\n  const log = []\n  const out = await Fx.handle(async () => {\n    it = (async function* () {\n      try { yield Fx.perform('pick'); await 0; yield 2 }\n      finally { log.push('done') }\n    })()\n    return (await it.next()).value\n  }, { async pick(_, k) {\n    const a = k.resume(1)\n    if (wait) await a\n    const b = it.next()\n    await k.abort()\n    return [await a, (await b).value]\n  } }, { isolate: false })\n  return [out, log]\n}\nreturn [await run(false), await run(true)]",
     "expected": [[[1,2],["done"]],[[1,2],["done"]]]
+  },
+  {
+    "name": "113_handler_inside_async_iteration",
+    "code": "async function* source() {\n  for (let n = 1; n <= 2; n++) {\n    yield await Fx.handle(async () => Fx.perform('value', n), {\n      value(v, k) { return k.resume(v * 10) }\n    })\n  }\n}\nconst out = []\nfor await (const v of source()) out.push(v)\nasync function* delegate() { yield* source() }\nreturn [out, await Array.fromAsync(delegate())]",
+    "expected": [[10,20],[10,20]]
+  },
+  {
+    "name": "114_handler_inside_async_iterator_close",
+    "code": "const log = []\nasync function* source() {\n  try { yield 1 }\n  finally {\n    log.push(await Fx.handle(async () => Fx.perform('close'), {\n      close(_, k) { return k.resume('closed') }\n    }))\n  }\n}\nfor await (const item of source()) { log.push(item); break }\nreturn log",
+    "expected": [1,"closed"]
   }
 ]
