@@ -408,7 +408,7 @@ impl Cloner {
         asyncs: &[(u32, Id)],
         mut made: Option<&mut Vec<(u32, Id)>>,
     ) -> Result<(), Value> {
-        let mut cell_at = vec![false; s.stack.len()];
+        let mut cell_at = vec![0u8; s.stack.len()];
         // Each loop's working state is known before any of the frames' references is relocated. Under `isolate: true`
         // the copy takes it with everything else in the worlds.
         if !self.isolate {
@@ -449,13 +449,16 @@ impl Cloner {
         for (_, w) in &mut s.label_frames {
             w.native = self.obj(vm, w.native)?;
         }
-        let mark = |f: &Frame, start: usize, cell_at: &mut Vec<bool>| {
+        let mark = |f: &Frame, start: usize, end: usize, cell_at: &mut [u8]| {
             if matches!(f.kind, FrameKind::Native(..)) {
+                if let Some(slots) = cell_at.get_mut(start..end) {
+                    slots.fill(2);
+                }
                 return;
             }
             for c in f.func.meta.cell_slots.iter() {
                 if let Some(b) = cell_at.get_mut(start + *c as usize) {
-                    *b = true;
+                    *b = 1;
                 }
             }
         };
@@ -464,20 +467,28 @@ impl Cloner {
                 Layout::Park => 2,
                 Layout::Generator => f.base,
             };
-            mark(f, start, &mut cell_at);
+            mark(
+                f,
+                start,
+                s.above.first().map_or(s.stack.len(), |next| next.base),
+                &mut cell_at,
+            );
             self.frame(vm, f, asyncs, made.as_deref_mut())?;
         }
-        for f in s.above.iter_mut() {
-            mark(f, f.base + 2, &mut cell_at);
+        for i in 0..s.above.len() {
+            let end = s.above.get(i + 1).map_or(s.stack.len(), |next| next.base);
+            let f = &mut s.above[i];
+            mark(f, f.base + 2, end, &mut cell_at);
             self.frame(vm, f, asyncs, made.as_deref_mut())?;
         }
         // The copy and its source now both hold these strings: neither may grow one in place.
         vm.unbuild_slots(&s.stack);
         let cells = vm.cells.len() as u64;
         for (i, slot) in s.stack.iter_mut().enumerate() {
-            if cell_at[i] && slot.0 < cells {
+            if cell_at[i] == 1 && slot.0 < cells {
                 *slot = Slot(self.cell(vm, slot.0 as u32)? as u64);
-            } else if !self.isolate
+            } else if cell_at[i] == 0
+                && !self.isolate
                 && slot
                     .obj()
                     .is_some_and(|id| matches!(vm.heap[id as usize].kind, Kind::Promise(_)))
@@ -555,7 +566,7 @@ impl Cloner {
             Reaction::Program | Reaction::Cross(_) => {
                 return Err(unsupported(vm, "pending async work"));
             }
-            Reaction::Resolve(t) => *t = self.obj(vm, *t)?,
+            Reaction::Resolve(t) | Reaction::Host(t, _) => *t = self.obj(vm, *t)?,
             Reaction::Comb { comb, .. } => *comb = self.obj(vm, *comb)?,
             Reaction::Finally { cleanup, derived } => {
                 *cleanup = self.slot(vm, *cleanup)?;
@@ -1258,8 +1269,10 @@ fn copy(
             .iter()
             .filter_map(|(&old, &new)| {
                 (c.in_set(vm.obj_world(old))
-                    && matches!(&vm.heap[new as usize].kind,
-                Kind::Promise(d) if d.reactions.is_pending()))
+                    && matches!(
+                        &vm.heap[new as usize].kind,
+                        Kind::Promise(_) | Kind::Resolvers { .. }
+                    ))
                 .then_some((old, new))
             })
             .collect();
@@ -1410,6 +1423,28 @@ pub(crate) fn template(vm: &mut Vm, k: Id) -> Result<Id, Value> {
     vm.own_coroutines(n);
     vm.arm_trail(n);
     Ok(n)
+}
+
+/// Host data was imported into a world separate from both the driver’s callers
+/// and the guest. Use the ordinary graph copier so aliases and backing stores
+/// survive, with a new copy for each isolated subscriber.
+pub(crate) fn delivery(vm: &mut Vm, target: Id, value: Value) -> Result<Value, Value> {
+    let Some(id) = value.as_obj() else {
+        return Ok(value);
+    };
+    let source = vm.obj_world(id);
+    if source == 0 {
+        return Ok(value);
+    }
+    let world = vm.obj_world(target);
+    let parent = std::mem::replace(&mut vm.heap.world, world);
+    let mut c = Cloner::new(vm, None, Box::new([source]), true, source);
+    vm.heap.world = parent;
+    let result = c.val(vm, value).and_then(|v| c.finish(vm).map(|_| v));
+    if result.is_err() {
+        c.abandon(vm);
+    }
+    result
 }
 
 #[cfg(test)]

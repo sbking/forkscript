@@ -230,6 +230,8 @@ pub enum Reaction {
     Await(u32),
     /// Settle the target the same way, if it is still pending.
     Resolve(Id),
+    /// Delivery from the one host request shared by all copies of a handled body.
+    Host(Id, bool),
     Comb {
         comb: Id,
         index: u32,

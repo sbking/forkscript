@@ -204,6 +204,14 @@ pub(super) fn begin(
         let Kind::HandlerEnv(e) = &vm.heap[leaf as usize].kind else {
             continue;
         };
+        // A cleanup may still await a call that has already started.
+        if let Some(Pending::Waiting(r)) = e.pending.as_deref()
+            && matches!(r.inner(), Reaction::Host(..))
+            && let Some(p) = source
+        {
+            vm.attach(p, r.inner().clone());
+            continue;
+        }
         let from = match e.pending.as_deref() {
             Some(Pending::Waiting(_)) => source,
             Some(Pending::Ready(_, _, Job::Thenable { thenable, .. })) => thenable.obj(),

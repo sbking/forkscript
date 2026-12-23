@@ -1501,8 +1501,10 @@ fn handle_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
     match input {
         Input::Start => fr.catching(vm, fr.slot(vm, H_BODY), Slot::UNDEF, []),
         Input::Returned(r) | Input::Finished(r) => {
+            // Resolve the public handle while its branch bindings are still in scope.
+            let inner = vm.as_promise(&r.get());
+            let r = inner.map_or(r, |p| Slot::pack(Value::Obj(p)));
             let v = r.get();
-            let inner = vm.as_promise(&v);
             if phase == 0 {
                 body_done(vm, &h);
                 if h.flags & H_CHAINED != 0 {

@@ -975,6 +975,11 @@ pub fn interrupt(vm: &mut Vm) {
 /// Settles a host call's promise with what it ended with.
 #[inline]
 pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
+    let driver = vm.heap[p as usize].proto().is_none();
+    let previous = vm.heap.world;
+    if driver {
+        vm.heap.world = vm.obj_world(p);
+    }
     match s {
         Settlement::Interrupted => interrupt(vm),
         Settlement::Undefined => vm.fulfill(p, Value::Undef),
@@ -1017,6 +1022,27 @@ pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
             }
         }
     }
+    if driver {
+        vm.heap.world = previous;
+        // A private request with no subscribers is an abandoned call.
+        handled(vm, p);
+    }
+}
+
+/// A request in a handler has one durable driver, outside all captured worlds.
+/// Each shot subscribes its own promise, even before the guest first awaits it.
+fn request(vm: &mut Vm) -> (Id, Id) {
+    let target = vm.new_promise();
+    if vm.active_handlers == 0 {
+        return (target, target);
+    }
+    let world = vm.alloc_world(0);
+    let driver = vm.new_promise();
+    vm.tag_obj(driver, world);
+    // The driver is private. Only the guest-facing promise has a prototype.
+    vm.heap[driver as usize].set_proto(None);
+    vm.perform_then(driver, crate::vm::Reaction::Host(target, false));
+    (driver, target)
 }
 
 /// What a host function threw, as the program sees it: a failure keeps its kind and suggestions, and a
@@ -1353,7 +1379,7 @@ fn call_host(
             }
             Err(e) => return Err(e),
         };
-        let p = vm.new_promise();
+        let (p, guest) = request(vm);
         let call = vm.host.next_call();
         let r = Restart {
             promise: p,
@@ -1369,7 +1395,7 @@ fn call_host(
         vm.host
             .queued
             .push(Queued::Call(p, f.clone(), Box::new(r), back));
-        return Ok(Value::Obj(p));
+        return Ok(Value::Obj(guest));
     }
     let Callee::Fn(f) = f else {
         unreachable!("durable functions are concurrent")
@@ -1573,7 +1599,7 @@ fn sync_result(
         }
         Returned::Pending(work) => {
             let site = vm.call_location();
-            let p = vm.new_promise();
+            let (p, guest) = request(vm);
             let (label, owner) = (target.label.clone(), target.owner.clone());
             let future: BoxFuture<'_, Settlement> =
                 Box::pin(async move { Settlement::host(work.await, label, owner, site) });
@@ -1592,7 +1618,7 @@ fn sync_result(
             vm.host
                 .queued
                 .push(Queued::Work(p, future, Box::new(in_flight)));
-            Ok(Value::Obj(p))
+            Ok(Value::Obj(guest))
         }
     }
 }

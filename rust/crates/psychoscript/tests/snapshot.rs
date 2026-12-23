@@ -1245,3 +1245,185 @@ fn a_resumed_run_still_refuses_a_cycle_through_a_host_global() {
         json!("Object assignment result contains a circular value.")
     );
 }
+
+fn gated_read(result: Json) -> (Runtime, Gate) {
+    let gate = Gate::default();
+    let captures = gate.clone();
+    let rt = Runtime::make().globals(move |_| {
+        let reader = captures.clone();
+        let result = result.clone();
+        let release = captures.clone();
+        [
+            (
+                "read",
+                HostFunction::new_async(move |_, _| {
+                    let f = reader.wait();
+                    async move { Ok(HostValue::from_json(&f.await)) }
+                }),
+            ),
+            (
+                "release",
+                HostFunction::new(move |_, _| {
+                    release.open(result.clone());
+                    HostValue::Undefined
+                }),
+            ),
+        ]
+    });
+    (rt, gate)
+}
+
+#[test]
+fn pending_call_survives_a_second_perform_and_clone() {
+    let (rt, gate) = gated_read(json!(10));
+    let value = rt
+        .execute(
+            r#"
+      return await Fx.handle(async () => {
+        const first = async () => {
+          const p = read()
+          const n = Fx.perform('first')
+          return n + await p
+        }
+        return await Promise.all([first(), (async () => Fx.perform('second'))()])
+      }, {
+        first(_, k) { return k.resume(1) },
+        second(_, k) {
+          const a = k.resume(2)
+          const b = k.clone().resume(3)
+          release()
+          return Promise.all([a, b])
+        }
+      }, { isolate: false })
+    "#,
+        )
+        .json()
+        .unwrap();
+    assert_eq!(value, json!([[11, 2], [11, 3]]));
+    assert_eq!(gate.inner.0.lock().unwrap().entered, 1);
+}
+
+#[test]
+fn pending_call_has_one_driver_and_one_result_per_shot() {
+    for isolate in [true, false] {
+        let (rt, gate) = gated_read(json!({"nested":[0]}));
+        let code = r#"
+            return await Fx.handle(async () => {
+              const p = read()
+              const n = Fx.perform('fork')
+              const data = await p
+              data.nested[0] += n
+              const seen = data.nested[0]
+              return [data === await p, seen]
+            }, { fork(_, k) {
+              const a = k.resume(1), b = k.resume(2)
+              release()
+              return Promise.all([a, b])
+            } }, { isolate: ISOLATE })
+        "#
+        .replace("ISOLATE", &isolate.to_string());
+        let value = rt.execute(&code).json().unwrap();
+        assert_eq!(
+            value,
+            json!([[true, 1], [true, if isolate { 2 } else { 3 }]])
+        );
+        assert_eq!(gate.inner.0.lock().unwrap().entered, 1);
+    }
+}
+
+#[test]
+fn pending_call_delivers_to_later_resume_clone_and_portable_copy() {
+    let (rt, gate) = gated_read(json!({"items":[{"n":5}]}));
+    let result = rt.execute(r#"
+      return await Fx.handle(async () => {
+        const p = read()
+        await 0
+        const n = Fx.perform('fork')
+        const data = await p
+        data.items[0].n += n
+        return data.items[0].n
+      }, { async fork(_, k) {
+        let refused = false
+        try { k.toBytes() } catch (e) { refused = e.message.includes('host call still in flight') }
+        const other = k.clone()
+        release()
+        const a = await k.resume(1)
+        const restored = Continuation.fromBytes(k.toBytes())
+        return [refused, a, await k.resume(2), await other.resume(3), await restored.resume(4), await restored.resume(5)]
+      } })
+    "#);
+    assert_eq!(result.json().unwrap(), json!([true, 6, 7, 8, 9, 10]));
+    assert_eq!(gate.inner.0.lock().unwrap().entered, 1);
+}
+
+#[test]
+fn pending_call_rejection_reaches_both_helpers_without_retry() {
+    let gate = Gate::default();
+    let reads = gate.clone();
+    let rt = Runtime::make().globals(move |_| {
+        let read = reads.clone();
+        [(
+            "read",
+            HostFunction::new_async(move |_, _| {
+                read.mark();
+                async { Err(HostError::new("offline").into()) }
+            }),
+        )]
+    });
+    let result = rt.execute(
+        r#"
+      return await Fx.handle(async () => {
+        const p = read().catch(e => e.message.includes('offline'))
+        const v = Fx.perform('fork')
+        return [v, await p]
+      }, { async fork(_, k) { return [await k.resume(1), await k.resume(2)] } })
+    "#,
+    );
+    assert_eq!(result.json().unwrap(), json!([[1, true], [2, true]]));
+    assert_eq!(gate.inner.0.lock().unwrap().entered, 1);
+}
+
+#[test]
+fn pending_call_survives_durable_suspend_in_two_shots_and_during_cleanup() {
+    for abort in [false, true] {
+        let jobs = Jobs::default();
+        let code = r#"
+          const log = []
+          const value = await Fx.handle(async () => {
+            const p = job(1)
+            Fx.guard({ onAbort() { log.push('guard') } })
+            try {
+              const v = Fx.perform('fork')
+              const data = await p
+              data.n += v
+              return data.n
+            } finally { log.push((await p).n) }
+          }, { async fork(_, k) {
+            if (ABORT) { await k.abort(); return 0 }
+            return await Promise.all([k.resume(1), k.resume(2)])
+          } })
+          return [value, log]
+        "#
+        .replace("ABORT", &abort.to_string());
+        let rt = jobs.runtime(false);
+        let (outcome, _) = background(rt.program(&code, &options("fork")), |s| {
+            jobs.result.entered(1);
+            s.suspend(None).unwrap()
+        });
+        let bytes = forkscript::to_bytes(&suspended(outcome).state);
+        jobs.result.open(json!({"n":10}));
+        let resumed = jobs.runtime(false).resume_bytes(&bytes).unwrap();
+        let value = done(resumed.run_resumable().unwrap()).json().unwrap();
+        let expected = if abort {
+            json!([0, [10, "guard"]])
+        } else {
+            json!([[11, 12], [11, 12]])
+        };
+        assert_eq!(value, expected);
+        assert_eq!(
+            *jobs.log.lock().unwrap(),
+            ["start fork:0", "wait fork:0 fork:0", "wait fork:0 fork:0"]
+        );
+        assert!(jobs.cancelled.lock().unwrap().is_empty());
+    }
+}

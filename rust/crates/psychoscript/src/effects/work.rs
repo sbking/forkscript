@@ -164,6 +164,7 @@ pub(super) fn detach(vm: &mut Vm, h: &HandlerData) -> Vec<(u32, Id)> {
         };
         queue = d.prev;
     }
+    let isolate = handler_spec(vm, h.spec).flags & ISOLATE != 0;
     let mut sources = FxHashSet::default();
     let mut asyncs = Vec::new();
     for (leaf, source) in list {
@@ -178,7 +179,13 @@ pub(super) fn detach(vm: &mut Vm, h: &HandlerData) -> Vec<(u32, Id)> {
                 if let Some(id) = r.environment().filter(|id| owned.contains(id))
                     && let Kind::HandlerEnv(e) = &mut vm.heap[id as usize].kind
                 {
-                    e.pending = Some(Box::new(Pending::Waiting(r.clone())));
+                    let mut ctx = r.clone().split_context();
+                    if let Reaction::Host(_, private) = &mut ctx.reaction {
+                        *private |= isolate;
+                    }
+                    e.pending = Some(Box::new(Pending::Waiting(
+                        ctx.reaction.with_context(ctx.sched, ctx.env),
+                    )));
                 } else {
                     live.push(r.clone());
                 }
@@ -327,7 +334,7 @@ pub(super) fn exposed(vm: &mut Vm, hid: Id) {
 /// on it or invoking its resolver selects this shot's private state.
 #[cold]
 pub(crate) fn bound(vm: &Vm, mut id: Id) -> Id {
-    for f in vm.frames.iter().rev() {
+    for f in &vm.frames {
         if f.kind == FrameKind::Native(NativeOp::Effects, HANDLE)
             && f.yield_pc != NO_YIELD
             && let Kind::Handler(h) = &vm.heap[f.yield_pc as usize].kind

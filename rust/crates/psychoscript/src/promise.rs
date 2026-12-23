@@ -740,6 +740,18 @@ impl Vm {
                 self.resumable_run = outer;
                 r.map(|_| false)
             }
+            Reaction::Host(target, isolate) => {
+                let value = match outcome {
+                    Ok(v) | Err(v) => v,
+                };
+                let v = if isolate {
+                    crate::relocate::delivery(self, target, value)?
+                } else {
+                    value
+                };
+                self.settle(target, if outcome.is_ok() { Ok(v) } else { Err(v) });
+                Ok(false)
+            }
             Reaction::Resolve(target) => {
                 self.settle(target, outcome);
                 Ok(false)
@@ -1024,7 +1036,7 @@ impl Vm {
             Kind::AsyncGenerator(a) => a
                 .queue
                 .front()
-                .map_or(Value::Undef, |r| Value::Obj(r.promise)),
+                .map_or(Value::Undef, |r| Value::Obj(work::bound(self, r.promise))),
             _ => Value::Undef,
         }
     }
@@ -1067,6 +1079,20 @@ impl Vm {
             }
             self.reject(p, v);
             return Ok(Value::Obj(p));
+        }
+        if self.active_handlers != 0
+            && let Some(head) = self.generator_request(g).as_obj()
+        {
+            // A sibling can enqueue on a shared iterator. A capture must
+            // include both the producer and the caller to own this request.
+            let producer = self.obj_world(head);
+            let mut owner = self.heap.world;
+            if let Some(worlds) = self.heap.worlds.as_ref() {
+                while owner != 0 && !worlds.within(producer, owner) {
+                    owner = worlds.parent_of(owner);
+                }
+                self.tag_obj(p, owner);
+            }
         }
         let Some(a) = self.async_gen(g) else {
             return Ok(Value::Obj(p));
@@ -1128,12 +1154,17 @@ impl Vm {
         let Some(front) = self.async_gen(g).and_then(|a| a.queue.pop_front()) else {
             return;
         };
+        let p = if self.active_handlers != 0 {
+            work::bound(self, front.promise)
+        } else {
+            front.promise
+        };
         match outcome {
             Ok(v) => {
                 let r = self.iter_result(v, done);
-                self.resolve_promise(front.promise, r);
+                self.resolve_promise(p, r);
             }
-            Err(e) => self.reject(front.promise, e),
+            Err(e) => self.reject(p, e),
         }
     }
 

@@ -901,7 +901,7 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
             }
             Reaction::Await(_) | Reaction::Program => {}
             Reaction::Cross(id) => self.id(*id),
-            Reaction::Resolve(t) => self.id(*t),
+            Reaction::Resolve(t) | Reaction::Host(t, _) => self.id(*t),
             Reaction::Comb { comb, .. } => self.id(*comb),
             Reaction::Finally { cleanup, derived } => {
                 self.slot_val(*cleanup);

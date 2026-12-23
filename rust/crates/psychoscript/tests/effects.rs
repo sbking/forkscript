@@ -4369,3 +4369,85 @@ fn late_handlers_retract_only_their_own_sibling_rejection() {
         }
     }
 }
+
+#[test]
+fn case_pending_work_lifetime() {
+    // Only stress mode collects below the normal first collection threshold.
+    // The effects suite also runs all case_* tests in a stress subprocess.
+    let rt = if std::env::var_os("FORKSCRIPT_GC_STRESS").is_some_and(|v| v == "1") {
+        Runtime::make().limits(forkscript::Limits::default().with_max_live_objects(500))
+    } else {
+        Runtime::make()
+    };
+    support::check(
+        &rt,
+        "abandoned scopes and live cleanups",
+        r#"
+        const log = []
+        function discard() {
+          Fx.handle(() => { new Promise(() => {}).then(() => 0) }, {})
+        }
+        for (let i = 0; i < 200; i++) discard()
+        Fx.handle(() => {
+          new Promise(() => {}).finally(() => log.push('cleanup'))
+          for (let i = 0; i < 1000; i++) ({ i })
+          Fx.perform('stop')
+        }, { stop(_, k) { k.abort() } })
+        return log
+    "#,
+        Ok(json!(["cleanup"])),
+        &[],
+    );
+    support::check(
+        &rt,
+        "discarded resolver pairs",
+        r#"
+        return Fx.handle(() => {
+          for (let i = 0; i < 1000; i++) Promise.withResolvers()
+          return Fx.perform('pick')
+        }, { pick(_, k) { return k.resume(1) } }, { isolate: false })
+    "#,
+        Ok(json!(1)),
+        &[],
+    );
+}
+
+#[test]
+fn case_pending_late_answer_window() {
+    for (prefix, boundary) in [("async", 1), ("", 0)] {
+        for ticks in 0..=3 {
+            for (clause, result) in [
+                ("await k.abort(); return 'clause'", "clause"),
+                ("return 'clause'", "clause"),
+                ("return await k.resume(1)", "end"),
+                ("await k.resume(1); return 'clause'", "clause"),
+            ] {
+                let code = format!(
+                    "const bg=async()=>{{{} Fx.perform('op')}}; return await Fx.handle({prefix}()=>{{bg();return 'end'}},{{async op(_,k){{{clause}}}}})",
+                    "await 0;".repeat(ticks)
+                );
+                case(
+                    &code,
+                    &code,
+                    json!(if ticks <= boundary { result } else { "end" }),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn case_pending_await_before_async_generator_perform() {
+    case(
+        "perform from an async generator after await",
+        r#"
+        return await Fx.handle(async () => {
+          async function* g() { await 0; yield Fx.perform('pick'); yield '!' }
+          let out = ''
+          for await (const x of g()) out += x
+          return out
+        }, { pick(_,k) { return Promise.all([k.resume('A'), k.resume('B')]) } })
+    "#,
+        json!(["A!", "B!"]),
+    );
+}

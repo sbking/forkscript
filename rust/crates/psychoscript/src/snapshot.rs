@@ -1122,6 +1122,7 @@ impl Enc<'_> {
             ]),
             Reaction::Await(c) => json!(["await", c, env]),
             Reaction::Resolve(t) => json!(["resolve", t, env]),
+            Reaction::Host(t, i) => json!(["host", t, i, env]),
             Reaction::Comb { comb, index } => json!(["comb", comb, index, env]),
             Reaction::Finally { cleanup, derived } => {
                 json!(["finally", self.val(&cleanup.get()), derived, env])
@@ -3306,7 +3307,7 @@ impl Dec<'_> {
         let tag = at(j, 0)?.as_str().unwrap_or("");
         let env = match tag {
             "then" => self.opt_id(at(j, 4)?)?,
-            "finally" | "comb" | "restore" | "relabel" => self.opt_id(at(j, 3)?)?,
+            "finally" | "comb" | "restore" | "relabel" | "host" => self.opt_id(at(j, 3)?)?,
             "fromsync" => self.opt_id(at(j, 4)?)?,
             "program" => self.opt_id(at(j, 1)?)?,
             _ => self.opt_id(at(j, 2)?)?,
@@ -3319,6 +3320,7 @@ impl Dec<'_> {
             },
             "await" => Reaction::Await(self.coro_id(at(j, 1)?)?),
             "resolve" => Reaction::Resolve(self.id(at(j, 1)?)?),
+            "host" => Reaction::Host(self.id(at(j, 1)?)?, boolean(at(j, 2)?)?),
             "comb" => Reaction::Comb {
                 comb: self.id(at(j, 1)?)?,
                 index: u32_(at(j, 2)?)?,
@@ -7600,6 +7602,7 @@ impl<'v> ContEnc<'v> {
             ]),
             Reaction::Await(c) => json!(["await", self.coro_ref(*c)?, self.opt_id_ref(env)?]),
             Reaction::Resolve(t) => json!(["resolve", self.id_ref(*t)?, self.opt_id_ref(env)?]),
+            Reaction::Host(t, i) => json!(["host", self.id_ref(*t)?, i, self.opt_id_ref(env)?]),
             Reaction::Comb { comb, index } => {
                 json!(["comb", self.id_ref(*comb)?, index, self.opt_id_ref(env)?])
             }
@@ -7811,11 +7814,25 @@ impl<'v> ContEnc<'v> {
             let proto = self.opt_id_ref(o.proto())?;
             return Ok(json!([proto, o.flags, [], ["p", ["pending"], []]]));
         }
+        // Delivered host data retains a private world even in a portable
+        // continuation, so later isolated resumes can still copy it.
+        if let Some(id) = obj_id
+            && matches!(o.kind, Kind::Promise(_))
+            && o.proto().is_none()
+        {
+            let world = self.vm.obj_world(id);
+            if world != 0 {
+                self.owned_worlds.insert(world);
+            }
+        }
         if let Some(id) = obj_id
             && matches!(&o.kind,Kind::Promise(d) if d.reactions.is_pending())
             && let Kind::Continuation(c) = &self.vm.heap[self.root_k as usize].kind
             && c.worlds.binary_search(&self.vm.obj_world(id)).is_err()
         {
+            if o.proto().is_none() {
+                return Err(self.refuse("has a host call still in flight."));
+            }
             let bound = matches!(&self.vm.heap[c.handler as usize].kind, Kind::Handler(h)
                 if h.aliases.is_some_and(|m| matches!(&self.vm.heap[m as usize].kind,
                     Kind::Map(aliases) if aliases.get(MapKey::Obj(id)).is_some())));
@@ -8268,7 +8285,17 @@ pub(crate) fn serialize_continuation(vm: &Vm, root_k: Id) -> Result<Vec<u8>, Con
                     Kind::Handler(h) => h.async_settling,
                     _ => None,
                 });
-            (op_name, c.trail.as_deref(), [c.async_settling, h_settling])
+            let delivered = matches!(&vm.heap[c.handler as usize].kind,
+                Kind::Handler(h) if h.flags & crate::effects::H_DELIVERED != 0);
+            (
+                op_name,
+                c.trail.as_deref(),
+                if delivered {
+                    [None, None]
+                } else {
+                    [c.async_settling, h_settling]
+                },
+            )
         }
         _ => {
             return Err(ContSerErr::Type(
@@ -8739,7 +8766,7 @@ impl ContDec<'_> {
         let tag = at(j, 0)?.as_str().unwrap_or("");
         let env = match tag {
             "then" => self.opt_id(at(j, 4)?)?,
-            "finally" | "comb" | "restore" | "relabel" => self.opt_id(at(j, 3)?)?,
+            "finally" | "comb" | "restore" | "relabel" | "host" => self.opt_id(at(j, 3)?)?,
             "fromsync" => self.opt_id(at(j, 4)?)?,
             "program" => self.opt_id(at(j, 1)?)?,
             _ => self.opt_id(at(j, 2)?)?,
@@ -8752,6 +8779,7 @@ impl ContDec<'_> {
             },
             "await" => Reaction::Await(self.coro_id(at(j, 1)?)?),
             "resolve" => Reaction::Resolve(self.id(at(j, 1)?)?),
+            "host" => Reaction::Host(self.id(at(j, 1)?)?, boolean(at(j, 2)?)?),
             "comb" => Reaction::Comb {
                 comb: self.id(at(j, 1)?)?,
                 index: u32_(at(j, 2)?)?,
