@@ -1447,6 +1447,9 @@ pub(crate) fn valid_frame(sub: u16, slots: &[Slot], marker: u32, vm: &Vm) -> boo
     if slots.len() < min {
         return false;
     }
+    if sub == ABORT_DRIVER {
+        return abort::valid_driver(vm, slots);
+    }
     if sub == HANDLE {
         let Some(id) = slots[H_HANDLER].get().as_obj() else {
             return false;

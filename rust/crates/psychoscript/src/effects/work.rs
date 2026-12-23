@@ -14,6 +14,17 @@ pub(crate) enum Pending {
 }
 
 impl Pending {
+    fn inner_mut(&mut self) -> Option<&mut Reaction> {
+        let r = match self {
+            Self::Waiting(r) | Self::Ready(_, _, Job::Reaction { reaction: r, .. }) => r,
+            _ => return None,
+        };
+        Some(match r {
+            Reaction::Context(c) => &mut c.reaction,
+            _ => r,
+        })
+    }
+
     pub(crate) fn reaction(&self) -> Option<&Reaction> {
         match self {
             Self::Waiting(r) | Self::Ready(_, _, Job::Reaction { reaction: r, .. }) => Some(r),
@@ -77,7 +88,11 @@ fn update(vm: &mut Vm, leaf: Id, mut env: Option<Id>, value: Option<Value>) {
             && let Kind::Map(m) = &mut vm.heap[index as usize].kind
         {
             if let Some(v) = value {
+                let before = m.live;
                 m.set(MapKey::Obj(leaf), Value::Obj(leaf), v);
+                if m.live != before {
+                    vm.charge_heap(crate::heap::ENTRY_BYTES);
+                }
             } else {
                 m.delete(MapKey::Obj(leaf));
             }
@@ -179,13 +194,7 @@ pub(super) fn detach(vm: &mut Vm, h: &HandlerData) -> Vec<(u32, Id)> {
                 if let Some(id) = r.environment().filter(|id| owned.contains(id))
                     && let Kind::HandlerEnv(e) = &mut vm.heap[id as usize].kind
                 {
-                    let mut ctx = r.clone().split_context();
-                    if let Reaction::Host(_, private) = &mut ctx.reaction {
-                        *private |= isolate;
-                    }
-                    e.pending = Some(Box::new(Pending::Waiting(
-                        ctx.reaction.with_context(ctx.sched, ctx.env),
-                    )));
+                    e.pending = Some(Box::new(Pending::Waiting(r.clone())));
                 } else {
                     live.push(r.clone());
                 }
@@ -206,30 +215,27 @@ pub(super) fn detach(vm: &mut Vm, h: &HandlerData) -> Vec<(u32, Id)> {
                 break;
             }
         }
-        let Kind::HandlerEnv(e) = &vm.heap[leaf as usize].kind else {
+        let Kind::HandlerEnv(e) = &mut vm.heap[leaf as usize].kind else {
             continue;
         };
-        if let Some(Reaction::AwaitGen(g) | Reaction::GenReturn(g)) = e
-            .pending
-            .as_deref()
-            .and_then(Pending::reaction)
-            .map(Reaction::inner)
-        {
-            let id = capture_generator(vm, *g, h);
-            if let Kind::HandlerEnv(e) = &mut vm.heap[leaf as usize].kind
-                && let Some(
-                    Pending::Waiting(r) | Pending::Ready(_, _, Job::Reaction { reaction: r, .. }),
-                ) = e.pending.as_deref_mut()
-            {
-                let r = match r {
-                    Reaction::Context(c) => &mut c.reaction,
-                    r => r,
-                };
-                if let Reaction::AwaitGen(g) | Reaction::GenReturn(g) = r {
+        // The host may already have settled while its delivery is still queued.
+        match e.pending.as_deref_mut().and_then(Pending::inner_mut) {
+            Some(Reaction::Host(_, private)) => {
+                *private |= isolate;
+                continue;
+            }
+            Some(Reaction::AwaitGen(g) | Reaction::GenReturn(g)) => {
+                let g = *g;
+                let id = capture_generator(vm, g, h);
+                if let Kind::HandlerEnv(e) = &mut vm.heap[leaf as usize].kind
+                    && let Some(Reaction::AwaitGen(g) | Reaction::GenReturn(g)) =
+                        e.pending.as_deref_mut().and_then(Pending::inner_mut)
+                {
                     *g = id;
                 }
+                continue;
             }
-            continue;
+            _ => {}
         }
         if let Some(Reaction::Await(c)) = e
             .pending
@@ -348,9 +354,12 @@ pub(super) fn exposed(vm: &mut Vm, hid: Id) {
     }
     let aliases = h.aliases.unwrap_or_else(|| table(vm, h.world));
     if let Kind::Map(m) = &mut vm.heap[aliases as usize].kind {
+        let before = m.live;
         for id in additions {
             m.set(MapKey::Obj(id), Value::Obj(id), Value::Obj(id));
         }
+        let added = m.live - before;
+        vm.charge_heap(added as u64 * crate::heap::ENTRY_BYTES);
     }
     if let Kind::Handler(h) = &mut vm.heap[hid as usize].kind {
         h.aliases = Some(aliases);

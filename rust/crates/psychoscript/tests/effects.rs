@@ -4372,9 +4372,11 @@ fn late_handlers_retract_only_their_own_sibling_rejection() {
 
 #[test]
 fn case_pending_work_lifetime() {
-    // Only stress mode collects below the normal first collection threshold.
-    // The effects suite also runs all case_* tests in a stress subprocess.
-    let rt = if std::env::var_os("FORKSCRIPT_GC_STRESS").is_some_and(|v| v == "1") {
+    // The low cap measures collection during uninterrupted execution. A
+    // restore starts a fresh GC cycle and can interrupt the sweep repeatedly.
+    let rt = if std::env::var_os("FORKSCRIPT_GC_STRESS").is_some_and(|v| v == "1")
+        && !std::env::var_os("FORKSCRIPT_ROUNDTRIP").is_some_and(|v| v == "1")
+    {
         Runtime::make().limits(forkscript::Limits::default().with_max_live_objects(500))
     } else {
         Runtime::make()

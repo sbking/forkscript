@@ -4770,6 +4770,33 @@ fn validate_running_generator(
 
 /// Checks every generator's and async generator's saved frame once the heap is decoded, so a sort frame can check
 /// its receiver's kind.
+// Pending jobs and generator requests are detached from the live queues.
+// Validate their links in both whole-program and portable restores.
+fn valid_pending_work(vm: &Vm, kind: &Kind) -> bool {
+    let promise = |id| matches!(heap_kind(vm, id), Some(Kind::Promise(_)));
+    match kind {
+        Kind::HandlerEnv(e) => {
+            let Some(pending) = e.pending.as_deref() else {
+                // An abort step can hold a single cleanup without a wait.
+                return e.parked.as_deref().is_none_or(|s| s.above.is_empty()
+                    && s.frame.as_ref().is_some_and(|f| f.kind == FrameKind::Normal));
+            };
+            match pending.reaction().map(Reaction::inner) {
+                Some(Reaction::Await(c)) => e.parked.as_deref().is_some_and(|s|
+                    s.frame.as_ref().is_some_and(|f| f.kind == FrameKind::Async(*c))),
+                Some(Reaction::AwaitGen(g) | Reaction::GenReturn(g)) =>
+                    e.parked.is_none() && matches!(heap_kind(vm, *g), Some(Kind::AsyncGenerator(_))),
+                Some(Reaction::Host(p, _)) => e.parked.is_none() && promise(*p),
+                _ => e.parked.is_none(),
+            }
+        }
+        Kind::AsyncGenerator(a) => a.shared.is_none_or(|id|
+            matches!(heap_kind(vm, id), Some(Kind::AsyncGenerator(live)) if live.shared.is_none()))
+            && a.queue.iter().all(|r| promise(r.promise) && promise(r.ticket)),
+        _ => true,
+    }
+}
+
 fn validate_saved_objects<'a>(
     vm: &Vm,
     objects: impl Iterator<Item = &'a Obj>,
@@ -6565,6 +6592,7 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                 }
                 if reached.get_or_insert_with(|| reachable(vm))[id]
                     && (!handler(e.handler)
+                        || !valid_pending_work(vm, &o.kind)
                         || e.parent
                             .is_some_and(|p| !matches!(kind(p), Some(Kind::HandlerEnv(_))))
                         || !env_ok(e))
@@ -6598,6 +6626,12 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                 }
             }
             Kind::AsyncGenerator(a) => {
+                if (a.shared.is_some() || !a.queue.is_empty())
+                    && reached.get_or_insert_with(|| reachable(vm))[id]
+                    && !valid_pending_work(vm, &o.kind)
+                {
+                    return Err(bad("an async generator's requests"));
+                }
                 if let GenState::Suspended(s) | GenState::Running(s) = &a.state {
                     let needs_check = s
                         .frame
@@ -6698,6 +6732,9 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
     while let Some(o) = embedded.pop() {
         if !seen_images.insert(std::ptr::from_ref(o)) {
             continue;
+        }
+        if !valid_pending_work(vm, &o.kind) {
+            return Err(bad("trailed pending work"));
         }
         match &o.kind {
             Kind::Promise(p) => {
@@ -10261,6 +10298,9 @@ pub(crate) fn deserialize_continuation(vm: &mut Vm, sealed: &[u8]) -> Result<Id,
         validate_chains(vm, obj_ids.iter().copied(), None).map_err(|e| fail(e.message))?;
         validate_weak_keys(vm, objects()).map_err(|e| fail(e.message))?;
         validate_saved_objects(vm, objects(), sort, 0).map_err(|e| fail(e.message))?;
+        if !objects().all(|o| valid_pending_work(vm, &o.kind)) {
+            return Err(fail("invalid pending work.".to_owned()));
+        }
         validate_comb_reactions(
             vm,
             obj_ids.iter().map(|&id| &vm.heap[id as usize]),
@@ -10768,6 +10808,40 @@ mod tests {
             .err()
             .expect("invalid pending count");
         assert!(err.message.contains("combinator index"), "{}", err.message);
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn a_detached_await_requires_its_parked_stack() {
+        let rt = crate::Runtime::make();
+        let (session, init) = rt.session(
+            r#"
+            const k = Fx.handle(() => {
+                (async () => { await new Promise(() => {}) })()
+                return Fx.perform('pick')
+            }, { pick(_, k) { return k } })
+            return { run: () => k.resume(1) }
+            "#,
+            &crate::ProgramOptions::new(),
+        );
+        init.json().unwrap();
+        let saved = session.save().unwrap();
+        rt.restore_session(&saved).unwrap();
+        let bad = tampered(&saved, |st, _| {
+            let env = st["heap"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|o| o[3][0] == "he" && o[3][4][0] == "wait" && !o[3][5].is_null())
+                .expect("a parked wait");
+            env[3][5] = J::Null;
+        });
+        let err = rt.restore_session(&bad).err().expect("orphaned wait");
+        assert!(
+            err.message.contains("handler environment"),
+            "{}",
+            err.message
+        );
     }
 
     #[cfg(feature = "compiler")]

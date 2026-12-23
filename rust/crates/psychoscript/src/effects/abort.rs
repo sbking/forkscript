@@ -16,6 +16,31 @@ pub(super) struct Root {
     pub resumed: bool,
 }
 
+pub(super) fn valid_driver(vm: &Vm, slots: &[Slot]) -> bool {
+    let array = |slot: Slot| match slot.obj().and_then(|id| vm.heap.get(id as usize)) {
+        Some(Obj {
+            kind: Kind::Array(items),
+            ..
+        }) => Some(items),
+        _ => None,
+    };
+    let Some(steps) = array(slots[STEPS]) else {
+        return false;
+    };
+    steps.len().is_multiple_of(2)
+        && steps.iter().step_by(2).all(|s| {
+            matches!(
+                s.obj()
+                    .and_then(|id| vm.heap.get(id as usize))
+                    .map(|o| &o.kind),
+                Some(Kind::HandlerEnv(_))
+            )
+        })
+        && array(slots[AB_GUARDS]).is_some()
+        && matches!(slots[ASYNC_ROOT].get(), Value::Bool(_))
+        && matches!(slots[CALLBACK].get(), Value::Bool(_))
+}
+
 #[derive(Default)]
 struct Plan {
     resumed: bool,
@@ -232,7 +257,7 @@ pub(super) fn begin(
             continue;
         };
         // A cleanup may still await a call that has already started.
-        if let Some(Pending::Waiting(r)) = e.pending.as_deref()
+        if let Some(r) = e.pending.as_deref().and_then(Pending::reaction)
             && matches!(r.inner(), Reaction::Host(..))
             && let Some(p) = source
         {
