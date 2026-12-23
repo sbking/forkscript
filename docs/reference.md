@@ -61,9 +61,9 @@ return await Fx.handle(async () => await Promise.all([choose(), 5]), {
 ```
 
 - `k.throw(error)` runs a copy with an exception at the pause. `oneShot: true` allows one resume or throw and prevents cloning. With `isolate: false`, the runs share objects and variables captured by closures. Each run still has its own waits and promise completions.
-- If a background task performs after the handler has already answered, resuming it gives that same answer. The task can finish, and the original caller keeps its result.
+- If a background task performs after the handler has already answered, resuming it gives that same answer. The task can finish, and the original caller keeps its result. If a synchronous body starts background work and returns a pending promise, the handler can return a different promise so an operation clause can supply the answer.
 - An inner handler pauses only its own work. An effect handled farther out also pauses work in the nested handlers. The same boundary applies inside `Fx.runDelimited` and `Fx.explorePromises`. When the whole schedule is inside the handler, each run gets its own remaining jobs and queued arrivals.
-- An outside promise stays shared. If it settles during the clause, a later resume can still use its result. Jobs made ready while paused join behind jobs that were already ready.
+- A promise created outside the handler stays shared. Storing an inside task’s promise in an outside object still lets each run await its own task. If it settles during the clause, a later resume can still use its result. Jobs made ready while paused join behind jobs that were already ready.
 - A host call started before the pause runs once. All runs receive its result or failure, including runs started after delivery. Isolated runs get separate copies of mutable host data. Calls made after resumption run separately. Dropping or aborting the continuation cannot undo a call.
 - `k.toBytes()` saves pending guest work. It refuses a call still in flight or a reference to an unsettled outside promise, even before the first wait. Wait for delivery before saving the continuation, or use `program.suspend()` to save the whole program with a resumable host call.
 

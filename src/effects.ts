@@ -345,8 +345,8 @@ const jobSite = (job: Job): AstNode | undefined => {
 
 /** Parsed specification of a guest algebraic effect handler. */
 export class HandlerSpec {
-  // Under isolate:false a guest can reach the same promise through a shared cell, a
-  // property or a register. Keep that handle stable and fork only its settlement.
+  // A shared object or closure can still hold the original handle for a job
+  // after its settlement moved into a shot. Resolve such handles in this scope.
   declare aliases?: Map<PromiseObj | Resolving, PromiseObj | Resolving>
   constructor(
     readonly clauses: Map<string, Callable>,
@@ -1516,16 +1516,23 @@ export const cloneWorldGraph = (
     const clonedFrames = frames.map((f) => cloneValue(f))
     const clonedExtra = extraRoots === undefined ? [] : extraRoots.map((x) => cloneValue(x))
     drainQueued()
-    if (!isolate && options.capture) {
+    if (options.capture) {
       const spec = memo.get(options.capture) as HandlerSpec
       // A later perform remaps the same handles, without retaining a chain of
       // intermediate settlements from every previous shot.
       const bound = new Set(options.capture.aliases?.values())
       for (const [source, target] of memo) {
-        if (!(source instanceof PromiseObj || source instanceof Resolving) || bound.has(source)) continue
-        const promise = source instanceof PromiseObj ? source : source.promise
-        if (promise.state !== "pending" || !inControl(promise.world)) continue
-        ;(spec.aliases ??= new Map()).set(source, target as PromiseObj | Resolving)
+        // Isolated guest registers already hold the copies. A shared box can
+        // still hold a handle for a settling job. Index only its capability,
+        // never every unresolved promise in the isolated object graph.
+        if (source instanceof Resolving) {
+          if (bound.has(source) || source.promise.state !== "pending" || !inControl(source.promise.world)) continue
+          const aliases = spec.aliases ??= new Map()
+          aliases.set(source, target as Resolving)
+          aliases.set(source.promise, (target as Resolving).promise)
+        } else if (!isolate && source instanceof PromiseObj && source.state === "pending" && !bound.has(source)) {
+          ;(spec.aliases ??= new Map()).set(source, target as PromiseObj)
+        }
       }
     }
     if (pendingCopies) sink.pendingPromises(pendingCopies)
