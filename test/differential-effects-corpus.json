@@ -836,5 +836,20 @@
     "name": "133_pending_shared_shots_perform_after_awaiting_a_helper",
     "code": "return await Fx.handle(async () => {\n  return await Fx.handle(async () => {\n    const p = (async () => { await 0; return 1 })()\n    const x = Fx.perform('choose')\n    const y = await p\n    return [x, y, Fx.perform('add', x)]\n  }, {\n    async choose(_, k) { return [await k.resume(1), await k.resume(2), await k.resume(3)] }\n  }, { isolate: false })\n}, { async add(v, k) { return [await k.resume(v + 10)] } }, { isolate: false })",
     "expected": [[[[[1,1,11],[2,1,12],[3,1,13]]]]]
+  },
+  {
+    "name": "134_pending_work_performs_under_the_handler_around_resume",
+    "code": "const under = (name, body) => Fx.handle(async () => await body(), {\n  async report(v, k) { return [name, await k.resume(v + 10)] }\n}, { isolate: false })\nconst held = await under('capture', () => Fx.handle(async () => {\n  const p = Promise.resolve().then(() => Fx.perform('report', 1))\n  const x = Fx.perform('pause')\n  return [x, await p]\n}, { pause(_, k) { return k } }, { isolate: false }))\nconst first = await under('first', () => held.resume(2))\nconst saved = Continuation.fromBytes(held.toBytes())\nreturn [first, await under('second', () => saved.resume(3))]",
+    "expected": [["first",[2,11]],["second",[3,11]]]
+  },
+  {
+    "name": "135_pending_outer_clause_wraps_later_resumes_after_a_callback",
+    "code": "return await Fx.handle(async () => {\n  return await Fx.handle(async () => {\n    const x = await Promise.resolve().then(() => Fx.perform('a'))\n    return Fx.perform('b', x)\n  }, { async a(_, k) { return [await k.resume(1), await k.resume(2)] } })\n}, { async b(v, k) { return [await k.resume(v + 10)] } }, { isolate: false })",
+    "expected": [[[11,12]]]
+  },
+  {
+    "name": "136_abort_cleanup_performs_after_a_wait_and_returns_the_outer_answer",
+    "code": "const log = []\nconst answer = await Fx.handle(async () => {\n  Fx.handle(async () => {\n    try { Fx.perform('stop') }\n    finally { await 0; Fx.perform('report'); log.push('continued') }\n  }, { stop(_, k) { k.abort() } })\n  return 8\n}, { async report(_, k) { log.push('handled'); return [await k.resume(1)] } })\nreturn [answer, log]",
+    "expected": [[8],["handled","continued"]]
   }
 ]
