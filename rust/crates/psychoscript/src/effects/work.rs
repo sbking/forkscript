@@ -347,6 +347,23 @@ pub(super) fn resume(vm: &mut Vm, h: &HandlerData) -> Result<(), Value> {
     Ok(())
 }
 
+/// A sibling can wake with a marker saved before this resolver was created.
+/// All markers share the spec. This hint only enables a search, so it is
+/// safe for it to stay set across shots that never expose a resolver.
+pub(crate) fn note_resolvers(vm: &mut Vm) {
+    for f in &vm.frames {
+        if f.kind == FrameKind::Native(NativeOp::Effects, HANDLE)
+            && f.yield_pc != NO_YIELD
+            && let Kind::Handler(h) = &vm.heap[f.yield_pc as usize].kind
+        {
+            let id = h.spec;
+            if let Kind::HandlerSpec(spec) = &mut vm.heap[id as usize].kind {
+                spec.flags |= HAS_RESOLVERS;
+            }
+        }
+    }
+}
+
 /// A shared object can still hold the original handle after an enclosing
 /// resume copied the promise. Keep that binding with the computation that
 /// now owns the completion, even if it resumes elsewhere.
@@ -377,7 +394,8 @@ pub(super) fn capture_bindings(vm: &mut Vm, hid: Id, fi: usize) {
     }
     // A resolver may be reachable only through a shared closure. Discover
     // it here without rooting every pair created since the handler started.
-    if h.flags & H_EXPOSED != 0 {
+    if matches!(&vm.heap[h.spec as usize].kind, Kind::HandlerSpec(s) if s.flags & HAS_RESOLVERS != 0)
+    {
         for (id, live) in crate::snapshot::reachable(vm).into_iter().enumerate() {
             if live
                 && let Kind::Resolvers {

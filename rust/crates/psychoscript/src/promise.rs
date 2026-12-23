@@ -486,18 +486,7 @@ impl Vm {
 
     pub fn create_resolvers(&mut self, p: Id) -> (Value, Value) {
         if self.active_handlers != 0 {
-            for f in &self.frames {
-                if f.kind
-                    == crate::vm::FrameKind::Native(
-                        crate::native::NativeOp::Effects,
-                        crate::effects::HANDLE,
-                    )
-                    && f.yield_pc != crate::vm::NO_YIELD
-                    && let Kind::Handler(h) = &mut self.heap[f.yield_pc as usize].kind
-                {
-                    h.flags |= crate::effects::H_EXPOSED;
-                }
-            }
+            work::note_resolvers(self);
         }
         let proto = self.realm.object_proto;
         let state = self.alloc(Obj::new(

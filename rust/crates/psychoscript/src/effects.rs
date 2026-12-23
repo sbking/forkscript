@@ -75,6 +75,8 @@ pub const ONE_SHOT: u8 = 4;
 pub const OPS_OFF: u8 = 8;
 /// The body is an async function, whose promise the `return` and `throw` clauses apply to once it settles.
 pub const ASYNC: u8 = 16;
+/// `HandlerSpec::flags` only. A resolver may have escaped into shared guest data.
+const HAS_RESOLVERS: u8 = 32;
 /// `Cont::flags`: this continuation has been aborted by `k.abort()` and can no longer be resumed or cloned.
 pub const ABORTED: u8 = 32;
 /// `Cont::flags`: captured after an `await` or inside a `.then`/`.finally`/thenable callback; resuming clones the
@@ -86,12 +88,11 @@ pub const PERFORMED_TUPLE: u8 = 128;
 /// Maximum argument count accepted by SDK arity padding (matches `u16::MAX`).
 const MAX_SDK_ARITY: usize = u16::MAX as usize;
 
-/// `HandlerData::flags` (per-activation flags, distinct from immutable `HandlerSpec::flags`).
+/// `HandlerData::flags` (per-activation flags, distinct from shared `HandlerSpec::flags`).
 pub const H_FROM_ASYNC_WAKE: u8 = 1;
 pub const H_CHAINED: u8 = 2;
 pub const H_OPS_OFF: u8 = 4;
 pub(crate) const H_DELIVERED: u8 = 8;
-pub(crate) const H_EXPOSED: u8 = 16;
 
 /// `ResourceGuard::flags`.
 pub const GUARD_ONE_SHOT: u8 = 1;
@@ -251,7 +252,7 @@ impl HandlerSpec {
     }
 }
 
-/// One live handler activation on the stack, pairing an immutable `HandlerSpec` with its worlds, saved delimited
+/// One live handler activation on the stack, pairing a shared `HandlerSpec` with its worlds, saved delimited
 /// scheduler, and async settlement target.
 #[derive(Clone, Default)]
 pub struct HandlerData {
@@ -1376,7 +1377,7 @@ pub(crate) fn restore_handler_env_on_wake(
         let mut data = item;
         let world = data.world;
         data.parent = vm.heap.world;
-        data.flags = (data.flags & (H_OPS_OFF | H_EXPOSED)) | H_FROM_ASYNC_WAKE;
+        data.flags = (data.flags & H_OPS_OFF) | H_FROM_ASYNC_WAKE;
         let hid = vm.alloc(Obj::new(None, Kind::Handler(Box::new(data))));
         vm.tag_obj(hid, world);
         push_marker(vm, hid);
