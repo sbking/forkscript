@@ -1,0 +1,342 @@
+//! A registration belongs to the handler that installed it, even on a promise
+//! from outside the handler. Each enclosing marker indexes the leaf environment
+//! in insertion order. The index is a private heap map, so an unreachable scope
+//! and its outstanding waits can be collected together.
+use super::*;
+use crate::vm::{Job, Reaction};
+use rustc_hash::FxHashSet;
+
+#[derive(Clone)]
+pub(crate) enum Pending {
+    Waiting(Reaction),
+    Ready(Option<Id>, usize, Job),
+    Task(Id, Id),
+}
+
+impl Pending {
+    pub(crate) fn reaction(&self) -> Option<&Reaction> {
+        match self {
+            Self::Waiting(r) | Self::Ready(_, _, Job::Reaction { reaction: r, .. }) => Some(r),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn environment(job: &Job) -> Option<Id> {
+    match job {
+        Job::Reaction { reaction, .. } => reaction.environment(),
+        Job::Thenable { env, .. } => *env,
+    }
+}
+
+fn table(vm: &mut Vm, world: u32) -> Id {
+    let id = vm.alloc(Obj::new(None, Kind::Map(Box::default())));
+    vm.tag_obj(id, world);
+    id
+}
+
+pub(super) fn ensure_scope(vm: &mut Vm, hid: Id) {
+    let h = handler_data(vm, hid);
+    if h.work.is_some() {
+        return;
+    }
+    let index = table(vm, h.world);
+    let outer = h.async_settling.unwrap_or_else(|| {
+        let prev = std::mem::replace(&mut vm.heap.world, h.parent);
+        let p = vm.new_promise();
+        vm.heap.world = prev;
+        p
+    });
+    if let Kind::Handler(h) = &mut vm.heap[hid as usize].kind {
+        h.work = Some(index);
+        h.async_settling = Some(outer);
+    }
+}
+
+pub(crate) fn register(vm: &mut Vm, leaf: Id, source: Option<Id>) {
+    update(
+        vm,
+        leaf,
+        Some(leaf),
+        Some(source.map_or(Value::Undef, Value::Obj)),
+    );
+}
+
+pub(crate) fn remove(vm: &mut Vm, leaf: Id) {
+    update(vm, leaf, Some(leaf), None);
+}
+
+fn update(vm: &mut Vm, leaf: Id, mut env: Option<Id>, value: Option<Value>) {
+    while let Some(id) = env {
+        let Kind::HandlerEnv(e) = &vm.heap[id as usize].kind else {
+            break;
+        };
+        env = e.parent;
+        if let Kind::Handler(h) = &vm.heap[e.handler as usize].kind
+            && let Some(index) = h.work
+            && let Kind::Map(m) = &mut vm.heap[index as usize].kind
+        {
+            if let Some(v) = value {
+                m.set(MapKey::Obj(leaf), Value::Obj(leaf), v);
+            } else {
+                m.delete(MapKey::Obj(leaf));
+            }
+        }
+    }
+}
+
+fn entries(vm: &Vm, index: Id) -> Vec<(Id, Option<Id>)> {
+    match &vm.heap[index as usize].kind {
+        Kind::Map(m) => m
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_obj()?, v.as_obj())))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn task_env(vm: &Vm, task: Slot) -> Option<Id> {
+    let Kind::Array(a) = &vm.heap[task.obj()? as usize].kind else {
+        return None;
+    };
+    a.get(2)?.obj()
+}
+
+fn queue(vm: &mut Vm, sched: Option<Id>) -> &mut VecDeque<Job> {
+    if let Some(id) = sched
+        && let Kind::DelimitedScheduler(d) = &mut vm.heap[id as usize].kind
+    {
+        return &mut d.queue;
+    }
+    &mut vm.jobs
+}
+
+fn detach_queue(vm: &mut Vm, sched: Option<Id>, owned: &FxHashSet<Id>) {
+    let mut jobs = std::mem::take(queue(vm, sched));
+    let mut position = 0;
+    jobs.retain_mut(|job| {
+        let Some(id) = environment(job).filter(|id| owned.contains(id)) else {
+            return true;
+        };
+        if let Kind::HandlerEnv(e) = &mut vm.heap[id as usize].kind {
+            e.pending = Some(Box::new(Pending::Ready(sched, position, job.clone())));
+            position += 1;
+        }
+        false
+    });
+    *queue(vm, sched) = jobs;
+    if let Some(sched) = sched {
+        let key = vm.atoms.intern_static("tasks");
+        if let Some(id) = vm.get_obj(sched, key).as_obj()
+            && let Kind::Array(a) = &mut vm.heap[id as usize].kind
+        {
+            let mut tasks = std::mem::take(a);
+            tasks.retain(|&task| {
+                let Some(env) = task_env(vm, task).filter(|id| owned.contains(id)) else {
+                    return true;
+                };
+                if let Kind::HandlerEnv(e) = &mut vm.heap[env as usize].kind {
+                    e.pending = Some(Box::new(Pending::Task(id, task.obj().unwrap())));
+                }
+                false
+            });
+            if let Kind::Array(a) = &mut vm.heap[id as usize].kind {
+                *a = tasks;
+            }
+        }
+    }
+}
+
+/// Partition each source once, regardless of the number of waiters on it.
+pub(super) fn detach(vm: &mut Vm, h: &HandlerData) -> Vec<(u32, Id)> {
+    let Some(index) = h.work else { return vec![] };
+    let list = entries(vm, index);
+    if list.is_empty() {
+        return vec![];
+    }
+    let owned: FxHashSet<_> = list.iter().map(|&(id, _)| id).collect();
+    detach_queue(vm, None, &owned);
+    let mut queue = vm.delimited;
+    while let Some(id) = queue {
+        detach_queue(vm, queue, &owned);
+        let Kind::DelimitedScheduler(d) = &vm.heap[id as usize].kind else {
+            break;
+        };
+        queue = d.prev;
+    }
+    let mut sources = FxHashSet::default();
+    let mut asyncs = Vec::new();
+    for (leaf, source) in list {
+        if let Some(p) = source
+            && sources.insert(p)
+            && let Kind::Promise(d) = &mut vm.heap[p as usize].kind
+            && d.reactions.has_reactions()
+        {
+            let old = std::mem::replace(&mut d.reactions, PromiseState::PendingNone);
+            let mut live = PromiseState::PendingNone;
+            for r in old.iter() {
+                if let Some(id) = r.environment().filter(|id| owned.contains(id))
+                    && let Kind::HandlerEnv(e) = &mut vm.heap[id as usize].kind
+                {
+                    e.pending = Some(Box::new(Pending::Waiting(r.clone())));
+                } else {
+                    live.push(r.clone());
+                }
+            }
+            if let Kind::Promise(d) = &mut vm.heap[p as usize].kind {
+                d.reactions = live;
+            }
+        }
+        let mut cur = Some(leaf);
+        while let Some(id) = cur {
+            let Kind::HandlerEnv(e) = &mut vm.heap[id as usize].kind else {
+                break;
+            };
+            cur = e.parent;
+            if e.world == h.world {
+                e.parent = None;
+                update(vm, leaf, cur, None);
+                break;
+            }
+        }
+        let Kind::HandlerEnv(e) = &vm.heap[leaf as usize].kind else {
+            continue;
+        };
+        if let Some(Reaction::Await(c)) = e
+            .pending
+            .as_deref()
+            .and_then(Pending::reaction)
+            .map(Reaction::inner)
+        {
+            let c = *c;
+            if let Some(p) = vm.coroutines[c as usize].promise
+                && let Some((saved, _)) = vm.take_coroutine(c)
+            {
+                vm.unbuild_slots(&saved.stack);
+                asyncs.push((c, p));
+                if let Kind::HandlerEnv(e) = &mut vm.heap[leaf as usize].kind {
+                    e.parked = Some(saved);
+                }
+            }
+        }
+    }
+    asyncs
+}
+
+pub(super) fn resume(vm: &mut Vm, h: &HandlerData) {
+    let Some(index) = h.work else { return };
+    let mut ready = Vec::new();
+    let mut waiting = Vec::new();
+    for (leaf, source) in entries(vm, index) {
+        let Kind::HandlerEnv(e) = &mut vm.heap[leaf as usize].kind else {
+            continue;
+        };
+        let Some(pending) = e.pending.take() else {
+            continue;
+        };
+        if let Some(saved) = e.parked.take()
+            && let Some(Reaction::Await(c)) = pending.reaction().map(Reaction::inner)
+        {
+            let co = &mut vm.coroutines[*c as usize];
+            co.saved = Some(saved);
+            co.handler_env = Some(leaf);
+        }
+        if vm.active_handlers != 0 {
+            let parent = capture_handler_env(vm, vm.frames.len());
+            let mut cur = Some(leaf);
+            while let Some(id) = cur {
+                let Kind::HandlerEnv(e) = &mut vm.heap[id as usize].kind else {
+                    break;
+                };
+                cur = e.parent;
+                if e.world == h.world {
+                    e.parent = parent;
+                    update(
+                        vm,
+                        leaf,
+                        parent,
+                        Some(source.map_or(Value::Undef, Value::Obj)),
+                    );
+                    break;
+                }
+            }
+        }
+        match *pending {
+            Pending::Waiting(r) => {
+                if let Some(p) = source {
+                    waiting.push((p, r));
+                }
+            }
+            Pending::Ready(sched, pos, job) => ready.push((pos, sched, job)),
+            Pending::Task(tasks, task) => {
+                if let Kind::Array(a) = &mut vm.heap[tasks as usize].kind {
+                    a.push(Slot::pack(Value::Obj(task)));
+                }
+            }
+        }
+    }
+    ready.sort_by_key(|j| j.0);
+    for (_, sched, job) in ready {
+        vm.enqueue_job(job, sched);
+    }
+    for (p, r) in waiting {
+        vm.attach(p, r);
+    }
+}
+
+/// Functions handed to guest code may survive only in a shared closure or
+/// object. Find live resolver pairs at capture, without rooting every pair
+/// created since the handler started.
+pub(super) fn exposed(vm: &mut Vm, hid: Id) {
+    let h = handler_data(vm, hid);
+    if h.flags & H_EXPOSED == 0 {
+        return;
+    }
+    let reachable = crate::snapshot::reachable(vm);
+    let mut additions = Vec::new();
+    for (id, live) in reachable.into_iter().enumerate() {
+        if live
+            && let Kind::Resolvers {
+                promise,
+                done: false,
+            } = vm.heap[id].kind
+            && vm
+                .heap
+                .worlds
+                .as_ref()
+                .is_some_and(|w| w.within(vm.obj_world(promise), h.world))
+        {
+            additions.extend([id as Id, promise]);
+        }
+    }
+    if additions.is_empty() {
+        return;
+    }
+    let aliases = h.aliases.unwrap_or_else(|| table(vm, h.world));
+    if let Kind::Map(m) = &mut vm.heap[aliases as usize].kind {
+        for id in additions {
+            m.set(MapKey::Obj(id), Value::Obj(id), Value::Obj(id));
+        }
+    }
+    if let Kind::Handler(h) = &mut vm.heap[hid as usize].kind {
+        h.aliases = Some(aliases);
+    }
+}
+
+/// A handle reached through shared guest data keeps its identity, but waiting
+/// on it or invoking its resolver selects this shot's private state.
+#[cold]
+pub(crate) fn bound(vm: &Vm, mut id: Id) -> Id {
+    for f in vm.frames.iter().rev() {
+        if f.kind == FrameKind::Native(NativeOp::Effects, HANDLE)
+            && f.yield_pc != NO_YIELD
+            && let Kind::Handler(h) = &vm.heap[f.yield_pc as usize].kind
+            && let Some(a) = h.aliases
+            && let Kind::Map(m) = &vm.heap[a as usize].kind
+            && let Some(Value::Obj(target)) = m.get(MapKey::Obj(id))
+        {
+            id = target;
+        }
+    }
+    id
+}

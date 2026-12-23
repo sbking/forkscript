@@ -28,6 +28,8 @@
 //!   `DelimitedScheduler` (`Fx.runDelimited`, `Fx.explorePromises`), the native 3-level progressive SDK
 //!   (`Fx.define`, `Fx.intercept`/`handler`/`collector`, `Fx.use`/`provide`/`stack`/`run`), and `HostEffect` bridges.
 
+pub(crate) mod work;
+
 use std::collections::VecDeque;
 
 use rustc_hash::FxHashMap;
@@ -84,6 +86,8 @@ const MAX_SDK_ARITY: usize = u16::MAX as usize;
 pub const H_FROM_ASYNC_WAKE: u8 = 1;
 pub const H_CHAINED: u8 = 2;
 pub const H_OPS_OFF: u8 = 4;
+pub(crate) const H_DELIVERED: u8 = 8;
+pub(crate) const H_EXPOSED: u8 = 16;
 
 /// `ResourceGuard::flags`.
 pub const GUARD_ONE_SHOT: u8 = 1;
@@ -253,21 +257,22 @@ pub struct HandlerData {
     pub parent: u32,
     pub saved_delimited: Option<Id>,
     pub async_settling: Option<Id>,
-    pub async_inner: Option<Id>,
+    /// Leaf environments in current registration order, with their promise sources.
+    pub work: Option<Id>,
+    /// Shared handles mapped to this shot's promise and resolver state.
+    pub aliases: Option<Id>,
     pub flags: u8,
 }
 
-/// Immutable linked chain of enclosing handlers captured at an `await`, `.then()`, `.finally()`, or thenable boundary
-/// so async continuations keep their dynamic handler scope when they wake.
+/// Each registration has its own chain. While detached, the leaf owns the job
+/// and parked stack. A live await keeps its stack in the coroutine table.
 #[derive(Clone, Default)]
 pub struct HandlerEnv {
-    pub spec: Id,
+    pub handler: Id,
     pub world: u32,
     pub parent: Option<Id>,
-    pub async_settling: Option<Id>,
-    pub async_inner: Option<Id>,
-    /// Preserves shallow handler `H_OPS_OFF` across async wakes so resumed shallow handlers stay disabled.
-    pub ops_off: bool,
+    pub pending: Option<Box<work::Pending>>,
+    pub parked: Option<Box<SavedFrame>>,
 }
 
 /// First-class delimited microtask scheduler (`Fx.runDelimited` / `Fx.explorePromises`).
@@ -1258,7 +1263,8 @@ fn enter_handle_spec(
         parent,
         saved_delimited,
         async_settling,
-        async_inner: None,
+        work: None,
+        aliases: None,
         flags: 0,
     };
     let hid = vm.alloc(Obj::new(None, Kind::Handler(Box::new(data))));
@@ -1299,67 +1305,48 @@ pub(crate) fn handler_spec(vm: &Vm, sid: Id) -> HandlerSpec {
 
 /// Captures the enclosing active `HANDLE` frames in `vm.frames[0..end_exclusive]` as an immutable `HandlerEnv` chain
 /// so async continuations (`await`, `.then`, `.finally`, thenables) keep their dynamic handler scope when they wake.
-pub(crate) fn capture_handler_env(
-    vm: &mut Vm,
-    end_exclusive: usize,
-    inner_promise: Option<Id>,
-) -> Option<Id> {
+pub(crate) fn capture_handler_env(vm: &mut Vm, end_exclusive: usize) -> Option<Id> {
     if vm.active_handlers == 0 {
         return None;
     }
-    vm.heap.worlds.as_ref()?;
-    let end = end_exclusive.min(vm.frames.len());
-    let mut active: Vec<HandlerData> = Vec::new();
-    for f in &vm.frames[..end] {
-        if f.kind == FrameKind::Native(NativeOp::Effects, HANDLE) && f.yield_pc != NO_YIELD {
-            active.push(handler_data(vm, f.yield_pc));
-        }
-    }
-    if active.is_empty() {
-        return None;
-    }
-    let mut env: Option<Id> = None;
+    let mut parent = None;
     let saved_world = vm.heap.world;
-    for h in active {
-        vm.heap.world = h.world;
-        let eid = vm.alloc(Obj::new(
+    for i in 0..end_exclusive.min(vm.frames.len()) {
+        let f = &vm.frames[i];
+        if f.kind != FrameKind::Native(NativeOp::Effects, HANDLE) || f.yield_pc == NO_YIELD {
+            continue;
+        }
+        let handler = f.yield_pc;
+        work::ensure_scope(vm, handler);
+        let world = handler_data(vm, handler).world;
+        vm.heap.world = world;
+        parent = Some(vm.alloc(Obj::new(
             None,
             Kind::HandlerEnv(Box::new(HandlerEnv {
-                spec: h.spec,
-                world: h.world,
-                parent: env,
-                async_settling: h.async_settling,
-                async_inner: h.async_inner.or(inner_promise),
-                ops_off: h.flags & H_OPS_OFF != 0,
+                handler,
+                world,
+                parent,
+                ..Default::default()
             })),
-        ));
-        env = Some(eid);
+        )));
     }
     vm.heap.world = saved_world;
-    env
+    parent
 }
 
-/// Re-installs `HandlerEnv` marker frames onto `vm.frames` when an async job wakes up. Returns rollback state
-/// `(pushed_count, orig_world, orig_delimited)` if at least one marker frame was pushed (when `as_base` is true, the
-/// outermost pushed marker becomes `is_base = true`).
+/// Reinstall the registering scope, independent of the promise the job settles.
 pub(crate) fn restore_handler_env_on_wake(
     vm: &mut Vm,
     env_id: Id,
-    override_settling: Option<Id>,
     as_base: bool,
 ) -> Option<(usize, u32, Option<Id>)> {
-    let mut chain: Vec<HandlerEnv> = Vec::new();
+    let mut chain = Vec::new();
     let mut cur = Some(env_id);
-    let mut guard = 0usize;
     while let Some(id) = cur {
-        guard += 1;
-        if guard > 4096 {
-            break;
-        }
         let Some(Kind::HandlerEnv(e)) = vm.heap.get(id as usize).map(|o| &o.kind) else {
             break;
         };
-        chain.push((**e).clone());
+        chain.push(handler_data(vm, e.handler));
         cur = e.parent;
     }
     chain.reverse();
@@ -1373,29 +1360,18 @@ pub(crate) fn restore_handler_env_on_wake(
                 && f.yield_pc != NO_YIELD
                 && matches!(
                     vm.heap.get(f.yield_pc as usize).map(|o| &o.kind),
-                    Some(Kind::Handler(h)) if h.spec == item.spec
+                    Some(Kind::Handler(h)) if h.world == item.world
                 )
         });
         if already_active {
             continue;
         }
-        let prev_world = vm.heap.world;
-        let saved_delimited = vm.delimited;
-        let data = HandlerData {
-            spec: item.spec,
-            world: item.world,
-            parent: prev_world,
-            saved_delimited,
-            async_settling: override_settling.or(item.async_settling),
-            async_inner: if override_settling.is_some() {
-                None
-            } else {
-                item.async_inner
-            },
-            flags: H_FROM_ASYNC_WAKE | if item.ops_off { H_OPS_OFF } else { 0 },
-        };
+        let mut data = item;
+        let world = data.world;
+        data.parent = vm.heap.world;
+        data.flags = (data.flags & (H_OPS_OFF | H_EXPOSED)) | H_FROM_ASYNC_WAKE;
         let hid = vm.alloc(Obj::new(None, Kind::Handler(Box::new(data))));
-        vm.tag_obj(hid, item.world);
+        vm.tag_obj(hid, world);
         push_marker(vm, hid);
         vm.entered = false;
         if pushed == 0
@@ -1405,7 +1381,7 @@ pub(crate) fn restore_handler_env_on_wake(
             f.is_base = true;
         }
         pushed += 1;
-        vm.heap.world = item.world;
+        vm.heap.world = world;
     }
     (pushed > 0).then_some((pushed, orig_world, orig_delimited))
 }
@@ -1502,104 +1478,98 @@ pub(crate) fn step(vm: &mut Vm, sub: u16, fr: Slots, input: Input) -> Result<Ste
 }
 
 fn handle_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value> {
+    let Some(hid) = fr.get(vm, H_HANDLER).as_obj() else {
+        return Ok(Step::Done(Value::Undef));
+    };
+    let h = handler_data(vm, hid);
+    let phase = fr.index(vm, H_PHASE);
     match input {
-        Input::Start => {
-            let body = fr.slot(vm, H_BODY);
-            fr.catching(vm, body, Slot::UNDEF, [])
-        }
-        Input::Returned(r) => {
-            let phase = fr.index(vm, H_PHASE);
-            if phase == 3 {
-                // `spec.throw` ran inside an async-wake handler; settle the outer promise.
-                if let Value::Obj(hid) = fr.get(vm, H_HANDLER) {
-                    let h = handler_data(vm, hid);
-                    if let Some(outer) = h.async_settling.or(h.async_inner) {
-                        vm.resolve_promise(outer, r.get());
+        Input::Start => fr.catching(vm, fr.slot(vm, H_BODY), Slot::UNDEF, []),
+        Input::Returned(r) | Input::Finished(r) => {
+            let v = r.get();
+            let inner = vm.as_promise(&v);
+            if phase == 0 {
+                body_done(vm, &h);
+                if h.flags & H_CHAINED != 0 {
+                    return Ok(Step::Done(h.async_settling.map_or(v, Value::Obj)));
+                }
+                if h.flags & H_FROM_ASYNC_WAKE != 0 {
+                    return Ok(Step::Done(Value::Undef));
+                }
+            }
+            let spec = handler_spec(vm, h.spec);
+            let asynchronous = spec.flags & ASYNC != 0 && phase == 0;
+            if phase == 0 && (!asynchronous || inner.is_none()) && vm.is_callable(&spec.ret) {
+                fr.set_index(vm, H_PHASE, 1);
+                return fr.catching(vm, Slot::pack(spec.ret), Slot::UNDEF, [r]);
+            }
+            let Some(outer) = h.async_settling else {
+                return Ok(Step::Done(v));
+            };
+            let Some(inner) = inner else {
+                vm.fulfill(outer, v);
+                return Ok(Step::Done(v));
+            };
+            if !asynchronous && !vm.is_pending(inner) {
+                // A synchronous body returning a settled promise keeps its identity.
+                if let Kind::Promise(p) = &vm.heap[inner as usize].kind {
+                    match p.reactions {
+                        PromiseState::Fulfilled(s) => vm.fulfill(outer, s.get()),
+                        PromiseState::Rejected(s) => {
+                            vm.reject(outer, s.get());
+                            crate::host::handled(vm, outer);
+                        }
+                        _ => {}
                     }
                 }
-                return Ok(Step::Done(Value::Undef));
+                return Ok(Step::Done(v));
             }
-            if phase != 0 {
-                return Ok(Step::Done(r.get()));
-            }
-            let Value::Obj(hid) = fr.get(vm, H_HANDLER) else {
-                return Ok(Step::Done(r.get()));
-            };
-            let h = handler_data(vm, hid);
-            let spec = handler_spec(vm, h.spec);
-            body_done(vm, &h);
-            // A chained async shot: its cloned promise chain settles `shot_outer`; hand it back to the clause.
-            if h.flags & H_CHAINED != 0 {
-                return Ok(Step::Done(h.async_settling.map_or(r.get(), Value::Obj)));
-            }
-            // Woken async marker: the inner async frame or Settle frame already settled its promise.
-            if h.flags & H_FROM_ASYNC_WAKE != 0 {
-                return Ok(Step::Done(Value::Undef));
-            }
-            let v = r.get();
-            let has_ret = vm.is_callable(&spec.ret);
-            if let Some(outer) = h.async_settling
-                && let Some(inner) = vm.as_promise(&v)
-            {
-                if has_ret || vm.is_callable(&spec.throw) {
-                    vm.perform_callback(
-                        inner,
-                        crate::vm::Reaction::Then {
-                            on_ful: Slot::pack(spec.ret),
-                            on_rej: Slot::pack(spec.throw),
-                            derived: outer,
-                        },
-                    );
+            // The bridge belongs to the handled computation. Its transformation
+            // callback, if any, runs in the enclosing scope.
+            work::ensure_scope(vm, hid);
+            let parent = capture_handler_env(vm, vm.frames.len());
+            let env = vm.alloc(Obj::new(
+                None,
+                Kind::HandlerEnv(Box::new(HandlerEnv {
+                    world: h.world,
+                    handler: hid,
+                    parent,
+                    ..Default::default()
+                })),
+            ));
+            vm.tag_obj(env, h.world);
+            let reaction =
+                if asynchronous && (vm.is_callable(&spec.ret) || vm.is_callable(&spec.throw)) {
+                    crate::vm::Reaction::Then {
+                        on_ful: Slot::pack(spec.ret),
+                        on_rej: Slot::pack(spec.throw),
+                        derived: outer,
+                    }
                 } else {
-                    vm.perform_then(inner, crate::vm::Reaction::Resolve(outer));
-                }
-                return Ok(Step::Done(Value::Obj(outer)));
-            }
-            if has_ret {
-                fr.set_index(vm, H_PHASE, 1);
-                return fr.call_slots(vm, Slot::pack(spec.ret), Slot::UNDEF, [r]);
-            }
-            Ok(Step::Done(v))
+                    crate::vm::Reaction::Resolve(outer)
+                };
+            vm.register_reaction(inner, reaction, Some(env));
+            Ok(Step::Done(Value::Obj(outer)))
         }
         Input::Threw(e) => {
-            let phase = fr.index(vm, H_PHASE);
-            if phase == 3 {
-                if let Value::Obj(hid) = fr.get(vm, H_HANDLER) {
-                    let h = handler_data(vm, hid);
-                    if let Some(outer) = h.async_settling.or(h.async_inner) {
-                        vm.reject(outer, e);
-                    }
-                }
-                return Ok(Step::Done(Value::Undef));
-            }
-            let Value::Obj(hid) = fr.get(vm, H_HANDLER) else {
-                return Err(e);
-            };
-            if phase != 0 {
-                return Err(e);
-            }
-            let h = handler_data(vm, hid);
-            let spec = handler_spec(vm, h.spec);
-            body_done(vm, &h);
-            if vm.is_callable(&spec.throw) {
-                vm.receive_host_failure(&e);
-                if h.flags & H_FROM_ASYNC_WAKE != 0 && h.async_settling.or(h.async_inner).is_some()
-                {
-                    fr.set_index(vm, H_PHASE, 3);
+            if phase == 0 {
+                body_done(vm, &h);
+                let spec = handler_spec(vm, h.spec);
+                if vm.is_callable(&spec.throw) {
+                    vm.receive_host_failure(&e);
+                    fr.set_index(vm, H_PHASE, 2);
                     return fr.catching(vm, Slot::pack(spec.throw), Slot::UNDEF, [Slot::pack(e)]);
                 }
-                fr.set_index(vm, H_PHASE, 2);
-                return fr.call_slots(vm, Slot::pack(spec.throw), Slot::UNDEF, [Slot::pack(e)]);
             }
-            if h.flags & H_FROM_ASYNC_WAKE != 0
-                && let Some(outer) = h.async_settling.or(h.async_inner)
-            {
+            if let Some(outer) = h.async_settling {
                 vm.reject(outer, e);
-                return Ok(Step::Done(Value::Undef));
+                if h.flags & H_FROM_ASYNC_WAKE != 0 {
+                    return Ok(Step::Done(Value::Undef));
+                }
+                crate::host::handled(vm, outer);
             }
             Err(e)
         }
-        Input::Finished(r) => Ok(Step::Done(r.get())),
     }
 }
 
@@ -2017,7 +1987,11 @@ fn enqueue_task(vm: &mut Vm, _: Value, args: &[Value], _: Id) -> Res {
     {
         let key = vm.atoms.intern_static("tasks");
         if let Some(id) = vm.get(&Value::Obj(sched), key)?.as_obj() {
-            let entry = vm.new_array(vec![label, callback]);
+            let env = capture_handler_env(vm, vm.frames.len());
+            if let Some(e) = env {
+                work::register(vm, e, None);
+            }
+            let entry = vm.new_array(vec![label, callback, env.map_or(Value::Undef, Value::Obj)]);
             vm.heap.mark_contained(entry);
             if let Kind::Array(items) = &mut vm.heap[id as usize].kind {
                 items.push(Slot::pack(entry));
@@ -2264,6 +2238,9 @@ fn delimited_run_step(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Valu
                         Some(Kind::Array(items)) if idx < items.len() => items.remove(idx).get(),
                         _ => return Err(vm.type_error("Invalid scheduled task.")),
                     };
+                    if let Some(env) = vm.get_elem(&task, &Value::Num(2.0))?.as_obj() {
+                        work::remove(vm, env);
+                    }
                     let callback = vm.get_elem(&task, &Value::Num(1.0))?;
                     if let Some(steps) = fr.get(vm, DR_STEPS).as_obj() {
                         let label = vm.get_elem(&task, &Value::Num(0.0))?;
@@ -2876,9 +2853,11 @@ fn capture(
     is_tuple: bool,
 ) {
     let active = vm.heap.world;
+    work::exposed(vm, hid);
     let h = handler_data(vm, hid);
     let spec = handler_spec(vm, h.spec);
     let guards = vm.collect_active_guards(h.world, active);
+    let mut asyncs = work::detach(vm, &h);
     let captured_delimited = vm.delimited;
     let saved = if fi + 1 < vm.frames.len() {
         vm.park_range(fi + 1, None).0
@@ -2894,10 +2873,16 @@ fn capture(
     // A reclamation in progress may have judged these worlds before the continuation named them: it keeps them.
     vm.note_live_worlds(&worlds);
     let one_shot = spec.flags & ONE_SHOT != 0;
-    let asyncs = vm.parked_coroutines(&saved);
+    asyncs.extend(vm.parked_coroutines(&saved));
     let shot_state = new_shot_state(vm);
-    let wake_target = h.async_settling.or(h.async_inner);
+    let wake_target = h.async_settling;
     let async_chained = (h.flags & (H_FROM_ASYNC_WAKE | H_CHAINED) != 0) && wake_target.is_some();
+    if async_chained
+        && wake_target.is_some_and(|p| !vm.is_pending(p))
+        && let Kind::Handler(marker) = &mut vm.heap[hid as usize].kind
+    {
+        marker.flags |= H_DELIVERED;
+    }
     let clause_settling = if h.flags & H_FROM_ASYNC_WAKE != 0 {
         wake_target
     } else {
@@ -2930,7 +2915,7 @@ fn capture(
         } else {
             h.async_settling
         },
-        async_inner: h.async_inner,
+        async_inner: None,
     };
     vm.charge_heap(crate::heap::cont_bytes(&cont));
     let k = vm.alloc(Obj::new(Some(proto), Kind::Continuation(Box::new(cont))));
@@ -3493,6 +3478,7 @@ fn resume_with_hooks(
     // A generator the copy shares (one made outside its worlds, or any under `isolate: false`) may have been left
     // suspended or done by an earlier shot: it runs its body here again, and must keep this caller's stack.
     take_over_generators(vm, &saved);
+    work::resume(vm, &handler_data(vm, hid));
     push_marker(vm, hid);
     vm.heap.world = active;
     vm.delimited = branch_delimited;
@@ -3554,9 +3540,7 @@ fn in_place(vm: &mut Vm, k: Id, shallow: bool) -> crate::relocate::Shot {
     h.world = world;
     h.saved_delimited = prev_delimited;
     h.flags &= !(H_FROM_ASYNC_WAKE | H_CHAINED);
-    if h.async_settling.is_some() {
-        h.async_settling = Some(vm.new_promise());
-    }
+
     if shallow {
         h.flags |= H_OPS_OFF;
     }

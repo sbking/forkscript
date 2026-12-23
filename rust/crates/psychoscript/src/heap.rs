@@ -742,6 +742,10 @@ fn object_bytes(vm: &Vm, o: &Obj, images: &mut FxHashSet<*const Obj>) -> u64 {
             own.saturating_add(generator_bytes(&o.kind))
         }
         Kind::HandlerSpec(s) => own + ENTRY_BYTES * s.clauses.len() as u64,
+        Kind::HandlerEnv(e) => {
+            own + e.parked.as_deref().map_or(0, saved_bytes)
+                + u64::from(e.pending.is_some()) * OBJECT_BYTES
+        }
         Kind::DelimitedScheduler(d) => own + OBJECT_BYTES * d.queue.len() as u64,
         #[cfg(feature = "labels")]
         Kind::LabeledText(t) => own + ELEMENT_BYTES * t.parts.len() as u64,
@@ -806,6 +810,12 @@ fn image_size<const NESTED: bool>(o: &Obj, images: &mut FxHashSet<*const Obj>) -
             }
             Kind::HandlerSpec(s) => {
                 total = total.saturating_add(ENTRY_BYTES * s.clauses.len() as u64);
+            }
+            Kind::HandlerEnv(e) => {
+                total = total.saturating_add(
+                    e.parked.as_deref().map_or(0, saved_bytes)
+                        + u64::from(e.pending.is_some()) * OBJECT_BYTES,
+                );
             }
             Kind::DelimitedScheduler(d) => {
                 total = total.saturating_add(OBJECT_BYTES * d.queue.len() as u64);

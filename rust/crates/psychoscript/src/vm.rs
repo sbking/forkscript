@@ -4781,7 +4781,7 @@ impl Vm {
                 self.stack[pending_slot] = Slot::pack(Value::Obj(p));
             }
         }
-        crate::effects::capture_handler_env(self, fi, inner_p)
+        crate::effects::capture_handler_env(self, fi)
     }
 
     /// Parks the frames from the nearest async function (or the promise job's) up to the waiting host call with the
@@ -5062,7 +5062,7 @@ impl Vm {
             return Ok(());
         }
         let wake = match env {
-            Some(e) => crate::effects::restore_handler_env_on_wake(self, e, None, true),
+            Some(e) => crate::effects::restore_handler_env_on_wake(self, e, true),
             None => None,
         };
         let pushed_markers = wake.is_some();

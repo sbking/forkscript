@@ -391,6 +391,7 @@ impl Fields {
         };
         let saved = match (saved, kind) {
             (Some(GenState::Suspended(s) | GenState::Running(s)), _) => Some(&**s),
+            (_, Kind::HandlerEnv(e)) => e.parked.as_deref(),
             (_, Kind::Continuation(c)) => c.saved.as_deref(),
             _ => None,
         };
@@ -991,20 +992,35 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                 if let Some(p) = h.async_settling {
                     self.id(p);
                 }
-                if let Some(p) = h.async_inner {
+                if let Some(p) = h.work {
+                    self.id(p);
+                }
+                if let Some(p) = h.aliases {
                     self.id(p);
                 }
             }
             Kind::HandlerEnv(e) => {
-                self.id(e.spec);
+                use crate::effects::work::Pending;
+                self.id(e.handler);
                 if let Some(p) = e.parent {
                     self.id(p);
                 }
-                if let Some(p) = e.async_settling {
-                    self.id(p);
+                if full && let Some(s) = &e.parked {
+                    self.saved(s);
                 }
-                if let Some(p) = e.async_inner {
-                    self.id(p);
+                match e.pending.as_deref() {
+                    Some(Pending::Waiting(r)) => self.reaction(r),
+                    Some(Pending::Ready(d, _, j)) => {
+                        if let Some(id) = d {
+                            self.id(*id);
+                        }
+                        self.job(j);
+                    }
+                    Some(Pending::Task(d, t)) => {
+                        self.id(*d);
+                        self.id(*t);
+                    }
+                    None => {}
                 }
             }
             Kind::DelimitedScheduler(d) => {

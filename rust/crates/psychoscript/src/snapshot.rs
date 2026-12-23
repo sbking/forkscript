@@ -22,6 +22,7 @@ use rustc_hash::FxHashMap;
 use serde_json::{Value as J, json};
 
 use crate::bytecode::Op;
+use crate::effects::work::Pending;
 use crate::host::{self, CallKind, Callee, FnEntry, ResultRoot, Settled, Settlement};
 use crate::host_function::{HostError, HostFunction, HostValue};
 use crate::object::*;
@@ -32,21 +33,14 @@ use crate::vm::{
 };
 use crate::{DiagnosticKind, Json, Limits};
 
-/// Fork snapshots are trusted, same-build records. The upstream and predecessor
-/// formats 4 and 7 are incompatible. Rebuild the program from source to migrate.
-/// Format 8 saves logical properties and shared trail images, never collector or IC state.
-pub const FORMAT: u64 = 8;
-
-/// Format 16 extends 9 with labeled classes, array-like helpers and Array.fromAsync frames.
-/// Ordinary runs without labels use format 8 on either build.
+/// Handler environments now own detached registrations, including parked stacks.
+/// Each layout reserves its +4 variant for shared rejection markers.
+pub const FORMAT: u64 = 22;
+const DETERMINISTIC_FORMAT: u64 = 23;
 #[cfg(feature = "labels")]
-pub const LABELED_FORMAT: u64 = 16;
-
-/// Deterministic runs also save the independent Math.random cursor. Plain runs keep their
-/// original layout and version, including on a build that supports labels.
-const DETERMINISTIC_FORMAT: u64 = 10;
+pub const LABELED_FORMAT: u64 = 24;
 #[cfg(feature = "labels")]
-const LABELED_DETERMINISTIC_FORMAT: u64 = 17;
+const LABELED_DETERMINISTIC_FORMAT: u64 = 25;
 
 fn snapshot_format(state: &J) -> Option<u64> {
     let base = match (
@@ -1126,9 +1120,9 @@ impl Enc<'_> {
                 derived,
                 env
             ]),
-            Reaction::Await(c) => json!(["await", c]),
-            Reaction::Resolve(t) => json!(["resolve", t]),
-            Reaction::Comb { comb, index } => json!(["comb", comb, index]),
+            Reaction::Await(c) => json!(["await", c, env]),
+            Reaction::Resolve(t) => json!(["resolve", t, env]),
+            Reaction::Comb { comb, index } => json!(["comb", comb, index, env]),
             Reaction::Finally { cleanup, derived } => {
                 json!(["finally", self.val(&cleanup.get()), derived, env])
             }
@@ -1138,17 +1132,17 @@ impl Enc<'_> {
                 } else {
                     Err(value.get())
                 };
-                json!(["restore", derived, self.outcome(&o)])
+                json!(["restore", derived, self.outcome(&o), env])
             }
-            Reaction::Program => json!(["program"]),
-            Reaction::Cross(id) => json!(["cross", id]),
-            Reaction::AwaitGen(g) => json!(["awaitgen", g]),
-            Reaction::GenReturn(g) => json!(["genreturn", g]),
+            Reaction::Program => json!(["program", env]),
+            Reaction::Cross(id) => json!(["cross", id, env]),
+            Reaction::AwaitGen(g) => json!(["awaitgen", g, env]),
+            Reaction::GenReturn(g) => json!(["genreturn", g, env]),
             Reaction::FromSync { made, done, close } => {
-                json!(["fromsync", made, done, opt_id(*close)])
+                json!(["fromsync", made, done, opt_id(*close), env])
             }
             #[cfg(feature = "labels")]
-            Reaction::Relabel { target, set } => json!(["relabel", target, set]),
+            Reaction::Relabel { target, set } => json!(["relabel", target, set, env]),
         }
     }
 
@@ -1713,17 +1707,27 @@ impl Enc<'_> {
                 h.parent,
                 opt_id(h.saved_delimited),
                 opt_id(h.async_settling),
-                opt_id(h.async_inner),
+                opt_id(h.work),
+                opt_id(h.aliases),
                 h.flags
             ]),
             Kind::HandlerEnv(e) => json!([
                 "he",
-                e.spec,
+                e.handler,
                 e.world,
                 opt_id(e.parent),
-                opt_id(e.async_settling),
-                opt_id(e.async_inner),
-                e.ops_off
+                match e.pending.as_deref() {
+                    None => J::Null,
+                    Some(Pending::Waiting(r)) =>
+                        json!(["wait", self.reaction(r), opt_id(r.scheduler())]),
+                    Some(Pending::Ready(s, pos, j)) =>
+                        json!(["ready", opt_id(*s), pos, self.job(j)]),
+                    Some(Pending::Task(d, t)) => json!(["task", *d, *t]),
+                },
+                match &e.parked {
+                    Some(s) => self.saved(s)?,
+                    None => J::Null,
+                }
             ]),
             Kind::DelimitedScheduler(d) => json!([
                 "ds",
@@ -3302,8 +3306,10 @@ impl Dec<'_> {
         let tag = at(j, 0)?.as_str().unwrap_or("");
         let env = match tag {
             "then" => self.opt_id(at(j, 4)?)?,
-            "finally" => self.opt_id(at(j, 3)?)?,
-            _ => None,
+            "finally" | "comb" | "restore" | "relabel" => self.opt_id(at(j, 3)?)?,
+            "fromsync" => self.opt_id(at(j, 4)?)?,
+            "program" => self.opt_id(at(j, 1)?)?,
+            _ => self.opt_id(at(j, 2)?)?,
         };
         let reaction = match tag {
             "then" => Reaction::Then {
@@ -4098,16 +4104,38 @@ impl Dec<'_> {
                 parent: u32_(f(3)?)?,
                 saved_delimited: self.opt_id(f(4)?)?,
                 async_settling: self.opt_id(f(5)?)?,
-                async_inner: self.opt_id(f(6)?)?,
-                flags: u8_(f(7)?)?,
+                work: self.opt_id(f(6)?)?,
+                aliases: self.opt_id(f(7)?)?,
+                flags: u8_(f(8)?)?,
             })),
             "he" => Kind::HandlerEnv(Box::new(crate::effects::HandlerEnv {
-                spec: self.id(f(1)?)?,
+                handler: self.id(f(1)?)?,
                 world: u32_(f(2)?)?,
                 parent: self.opt_id(f(3)?)?,
-                async_settling: self.opt_id(f(4)?)?,
-                async_inner: self.opt_id(f(5)?)?,
-                ops_off: f(6).ok().and_then(|v| boolean(v).ok()).unwrap_or(false),
+                pending: match f(4)? {
+                    J::Null => None,
+                    record => Some(Box::new(match at(record, 0)?.as_str() {
+                        Some("wait") => {
+                            let r = self.reaction(at(record, 1)?)?.split_context();
+                            Pending::Waiting(
+                                r.reaction.with_context(self.opt_id(at(record, 2)?)?, r.env),
+                            )
+                        }
+                        Some("ready") => Pending::Ready(
+                            self.opt_id(at(record, 1)?)?,
+                            usize_(at(record, 2)?)?,
+                            self.job(at(record, 3)?)?,
+                        ),
+                        Some("task") => {
+                            Pending::Task(self.id(at(record, 1)?)?, self.id(at(record, 2)?)?)
+                        }
+                        _ => return Err(invalid("unknown paused registration.")),
+                    })),
+                },
+                parked: match f(5)? {
+                    J::Null => None,
+                    s => Some(self.saved(vm, s)?),
+                },
             })),
             "ds" => {
                 let queue = f(1)?
@@ -4757,6 +4785,11 @@ fn validate_saved_objects<'a>(
                 }
                 GenState::Done => {}
             },
+            Kind::HandlerEnv(e) => {
+                if let Some(saved) = &e.parked {
+                    validate_saved_at(vm, saved, 2, sort, label_sets)?;
+                }
+            }
             Kind::Continuation(c) => {
                 // The first base is rebased by restore_frame_as. Each shot owns
                 // its own generator and coroutine identities, including its trail.
@@ -5190,6 +5223,11 @@ fn validate_comb_reactions<'a>(
         match &o.kind {
             Kind::Promise(p) => {
                 for r in p.reactions.iter() {
+                    check(r)?;
+                }
+            }
+            Kind::HandlerEnv(e) => {
+                if let Some(r) = e.pending.as_deref().and_then(Pending::reaction) {
                     check(r)?;
                 }
             }
@@ -6305,7 +6343,7 @@ fn check_splits(s: &SavedFrame) -> R<()> {
 /// Which objects the restored run can reach (from its roots and the fresh runtime's objects), as marking would find
 /// them: the checks of what a record's ids name apply to these, since garbage the sweep had not reached yet when the
 /// run was saved may name slots freed or reused since.
-fn reachable(vm: &Vm) -> Vec<bool> {
+pub(crate) fn reachable(vm: &Vm) -> Vec<bool> {
     struct Walk<'v> {
         vm: &'v Vm,
         seen: Vec<bool>,
@@ -6421,6 +6459,22 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
             Job::Reaction { reaction, .. } => reaction_ok(reaction),
         }
     };
+    let env_ok = |e: &crate::effects::HandlerEnv| {
+        e.parked
+            .as_deref()
+            .is_none_or(|s| markers_ok(s, true) && async_ids_in_bounds(s))
+            && match e.pending.as_deref() {
+                Some(Pending::Waiting(r)) => reaction_ok(r),
+                Some(Pending::Ready(d, _, j)) => {
+                    d.is_none_or(|id| matches!(kind(id), Some(Kind::DelimitedScheduler(_))))
+                        && job_ok(j)
+                }
+                Some(Pending::Task(d, t)) => [d, t]
+                    .into_iter()
+                    .all(|id| matches!(kind(*id), Some(Kind::Array(_)))),
+                None => true,
+            }
+    };
     let bad = |what: &str| invalid(format!("{what} is malformed."));
     if !live(vm.heap.world) {
         return Err(bad("the run's world"));
@@ -6489,8 +6543,10 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                             .is_some_and(|d| !matches!(kind(d), Some(Kind::DelimitedScheduler(_))))
                         || h.async_settling
                             .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
-                        || h.async_inner
-                            .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_)))))
+                        || [h.work, h.aliases]
+                            .into_iter()
+                            .flatten()
+                            .any(|p| !matches!(kind(p), Some(Kind::Map(_)))))
                 {
                     return Err(bad("a handler's spec or async state"));
                 }
@@ -6500,13 +6556,10 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                     return Err(bad("a handler environment's world"));
                 }
                 if reached.get_or_insert_with(|| reachable(vm))[id]
-                    && (!matches!(kind(e.spec), Some(Kind::HandlerSpec(_)))
+                    && (!handler(e.handler)
                         || e.parent
                             .is_some_and(|p| !matches!(kind(p), Some(Kind::HandlerEnv(_))))
-                        || e.async_settling
-                            .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
-                        || e.async_inner
-                            .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_)))))
+                        || !env_ok(e))
                 {
                     return Err(bad("a handler environment"));
                 }
@@ -6654,21 +6707,20 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                         .is_some_and(|d| !matches!(kind(d), Some(Kind::DelimitedScheduler(_))))
                     || h.async_settling
                         .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
-                    || h.async_inner
-                        .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
+                    || [h.work, h.aliases]
+                        .into_iter()
+                        .flatten()
+                        .any(|p| !matches!(kind(p), Some(Kind::Map(_))))
                 {
                     return Err(bad("a trailed handler"));
                 }
             }
             Kind::HandlerEnv(e) => {
                 if !live(e.world)
-                    || !matches!(kind(e.spec), Some(Kind::HandlerSpec(_)))
+                    || !handler(e.handler)
                     || e.parent
                         .is_some_and(|p| !matches!(kind(p), Some(Kind::HandlerEnv(_))))
-                    || e.async_settling
-                        .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
-                    || e.async_inner
-                        .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
+                    || !env_ok(e)
                 {
                     return Err(bad("a trailed handler environment"));
                 }
@@ -7103,9 +7155,9 @@ const MAX_CONTINUATION_COROS: usize = 50_000;
 const MAX_CONTINUATION_WORLDS: usize = 50_000;
 const STD_SLOT_COUNT: usize = 34;
 
-/// Version 3 shares before-images and binds the recipient's code and options.
+/// Version 4 includes pending guest work and per-shot promise bindings.
 /// The outer FRKSEAL1 guest and host domains remain v2.
-pub(crate) const CONTINUATION_VERSION: u64 = 3;
+pub(crate) const CONTINUATION_VERSION: u64 = 4;
 
 /// Error returned by [`serialize_continuation`]: distinguishes `TypeError` from `RangeError`.
 pub(crate) enum ContSerErr {
@@ -7546,9 +7598,11 @@ impl<'v> ContEnc<'v> {
                 self.id_ref(*derived)?,
                 self.opt_id_ref(env)?
             ]),
-            Reaction::Await(c) => json!(["await", self.coro_ref(*c)?]),
-            Reaction::Resolve(t) => json!(["resolve", self.id_ref(*t)?]),
-            Reaction::Comb { comb, index } => json!(["comb", self.id_ref(*comb)?, index]),
+            Reaction::Await(c) => json!(["await", self.coro_ref(*c)?, self.opt_id_ref(env)?]),
+            Reaction::Resolve(t) => json!(["resolve", self.id_ref(*t)?, self.opt_id_ref(env)?]),
+            Reaction::Comb { comb, index } => {
+                json!(["comb", self.id_ref(*comb)?, index, self.opt_id_ref(env)?])
+            }
             Reaction::Finally { cleanup, derived } => json!([
                 "finally",
                 self.val_ref(&cleanup.get())?,
@@ -7561,7 +7615,12 @@ impl<'v> ContEnc<'v> {
                 } else {
                     Err(value.get())
                 };
-                json!(["restore", self.id_ref(*derived)?, self.outcome_ref(&o)?])
+                json!([
+                    "restore",
+                    self.id_ref(*derived)?,
+                    self.outcome_ref(&o)?,
+                    self.opt_id_ref(env)?
+                ])
             }
             Reaction::Program => {
                 return Err(self.refuse("contains a live program-level promise reaction."));
@@ -7569,14 +7628,15 @@ impl<'v> ContEnc<'v> {
             Reaction::Cross(_) => {
                 return Err(self.refuse("contains a live host-crossing promise reaction."));
             }
-            Reaction::AwaitGen(g) => json!(["awaitgen", self.id_ref(*g)?]),
-            Reaction::GenReturn(g) => json!(["genreturn", self.id_ref(*g)?]),
+            Reaction::AwaitGen(g) => json!(["awaitgen", self.id_ref(*g)?, self.opt_id_ref(env)?]),
+            Reaction::GenReturn(g) => json!(["genreturn", self.id_ref(*g)?, self.opt_id_ref(env)?]),
             Reaction::FromSync { made, done, close } => {
                 json!([
                     "fromsync",
                     self.id_ref(*made)?,
                     done,
-                    self.opt_id_ref(*close)?
+                    self.opt_id_ref(*close)?,
+                    self.opt_id_ref(env)?
                 ])
             }
         })
@@ -7750,6 +7810,18 @@ impl<'v> ContEnc<'v> {
             // root async handler's settling promise; `relocate::shot` / `in_place` replaces it per shot on resume.
             let proto = self.opt_id_ref(o.proto())?;
             return Ok(json!([proto, o.flags, [], ["p", ["pending"], []]]));
+        }
+        if let Some(id) = obj_id
+            && matches!(&o.kind,Kind::Promise(d) if d.reactions.is_pending())
+            && let Kind::Continuation(c) = &self.vm.heap[self.root_k as usize].kind
+            && c.worlds.binary_search(&self.vm.obj_world(id)).is_err()
+        {
+            let bound = matches!(&self.vm.heap[c.handler as usize].kind, Kind::Handler(h)
+                if h.aliases.is_some_and(|m| matches!(&self.vm.heap[m as usize].kind,
+                    Kind::Map(aliases) if aliases.get(MapKey::Obj(id)).is_some())));
+            if !bound {
+                return Err(self.refuse("holds an unsettled outside promise."));
+            }
         }
         let mut props = Vec::with_capacity(o.props.len(&self.vm.heap.shapes));
         for p in o.props.iter(&self.vm.heap.shapes) {
@@ -8012,7 +8084,8 @@ impl<'v> ContEnc<'v> {
                     h.parent,
                     self.opt_id_ref(h.saved_delimited)?,
                     self.opt_id_ref(h.async_settling)?,
-                    self.opt_id_ref(h.async_inner)?,
+                    self.opt_id_ref(h.work)?,
+                    self.opt_id_ref(h.aliases)?,
                     h.flags
                 ])
             }
@@ -8022,12 +8095,25 @@ impl<'v> ContEnc<'v> {
                 }
                 json!([
                     "he",
-                    self.id_ref(e.spec)?,
+                    self.id_ref(e.handler)?,
                     e.world,
                     self.opt_id_ref(e.parent)?,
-                    self.opt_id_ref(e.async_settling)?,
-                    self.opt_id_ref(e.async_inner)?,
-                    e.ops_off
+                    match e.pending.as_deref() {
+                        None => J::Null,
+                        Some(Pending::Waiting(r)) => json!([
+                            "wait",
+                            self.reaction_ref(r)?,
+                            self.opt_id_ref(r.scheduler())?
+                        ]),
+                        Some(Pending::Ready(s, pos, j)) =>
+                            json!(["ready", self.opt_id_ref(*s)?, pos, self.job_ref(j)?]),
+                        Some(Pending::Task(d, t)) =>
+                            json!(["task", self.id_ref(*d)?, self.id_ref(*t)?]),
+                    },
+                    match &e.parked {
+                        Some(s) => self.saved_ref(s, false)?,
+                        None => J::Null,
+                    }
                 ])
             }
             Kind::DelimitedScheduler(d) => {
@@ -8653,8 +8739,10 @@ impl ContDec<'_> {
         let tag = at(j, 0)?.as_str().unwrap_or("");
         let env = match tag {
             "then" => self.opt_id(at(j, 4)?)?,
-            "finally" => self.opt_id(at(j, 3)?)?,
-            _ => None,
+            "finally" | "comb" | "restore" | "relabel" => self.opt_id(at(j, 3)?)?,
+            "fromsync" => self.opt_id(at(j, 4)?)?,
+            "program" => self.opt_id(at(j, 1)?)?,
+            _ => self.opt_id(at(j, 2)?)?,
         };
         let reaction = match tag {
             "then" => Reaction::Then {
@@ -9303,19 +9391,41 @@ impl ContDec<'_> {
                         .unwrap_or(self.caller_world),
                     saved_delimited: self.opt_id(f(4)?)?,
                     async_settling: self.opt_id(f(5)?)?,
-                    async_inner: self.opt_id(f(6)?)?,
-                    flags: u8_(f(7)?)?,
+                    work: self.opt_id(f(6)?)?,
+                    aliases: self.opt_id(f(7)?)?,
+                    flags: u8_(f(8)?)?,
                 }))
             }
             "he" => {
                 let raw_w = u32_(f(2)?)?;
                 Kind::HandlerEnv(Box::new(crate::effects::HandlerEnv {
-                    spec: self.id(f(1)?)?,
+                    handler: self.id(f(1)?)?,
                     world: self.world_map.get(&raw_w).copied().unwrap_or(0),
                     parent: self.opt_id(f(3)?)?,
-                    async_settling: self.opt_id(f(4)?)?,
-                    async_inner: self.opt_id(f(5)?)?,
-                    ops_off: boolean(f(6)?)?,
+                    pending: match f(4)? {
+                        J::Null => None,
+                        record => Some(Box::new(match at(record, 0)?.as_str() {
+                            Some("wait") => {
+                                let r = self.reaction(at(record, 1)?)?.split_context();
+                                Pending::Waiting(
+                                    r.reaction.with_context(self.opt_id(at(record, 2)?)?, r.env),
+                                )
+                            }
+                            Some("ready") => Pending::Ready(
+                                self.opt_id(at(record, 1)?)?,
+                                usize_(at(record, 2)?)?,
+                                self.job(at(record, 3)?)?,
+                            ),
+                            Some("task") => {
+                                Pending::Task(self.id(at(record, 1)?)?, self.id(at(record, 2)?)?)
+                            }
+                            _ => return Err(invalid("unknown paused registration.")),
+                        })),
+                    },
+                    parked: match f(5)? {
+                        J::Null => None,
+                        s => Some(self.saved(s)?),
+                    },
                 }))
             }
             "ds" => {

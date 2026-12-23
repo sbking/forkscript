@@ -1304,7 +1304,7 @@ fn a_state_without_labels_keeps_the_format_of_a_build_without_them() {
     let forkscript::RunOutcome::Suspended(s) = outcome else {
         panic!("expected a suspended run");
     };
-    assert_eq!(s.state.0["format"], json!(8));
+    assert_eq!(s.state.0["format"], json!(22));
     assert!(s.state.0["state"].get("labels").is_none());
     // So a runtime without labels resumes it.
     tick.open();
@@ -2824,7 +2824,7 @@ fn a_state_s_labeled_text_is_checked_where_its_parts_are() {
     let state = suspended(
         r#"const url = `a-${secret("s")}-b`; const n = await tick(); sink(url); return n"#,
     );
-    assert_eq!(state.0["format"], json!(16));
+    assert_eq!(state.0["format"], json!(24));
     let tick = Tick::default();
     let (sunk, seen): (Sunk, Seen) = Default::default();
     let rt = suspending_runtime(&tick, &sunk, &seen);
@@ -3261,7 +3261,7 @@ fn a_state_s_derived_value_has_labels() {
     let (session, top) = rt.session(code, &forkscript::ProgramOptions::new());
     assert!(top.result.is_ok(), "{:?}", top.result);
     let state = session.save().unwrap();
-    assert_eq!(state.0["format"], json!(16));
+    assert_eq!(state.0["format"], json!(24));
     let is_from =
         |j: &serde_json::Value| j.get(0).and_then(serde_json::Value::as_str) == Some("lf");
     let mut forged = state.clone();

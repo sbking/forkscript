@@ -516,7 +516,7 @@ fn parked_guard_walk_is_indexed_and_preserves_the_logical_owner() {
         None,
         Kind::HandlerEnv(Box::new(HandlerEnv {
             world: root,
-            spec: vm.realm.object_proto,
+            handler: vm.realm.object_proto,
             ..Default::default()
         })),
     ));

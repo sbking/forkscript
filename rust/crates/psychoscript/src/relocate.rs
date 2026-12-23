@@ -51,6 +51,7 @@ struct Cloner {
     payload: u64,
     tail_objects: usize,
     source_root: u32,
+    shallow: bool,
     worlds: FxHashMap<u32, u32>,
     objs: FxHashMap<Id, Id>,
     cells: FxHashMap<u32, u32>,
@@ -66,6 +67,7 @@ struct Cloner {
     /// The working state of the native loops the copied frames are paused in (see `native::loop_state`): each shot's
     /// own, like its frames, even when the shots share the program's objects.
     own: FxHashSet<Id>,
+    bindings: FxHashSet<Id>,
 }
 
 fn unsupported(vm: &mut Vm, what: &str) -> Value {
@@ -86,6 +88,7 @@ impl Cloner {
             payload: 0,
             tail_objects: 0,
             source_root,
+            shallow: false,
             worlds: FxHashMap::default(),
             objs: FxHashMap::default(),
             cells: FxHashMap::default(),
@@ -95,6 +98,7 @@ impl Cloner {
             arm: Vec::new(),
             coroutines: Vec::new(),
             own: FxHashSet::default(),
+            bindings: FxHashSet::default(),
         }
     }
 
@@ -473,6 +477,14 @@ impl Cloner {
         for (i, slot) in s.stack.iter_mut().enumerate() {
             if cell_at[i] && slot.0 < cells {
                 *slot = Slot(self.cell(vm, slot.0 as u32)? as u64);
+            } else if !self.isolate
+                && slot
+                    .obj()
+                    .is_some_and(|id| matches!(vm.heap[id as usize].kind, Kind::Promise(_)))
+            {
+                // The handle may also be stored in a shared object. Keep identity
+                // for guest comparisons and route operations through the marker.
+                self.slot(vm, *slot)?;
             } else {
                 *slot = self.slot(vm, *slot)?;
             }
@@ -566,13 +578,13 @@ impl Cloner {
         Ok(())
     }
 
-    fn map(&mut self, vm: &mut Vm, m: &mut OrderedMap) -> Result<(), Value> {
+    fn map(&mut self, vm: &mut Vm, m: &mut OrderedMap, aliases: bool) -> Result<(), Value> {
         let end = m.end();
         let old: Vec<(u64, Value, Value)> = m.positioned().collect();
         let mut entries = Vec::with_capacity(old.len());
         let mut keys = Vec::with_capacity(old.len());
         for (pos, k, v) in old {
-            let k = self.val(vm, k)?;
+            let k = if aliases { k } else { self.val(vm, k)? };
             let v = self.val(vm, v)?;
             let key = vm.map_key(&k);
             keys.push(key);
@@ -618,6 +630,9 @@ impl Cloner {
                 &asyncs,
                 copy.is_some().then_some(&mut made),
             )?;
+        }
+        if copy.is_some() {
+            self.parked(vm, &asyncs, &mut made)?;
         }
         c.asyncs = match copy {
             Some(n) => {
@@ -851,7 +866,9 @@ impl Cloner {
                 }
                 PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => *v = self.slot(vm, *v)?,
             },
-            Kind::Map(m) | Kind::WeakMap(m) => self.map(vm, m)?,
+            Kind::Map(m) | Kind::WeakMap(m) => {
+                self.map(vm, m, copy.is_some_and(|id| self.bindings.contains(&id)))?
+            }
             Kind::Set(s) | Kind::WeakSet(s) => self.set(vm, s)?,
             Kind::Generator(g) => self.gen_state(vm, g)?,
             Kind::ArrayIter { target, .. }
@@ -949,23 +966,65 @@ impl Cloner {
         if let Some(p) = h.async_settling {
             h.async_settling = Some(self.obj(vm, p)?);
         }
-        if let Some(p) = h.async_inner {
-            h.async_inner = Some(self.obj(vm, p)?);
+        if let Some(id) = h.work {
+            self.own.insert(id);
+            h.work = Some(self.obj(vm, id)?);
+        }
+        if let Some(id) = h.aliases {
+            self.own.insert(id);
+            let aliases = self.obj(vm, id)?;
+            self.bindings.insert(aliases);
+            h.aliases = Some(aliases);
+        }
+        if h.world == self.root && self.shallow {
+            h.flags |= H_OPS_OFF;
+        }
+        Ok(())
+    }
+
+    fn parked(
+        &mut self,
+        vm: &mut Vm,
+        asyncs: &[(u32, Id)],
+        made: &mut Vec<(u32, Id)>,
+    ) -> Result<(), Value> {
+        for &(cid, promise) in asyncs {
+            if !self.coroutines_map.contains_key(&cid) {
+                let p = self.obj(vm, promise)?;
+                let nc = vm.new_coroutine(Some(p));
+                self.coroutines.push(nc);
+                self.coroutines_map.insert(cid, nc);
+                made.push((nc, p));
+            }
         }
         Ok(())
     }
 
     fn handler_env(&mut self, vm: &mut Vm, e: &mut HandlerEnv) -> Result<(), Value> {
-        e.spec = self.obj(vm, e.spec)?;
+        use crate::effects::work::Pending;
+        e.handler = self.obj(vm, e.handler)?;
         e.world = self.world(vm, e.world);
         if let Some(p) = e.parent {
             e.parent = Some(self.obj(vm, p)?);
         }
-        if let Some(p) = e.async_settling {
-            e.async_settling = Some(self.obj(vm, p)?);
+        match e.pending.as_deref_mut() {
+            Some(Pending::Waiting(r)) => self.reaction(vm, r)?,
+            Some(Pending::Ready(d, _, j)) => {
+                if let Some(id) = d {
+                    *id = self.obj(vm, *id)?;
+                }
+                self.job(vm, j)?;
+            }
+            Some(Pending::Task(d, t)) => {
+                self.own.insert(*d);
+                self.own.insert(*t);
+                *d = self.obj(vm, *d)?;
+                *t = self.obj(vm, *t)?;
+            }
+            None => {}
         }
-        if let Some(p) = e.async_inner {
-            e.async_inner = Some(self.obj(vm, p)?);
+        if let Some(s) = e.parked.as_deref_mut() {
+            self.saved(vm, s, Layout::Park, &[], None)?;
         }
         Ok(())
     }
@@ -1142,6 +1201,7 @@ fn copy(
     admit_objects(vm, tail_objects)?;
     let mut c = Cloner::new(vm, Some(k), src.worlds, src.flags & ISOLATE != 0, src.world);
     c.tail_objects = tail_objects;
+    c.shallow = shallow;
     if vm.heap_meter.is_some()
         && let Kind::Continuation(cont) = &vm.heap[k as usize].kind
     {
@@ -1161,19 +1221,8 @@ fn copy(
     let mut guards = src.guards;
     let r = (|| {
         c.saved(vm, &mut saved, Layout::Park, &src.asyncs, Some(&mut made))?;
-        h.spec = c.obj(vm, h.spec)?;
-        h.saved_delimited = match h.saved_delimited {
-            Some(d) => Some(c.obj(vm, d)?),
-            None => None,
-        };
-        h.async_settling = match h.async_settling {
-            Some(p) => Some(c.obj(vm, p)?),
-            None => None,
-        };
-        h.async_inner = match h.async_inner {
-            Some(p) => Some(c.obj(vm, p)?),
-            None => None,
-        };
+        c.parked(vm, &src.asyncs, &mut made)?;
+        c.handler(vm, &mut h)?;
         for (g, owner) in guards.iter_mut() {
             *g = c.obj(vm, *g)?;
             *owner = c.world(vm, *owner);
@@ -1192,6 +1241,41 @@ fn copy(
         };
         let active = c.world(vm, src.active);
         c.finish(vm)?;
+        let mut bindings: Vec<_> = c
+            .objs
+            .iter()
+            .filter_map(|(&old, &new)| {
+                (c.in_set(vm.obj_world(old))
+                    && matches!(&vm.heap[new as usize].kind,
+                Kind::Promise(d) if d.reactions.is_pending()))
+                .then_some((old, new))
+            })
+            .collect();
+        if !bindings.is_empty() {
+            bindings.sort_unstable();
+            let aliases = if let Some(id) = h.aliases {
+                id
+            } else {
+                admit_objects(vm, tail_objects + 1)?;
+                let id = vm.alloc(Obj::new(None, Kind::Map(Box::default())));
+                vm.tag_obj(id, root);
+                h.aliases = Some(id);
+                id
+            };
+            vm.charge_heap(bindings.len() as u64 * crate::heap::ENTRY_BYTES);
+            if let Kind::Map(m) = &mut vm.heap[aliases as usize].kind {
+                for (old, new) in bindings {
+                    m.set(MapKey::Obj(old), Value::Obj(old), Value::Obj(new));
+                }
+            }
+            for &id in c.objs.values() {
+                if matches!(&vm.heap[id as usize].kind,Kind::Handler(marker) if marker.world == root)
+                    && let Kind::Handler(marker) = &mut vm.heap[id as usize].kind
+                {
+                    marker.aliases = Some(aliases);
+                }
+            }
+        }
         Ok((active, branch_delimited, branch_settling, branch_inner))
     })();
     let (active, branch_delimited, branch_settling, branch_inner) = match r {
@@ -1230,36 +1314,24 @@ pub(crate) fn shot(vm: &mut Vm, k: Id, shallow: bool) -> Result<Shot, Value> {
     let prev_delimited = vm.delimited;
     let shot_state = src.shot_state;
     let chained = src.flags & ASYNC_CHAINED != 0 && src.async_settling.is_some();
-    let sub_outer = if chained {
+    let sub_outer = if let Some(p) = src.async_settling
+        && src.handler.flags & crate::effects::H_DELIVERED == 0
+    {
         admit_objects(vm, 2)?;
-        let shot_outer = vm.new_promise();
-        Some((src.async_settling.unwrap(), shot_outer))
+        Some((p, vm.new_promise()))
     } else {
         None
     };
-    let had_async_settling = src.async_settling.is_some();
-    // The shot's async frames run now: their records are the run's.
-    let (saved, mut h, root, active, _, guards, branch_delimited, _, _) = copy(
-        vm,
-        k,
-        src,
-        shallow,
-        sub_outer,
-        1 + usize::from(!chained && had_async_settling),
-    )?;
+    let (saved, mut h, root, active, _, guards, branch_delimited, _, _) =
+        copy(vm, k, src, shallow, sub_outer, 1)?;
     if let Kind::Continuation(c) = &mut vm.heap[k as usize].kind {
         c.used += 1;
     }
     crate::effects::inc_shot_state(vm, shot_state);
     h.saved_delimited = prev_delimited;
     h.flags &= !(H_FROM_ASYNC_WAKE | H_CHAINED);
-    if let Some((_, shot_outer)) = sub_outer {
+    if chained {
         h.flags |= H_CHAINED;
-        h.async_settling = Some(shot_outer);
-    } else if had_async_settling {
-        h.async_settling = Some(vm.new_promise());
-    } else {
-        h.async_settling = None;
     }
     let hid = vm.alloc(Obj::new(None, Kind::Handler(Box::new(h))));
     vm.tag_obj(hid, root);

@@ -574,7 +574,24 @@ fn obj_bytes_one<'a>(
         Kind::EffectNamespace(n) => size_of_val(&**n),
         Kind::Handler(h) => size_of_val(&**h),
         Kind::HandlerSpec(h) => size_of_val(&**h) + vec_bytes(&h.clauses),
-        Kind::HandlerEnv(h) => size_of_val(&**h),
+        Kind::HandlerEnv(h) => {
+            let mut bytes = size_of_val(&**h);
+            if let Some(p) = h.pending.as_deref() {
+                bytes += size_of_val(p);
+                if let crate::effects::work::Pending::Ready(_, _, j) = p {
+                    bytes += job_bytes(j);
+                } else if let Some(r) = p.reaction() {
+                    bytes += r.heap_bytes();
+                }
+            }
+            if let Some(sf) = h.parked.as_deref() {
+                if let Some(counts) = internal_protos {
+                    record_saved_frame_protos(sf, counts);
+                }
+                bytes += saved_frame_bytes(sf, seen_shared);
+            }
+            bytes
+        }
         Kind::DelimitedScheduler(d) => d.queue.iter().fold(
             size_of_val(&**d).saturating_add(deque_bytes(&d.queue)),
             |bytes, job| bytes.saturating_add(job_bytes(job)),

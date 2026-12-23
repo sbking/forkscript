@@ -1195,7 +1195,7 @@ fn deterministic_math_resumes_at_the_next_draw() {
         make,
         "const a = Math.random(); await wait(); return [a, Date.now(), Math.random()]",
     );
-    assert_eq!(state.0["format"], json!(10));
+    assert_eq!(state.0["format"], json!(23));
     assert!(with_wait(Runtime::make(), None).resume(&state).is_err());
     let result = with_wait(make(), None)
         .resume(&state)
