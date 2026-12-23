@@ -996,6 +996,69 @@ fn promises_await_waits_for_every_promise_inside_the_arguments_and_uses_its_valu
 }
 
 #[test]
+fn a_fork_rebinds_each_argument_wait_before_calling_the_host() {
+    for isolate in [true, false] {
+        let (rt, calls) = translating(
+            Translate {
+                promises: TranslatePromises::Await,
+                ..Translate::default()
+            },
+            Limits::default(),
+        );
+        let code = r#"
+          return await Fx.handle(async () => {
+            const one = Promise.resolve().then(() => 1)
+            const two = Promise.resolve().then(() => 2)
+            const sync = (async () => { keep([one, { two }]); return 3 })()
+            const other = send({ nested: [one, two] })
+            const v = Fx.perform('pick')
+            await other
+            return [v, await sync]
+          }, { pick(_, k) { return Promise.all([k.resume(4), k.clone().resume(5)]) } },
+             { isolate: ISOLATE })"#;
+        let code = code.replace("ISOLATE", &isolate.to_string());
+        assert_eq!(value(&rt, &code), json!([[4, 3], [5, 3]]));
+        let args = json_of(&calls);
+        let calls = args.as_array().unwrap();
+        assert_eq!(calls.len(), 4);
+        for expected in [json!([[1, {"two": 2}]]), json!([{"nested": [1, 2]}])] {
+            assert_eq!(calls.iter().filter(|v| **v == expected).count(), 2);
+        }
+    }
+}
+
+#[test]
+fn abort_follows_the_wait_for_a_host_argument_without_starting_the_call() {
+    let (rt, calls) = translating(
+        Translate {
+            promises: TranslatePromises::Await,
+            ..Translate::default()
+        },
+        Limits::default(),
+    );
+    assert_eq!(
+        value(
+            &rt,
+            r#"
+              const log = []
+              await Fx.handle(async () => {
+                const arg = (async () => {
+                  try { await 0; Fx.perform('stop') } finally { log.push('argument') }
+                })()
+                ;(async () => {
+                  try { await 0 } finally { log.push('other') }
+                })()
+                try { await send(arg) } finally { log.push('caller') }
+              }, { stop(_, k) { return k.abort() } })
+              return log
+            "#
+        ),
+        json!(["argument", "caller", "other"])
+    );
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[test]
 fn promises_await_fails_the_call_with_a_rejections_reason() {
     let (rt, calls) = translating(
         Translate {

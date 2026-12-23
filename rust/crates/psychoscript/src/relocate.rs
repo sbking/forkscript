@@ -580,6 +580,13 @@ impl Cloner {
             Reaction::Await(c) => {
                 *c = self.clone_coroutine(vm, *c)?;
             }
+            // The private argument wait runs before there is a host call.
+            // Its cursor and answer promise belong to this shot. A result
+            // crossing (Kind::Cross) still cannot be forked.
+            Reaction::Cross(id) if crate::cross::wait_result(vm, *id).is_some() => {
+                self.own.insert(*id);
+                *id = self.obj(vm, *id)?;
+            }
             Reaction::Program | Reaction::Cross(_) => {
                 return Err(unsupported(vm, "pending async work"));
             }

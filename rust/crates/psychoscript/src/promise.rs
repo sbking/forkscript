@@ -850,11 +850,18 @@ impl Vm {
                 Ok(false)
             }
             Reaction::Cross(id) => {
-                crate::cross::advance(self, id, Some(outcome))?;
-                if self.entered {
-                    return self.finish_job(inline, false);
+                // Waiting for the next argument and retrying the call both
+                // use the handlers and promise bindings of the original wait.
+                let wake =
+                    env.and_then(|e| crate::effects::restore_handler_env_on_wake(self, e, !inline));
+                let result = crate::cross::advance(self, id, Some(outcome));
+                if result.is_ok() && self.entered {
+                    return self.finish_job(inline, wake.is_some());
                 }
-                Ok(false)
+                if let Some(markers) = wake {
+                    crate::effects::rollback_handler_env_wake(self, markers);
+                }
+                result.map(|()| false)
             }
             Reaction::Program => {
                 if self.outcome.is_none() {

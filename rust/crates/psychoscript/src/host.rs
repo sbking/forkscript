@@ -2336,10 +2336,11 @@ fn visit(vm: &mut Vm, v: &Value, depth: usize, cx: &mut ToHost) -> Result<Visit,
         ));
     }
     if vm.host.translate.promises == TranslatePromises::Await
-        && let Kind::Promise(p) = &vm.heap[id as usize].kind
+        && let Some(bound) = vm.as_promise(v)
+        && let Kind::Promise(p) = &vm.heap[bound as usize].kind
     {
         let PromiseState::Fulfilled(result) = p.reactions else {
-            cx.waiting.push(*v);
+            cx.waiting.push(Value::Obj(bound));
             return Ok(Visit::Done(Some(HostValue::Undefined)));
         };
         return Ok(Visit::Await(id, result.get()));

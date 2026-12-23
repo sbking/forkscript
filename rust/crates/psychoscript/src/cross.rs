@@ -1174,13 +1174,22 @@ fn await_for(vm: &mut Vm, state: Id, v: Value) {
     vm.perform_then(q, Reaction::Cross(state));
 }
 
+/// An argument wait links its input to the promise returned to the caller.
+/// A result crossing uses the same reaction, but has no such promise.
+pub(crate) fn wait_result(vm: &Vm, id: Id) -> Option<Id> {
+    match &vm.heap[id as usize].kind {
+        Kind::Array(items) => items.get(4)?.obj(),
+        _ => None,
+    }
+}
+
 /// The awaited promise of an `async` host function's wait settled.
 fn resume_wait(vm: &mut Vm, state: Id, outcome: Result<Value, Value>) -> Result<(), Value> {
     let item = |vm: &Vm, i: usize| match &vm.heap[state as usize].kind {
         Kind::Array(items) => items.get(i).copied().unwrap_or_default().get(),
         _ => Value::Undef,
     };
-    let Value::Obj(p) = item(vm, 4) else {
+    let Some(p) = wait_result(vm, state) else {
         return Ok(());
     };
     if let Err(e) = outcome {
@@ -1286,6 +1295,21 @@ const W_PHASE: usize = 5;
 /// Where a synchronous call's wait is: parked for a promise, or calling its function again.
 const PARKED: usize = 1;
 const RECALLED: usize = 2;
+
+/// The first argument's reaction knows which coroutine this shot owns.
+/// Subsequent arguments park the same stack, even after a fork.
+pub(crate) fn rebind_wait(saved: &mut crate::vm::SavedFrame, coroutine: u32) {
+    if let Some(f) = saved.above.last()
+        && f.kind
+            == crate::vm::FrameKind::Native(
+                crate::native::NativeOp::Callbacks,
+                crate::builtins::object::SUB_HOST_WAIT,
+            )
+        && let Some(slot) = saved.stack.get_mut(f.base + 2 + W_COROUTINE)
+    {
+        *slot = Slot::index(coroutine as usize);
+    }
+}
 
 /// The step of a synchronous call's wait.
 pub(crate) fn wait_step(

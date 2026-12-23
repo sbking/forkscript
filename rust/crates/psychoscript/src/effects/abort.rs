@@ -272,6 +272,7 @@ impl Plan {
                 None
             }
             Reaction::GenReturn(g) => vm.generator_request(g).as_obj(),
+            Reaction::Cross(id) => crate::cross::wait_result(vm, id),
             Reaction::Then { derived, .. }
             | Reaction::Restore { derived, .. }
             | Reaction::Resolve(derived)

@@ -291,9 +291,10 @@ pub(super) fn resume(vm: &mut Vm, h: &HandlerData) -> Result<(), Value> {
         let Some(pending) = e.pending.take() else {
             continue;
         };
-        if let Some(saved) = e.parked.take()
+        if let Some(mut saved) = e.parked.take()
             && let Some(Reaction::Await(c)) = pending.reaction().map(Reaction::inner)
         {
+            crate::cross::rebind_wait(&mut saved, *c);
             let co = &mut vm.coroutines[*c as usize];
             co.saved = Some(saved);
             co.handler_env = Some(leaf);
