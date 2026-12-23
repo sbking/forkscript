@@ -112,6 +112,23 @@ describe("host work pending at a guest perform", () => {
     expect(calls).toBe(1)
   })
 
+  for (const type of ["sync", "async"] as const) for (const isolate of [true, false]) {
+    test(`a promise inside a host argument belongs to each run (${type} host, isolate: ${isolate})`, async () => {
+      const rt = Runtime.make({
+        translate: { promises: "await" },
+        globals: () => ({ echo: type === "sync" ? Host.fn(([v]) => v) : Host.fn(async ([v]) => v, { type }) }),
+      })
+      const result = await rt.execute(`
+        return await Fx.handle(async () => {
+          const early = (async () => echo([Promise.resolve().then(() => 0)]))()
+          const nested = (async () => { await 0; await 0; return { x: [Promise.resolve(3)] } })()
+          const v = Fx.perform('a')
+          return [v, await early, await echo({ nested })]
+        }, { a(_, k) { return Promise.all([k.resume(1), k.resume(2)]) } }, { isolate: ${isolate} })`)
+      expect(result).toMatchObject({ ok: true, value: [1, 2].map((v) => [v, [0], { nested: { x: [3] } }]) })
+    })
+  }
+
   test("a rejection reaches each waiting helper without retrying the call", async () => {
     let calls = 0
     const rt = Runtime.make({
