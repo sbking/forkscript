@@ -1365,6 +1365,8 @@ struct FnState<'a> {
     pos: Vec<u32>,
     nlocals: u32,
     captures: Vec<Capture>,
+    /// The program's bindings it declared, forgotten when it ends (see `compile_function`).
+    declared: Vec<SymbolId>,
     upval_of: FxHashMap<SymbolId, u32>,
     /// Where this function keeps its `arguments` object, made once at entry.
     args_store: Option<Store>,
@@ -1903,6 +1905,7 @@ impl<'a, 's> Compiler<'a, 's> {
             || self.param_tdz.contains(&s);
         let decl_end = self.decl_end(s);
         let name = self.atom(self.scoping.symbol_name(s));
+        self.f().declared.push(s);
         self.syms.insert(
             s,
             SymInfo {
@@ -3515,6 +3518,11 @@ impl<'a, 's> Compiler<'a, 's> {
             }
         }
         let mut f = self.fns.pop().expect("function state");
+        // A `finally` body compiles once for each way out of its `try`. A function in it is a new function each
+        // time, so the next copy must allocate these bindings in its own frame rather than find them declared.
+        for s in &f.declared {
+            self.syms.remove(s);
+        }
         self.last_home = f.home;
         self.chains = saved_chains;
         self.pos = saved_pos;
@@ -5725,6 +5733,7 @@ impl<'a> FnState<'a> {
             pos: Vec::new(),
             nlocals: 0,
             captures: Vec::new(),
+            declared: Vec::new(),
             upval_of: FxHashMap::default(),
             args_store: None,
             args_upval: None,

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixes
+
+- Rust: a function written inside a `finally` block keeps its own local variables on every way out of the `try`. The block compiles once for each way out, and from the second copy on such a function had no room for the locals it declared. A program could get a wrong result, a false "is not a function" error or an internal interpreter error, for example when a callback in `finally` ran while an exception was pending. Regenerate precompiled Rust modules that contain such a function.
+
 ### PsychoScript integration
 
 - Merged [`02a954549d25e0fe9feaaa66fe1cdd1566300155`](https://github.com/anomalyco/psychoscript/commit/02a954549d25e0fe9feaaa66fe1cdd1566300155) after `0dec2e31`. This includes the Rust 0.10.3 core and the subsequent template-tag diagnostic. ForkScript package names and versions are unchanged. The new `blood/` tree is the unmodified upstream implementation.

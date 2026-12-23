@@ -2548,6 +2548,21 @@ fn eval_module(rt: &Runtime, module: &CompiledModule) -> serde_json::Value {
 }
 
 #[test]
+fn function_in_finally_keeps_its_locals_in_module_bytes() {
+    let src = "let p = 0;
+        try { try { throw 'E' } finally { (() => { for (const n of [1, 2]) p += (() => n)() })() } } catch (e) {}
+        return p;";
+    let rt = Runtime::make();
+    let module = rt.compile_module(src, "finally.js").expect("compiles");
+    assert_eq!(eval_module(&rt, &module), serde_json::json!(3));
+
+    let bytes = module.to_bytes();
+    let decoded = CompiledModule::from_bytes(&bytes).expect("full .psbc decodes");
+    assert_eq!(decoded.to_bytes(), bytes);
+    assert_eq!(eval_module(&rt, &decoded), serde_json::json!(3));
+}
+
+#[test]
 fn object_literal_past_new_object_cap_round_trips() {
     let mut src = String::with_capacity(PSBC_MAX_NEW_OBJECT_PROPS * 2 + 32);
     src.push_str("let a = 0; return {");
