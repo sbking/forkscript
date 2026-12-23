@@ -8312,6 +8312,7 @@ impl Vm {
                         }));
                         self.heap[g as usize].kind = if is_async {
                             Kind::AsyncGenerator(Box::new(AsyncGen {
+                                shared: None,
                                 state,
                                 phase: AsyncPhase::Start,
                                 queue: VecDeque::new(),
@@ -8410,6 +8411,7 @@ impl Vm {
                                     let frame = self.frames.pop().expect("frame");
                                     let base = frame.is_base;
                                     self.leave_generator(g, Some(frame));
+                                    crate::effects::work::publish_yield(self, g);
                                     if base {
                                         return Ok(Exit::Yield(v));
                                     }

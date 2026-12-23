@@ -2876,11 +2876,16 @@ fn capture(
     let guards = vm.collect_active_guards(h.world, active);
     let mut asyncs = work::detach(vm, &h);
     let captured_delimited = vm.delimited;
-    let saved = if fi + 1 < vm.frames.len() {
+    let mut saved = if fi + 1 < vm.frames.len() {
         vm.park_range(fi + 1, None).0
     } else {
         empty_saved()
     };
+    for f in saved.frame.iter_mut().chain(&mut saved.above) {
+        if let FrameKind::Generator(g, _) = &mut f.kind {
+            *g = work::capture_generator(vm, *g, &h);
+        }
+    }
     // A continuation's frames may run again from more than one place (a shot, a clone): none grows a string in place.
     vm.unbuild_slots(&saved.stack);
     let is_base = vm.drop_top_frame();
@@ -3556,6 +3561,7 @@ fn take_over_generators(vm: &mut Vm, saved: &SavedFrame) {
         })
         .collect();
     for g in gens {
+        work::restart_generator(vm, g);
         let state = match &mut vm.heap[g as usize].kind {
             Kind::Generator(s) => s,
             Kind::AsyncGenerator(a) => &mut a.state,

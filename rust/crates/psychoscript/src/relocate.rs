@@ -941,7 +941,18 @@ impl Cloner {
             Kind::Cross(_) => return Err(unsupported(vm, "a crossing to the host")),
             Kind::AsyncGenerator(a) => {
                 self.gen_state(vm, &mut a.state)?;
+                let copy_queue = match a.shared {
+                    Some(g) => {
+                        let other = self.obj(vm, g)?;
+                        a.shared = Some(other);
+                        other != g
+                    }
+                    None => true,
+                };
                 for r in a.queue.iter_mut() {
+                    if copy_queue {
+                        r.ticket = self.obj(vm, r.ticket)?;
+                    }
                     r.value = self.val(vm, r.value)?;
                     r.promise = self.obj(vm, r.promise)?;
                 }

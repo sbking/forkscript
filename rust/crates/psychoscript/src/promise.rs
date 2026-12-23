@@ -1098,6 +1098,7 @@ impl Vm {
             return Ok(Value::Obj(p));
         };
         a.queue.push_back(AsyncRequest {
+            ticket: p,
             kind,
             value: v,
             promise: p,
@@ -1154,6 +1155,28 @@ impl Vm {
         let Some(front) = self.async_gen(g).and_then(|a| a.queue.pop_front()) else {
             return;
         };
+        if let Some(shared) = self.async_gen(g).and_then(|a| a.shared) {
+            let live = self.async_gen(shared);
+            if let Some(live) = live
+                && live.queue.front().is_none_or(|r| r.ticket == front.ticket)
+            {
+                live.queue.pop_front();
+                let next = live.queue.front().cloned();
+                if done && next.is_none() {
+                    live.phase = AsyncPhase::Completed;
+                    live.state = GenState::Done;
+                }
+                if let Some(next) = next
+                    && let Some(a) = self.async_gen(g)
+                    && a.queue.is_empty()
+                {
+                    a.queue.push_back(next);
+                }
+            } else if let Some(a) = self.async_gen(g) {
+                // A sibling already took the live head. Answer only our copy.
+                a.shared = None;
+            }
+        }
         let p = if self.active_handlers != 0 {
             work::bound(self, front.promise)
         } else {

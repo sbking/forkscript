@@ -1679,9 +1679,15 @@ impl Enc<'_> {
                 let queue: Vec<J> = a
                     .queue
                     .iter()
-                    .map(|r| json!([r.kind, self.val(&r.value), r.promise]))
+                    .map(|r| json!([r.kind, self.val(&r.value), r.promise, r.ticket]))
                     .collect();
-                json!(["ag", self.gen_state(&a.state)?, phase, queue])
+                json!([
+                    "ag",
+                    self.gen_state(&a.state)?,
+                    phase,
+                    queue,
+                    opt_id(a.shared)
+                ])
             }
             Kind::AsyncFromSync { sync, next } => json!(["afs", sync, self.slot(next)]),
             Kind::Accessor(a) => {
@@ -4054,12 +4060,14 @@ impl Dec<'_> {
                     .ok_or_else(|| invalid("a request queue is not a list."))?
                 {
                     queue.push_back(AsyncRequest {
+                        ticket: self.id(at(r, 3)?)?,
                         kind: u8_(at(r, 0)?)?,
                         value: self.val(at(r, 1)?)?,
                         promise: self.id(at(r, 2)?)?,
                     });
                 }
                 Kind::AsyncGenerator(Box::new(AsyncGen {
+                    shared: self.opt_id(f(4)?)?,
                     state: self.gen_state(vm, f(1)?)?,
                     phase,
                     queue,
@@ -8054,10 +8062,17 @@ impl<'v> ContEnc<'v> {
                     queue.push(json!([
                         r.kind,
                         self.val_ref(&r.value)?,
-                        self.id_ref(r.promise)?
+                        self.id_ref(r.promise)?,
+                        self.id_ref(r.ticket)?
                     ]));
                 }
-                json!(["ag", self.gen_state_ref(&a.state)?, phase, queue])
+                json!([
+                    "ag",
+                    self.gen_state_ref(&a.state)?,
+                    phase,
+                    queue,
+                    self.opt_id_ref(a.shared)?
+                ])
             }
             Kind::AsyncFromSync { sync, next } => {
                 json!(["afs", self.id_ref(*sync)?, self.slot_ref(next)?])
@@ -9356,12 +9371,14 @@ impl ContDec<'_> {
                     .ok_or_else(|| invalid("a request queue is not a list."))?
                 {
                     queue.push_back(AsyncRequest {
+                        ticket: self.id(at(r, 3)?)?,
                         kind: u8_(at(r, 0)?)?,
                         value: self.val(at(r, 1)?)?,
                         promise: self.id(at(r, 2)?)?,
                     });
                 }
                 Kind::AsyncGenerator(Box::new(AsyncGen {
+                    shared: self.opt_id(f(4)?)?,
                     state: self.gen_state(f(1)?)?,
                     phase,
                     queue,

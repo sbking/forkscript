@@ -2220,6 +2220,9 @@ pub enum GenState {
 /// An async generator: its body, where it is, and the requests waiting for it.
 #[derive(Clone)]
 pub struct AsyncGen {
+    /// A fork of a running shared iterator executes on its own stack and
+    /// answers its own requests, but publishes the next idle yield here.
+    pub shared: Option<Id>,
     pub state: GenState,
     pub phase: AsyncPhase,
     pub queue: std::collections::VecDeque<AsyncRequest>,
@@ -2240,6 +2243,8 @@ pub enum AsyncPhase {
 /// A `next`, `throw` or `return` (0, 1, 2) request and the promise it answers.
 #[derive(Clone)]
 pub struct AsyncRequest {
+    /// Stable identity across copies of an outstanding request.
+    pub ticket: Id,
     pub kind: u8,
     pub value: Value,
     pub promise: Id,

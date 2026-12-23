@@ -407,6 +407,7 @@ impl Fields {
                 for req in a.queue.range(r.clone()) {
                     t.val(&req.value);
                     t.id(req.promise);
+                    t.id(req.ticket);
                 }
                 r
             }
@@ -1187,6 +1188,9 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                 }
             }
             Kind::AsyncGenerator(a) => {
+                if let Some(id) = a.shared {
+                    self.id(id);
+                }
                 if full {
                     self.gen_state(&a.state);
                     #[cfg(test)]
@@ -1194,6 +1198,7 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                     for r in &a.queue {
                         self.val(&r.value);
                         self.id(r.promise);
+                        self.id(r.ticket);
                     }
                 }
             }

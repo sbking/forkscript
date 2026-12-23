@@ -290,6 +290,7 @@ impl Worlds {
 /// spec or environment, a delimited scheduler, a promise, its resolving functions and their state, a combinator's.
 pub(crate) fn is_control(heap: &Heap, o: &crate::object::Obj) -> bool {
     match &o.kind {
+        Kind::AsyncGenerator(a) if a.shared.is_some() => true,
         Kind::Handler(_)
         | Kind::HandlerSpec(_)
         | Kind::HandlerEnv(_)

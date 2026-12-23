@@ -209,6 +209,28 @@ pub(super) fn detach(vm: &mut Vm, h: &HandlerData) -> Vec<(u32, Id)> {
         let Kind::HandlerEnv(e) = &vm.heap[leaf as usize].kind else {
             continue;
         };
+        if let Some(Reaction::AwaitGen(g) | Reaction::GenReturn(g)) = e
+            .pending
+            .as_deref()
+            .and_then(Pending::reaction)
+            .map(Reaction::inner)
+        {
+            let id = capture_generator(vm, *g, h);
+            if let Kind::HandlerEnv(e) = &mut vm.heap[leaf as usize].kind
+                && let Some(
+                    Pending::Waiting(r) | Pending::Ready(_, _, Job::Reaction { reaction: r, .. }),
+                ) = e.pending.as_deref_mut()
+            {
+                let r = match r {
+                    Reaction::Context(c) => &mut c.reaction,
+                    r => r,
+                };
+                if let Reaction::AwaitGen(g) | Reaction::GenReturn(g) = r {
+                    *g = id;
+                }
+            }
+            continue;
+        }
         if let Some(Reaction::Await(c)) = e
             .pending
             .as_deref()
@@ -247,6 +269,11 @@ pub(super) fn resume(vm: &mut Vm, h: &HandlerData) {
             let co = &mut vm.coroutines[*c as usize];
             co.saved = Some(saved);
             co.handler_env = Some(leaf);
+        }
+        if let Some(Reaction::AwaitGen(g) | Reaction::GenReturn(g)) =
+            pending.reaction().map(Reaction::inner)
+        {
+            restart_generator(vm, *g);
         }
         if vm.active_handlers != 0 {
             let parent = capture_handler_env(vm, vm.frames.len());
@@ -346,4 +373,70 @@ pub(crate) fn bound(vm: &Vm, mut id: Id) -> Id {
         }
     }
     id
+}
+
+/// A generator paused at yield remains a shared guest object. While running,
+/// its stack and in-flight requests are control state, even in a shared shot.
+pub(super) fn capture_generator(vm: &mut Vm, g: Id, h: &HandlerData) -> Id {
+    let Kind::AsyncGenerator(a) = &vm.heap[g as usize].kind else {
+        return g;
+    };
+    if a.shared.is_some()
+        || (handler_spec(vm, h.spec).flags & ISOLATE != 0
+            && vm
+                .heap
+                .worlds
+                .as_ref()
+                .is_some_and(|w| w.within(vm.obj_world(g), h.world)))
+    {
+        return g;
+    }
+    let mut body = a.clone();
+    body.shared = Some(g);
+    let id = vm.alloc(Obj::new(None, Kind::AsyncGenerator(body)));
+    vm.tag_obj(id, h.world);
+    if let Kind::AsyncGenerator(a) = &mut vm.heap[id as usize].kind
+        && let GenState::Suspended(s) = &mut a.state
+        && let Some(f) = &mut s.frame
+        && let FrameKind::Generator(r, _) = &mut f.kind
+    {
+        *r = id;
+    }
+    if let Kind::AsyncGenerator(a) = &mut vm.heap[g as usize].kind {
+        a.state = GenState::Running(blank_saved());
+    }
+    id
+}
+
+pub(super) fn restart_generator(vm: &mut Vm, g: Id) {
+    let Kind::AsyncGenerator(a) = &vm.heap[g as usize].kind else {
+        return;
+    };
+    let Some(shared) = a.shared else { return };
+    if matches!(&vm.heap[shared as usize].kind, Kind::AsyncGenerator(s) if s.queue.is_empty()) {
+        let queue = a.queue.clone();
+        if let Kind::AsyncGenerator(s) = &mut vm.heap[shared as usize].kind {
+            s.queue = queue;
+            s.phase = AsyncPhase::Executing;
+            s.state = GenState::Running(blank_saved());
+        }
+    }
+}
+
+pub(crate) fn publish_yield(vm: &mut Vm, g: Id) {
+    let Kind::AsyncGenerator(a) = &mut vm.heap[g as usize].kind else {
+        return;
+    };
+    let Some(shared) = a.shared else { return };
+    let mut state = std::mem::replace(&mut a.state, GenState::Done);
+    if let GenState::Suspended(s) = &mut state
+        && let Some(f) = &mut s.frame
+        && let FrameKind::Generator(r, _) = &mut f.kind
+    {
+        *r = shared;
+    }
+    if let Kind::AsyncGenerator(s) = &mut vm.heap[shared as usize].kind {
+        s.state = state;
+        s.phase = AsyncPhase::Yield;
+    }
 }

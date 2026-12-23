@@ -127,10 +127,12 @@ fn finding_a_generator_steps() {
         }
         let kind = if field == "requests" {
             Kind::AsyncGenerator(Box::new(AsyncGen {
+                shared: None,
                 state: GenState::Running(s),
                 phase: AsyncPhase::Executing,
                 queue: vec![
                     AsyncRequest {
+                        ticket: kept,
                         kind: 0,
                         value,
                         promise: kept
