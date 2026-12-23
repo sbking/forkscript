@@ -1512,6 +1512,11 @@ export const cloneWorldGraph = (
       // The caller will receive this shot's promise then. Only a subsequent
       // perform can find it in a guest register, shared object or closure.
       if (frame.answer instanceof PromiseObj) privateCopies?.add(frame.answer)
+      // A nested handle or resume also hands out this shot's promise when
+      // its marker returns. A marker restored for a wake already handed it out.
+      if (frame.target instanceof HandlerTarget && !frame.target.fromAsyncWake && frame.target.asyncSettling) {
+        privateCopies?.add(frame.target.asyncSettling.promise)
+      }
       copy.answer = cloneValue(frame.answer)
       copy.origin = frame.origin
       copy.counted = frame.counted

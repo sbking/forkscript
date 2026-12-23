@@ -156,6 +156,21 @@ describe("host work pending at a guest perform", () => {
   }
 })
 
+for (const inner of [true, false]) {
+  test(`joined resumes of a nested handler each answer under a shared outer handler (inner isolate: ${inner})`, async () => {
+    const result = await Runtime.make().execute(`
+      const nested = body => Fx.handle(async () => await Fx.handle(body, {
+        inner(v, k) { return Promise.all([k.resume(v), k.clone().resume(v + 1), k.resume(v + 2)]) }
+      }, { isolate: ${inner} }), { outer(v, k) { return k.resume(v + 10) } }, { isolate: false })
+      return [
+        await nested(async () => { const x = Fx.perform('inner', 3); return Fx.perform('outer', x) }),
+        await nested(async () => { await 0; const x = Fx.perform('inner', 3); const y = Fx.perform('outer', x); await 0; return y }),
+        await nested(async () => { let x = 0; try { x = Fx.perform('inner', 3) } finally { x = Fx.perform('outer', x) } return x }),
+      ]`)
+    expect(result).toMatchObject({ ok: true, value: [[13, 14, 15], [13, 14, 15], [13, 14, 15]] })
+  })
+}
+
 test("a live handler keeps pending cleanup while completed handlers release unreachable reactions", async () => {
   const rt = Runtime.make({ limits: { maxLiveObjects: 500 } })
   const result = await rt.execute(`
