@@ -43,6 +43,62 @@ For reproducible time and draws use `Runtime.make({ deterministic: { nowMs: 1234
 
 ---
 
+## Pending work in a guest handler
+
+In the TypeScript VM, `Fx.perform` pauses the work started under the matching `Fx.handle`. That includes the call that performed, other calls waiting at an `await`, queued callbacks, and callbacks waiting for a promise to settle. Even a task that nobody awaits pauses. Work outside the handler can still run.
+
+Each `k.resume(value)` runs a fresh copy of the paused work. Ready jobs keep their order within each copy. The caller gets the answer for that whole run of the body, including any `return` or `throw` clause. For example, both runs below finish the other member of `Promise.all` too.
+
+```js
+const choose = async () => {
+  await 0
+  return Fx.perform("pick")
+}
+return await Fx.handle(async () => await Promise.all([choose(), 5]), {
+  pick(_, k) { return Promise.all([k.resume(1), k.resume(2)]) }
+})
+// [[1, 5], [2, 5]]
+```
+
+- `k.throw(error)` runs a copy with an exception at the pause. `oneShot: true` allows one resume or throw and prevents cloning. With `isolate: false`, the runs share objects and variables captured by closures. Each run still has its own waits and promise completions.
+- If a background task performs after the handler has already answered, resuming it gives that same answer. The task can finish, and the original caller keeps its result.
+- An inner handler pauses only its own work. An effect handled farther out also pauses work in the nested handlers. The same boundary applies inside `Fx.runDelimited` and `Fx.explorePromises`. When the whole schedule is inside the handler, each run gets its own remaining jobs and queued arrivals.
+- An outside promise stays shared. If it settles during the clause, a later resume can still use its result. Jobs made ready while paused join behind jobs that were already ready.
+- A host call started before the pause runs once. All runs receive its result or failure, including runs started after delivery. Isolated runs get separate copies of mutable host data. Calls made after resumption run separately. Dropping or aborting the continuation cannot undo a call.
+- `k.toBytes()` saves pending guest work. It refuses a call still in flight or a wait on an unsettled outside promise. Wait for delivery before saving the continuation, or use `program.suspend()` to save the whole program with a resumable host call.
+
+### Dropping or aborting a continuation
+
+If a clause returns without keeping or resuming `k`, the paused work stays stopped. Dropping it skips cleanup. Call `k.abort()` to run cleanup explicitly.
+
+```js
+const events = []
+await Fx.handle(async () => {
+  const task = async () => {
+    try { await 0; Fx.perform("stop") }
+    finally { events.push("task") }
+  }
+  try { await task() }
+  finally { await 0; events.push("body") }
+}, {
+  async stop(_, k) {
+    await k.abort()
+    events.push("done")
+  }
+})
+return events // ["task", "body", "done"]
+```
+
+Abort runs `finally` blocks and pending `.finally()` callbacks. It skips abandoned `catch` blocks, `.catch()` callbacks and ordinary work, even if a cleanup returns a value or exits a loop. A cleanup can catch errors in its own code.
+
+Cleanup starts at the pause and follows the waiting callers outwards. Other pending tasks follow in the order they registered their current waits or callbacks. An early task that has already reached a second `await` can therefore follow a later task still at its first. Each cleanup finishes before the next starts. Resource guards run their `onAbort` hooks last.
+
+Synchronous cleanup finishes before `k.abort()` returns. If cleanup awaits or a `.finally()` callback returns a promise, await the result of `k.abort()` to know when it is done. Avoid waiting for ordinary work that the abort just stopped. If cleanup fails, remaining cleanup still runs and the first failure reaches the caller. An async branch can report that failure as a rejected promise even before its first wait.
+
+Aborting twice runs cleanup once. Aborting a multi-shot continuation also leaves any runs you already started alone. Aborting a consumed one-shot continuation skips the extra cleanup.
+
+---
+
 ## Runtime guarantees and sharp edges
 
 - **What each branch gets its own copy of:** by default, when a handler resumes `k` more than once, every object created inside the handled function is isolated per branch — plain objects, arrays, `Map`, `Set`, `Date`, `ArrayBuffer`, `DataView`, typed arrays, class instances, and variables captured by closures (passing `{ isolate: false }` disables per-branch isolation and shares those objects across resumptions). The Rust VM implements this with a write-barrier copy-on-write trail; the TypeScript VM clones reachable mutable objects at capture and resume. Two kinds of state remain shared on purpose: `Fx.shared` cells, and objects created outside the handled function. Host side effects outside the VM are not rolled back; a host call runs once per invocation in whichever branch called it.

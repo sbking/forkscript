@@ -4,6 +4,9 @@
 
 ### Fixes
 
+- In the TypeScript VM, performing an effect now pauses sibling tasks, queued callbacks and pending promise reactions. Each resume runs a copy, including when a helper performs during `Promise.all`. Dropping the continuation leaves that work paused. A host call already in progress supplies one result across runs. Wait for it and any outside promise the continuation is waiting on before calling `k.toBytes()`.
+- Guest `k.abort()` in the TypeScript VM now runs cleanup for waiting callers and background tasks, waits for asynchronous cleanup before guard hooks, and keeps ordinary code stopped even when a `finally` returns or exits a loop. See [pending work in a guest handler](docs/reference.md#pending-work-in-a-guest-handler).
+
 - TypeScript: an async handler body can perform an effect, `await`, and perform again. The second effect used to stop the program with "waiting on a promise that can never settle", including in a loop and with `oneShot` or `isolate: false`.
 - TypeScript: performing an outer handler's effect after an `await` under nested handlers no longer fails with "k.resume is not a function". Aborting after an `await`, when a `finally` block throws or awaits, no longer fails with "k.abort is not a function".
 - TypeScript: an async call that nobody awaits can perform an effect after the handled body has returned without stopping the program.

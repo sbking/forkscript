@@ -344,6 +344,8 @@ Math.floor)` is `"3"`). A detached method loses its receiver, as in JS: `values.
 
 ## Promises and host calls
 
+- [x] The TypeScript VM pauses [pending guest work](docs/reference.md#pending-work-in-a-guest-handler) at a perform, delivers one in-flight host result to multiple shots, and unwinds waiting callers and background tasks on abort.
+
 - [x] Competing `Fx.enqueueTask` arrivals, direct schedule replay and per-outcome deterministic random cursors.
 - [x] Each delimited schedule tracks its own unhandled rejections, including across adoption and nested exploration.
       A rejection copied across schedules produces one warning unless every copy is handled.
