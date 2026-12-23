@@ -64,6 +64,25 @@ describe("host work pending at a guest perform", () => {
     expect(calls).toBe(1)
   })
 
+  test("a later run receives finished calls in the order they were made", async () => {
+    const rt = Runtime.make({ globals: () => ({ read: Host.fn((id) => Promise.resolve(id), { type: "async" }) }) })
+    const result = await rt.execute(`
+      const settled = await Fx.handle(async () => {
+        const log = []
+        const wait = async id => { await read(id); log.push(id) }
+        const start = read('x')
+        const a = wait('a')
+        await start
+        const b = wait('b')
+        await 0
+        Fx.perform('pick')
+        await Promise.all([a, b])
+        return log
+      }, { async pick(_, k) { return [await k.resume(), await k.resume(), await k.clone().resume()] } })
+      return settled`)
+    expect(result).toMatchObject({ ok: true, value: [["a", "b"], ["a", "b"], ["a", "b"]] })
+  })
+
   test("a later resume, a clone and a portable copy see the original result", async () => {
     let calls = 0
     const rt = Runtime.make({
