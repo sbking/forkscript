@@ -223,7 +223,7 @@ fn refusal_during_lazy_setup_keeps_reused_slots_and_armed_trails() {
     let payload =
         crate::seal::open_sealed(KEY, crate::seal::GUEST_CONTINUATION_DOMAIN, &bytes).unwrap();
     let doc: J = serde_json::from_slice(&payload).unwrap();
-    assert_eq!(doc["version"], 3);
+    assert_eq!(doc["version"], 4);
     let mut program = recipient();
     let vm = program.session_vm().unwrap();
     vm.gc_collect_full();

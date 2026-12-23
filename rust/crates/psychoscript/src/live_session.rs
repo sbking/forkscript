@@ -3454,9 +3454,8 @@ mod tests {
             let mut session = rt
                 .live_session("return undefined;", &ProgramOptions::new())
                 .unwrap();
-            // An async function called with `n` arguments it declares no parameters for waits in a multi-shot handler's
-            // world; the continuation is captured, and the wake trails the coroutine with the frame it saved, whose extra
-            // arguments are the `n` objects.
+            // The handler detaches the wait before the outside resolver fires.
+            // Its saved frame keeps the n extra arguments alive.
             let code = format!(
                 r#"
               const Park = Fx.op("Park")
@@ -3483,18 +3482,19 @@ mod tests {
                 })
                 .unwrap();
             let vm = session.vm_mut();
-            let (k, saved) = (0..vm.heap.len())
-                .find_map(|i| match vm.heap.get(i).map(|o| &o.kind) {
-                    Some(Kind::Continuation(c)) => c.trail.as_ref().and_then(|t| {
-                        t.coroutines
-                            .values()
-                            .filter_map(|(s, _, _)| s.as_deref())
-                            .find(|s| s.frame.as_ref().is_some_and(|f| f.extra.len() >= n))
-                            .map(|s| (i, s.clone()))
-                    }),
+            let k = (0..vm.heap.len())
+                .find(|&i| matches!(&vm.heap[i].kind, Kind::Continuation(c) if c.trail.is_some()))
+                .expect("a multi-shot continuation");
+            let saved = (0..vm.heap.len())
+                .find_map(|i| match &vm.heap[i].kind {
+                    Kind::HandlerEnv(e) => e
+                        .parked
+                        .as_deref()
+                        .filter(|s| s.frame.as_ref().is_some_and(|f| f.extra.len() >= n))
+                        .cloned(),
                     _ => None,
                 })
-                .expect("a trail keeps the coroutine's saved frame with its arguments");
+                .expect("the parked wait keeps the saved frame with its arguments");
             vm.gc_collect_full();
             vm.gc_start_for_test();
             let most = most_step_work(vm);

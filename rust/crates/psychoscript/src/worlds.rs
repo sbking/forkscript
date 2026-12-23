@@ -1250,7 +1250,6 @@ pub(crate) mod tests {
             guards: Vec::new(),
             saved_delimited: None,
             async_settling: None,
-            async_inner: None,
         };
         let k = vm.alloc(Obj::new(None, Kind::Continuation(Box::new(c))));
         vm.arm_trail(k);

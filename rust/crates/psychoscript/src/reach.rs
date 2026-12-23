@@ -1054,9 +1054,6 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                 if let Some(p) = c.async_settling {
                     self.id(p);
                 }
-                if let Some(p) = c.async_inner {
-                    self.id(p);
-                }
                 if full {
                     for (_, p) in &c.asyncs {
                         self.id(*p);

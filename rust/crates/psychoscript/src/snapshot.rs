@@ -1106,8 +1106,7 @@ impl Enc<'_> {
     }
 
     fn reaction(&self, r: &Reaction) -> J {
-        let env = opt_id(r.environment());
-        match r.inner() {
+        let mut record = match r.inner() {
             Reaction::Context(_) => unreachable!("a reaction has only one context"),
             Reaction::Then {
                 on_ful,
@@ -1117,15 +1116,14 @@ impl Enc<'_> {
                 "then",
                 self.val(&on_ful.get()),
                 self.val(&on_rej.get()),
-                derived,
-                env
+                derived
             ]),
-            Reaction::Await(c) => json!(["await", c, env]),
-            Reaction::Resolve(t) => json!(["resolve", t, env]),
-            Reaction::Host(t, i) => json!(["host", t, i, env]),
-            Reaction::Comb { comb, index } => json!(["comb", comb, index, env]),
+            Reaction::Await(c) => json!(["await", c]),
+            Reaction::Resolve(t) => json!(["resolve", t]),
+            Reaction::Host(t, i) => json!(["host", t, i]),
+            Reaction::Comb { comb, index } => json!(["comb", comb, index]),
             Reaction::Finally { cleanup, derived } => {
-                json!(["finally", self.val(&cleanup.get()), derived, env])
+                json!(["finally", self.val(&cleanup.get()), derived])
             }
             Reaction::Restore { derived, value, ok } => {
                 let o = if *ok {
@@ -1133,18 +1131,24 @@ impl Enc<'_> {
                 } else {
                     Err(value.get())
                 };
-                json!(["restore", derived, self.outcome(&o), env])
+                json!(["restore", derived, self.outcome(&o)])
             }
-            Reaction::Program => json!(["program", env]),
-            Reaction::Cross(id) => json!(["cross", id, env]),
-            Reaction::AwaitGen(g) => json!(["awaitgen", g, env]),
-            Reaction::GenReturn(g) => json!(["genreturn", g, env]),
+            Reaction::Program => json!(["program"]),
+            Reaction::Cross(id) => json!(["cross", id]),
+            Reaction::AwaitGen(g) => json!(["awaitgen", g]),
+            Reaction::GenReturn(g) => json!(["genreturn", g]),
             Reaction::FromSync { made, done, close } => {
-                json!(["fromsync", made, done, opt_id(*close), env])
+                json!(["fromsync", made, done, opt_id(*close)])
             }
             #[cfg(feature = "labels")]
-            Reaction::Relabel { target, set } => json!(["relabel", target, set, env]),
+            Reaction::Relabel { target, set } => json!(["relabel", target, set]),
+        };
+        if let Some(env) = r.environment()
+            && let J::Array(fields) = &mut record
+        {
+            fields.push(json!(env));
         }
+        record
     }
 
     fn host_value(&self, v: &HostValue) -> J {
@@ -1816,8 +1820,7 @@ impl Enc<'_> {
                         .map(|(g, w)| json!([g, w]))
                         .collect::<Vec<_>>(),
                     opt_id(c.saved_delimited),
-                    opt_id(c.async_settling),
-                    opt_id(c.async_inner)
+                    opt_id(c.async_settling)
                 ])
             }
         })
@@ -3311,13 +3314,13 @@ impl Dec<'_> {
             (j, None)
         };
         let tag = at(j, 0)?.as_str().unwrap_or("");
-        let env = match tag {
-            "then" => self.opt_id(at(j, 4)?)?,
-            "finally" | "comb" | "restore" | "relabel" | "host" => self.opt_id(at(j, 3)?)?,
-            "fromsync" => self.opt_id(at(j, 4)?)?,
-            "program" => self.opt_id(at(j, 1)?)?,
-            _ => self.opt_id(at(j, 2)?)?,
+        let env_index = match tag {
+            "then" | "fromsync" => 4,
+            "finally" | "comb" | "restore" | "relabel" | "host" => 3,
+            "program" => 1,
+            _ => 2,
         };
+        let env = j.get(env_index).map(|v| self.id(v)).transpose()?;
         let reaction = match tag {
             "then" => Reaction::Then {
                 on_ful: Slot::pack(self.val(at(j, 1)?)?),
@@ -4254,10 +4257,6 @@ impl Dec<'_> {
                     Some(p) => self.opt_id(p)?,
                     None => None,
                 };
-                let async_inner = match j.get(15) {
-                    Some(p) => self.opt_id(p)?,
-                    None => None,
-                };
                 Kind::Continuation(Box::new(crate::effects::Cont {
                     saved,
                     handler: self.id(f(2)?)?,
@@ -4273,7 +4272,6 @@ impl Dec<'_> {
                     guards,
                     saved_delimited,
                     async_settling,
-                    async_inner,
                 }))
             }
             _ => return Err(invalid(format!("an object kind {tag} is unknown."))),
@@ -6657,8 +6655,6 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                             .is_some_and(|d| !matches!(kind(d), Some(Kind::DelimitedScheduler(_))))
                         || c.async_settling
                             .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
-                        || c.async_inner
-                            .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
                         || c.guards
                             .iter()
                             .any(|(g, _)| !matches!(kind(*g), Some(Kind::ResourceGuard(_))))
@@ -6789,8 +6785,6 @@ fn check_effects(vm: &Vm) -> R<Option<Vec<bool>>> {
                     || c.saved_delimited
                         .is_some_and(|d| !matches!(kind(d), Some(Kind::DelimitedScheduler(_))))
                     || c.async_settling
-                        .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
-                    || c.async_inner
                         .is_some_and(|p| !matches!(kind(p), Some(Kind::Promise(_))))
                     || c.guards
                         .iter()
@@ -8254,8 +8248,7 @@ impl<'v> ContEnc<'v> {
                     asyncs,
                     guards,
                     self.opt_id_ref(c.saved_delimited)?,
-                    self.opt_id_ref(c.async_settling)?,
-                    self.opt_id_ref(c.async_inner)?
+                    self.opt_id_ref(c.async_settling)?
                 ])
             }
         })
@@ -9587,7 +9580,6 @@ impl ContDec<'_> {
                     .collect::<R<_>>()?;
                 let saved_delimited = self.opt_id(f(13)?)?;
                 let async_settling = self.opt_id(f(14)?)?;
-                let async_inner = self.opt_id(f(15)?)?;
                 Kind::Continuation(Box::new(crate::effects::Cont {
                     saved,
                     handler,
@@ -9603,7 +9595,6 @@ impl ContDec<'_> {
                     guards,
                     saved_delimited,
                     async_settling,
-                    async_inner,
                 }))
             }
             _ => return Err(invalid(format!("forbidden or unknown object kind {tag}."))),
@@ -9772,14 +9763,6 @@ fn validate_cont_record(
         )
     {
         return Err("continuation settling promise is invalid.");
-    }
-    if let Some(p) = c.async_inner
-        && !matches!(
-            staged_objs.get(p as usize).map(|o| &o.kind),
-            Some(Kind::Promise(_))
-        )
-    {
-        return Err("continuation inner promise is invalid.");
     }
     Ok(())
 }
@@ -10742,7 +10725,7 @@ mod tests {
 
     #[cfg(feature = "compiler")]
     #[test]
-    fn a_captured_promise_checks_its_own_combinator_before_image() {
+    fn a_detached_wait_checks_its_own_combinator() {
         let rt = crate::Runtime::make();
         let (session, init) = rt.session(
             r#"
@@ -10774,8 +10757,10 @@ mod tests {
         }
 
         let bad = tampered(&saved, |st, _| {
-            let images = st["trailImgs"].as_array_mut().unwrap();
-            let comb = images.iter_mut().find(|o| o[3][0] == "cb").unwrap();
+            // The reaction was detached from p. Releasing p outside the
+            // handler no longer mutates the captured combinator.
+            let heap = st["heap"].as_array_mut().unwrap();
+            let comb = heap.iter_mut().find(|o| o[3][0] == "cb").unwrap();
             comb[3][4] = json!(0);
         });
         let err = rt
@@ -12077,7 +12062,7 @@ mod tests {
                 .position(|o| o[3][0].as_str() == Some("gen") && o[3][1][0].as_str() == Some("run"))
                 .expect("a running generator");
             let saved = st["heap"][idx][3][1].clone();
-            st["heap"][idx][3] = json!(["ag", saved, 2, []]);
+            st["heap"][idx][3] = json!(["ag", saved, 2, [], null]);
         });
         expect_restore_rejected(&rt, tampered, "not a sync generator");
     }

@@ -402,8 +402,6 @@ pub struct Cont {
     pub saved_delimited: Option<Id>,
     /// Outer answer promise for async handlers / `.then` callbacks (`ASYNC_CHAINED` substitutes this per shot).
     pub async_settling: Option<Id>,
-    /// Inner async function promise captured across an `await`.
-    pub async_inner: Option<Id>,
 }
 
 impl Cont {
@@ -2933,7 +2931,6 @@ fn capture(
         guards,
         saved_delimited: captured_delimited,
         async_settling: wake_target,
-        async_inner: None,
     };
     vm.charge_heap(crate::heap::cont_bytes(&cont));
     let k = vm.alloc(Obj::new(Some(proto), Kind::Continuation(Box::new(cont))));

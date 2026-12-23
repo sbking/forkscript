@@ -682,9 +682,6 @@ impl Cloner {
         if let Some(p) = c.async_settling {
             c.async_settling = Some(self.obj(vm, p)?);
         }
-        if let Some(p) = c.async_inner {
-            c.async_inner = Some(self.obj(vm, p)?);
-        }
         for (g, owner) in c.guards.iter_mut() {
             *g = self.obj(vm, *g)?;
             *owner = self.world(vm, *owner);
@@ -1150,7 +1147,6 @@ struct Source {
     guards: Vec<(Id, u32)>,
     saved_delimited: Option<Id>,
     async_settling: Option<Id>,
-    async_inner: Option<Id>,
 }
 
 /// Include the handler and other objects the caller must create after
@@ -1203,7 +1199,6 @@ fn source_image(vm: &Vm, k: Id) -> Option<Source> {
         guards: c.guards.clone(),
         saved_delimited: c.saved_delimited,
         async_settling: c.async_settling,
-        async_inner: c.async_inner,
     })
 }
 
@@ -1217,7 +1212,6 @@ type Copy = (
     u32,
     Vec<(u32, Id)>,
     Vec<(Id, u32)>,
-    Option<Id>,
     Option<Id>,
     Option<Id>,
 );
@@ -1269,10 +1263,6 @@ fn copy(
             Some(p) => Some(c.obj(vm, p)?),
             None => None,
         };
-        let branch_inner = match src.async_inner {
-            Some(p) => Some(c.obj(vm, p)?),
-            None => None,
-        };
         let active = c.world(vm, src.active);
         c.finish(vm)?;
         let mut bindings: Vec<_> = c
@@ -1312,9 +1302,9 @@ fn copy(
                 }
             }
         }
-        Ok((active, branch_delimited, branch_settling, branch_inner))
+        Ok((active, branch_delimited, branch_settling))
     })();
-    let (active, branch_delimited, branch_settling, branch_inner) = match r {
+    let (active, branch_delimited, branch_settling) = match r {
         Ok(res) => res,
         Err(e) => {
             c.abandon(vm);
@@ -1335,7 +1325,6 @@ fn copy(
         guards,
         branch_delimited,
         branch_settling,
-        branch_inner,
     ))
 }
 
@@ -1358,7 +1347,7 @@ pub(crate) fn shot(vm: &mut Vm, k: Id, shallow: bool) -> Result<Shot, Value> {
     } else {
         None
     };
-    let (saved, mut h, root, active, _, guards, branch_delimited, _, _) =
+    let (saved, mut h, root, active, _, guards, branch_delimited, _) =
         copy(vm, k, src, shallow, sub_outer, 1)?;
     if let Kind::Continuation(c) = &mut vm.heap[k as usize].kind {
         c.used += 1;
@@ -1392,8 +1381,7 @@ pub(crate) fn abort_copy(vm: &mut Vm, k: Id) -> Result<AbortCopy, Value> {
         }
         _ => None,
     };
-    let (saved, h, _, _, _, guards, branch_delimited, _, _) =
-        copy(vm, k, src, false, abandoned, 0)?;
+    let (saved, h, _, _, _, guards, branch_delimited, _) = copy(vm, k, src, false, abandoned, 0)?;
     let gids = guards.into_iter().map(|(g, _)| g).collect();
     Ok((saved, h, gids, branch_delimited))
 }
@@ -1404,7 +1392,7 @@ pub(crate) fn template(vm: &mut Vm, k: Id) -> Result<Id, Value> {
         return Err(vm.type_error("The continuation has no frames to clone."));
     };
     let (op, flags, shot_state) = (src.op, src.flags, src.shot_state);
-    let (saved, h, root, active, asyncs, guards, saved_delimited, async_settling, async_inner) =
+    let (saved, h, root, active, asyncs, guards, saved_delimited, async_settling) =
         copy(vm, k, src, false, None, 2)?;
     let hid = vm.alloc(Obj::new(None, Kind::Handler(Box::new(h))));
     vm.tag_obj(hid, root);
@@ -1427,7 +1415,6 @@ pub(crate) fn template(vm: &mut Vm, k: Id) -> Result<Id, Value> {
         guards,
         saved_delimited,
         async_settling,
-        async_inner,
     };
     vm.charge_heap(crate::heap::cont_bytes(&cont));
     let n = vm.alloc(Obj::new(Some(proto), Kind::Continuation(Box::new(cont))));

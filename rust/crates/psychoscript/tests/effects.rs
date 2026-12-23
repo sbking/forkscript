@@ -4498,6 +4498,6 @@ fn case_pending_abort_shared_producer() {
           stop(_, k) { k.abort(); return 'halt' }
         }, { isolate: false })
         "#,
-        json!(["halt",true]),
+        json!(["halt", true]),
     );
 }
