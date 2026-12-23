@@ -711,5 +711,15 @@
     "name": "108_pending_shared_nested_resolvers",
     "code": "return await Fx.handle(async () => await Fx.handle(async () => {\n  const gate = Promise.withResolvers()\n  let finish\n  const p = new Promise(resolve => { finish = resolve; Fx.perform('outer') })\n  const n = Fx.perform('inner')\n  gate.resolve(n)\n  finish(n + 1)\n  return [await gate.promise, await p]\n}, { inner(_, k) { return Promise.all([k.resume(1), k.resume(2)]) } }), {\n  outer(_, k) { return k.resume(3) }\n}, { isolate: false })",
     "expected": [[1,2],[2,3]]
+  },
+  {
+    "name": "109_pending_shared_generator_queue",
+    "code": "return await Fx.handle(async () => {\n  const it = (async function* () { yield 1; yield 2 })()\n  const n = Fx.perform('start')\n  const p = it.next()\n  const m = Fx.perform('again')\n  return [n, m, (await p).value]\n}, {\n  start(_, k) { return Promise.all([k.resume(1), k.resume(2)]) },\n  again(_, k) { return k.resume(3) }\n}, { isolate: false })",
+    "expected": [[1,3,1],[2,3,2]]
+  },
+  {
+    "name": "110_pending_shared_generator_at_yield",
+    "code": "return await Fx.handle(async () => {\n  const it = (async function* () { yield 1; yield 2 })()\n  await it.next()\n  Fx.perform('pick')\n  const r = await it.next()\n  return r.done ? 'finished' : r.value\n}, { async pick(_, k) { return [await k.resume(1), await k.resume(2)] } }, { isolate: false })",
+    "expected": [2,"finished"]
   }
 ]

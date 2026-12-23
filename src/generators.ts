@@ -163,6 +163,21 @@ export const generatorRequest = (
     }
   }
   const queued = { kind, value }
+  if (vm.activeWorld !== 0 && generator.queue.length > 0) {
+    // A request queued behind a run in a sibling shot is answered by that
+    // run. Keep the promise shared until a capture includes both the producer
+    // and this caller. The head may itself have been copied into our shot.
+    let producer = generator.queue[0]!.resolving.current().promise.world
+    // Parents are allocated before their children. Walk the newer side up
+    // to the first common ancestor, or the root for unrelated handlers.
+    while (promise.world !== producer) {
+      const newer = Math.max(promise.world, producer)
+      const parent = vm.worldParents.get(newer) ?? 0
+      if (!(parent < newer)) throw typeError("Invalid generator request ancestry.")
+      if (newer === producer) producer = parent
+      else promise.world = parent
+    }
+  }
   generator.queue.push({ id: {}, request: queued, resolving })
   if (kind === "return" && (state === "suspendedStart" || state === "completed")) {
     generator.state = "awaiting-return"

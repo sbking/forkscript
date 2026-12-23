@@ -60,7 +60,8 @@ return await Fx.handle(async () => await Promise.all([choose(), 5]), {
 // [[1, 5], [2, 5]]
 ```
 
-- `k.throw(error)` runs a copy with an exception at the pause. `oneShot: true` allows one resume or throw and prevents cloning. With `isolate: false`, the runs share objects and variables captured by closures. Each run still has its own waits and promise completions.
+- `k.throw(error)` runs a copy with an exception at the pause. `oneShot: true` allows one resume or throw and prevents cloning.
+- With `isolate: false`, the runs share objects and variables captured by closures. That includes a synchronous or async generator paused at a `yield`. If one run finishes it, the next run finds it finished. Each run still has its own waits and promise completions.
 - If a background task performs after the handler has already answered, resuming it gives that same answer. The task can finish, and the original caller keeps its result. If a synchronous body starts background work and returns a pending promise, the handler can return a different promise so an operation clause can supply the answer.
 - An inner handler pauses only its own work. An effect handled farther out also pauses work in the nested handlers. The same boundary applies inside `Fx.runDelimited` and `Fx.explorePromises`. When the whole schedule is inside the handler, each run gets its own remaining jobs and queued arrivals.
 - A promise created outside the handler stays shared. If it settles during the clause, a later resume can still use its result. Jobs made ready while paused join behind jobs that were already ready.
