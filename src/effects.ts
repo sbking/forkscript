@@ -567,6 +567,11 @@ export type CloneOptions = {
    * shot replaces the handler's answer target with the shot's own, so the cloned promise chain settles that one.
    */
   readonly substitutions?: ReadonlyArray<readonly [unknown, unknown]> | undefined
+  /**
+   * What encloses the handled computation in the clone. Its jobs run under whoever resumes it, as its frames do, so a
+   * capture drops the enclosing scope and a resume supplies its own.
+   */
+  readonly enclosing?: { readonly env: HandlerEnv | undefined; readonly delimited: DelimitedSchedulerObj | undefined }
   /** First capture of live jobs, where shared guest handles acquire private settlements. */
   readonly capture?: HandlerSpec
   /** Where fresh ids come from; the live VM by default. */
@@ -839,12 +844,13 @@ export const cloneWorldGraph = (
         if (!inControl(val.worldId)) return val
         const copy = new HandlerEnv(val.spec, remapWorld(val.worldId), val.parent, val.asyncSettling, val.savedDelimited)
         memo.set(val, copy)
+        const enclosing = val.worldId === rootWorld ? options.enclosing : undefined
         fill(() =>
           Object.assign(copy, {
             spec: cloneValue(val.spec),
-            parent: cloneValue(val.parent),
+            parent: enclosing ? enclosing.env : cloneValue(val.parent),
             asyncSettling: cloneValue(val.asyncSettling),
-            savedDelimited: cloneValue(val.savedDelimited),
+            savedDelimited: enclosing ? enclosing.delimited : cloneValue(val.savedDelimited),
           }),
         )
         return copy as unknown as T
@@ -2218,6 +2224,7 @@ const execPerform = (
   const snap = cloneWorldGraph(vm, rawSlice, target.worldId, templateWorld, {
     isolate: target.spec.isolate,
     capture: target.spec,
+    enclosing: { env: undefined, delimited: undefined },
     extraRoots: [capturedDelimited, activeGuards, live?.promise.result, work, target.spec],
     substitutions: live && answer ? answerSubstitutions(live, answer) : undefined,
   })
@@ -2369,6 +2376,7 @@ const execResumeContinuation = (
     isolate: k.spec.isolate,
     extraRoots: [k.savedDelimited, k.guards, k.work, k.asyncSettling?.promise.result, k.spec],
     substitutions,
+    enclosing: k.work && { env: captureHandlerEnv(vm, vm.frames.length), delimited: prevDelimited },
   })
   const activeSpec = cloned.extra[4] as HandlerSpec
   if (shallow) {

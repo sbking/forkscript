@@ -193,6 +193,54 @@ for (const trips of [1, 2]) {
   })
 }
 
+for (const inner of [true, false]) for (const outer of [true, false]) {
+  test(`paused work answers to the handler around the resume (isolate: ${inner}, ${outer})`, async () => {
+    const result = await Runtime.make().execute(`
+      const inner = clause => Fx.handle(async () => {
+        const later = (async () => { for (let i = 0; i < 5; i++) await 0; return Fx.perform('outer', 1) })()
+        const x = await Promise.resolve().then(() => Fx.perform('inner'))
+        return [x, Fx.perform('outer', x), await later]
+      }, { inner: clause }, { isolate: ${inner} })
+      const log = []
+      const under = (name, body) => Fx.handle(async () => await body(), {
+        async outer(v, k) { log.push(name + v); return [name, await k.resume(v + 10)] }
+      }, { isolate: ${outer} })
+      const twice = await under('a', () => inner(async (_, k) => [await k.resume(1), await k.resume(2)]))
+      const between = await under('a', () => inner((_, k) => under('b', () => k.resume(1))))
+      let held
+      await under('a', () => inner((_, k) => { held = Continuation.fromBytes(k.toBytes()) }))
+      const escaped = await under('b', () => held.resume(1))
+      return [twice, between, escaped, log.join(' ')]`)
+    expect(result).toMatchObject({
+      ok: true,
+      value: [
+        ["a", ["a", ["a", ["a", [[1, 11, 11], [2, 12, 11]]]]]],
+        ["b", ["b", [1, 11, 11]]],
+        ["b", ["b", [1, 11, 11]]],
+        "a1 a1 a2 a1 b1 b1 b1 b1",
+      ],
+    })
+  })
+}
+
+test("an effect performed after a wait in an abort's cleanup can be answered", async () => {
+  const result = await Runtime.make().execute(`
+    const run = async stop => {
+      const log = []
+      const value = await Fx.handle(async () => {
+        const inner = Fx.handle(async () => {
+          try { Fx.perform('stop') }
+          finally { await 0; Fx.perform('report'); log.push('continued') }
+        }, { stop })
+        if (stop.length === 3) await inner
+        return 8
+      }, { async report(_, k) { log.push('handled'); return [await k.resume(1)] } })
+      return [value, log]
+    }
+    return [await run((_, k) => { k.abort() }), await run(async (_, k, unused) => { await k.abort() })]`)
+  expect(result).toMatchObject({ ok: true, value: [[[8], ["handled", "continued"]], [[8], ["handled", "continued"]]] })
+})
+
 test("a live handler keeps pending cleanup while completed handlers release unreachable reactions", async () => {
   const rt = Runtime.make({ limits: { maxLiveObjects: 500 } })
   const result = await rt.execute(`

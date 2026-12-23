@@ -178,13 +178,15 @@ export const finishAbortStep = (vm: Vm, frame: Frame, error?: unknown): boolean 
     generator.state = "completed"
     generator.queue.length = 0
   }
-  vm.release(frame)
   const failed = error !== undefined && !(error instanceof ContinuationAbort)
   if (done) {
     if (failed) done.reject(error)
     else done.resolve(undefined)
+    vm.deliverAnswer(frame)
+    vm.release(frame)
     return true
   }
+  vm.release(frame)
   if (failed) return false
   const caller = vm.frames[vm.frames.length - 1]!
   caller.regs[caller.sp++] = undefined
@@ -209,13 +211,19 @@ export const finishAbort = (vm: Vm, driver: Frame, error?: unknown): boolean => 
   vm.setWorld(barrier.parentWorldId)
   const site = driver.origin
   vm.abortDepth--
-  vm.release(driver)
-  if (error instanceof Interruption) return false
+  if (error instanceof Interruption) {
+    vm.release(driver)
+    return false
+  }
   if (barrier.done) {
     if (error !== undefined) barrier.done.reject(error)
     else barrier.done.resolve(undefined)
+    // Resumed after a wait, the driver is the root of a shot which still owes its answer.
+    vm.deliverAnswer(driver)
+    vm.release(driver)
     return true
   }
+  vm.release(driver)
   // As before, failures of interrupted async jobs reject a promise, even if thrown
   // before the first await. Synchronous failures throw at the abort call.
   if (error !== undefined && !barrier.asyncRoot) return false
