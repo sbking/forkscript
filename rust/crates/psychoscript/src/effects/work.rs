@@ -413,18 +413,47 @@ pub(super) fn capture_generator(vm: &mut Vm, g: Id, h: &HandlerData) -> Id {
     let Kind::AsyncGenerator(a) = &vm.heap[g as usize].kind else {
         return g;
     };
-    if a.shared.is_some()
-        || (handler_spec(vm, h.spec).flags & ISOLATE != 0
-            && vm
-                .heap
-                .worlds
-                .as_ref()
-                .is_some_and(|w| w.within(vm.obj_world(g), h.world)))
-    {
+    let owned = vm
+        .heap
+        .worlds
+        .as_ref()
+        .is_some_and(|w| w.within(vm.obj_world(g), h.world));
+    if owned && a.shared.is_none() && handler_spec(vm, h.spec).flags & ISOLATE != 0 {
         return g;
     }
+    let shared = a.shared;
+    if let Some(live) = shared {
+        // A request may have queued since this producer was copied. Take it
+        // into the template only while we still own the live head.
+        if let Kind::AsyncGenerator(other) = &vm.heap[live as usize].kind
+            && let Some(front) = a.queue.front()
+            && other
+                .queue
+                .front()
+                .is_some_and(|r| r.ticket == front.ticket)
+            && other.queue.len() > a.queue.len()
+        {
+            let pending = other
+                .queue
+                .iter()
+                .skip(a.queue.len())
+                .cloned()
+                .collect::<Vec<_>>();
+            if let Kind::AsyncGenerator(a) = &mut vm.heap[g as usize].kind {
+                a.queue.extend(pending);
+            }
+        }
+        // A producer copied by an enclosing handler can be outside this
+        // capture. Bring it under the handler that now owns the wait.
+        if owned {
+            return g;
+        }
+    }
+    let Kind::AsyncGenerator(a) = &vm.heap[g as usize].kind else {
+        return g;
+    };
     let mut body = a.clone();
-    body.shared = Some(g);
+    body.shared = Some(shared.unwrap_or(g));
     let id = vm.alloc(Obj::new(None, Kind::AsyncGenerator(body)));
     vm.tag_obj(id, h.world);
     if let Kind::AsyncGenerator(a) = &mut vm.heap[id as usize].kind
@@ -434,7 +463,9 @@ pub(super) fn capture_generator(vm: &mut Vm, g: Id, h: &HandlerData) -> Id {
     {
         *r = id;
     }
-    if let Kind::AsyncGenerator(a) = &mut vm.heap[g as usize].kind {
+    if shared.is_none()
+        && let Kind::AsyncGenerator(a) = &mut vm.heap[g as usize].kind
+    {
         a.state = GenState::Running(blank_saved());
     }
     id

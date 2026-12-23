@@ -761,5 +761,15 @@
     "name": "118_pending_shared_outer_across_inner_shots",
     "code": "return await Fx.handle(async () => await Fx.handle(async () => {\n  function* values() {\n    for (let i = 0; i < 2; i++) yield Fx.perform('outer', i)\n  }\n  const n = Fx.perform('inner')\n  return [n, ...values()]\n}, { inner(_, k) { return Promise.all([k.resume(1), k.resume(2)]) } }), {\n  async outer(v, k) { return k.resume(v + 3) }\n}, { isolate: false })",
     "expected": [[1,3,4],[2,3,4]]
+  },
+  {
+    "name": "119_pending_inner_resumes_an_outer_generator_copy",
+    "code": "return await Fx.handle(async () => await Fx.handle(async () => {\n  async function* source() {\n    await 0\n    ;(async () => Fx.perform('outer'))()\n    return Fx.perform('inner')\n  }\n  return (await source().next()).value\n}, { async inner(_, k) { const a = k.resume(1); return [await a, await k.resume(2)] } }), {\n  async outer(_, k) { return await k.resume(0) }\n}, { isolate: false })",
+    "expected": [1,2]
+  },
+  {
+    "name": "120_pending_recapture_includes_queued_generator_request",
+    "code": "const log = []\nconst result = Fx.handle(async () => {\n  async function* source() {\n    try { for (let i = 0; i < 2; i++) yield Fx.perform('pick', i) }\n    finally { log.push('closed') }\n  }\n  async function more() { await 0; Fx.perform('pick', 3) }\n  for await (const item of source()) more()\n}, { pick(v, k) { k.resume(v); return [k.resume(0)] } }, { isolate: false })\nreturn [result, log]",
+    "expected": [[[null]],["closed","closed","closed","closed"]]
   }
 ]
