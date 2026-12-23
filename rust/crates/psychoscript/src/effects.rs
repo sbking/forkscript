@@ -2932,11 +2932,7 @@ fn capture(
         asyncs,
         guards,
         saved_delimited: captured_delimited,
-        async_settling: if async_chained {
-            wake_target
-        } else {
-            h.async_settling
-        },
+        async_settling: wake_target,
         async_inner: None,
     };
     vm.charge_heap(crate::heap::cont_bytes(&cont));
@@ -3184,6 +3180,35 @@ fn effect_deserialize(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     }
 }
 
+// The copied branch owns fresh coroutine records. A reference to the consumed
+// continuation can still be copied by an outer handler, so unlink the original
+// parked environments before returning their coroutine IDs to the free list.
+fn release_template(vm: &mut Vm, k: Id) {
+    vm.heap.disarm(k);
+    let Kind::Continuation(c) = &mut vm.heap[k as usize].kind else {
+        return;
+    };
+    c.saved = None;
+    c.trail = None;
+    c.guards.clear();
+    c.saved_delimited = None;
+    let hid = c.handler;
+    let old_asyncs = std::mem::take(&mut c.asyncs);
+    if let Kind::Handler(h) = &mut vm.heap[hid as usize].kind {
+        h.work = None;
+        h.aliases = None;
+    }
+    for (c, _) in old_asyncs {
+        if vm
+            .coroutines
+            .get(c as usize)
+            .is_some_and(|co| co.owner == Some(k))
+        {
+            vm.free_coroutine(c);
+        }
+    }
+}
+
 fn k_abort(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let k = this_cont(vm, &this, "abort")?;
     let reason = arg(args, 0);
@@ -3261,26 +3286,10 @@ fn k_abort(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
             };
             inc_shot_state(vm, shot_state);
         }
-        vm.heap.disarm(k);
-        let old_asyncs = match &mut vm.heap[k as usize].kind {
-            Kind::Continuation(c) => {
-                c.flags |= ABORTED;
-                c.saved = None;
-                c.trail = None;
-                c.guards.clear();
-                std::mem::take(&mut c.asyncs)
-            }
-            _ => Vec::new(),
-        };
-        for (c, _) in old_asyncs {
-            if vm
-                .coroutines
-                .get(c as usize)
-                .is_some_and(|co| co.owner == Some(k))
-            {
-                vm.free_coroutine(c);
-            }
+        if let Kind::Continuation(c) = &mut vm.heap[k as usize].kind {
+            c.flags |= ABORTED;
         }
+        release_template(vm, k);
         (saved, h, gids, branch_delimited)
     };
     abort::begin(
@@ -3290,7 +3299,10 @@ fn k_abort(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         branch_guards,
         branch_delimited,
         reason,
-        async_chained,
+        abort::Root {
+            chained: async_chained,
+            resumed: consumed,
+        },
     )
 }
 
@@ -3438,24 +3450,7 @@ fn resume_with_hooks(
     } else {
         let shot = crate::relocate::shot(vm, k, shallow)?;
         if one_shot {
-            // Consume the one-shot continuation and free its original owned coroutine records.
-            let old_asyncs = match &mut vm.heap[k as usize].kind {
-                Kind::Continuation(c) => {
-                    c.saved = None;
-                    c.guards.clear();
-                    std::mem::take(&mut c.asyncs)
-                }
-                _ => Vec::new(),
-            };
-            for (c, _) in old_asyncs {
-                if vm
-                    .coroutines
-                    .get(c as usize)
-                    .is_some_and(|co| co.owner == Some(k))
-                {
-                    vm.free_coroutine(c);
-                }
-            }
+            release_template(vm, k);
         }
         shot
     };

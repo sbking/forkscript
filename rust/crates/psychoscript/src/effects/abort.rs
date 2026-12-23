@@ -11,8 +11,14 @@ const ASYNC_ROOT: usize = 9;
 const CALLBACK: usize = 10;
 pub(super) const SLOTS: usize = CALLBACK + 1;
 
+pub(super) struct Root {
+    pub chained: bool,
+    pub resumed: bool,
+}
+
 #[derive(Default)]
 struct Plan {
+    resumed: bool,
     steps: Vec<Value>,
     edges: FxHashMap<Id, Vec<Id>>,
     todo: Vec<Id>,
@@ -93,6 +99,19 @@ impl Plan {
                 }
                 FrameKind::Generator(g, _) => {
                     let p = vm.generator_request(g).as_obj();
+                    // A private producer may still own the head of a shared
+                    // queue. Leave live shots alone when aborting a template.
+                    if !self.resumed
+                        && let Kind::AsyncGenerator(a) = &vm.heap[g as usize].kind
+                        && let Some(shared) = a.shared
+                        && let Some(ticket) = a.queue.front().map(|r| r.ticket)
+                        && let Kind::AsyncGenerator(live) = &mut vm.heap[shared as usize].kind
+                        && live.queue.front().is_some_and(|r| r.ticket == ticket)
+                    {
+                        live.phase = AsyncPhase::Completed;
+                        live.state = GenState::Done;
+                        live.queue.clear();
+                    }
                     match &mut vm.heap[g as usize].kind {
                         Kind::Generator(state) => *state = GenState::Done,
                         Kind::AsyncGenerator(a) => {
@@ -193,9 +212,17 @@ pub(super) fn begin(
     guards: Vec<Id>,
     scheduler: Option<Id>,
     reason: Value,
-    async_root: bool,
+    root: Root,
 ) -> Res {
-    let mut plan = Plan::default();
+    let async_root = root.chained
+        || saved
+            .frame
+            .as_ref()
+            .is_some_and(|f| matches!(f.kind, FrameKind::Async(_)));
+    let mut plan = Plan {
+        resumed: root.resumed,
+        ..Plan::default()
+    };
     let entries = h
         .work
         .map(|index| work::entries(vm, index))

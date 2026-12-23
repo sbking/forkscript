@@ -4451,3 +4451,53 @@ fn case_pending_await_before_async_generator_perform() {
         json!(["A!", "B!"]),
     );
 }
+
+#[test]
+fn case_pending_nested_consumed_one_shot() {
+    case(
+        "copy an outer continuation after a nested one-shot has resumed",
+        r#"
+        return await Fx.handle(async () => await Fx.handle(async () => {
+          await 0
+          Fx.perform('inner')
+          await 0
+          return Fx.perform('outer')
+        }, { inner(_, k) { return k.resume(1) } }, { oneShot: true }),
+        { outer(_, k) { return k.abort() ?? 2 } }, { oneShot: true })
+        "#,
+        json!(2),
+    );
+}
+
+#[test]
+fn case_pending_abort_before_first_await() {
+    case(
+        "failure of async cleanup rejects even before the first await",
+        r#"
+        return await Fx.handle(async () => {
+          try { Fx.perform('stop') } finally { throw 3 }
+        }, { stop(_, k) { return k.abort().catch(x => x) } })
+        "#,
+        json!(3),
+    );
+}
+
+#[test]
+fn case_pending_abort_shared_producer() {
+    case(
+        "aborting the current producer finishes the shared iterator",
+        r#"
+        return await Fx.handle(async () => {
+          async function* g() { yield Fx.perform('stop') }
+          const a = g()
+          await 0
+          Fx.perform('fork')
+          return (await a.next()).done
+        }, {
+          fork(_, k) { return Promise.all([k.resume(0), k.resume(1)]) },
+          stop(_, k) { k.abort(); return 'halt' }
+        }, { isolate: false })
+        "#,
+        json!(["halt",true]),
+    );
+}

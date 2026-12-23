@@ -5269,7 +5269,7 @@ impl Vm {
                 s.frame.as_ref().is_some_and(|f| f.yield_pc != NO_YIELD)
             }
             Kind::Generator(GenState::Running(_)) => {
-                return Err(self.type_error("Generator is already running"));
+                return Err(self.type_error("Generator is already running."));
             }
             _ => {
                 return match mode {
@@ -5324,7 +5324,7 @@ impl Vm {
                 s.frame.as_ref().is_some_and(|f| f.yield_pc != NO_YIELD)
             }
             Kind::Generator(GenState::Running(_)) => {
-                return Err(self.type_error("Generator is already running"));
+                return Err(self.type_error("Generator is already running."));
             }
             _ => {
                 return match mode {
@@ -9418,7 +9418,7 @@ impl Vm {
             }
             let e = self.make_error(
                 self.realm.error_proto,
-                "The program is waiting on a promise that can never settle: nothing else is running, so nothing can resolve it.",
+                "The program is waiting on a promise that can never settle: nothing else is running, so nothing can resolve it. There are no timers or sleep, so don't wait or poll inside a program.",
             );
             self.outcome = Some(Err(e));
             return Ok(());
