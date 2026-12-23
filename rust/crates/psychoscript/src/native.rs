@@ -277,40 +277,47 @@ pub(crate) fn loop_state(vm: &Vm, op: NativeOp, sub: u16, slots: &[Slot], own: &
             .filter_map(|&k| slots.get(k).and_then(|s| s.obj())),
     );
     if for_of && let Some(it) = slots.get(LOOP_IT).and_then(|s| s.obj()) {
-        own_cursor(vm, it, own);
+        let next = slots.get(LOOP_NEXT).copied().unwrap_or(Slot::UNDEF);
+        own_cursor(vm, it, next, own);
     }
 }
 
-/// Adds `it`, the iterator a loop steps, to `own` when it is a built-in one: a position in an array, a string, a
-/// collection or a list, or an iterator helper with the iterators it steps in turn. A loop that steps one (`for...of`
-/// in a function's code, or a native `for...of` record) keeps the position as its own: the reference steps the same
-/// iterators with a cursor in the loop's frame, and its helpers are generators running frames of their own, which
-/// every shot copies.
-pub(crate) fn own_cursor(vm: &Vm, it: Id, own: &mut FxHashSet<Id>) {
-    let mut todo = vec![it];
-    while let Some(it) = todo.pop() {
+/// Positions that live in a loop frame in the reference. Their sources are ordinary guest values.
+pub(crate) fn is_cursor(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::ArrayIter { .. }
+            | Kind::MapIter { .. }
+            | Kind::StrIter { .. }
+            | Kind::ListIter { .. }
+            | Kind::ExoticIter { .. }
+    )
+}
+
+/// Copy the loop's position and any adapters running on its behalf. A suspended iterator helper
+/// is like a generator between yields. Its next caller finds it where the previous caller left it.
+/// A record with a cached `next` calls a guest iterator, which follows ordinary object sharing.
+pub(crate) fn own_cursor(vm: &Vm, it: Id, next: Slot, own: &mut FxHashSet<Id>) {
+    let mut todo = vec![(it, next)];
+    while let Some((it, next)) = todo.pop() {
         match vm.heap.get(it as usize).map(|o| &o.kind) {
-            Some(
-                Kind::ArrayIter { .. }
-                | Kind::MapIter { .. }
-                | Kind::StrIter { .. }
-                | Kind::ListIter { .. }
-                | Kind::ExoticIter { .. },
-            ) => {
+            Some(kind) if next == Slot::UNDEF && is_cursor(kind) => {
                 own.insert(it);
             }
-            Some(Kind::AsyncFromSync { sync, .. }) => {
+            Some(Kind::AsyncFromSync { sync, next }) => {
                 if own.insert(it) {
-                    todo.push(*sync);
+                    todo.push((*sync, *next));
                 }
             }
-            Some(Kind::IterHelper(h)) => {
+            Some(Kind::IterHelper(h))
+                if h.state == crate::builtins::iterator::HelperState::Running =>
+            {
                 if !own.insert(it) {
                     continue;
                 }
-                todo.extend(h.iter.as_obj());
+                todo.extend(h.iter.as_obj().map(|id| (id, Slot::UNDEF)));
                 if let crate::builtins::iterator::HelperOp::FlatMap(_, Some((inner, _))) = &h.op {
-                    todo.extend(inner.as_obj());
+                    todo.extend(inner.as_obj().map(|id| (id, Slot::UNDEF)));
                 }
             }
             _ => {}

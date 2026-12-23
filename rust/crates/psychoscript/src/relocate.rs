@@ -225,9 +225,15 @@ impl Cloner {
             return Ok(n);
         }
         let tag = vm.obj_world(id);
-        if !self.in_set(tag) {
+        // A shared generator can start its loop before this handler or in an earlier shot.
+        // Once it performs, its live frame owns the position even if the iterable is shared.
+        let tag = if self.in_set(tag) {
+            tag
+        } else if self.own.contains(&id) && crate::native::is_cursor(&vm.heap[id as usize].kind) {
+            self.source_root
+        } else {
             return Ok(id);
-        }
+        };
         let image = self.image(vm, id);
         let copy = match &image.kind {
             // Shared by every branch, or immutable.
@@ -409,9 +415,9 @@ impl Cloner {
         mut made: Option<&mut Vec<(u32, Id)>>,
     ) -> Result<(), Value> {
         let mut cell_at = vec![0u8; s.stack.len()];
-        // Each loop's working state is known before any of the frames' references is relocated. Under `isolate: true`
-        // the copy takes it with everything else in the worlds.
-        if !self.isolate {
+        // Discover loop state before relocating any frame. Isolation already covers the current
+        // worlds, but a running generator can bring its loop position in from outside them.
+        if !self.isolate || !s.splits.is_empty() {
             let first = match layout {
                 Layout::Park => 2,
                 Layout::Generator => s.frame.as_deref().map_or(0, |f| f.base),
@@ -435,11 +441,19 @@ impl Cloner {
                         // Both synchronous and asynchronous loops keep their
                         // cursor in a local, including Array.fromAsync's prelude.
                         for op in f.func.code.iter() {
-                            if let Op::GetIter(at, _) | Op::GetAsyncIter(at, _) = *op
-                                && let Some(it) = slots.get(at as usize).and_then(|v| v.obj())
-                            {
-                                crate::native::own_cursor(vm, it, &mut self.own);
-                            }
+                            let at = match *op {
+                                Op::GetIter(at, _) | Op::GetAsyncIter(at, _) | Op::ForIn(at) => at,
+                                _ => continue,
+                            } as usize;
+                            let Some(it) = slots.get(at).and_then(|v| v.obj()) else {
+                                continue;
+                            };
+                            let next = if matches!(op, Op::ForIn(_)) {
+                                Slot::UNDEF
+                            } else {
+                                slots.get(at + 1).copied().unwrap_or(Slot::UNDEF)
+                            };
+                            crate::native::own_cursor(vm, it, next, &mut self.own);
                         }
                     }
                 }

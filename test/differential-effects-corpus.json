@@ -811,5 +811,15 @@
     "name": "128_pending_shared_producer_can_reach_the_next_live_request",
     "code": "const events = []\nawait Fx.handle(async () => {\n  async function* source() {\n    await 0\n    yield Fx.perform('p', 1)\n    await 0\n    yield Fx.perform('p', 2)\n  }\n  async function* delegate() {\n    try { yield* source() } finally { events.push('producer') }\n  }\n  const it = delegate()\n  Fx.perform('p', 0)\n  Fx.perform('p', 0)\n  for await (const x of it) events.push(x)\n  events.push('consumer')\n}, { p(v, k) { return [k.resume(v), k.resume(v + 1)] } }, { isolate: false })\nfor (let i = 0; i < 8; i++) await 0\nreturn events",
     "expected": [1,2,"producer",2,"producer","consumer","consumer","consumer","consumer","consumer","producer","consumer"]
+  },
+  {
+    "name": "129_pending_generator_resumes_a_loop_started_in_an_earlier_shot",
+    "code": "return await Fx.handle(async () => {\n  async function* values() {\n    for (const x of [1, 2]) {\n      yield x\n      if (x === 1) yield Fx.perform('choose')\n    }\n  }\n  const it = values()\n  await it.next()\n  Fx.perform('start')\n  await it.next()\n  return (await it.next()).value\n}, {\n  start(_, k) { return k.resume() },\n  async choose(_, k) { return [await k.resume(3), await k.resume(4)] }\n}, { isolate: false })",
+    "expected": [2,2]
+  },
+  {
+    "name": "130_pending_running_generator_copies_positions_but_shares_idle_helpers",
+    "code": "function* values(source) {\n  for (const x of source) {\n    yield x\n    if (x === 1) yield Fx.perform('choose')\n  }\n}\nfunction run(it, outside) {\n  if (outside) it.next()\n  return Fx.handle(() => {\n    if (!outside) it.next()\n    it.next()\n    return it.next().value ?? 0\n  }, {\n    choose(_, k) { return [k.resume(3), k.resume(4)] }\n  }, { isolate: outside })\n}\nreturn [run(values([1, 2]), true), run(values([1, 2].values().map(x => x)), false)]",
+    "expected": [[2,2],[2,0]]
   }
 ]
