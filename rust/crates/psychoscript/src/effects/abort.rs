@@ -104,7 +104,9 @@ impl Plan {
             parked: frame,
             pending: None,
         };
+        let world = holder.world;
         let id = vm.alloc(Obj::new(None, Kind::HandlerEnv(Box::new(holder))));
+        vm.tag_obj(id, world);
         self.steps.push(Value::Obj(id));
     }
 
@@ -350,8 +352,9 @@ pub(super) fn begin(
 
 /// Recreate just the nested operation handlers, without their abandoned
 /// answer promises, queues or return/throw transformations.
-fn install(vm: &mut Vm, id: Id) {
+fn install(vm: &mut Vm, id: Id) -> Option<Id> {
     let mut chain = Vec::new();
+    let mut installed = None;
     let mut env = Some(id);
     while let Some(id) = env {
         let Kind::HandlerEnv(e) = &vm.heap[id as usize].kind else {
@@ -381,7 +384,9 @@ fn install(vm: &mut Vm, id: Id) {
         h.spec = vm.alloc(Obj::new(None, Kind::HandlerSpec(Box::new(spec))));
         let hid = vm.alloc(Obj::new(None, Kind::Handler(Box::new(h))));
         push_marker(vm, hid);
+        installed = Some(hid);
     }
+    installed
 }
 
 fn advance(vm: &mut Vm, fr: Slots) -> Result<Step, Value> {
@@ -397,11 +402,18 @@ fn advance(vm: &mut Vm, fr: Slots) -> Result<Step, Value> {
             true,
         ));
         vm.delimited = fr.get(vm, SCHEDULER).as_obj();
-        install(vm, id);
+        let installed = install(vm, id);
         let Kind::HandlerEnv(e) = &mut vm.heap[id as usize].kind else {
             return Err(Value::Undef);
         };
         if let Some(mut s) = e.parked.take() {
+            // The step only needs its current scope when waking from await.
+            // Keeping the abandoned chain here would also capture its stale
+            // answer promises if the cleanup itself performs.
+            if let Some(handler) = installed {
+                e.handler = handler;
+                e.parent = None;
+            }
             vm.enter_native_with(
                 NativeOp::Effects,
                 ABORT_STEP,

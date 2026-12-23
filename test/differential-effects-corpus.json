@@ -861,5 +861,10 @@
     "name": "138_pending_nested_save_excludes_bindings_owned_by_the_outer_shot",
     "code": "return await Fx.handle(async () => {\n  const outside = new Promise(() => {})\n  Fx.perform('enter')\n  return await Fx.handle(async () => {\n    Fx.perform('pause')\n    return await outside\n  }, {\n    pause(_, k) {\n      try { k.toBytes(); return false }\n      catch (e) { return e.message.includes('outside promise') }\n    }\n  }, { isolate: false })\n}, { enter(_, k) { return k.resume() } }, { isolate: false })",
     "expected": true
+  },
+  {
+    "name": "139_abort_cleanup_can_save_with_only_its_live_scope",
+    "code": "const save = k => Continuation.fromBytes(k.toBytes())\nreturn await Fx.handle(async () => {\n  return await Fx.handle(async () => {\n    try { await 0; Fx.perform('stop') }\n    finally { await 0; Fx.perform('report') }\n  }, { async report(_, k) { await save(k).resume() } })\n}, { async stop(_, k) { await save(k).abort(); return 'done' } })",
+    "expected": "done"
   }
 ]
