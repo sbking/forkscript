@@ -47,7 +47,7 @@ For reproducible time and draws use `Runtime.make({ deterministic: { nowMs: 1234
 
 In the TypeScript VM, `Fx.perform` pauses the work started under the matching `Fx.handle`. That includes the call that performed, other calls waiting at an `await`, queued callbacks, and callbacks waiting for a promise to settle. Even a task that nobody awaits pauses. Work outside the handler can still run.
 
-Each `k.resume(value)` runs a fresh copy of the paused work. Ready jobs keep their order within each copy. The caller gets the answer for that whole run of the body, including any `return` or `throw` clause. For example, both runs below finish the other member of `Promise.all` too.
+Each `k.resume(value)` runs a fresh copy of the paused work. Ready jobs keep their order within each copy. The caller gets the answer for that whole run of the body, including any `return` or `throw` clause. An operation the handler does not match goes to the handlers around that `k.resume` call, whichever part of the paused work performs it. For example, both runs below finish the other member of `Promise.all` too.
 
 ```js
 const choose = async () => {
