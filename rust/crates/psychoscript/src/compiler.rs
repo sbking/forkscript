@@ -4265,7 +4265,15 @@ impl<'a, 's> Compiler<'a, 's> {
         self.emit(Op::DelegateCall(slot, DELEGATE_ASYNC | DELEGATE_NO_ARG, 0));
         self.emit(Op::Await);
         let exit = self.emit(Op::DelegateResult(0, REQ_NEXT));
+        // Bind the step value under the close handler, but exclude it from
+        // the stack height to restore on throw. The binding consumes it and
+        // the body can suspend with just its locals on the stack.
+        let exc = self.new_local()?;
+        self.emit(Op::SetLocal(exc));
         let handler = self.emit(Op::PushFinally(0));
+        self.emit(Op::GetLocal(exc));
+        self.emit(Op::Undef);
+        self.emit(Op::SetLocal(exc));
         self.push_loop(labels, Some((slot, true)));
         self.bind_for_left(&f.left, &syms)?;
         self.stmt(&f.body)?;
@@ -4274,7 +4282,6 @@ impl<'a, 's> Compiler<'a, 's> {
         self.emit(Op::Jump(top));
         let breaks = self.pop_loop_continues(cont);
         self.patch(handler);
-        let exc = self.new_local()?;
         self.emit(Op::SetLocal(exc));
         let swallow = self.emit(Op::PushCatch(0));
         let skip = self.emit(Op::AsyncClose(slot, 0));

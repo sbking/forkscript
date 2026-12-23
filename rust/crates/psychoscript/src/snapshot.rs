@@ -12124,6 +12124,19 @@ mod tests {
 
     #[cfg(feature = "compiler")]
     #[test]
+    fn a_for_await_close_handler_survives_consuming_the_loop_value() {
+        let (rt, state) = suspended_state(
+            r#"
+            for await (const item of [1]) {
+                while (item) tick()
+            }
+        "#,
+        );
+        rt.resume(&state).unwrap();
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
     fn forged_async_generator_active_frame_above_base_is_refused() {
         let code = r#"
             function* gen() {
