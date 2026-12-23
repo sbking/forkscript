@@ -304,6 +304,26 @@ test("a shared resolver settles the current shot through every enclosing handler
   expect(result).toMatchObject({ ok: true, value: Array.from({ length: 8 }, () => [6, 6]) })
 })
 
+for (const trips of [0, 1]) {
+  test(`a shared resolver still reaches a second shot held by an isolating handler (${trips} round trips)`, async () => {
+    const result = await Runtime.make().execute(`
+      const through = k => { for (let i = 0; i < ${trips}; i++) k = Continuation.fromBytes(k.toBytes()); return k }
+      return await Fx.handle(async () => {
+        const early = (async () => { await 0; return Fx.perform('a', 1) })()
+        return await Fx.handle(async () => await Fx.handle(async () => {
+          await 0
+          let open
+          const opened = new Promise(resolve => { open = resolve }).then(() => Fx.perform('a', 7))
+          Fx.perform('c')
+          open(1)
+          return await opened
+        }, { async c(_, k) { Fx.perform('b'); return [await k.resume(), await k.resume()] } }),
+          { async b(_, k) { return await through(k).resume() } })
+      }, { async a(v, k) { return await through(k).resume(v) } }, { isolate: false })`)
+    expect(result).toMatchObject({ ok: true, value: [7, 7] })
+  })
+}
+
 test("an effect performed after a wait in an abort's cleanup can be answered", async () => {
   const result = await Runtime.make().execute(`
     const run = async stop => {
