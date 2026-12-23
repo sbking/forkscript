@@ -65,7 +65,7 @@ return await Fx.handle(async () => await Promise.all([choose(), 5]), {
 - An inner handler pauses only its own work. An effect handled farther out also pauses work in the nested handlers. The same boundary applies inside `Fx.runDelimited` and `Fx.explorePromises`. When the whole schedule is inside the handler, each run gets its own remaining jobs and queued arrivals.
 - An outside promise stays shared. If it settles during the clause, a later resume can still use its result. Jobs made ready while paused join behind jobs that were already ready.
 - A host call started before the pause runs once. All runs receive its result or failure, including runs started after delivery. Isolated runs get separate copies of mutable host data. Calls made after resumption run separately. Dropping or aborting the continuation cannot undo a call.
-- `k.toBytes()` saves pending guest work. It refuses a call still in flight or a wait on an unsettled outside promise. Wait for delivery before saving the continuation, or use `program.suspend()` to save the whole program with a resumable host call.
+- `k.toBytes()` saves pending guest work. It refuses a call still in flight or a reference to an unsettled outside promise, even before the first wait. Wait for delivery before saving the continuation, or use `program.suspend()` to save the whole program with a resumable host call.
 
 ### Dropping or aborting a continuation
 

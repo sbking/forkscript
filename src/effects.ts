@@ -2625,6 +2625,12 @@ export const serializeContinuation = (vm: Vm, k: ContinuationObj): Uint8Array =>
     return [uHash, code.index] as const
   }
 
+  // A reference saved before the first await can depend on outside delivery
+  // just as much as a registered wait. Inspect the complete encoded graph,
+  // allowing handles already bound to branch-owned control records.
+  const pending = new Set<PromiseObj>()
+  const bound = new Set<PromiseObj>()
+  const worlds = new Set<number>()
   const blocking: Array<string> = []
   const encoded = encode([k], {
     internStrings: false,
@@ -2640,17 +2646,19 @@ export const serializeContinuation = (vm: Vm, k: ContinuationObj): Uint8Array =>
     external: (value): Json | undefined => {
       if (value === HOLE) return "hole"
       if (value === vm.scheduler) return "sched"
-      if (value instanceof ContinuationObj && value.work) {
-        for (const [source, r] of value.work.waiting) {
-          if (source.state !== "pending") continue
-          if (r.kind === "settle" && r.host !== undefined) {
+      if (value instanceof ContinuationObj) {
+        worlds.add(value.worldId)
+        for (const [world] of value.worldParents) worlds.add(world)
+        for (const [source, r] of value.work?.waiting ?? []) {
+          if (source.state === "pending" && r.kind === "settle" && r.host !== undefined) {
             throw typeError("Cannot serialize a continuation with a host call still in flight.")
-          }
-          if (!isWorldInSubtree(source.world, value.worldId, parentLookup(vm, value.worldParents))) {
-            throw typeError("Cannot serialize a continuation waiting on a pending outside promise.")
           }
         }
       }
+      if (value instanceof HandlerSpec && value.aliases) {
+        for (const key of value.aliases.keys()) bound.add(key instanceof Resolving ? key.promise : key)
+      }
+      if (value instanceof PromiseObj && value.state === "pending") pending.add(value)
       if (typeof value === "object" && "kind" in value && "tag" in value && typeof value.tag === "number") {
         throw typeError("A portable continuation cannot carry pending work bound to a session cell.")
       }
@@ -2671,6 +2679,11 @@ export const serializeContinuation = (vm: Vm, k: ContinuationObj): Uint8Array =>
     },
   })
 
+  for (const source of pending) {
+    if (!worlds.has(source.world) && !bound.has(source)) {
+      throw typeError("Cannot serialize a continuation holding a pending outside promise.")
+    }
+  }
   if (blocking.length > 0) {
     throw typeError(
       `Cannot serialize continuation for '${k.opName}' while it holds a response from ${[...new Set(blocking)].join(", ")} whose body is still live.`,

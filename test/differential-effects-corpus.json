@@ -626,5 +626,25 @@
     "name": "91_abort_registration_order",
     "code": "const log = []\nconst never = new Promise(() => {})\nawait Fx.handle(async () => {\n  ;(async () => { try { await 0; await never } finally { log.push('first') } })()\n  ;(async () => { try { await never } finally { log.push('second') } })()\n  await 0\n  Fx.perform('stop')\n}, { stop(_, k) { return k.abort() } })\nreturn log",
     "expected": ["second","first"]
+  },
+  {
+    "name": "92_pending_outside_before_await",
+    "code": "const gate = Promise.withResolvers()\nreturn await Fx.handle(async () => {\n  const p = gate.promise\n  Fx.perform('pause')\n  return await p\n}, { async pause(_, k) {\n  let refused = false\n  try { k.toBytes() } catch { refused = true }\n  gate.resolve(9)\n  return [refused, await Continuation.fromBytes(k.toBytes()).resume(1)]\n} })",
+    "expected": [true,9]
+  },
+  {
+    "name": "93_pending_delimited_task_arrivals",
+    "code": "const events = []\nconst answers = Fx.handle(() => Fx.runDelimited(async () => {\n  const gate = Promise.withResolvers()\n  Fx.enqueueTask('arrival', () => gate.resolve(5))\n  const n = Fx.perform('pick')\n  return n + await gate.promise\n}), { pick(_, k) { return [k.resume(1), k.resume(2)] } })\nconst result = Fx.explorePromises(async () => {\n  const gate = Promise.withResolvers()\n  Fx.enqueueTask('outside', () => gate.resolve(7))\n  const n = Fx.handle(() => {\n    Fx.enqueueTask('inside', () => events.push('inside'))\n    return Fx.perform('stop')\n  }, { stop() { return 3 } })\n  return n + await gate.promise\n})\nreturn [answers, result[0].value, events]",
+    "expected": [[6,7],10,[]]
+  },
+  {
+    "name": "94_pending_shallow_jobs",
+    "code": "return await Fx.handle(async () => await Fx.handle(async () => {\n  const p = (async () => { await 0; return Fx.perform('pick') })()\n  const n = Fx.perform('pick')\n  return [n, await p]\n}, { pick(_, k) { return k.resumeShallow(2) } }), { pick(_, k) { return k.resume(3) } })",
+    "expected": [2,3]
+  },
+  {
+    "name": "95_pending_concurrent_performers_fork",
+    "code": "const f = async n => { await 0; return Fx.perform('fork', n) }\nreturn await Fx.handle(async () => await Promise.all([f(1), f(2)]), {\n  fork(n, k) { return Promise.all([k.resume(n), k.resume(n * 10)]) }\n})",
+    "expected": [[[1,2],[1,20]],[[10,2],[10,20]]]
   }
 ]
