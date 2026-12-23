@@ -261,7 +261,7 @@ pub(super) fn begin(
             && matches!(r.inner(), Reaction::Host(..))
             && let Some(p) = source
         {
-            vm.attach(p, r.inner().clone());
+            work::reattach(vm, p, r.inner().clone())?;
             continue;
         }
         let from = match e.pending.as_deref() {

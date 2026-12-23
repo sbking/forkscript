@@ -3465,7 +3465,7 @@ fn resume_with_hooks(
     // A generator the copy shares (one made outside its worlds, or any under `isolate: false`) may have been left
     // suspended or done by an earlier shot: it runs its body here again, and must keep this caller's stack.
     take_over_generators(vm, &saved);
-    work::resume(vm, &handler_data(vm, hid));
+    work::resume(vm, &handler_data(vm, hid))?;
     push_marker(vm, hid);
     vm.heap.world = active;
     vm.delimited = branch_delimited;

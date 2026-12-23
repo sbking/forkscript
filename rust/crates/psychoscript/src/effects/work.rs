@@ -258,8 +258,30 @@ pub(super) fn detach(vm: &mut Vm, h: &HandlerData) -> Vec<(u32, Id)> {
     asyncs
 }
 
-pub(super) fn resume(vm: &mut Vm, h: &HandlerData) {
-    let Some(index) = h.work else { return };
+/// A host subscriber just transfers an already adopted result. Replaying that
+/// transfer as a job would put the subscriber's observers one turn too late.
+pub(super) fn reattach(vm: &mut Vm, source: Id, reaction: Reaction) -> Result<(), Value> {
+    if matches!(reaction.inner(), Reaction::Host(..))
+        && let Kind::Promise(d) = &vm.heap[source as usize].kind
+        && let PromiseState::Fulfilled(value) | PromiseState::Rejected(value) = d.reactions
+    {
+        let job = Job::Reaction {
+            reaction,
+            value,
+            thrown: d.thrown.clone(),
+            ok: matches!(d.reactions, PromiseState::Fulfilled(_)),
+        };
+        let thrown = vm.thrown.take();
+        let result = vm.run_job(job);
+        vm.thrown = thrown;
+        return result;
+    }
+    vm.attach(source, reaction);
+    Ok(())
+}
+
+pub(super) fn resume(vm: &mut Vm, h: &HandlerData) -> Result<(), Value> {
+    let Some(index) = h.work else { return Ok(()) };
     let mut ready = Vec::new();
     let mut waiting = Vec::new();
     for (leaf, source) in entries(vm, index) {
@@ -320,8 +342,9 @@ pub(super) fn resume(vm: &mut Vm, h: &HandlerData) {
         vm.enqueue_job(job, sched);
     }
     for (p, r) in waiting {
-        vm.attach(p, r);
+        reattach(vm, p, r)?;
     }
+    Ok(())
 }
 
 /// Functions handed to guest code may survive only in a shared closure or

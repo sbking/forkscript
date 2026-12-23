@@ -1357,6 +1357,32 @@ fn pending_call_delivers_to_later_resume_clone_and_portable_copy() {
 }
 
 #[test]
+fn a_late_shot_receives_the_host_result_without_an_extra_turn() {
+    let (rt, gate) = gated_read(json!(1));
+    let result = rt.execute(
+        r#"
+        return await Fx.handle(async () => {
+          const events = []
+          const p = read().then(() => events.push("host"))
+          const q = Promise.resolve().then(() => {}).then(() => events.push("job"))
+          Fx.perform("fork")
+          await Promise.all([p, q])
+          return events
+        }, { async fork(_, k) {
+          const first = k.resume(0)
+          release()
+          return [await first, await k.resume(1)]
+        } })
+    "#,
+    );
+    assert_eq!(
+        result.json().unwrap(),
+        json!([["job", "host"], ["host", "job"]])
+    );
+    assert_eq!(gate.inner.0.lock().unwrap().entered, 1);
+}
+
+#[test]
 fn pending_call_rejection_reaches_both_helpers_without_retry() {
     let gate = Gate::default();
     let reads = gate.clone();
