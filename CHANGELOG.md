@@ -2,27 +2,53 @@
 
 ## Unreleased
 
-### Fixes
+Effects now work with async code in both VMs. When code performs an effect, everything started inside that `Fx.handle` pauses, and each resume runs its own copy. Performing inside `Promise.all` no longer stops the program. In TypeScript, performing again after an `await` now works too.
 
-- In both VMs, performing an effect now pauses sibling tasks, queued callbacks and pending promise reactions. Each resume runs a copy, including when a helper performs during `Promise.all`. Dropping the continuation leaves that work paused. A host call already in progress supplies one result across runs. Wait for it and any outside promise held by the continuation before calling `k.toBytes()`.
-- Guest `k.abort()` in both VMs now runs cleanup for waiting callers and background tasks, waits for asynchronous cleanup before guard hooks, and keeps ordinary code stopped even when a `finally` returns or exits a loop. See [pending work in a guest handler](docs/reference.md#pending-work-in-a-guest-handler).
+Read the upgrade notes first if you save continuations, use effects with async code, or call `k.abort()`. The full rules are in [pending work in a guest handler](docs/reference.md#pending-work-in-a-guest-handler).
 
-- In Rust 0.2.0, if an abort cleanup performed an effect handled farther out, later resumes could share objects created after the cleanup even with isolation enabled. Each isolated resume now gets its own copy.
-- Rust now restores the enclosing effect handler when an async generator resumes after an `await`. Previously, performing an effect there could raise “Unhandled effect”.
-- TypeScript: an async handler body can perform an effect, `await`, and perform again. The second effect used to stop the program with "waiting on a promise that can never settle", including in a loop and with `oneShot` or `isolate: false`.
-- TypeScript: performing an outer handler's effect after an `await` under nested handlers no longer fails with "k.resume is not a function". Aborting after an `await`, when a `finally` block throws or awaits, no longer fails with "k.abort is not a function".
-- TypeScript: an async call that nobody awaits can perform an effect after the handled body has returned without stopping the program.
-- Both engines: aborting a branch after an `await` no longer settles the live handler's answer when a `finally` block in that branch throws or awaits later. The whole program could end early, in Rust with "Uncaught a non-data value".
-- Rust: a function written inside a `finally` block keeps its own local variables on every way out of the `try`. The block compiles once for each way out, and from the second copy on such a function had no room for the locals it declared. A program could get a wrong result, a false "is not a function" error or an internal interpreter error, for example when a callback in `finally` ran while an exception was pending. Regenerate precompiled Rust modules that contain such a function.
+### Upgrading from 0.2.0
+
+- **Finish saved work on 0.2.0.** Snapshots and saved continuations from 0.2.0 do not load in this version. Regenerate precompiled Rust modules.
+- **Dropping a continuation stops its background work.** If a handler returns without resuming or keeping `k`, tasks started by the handled code stop where they are. Their `finally` blocks do not run. Call `k.abort()` when you need cleanup.
+- **Each resume repeats unfinished background work.** If you resume twice, an unfinished task finishes twice. Start work that must happen once outside the handler. A host call already in progress still runs once, and every run gets its result.
+- **`k.abort()` runs more cleanup.** Every waiting caller and background task runs its `finally` blocks. During an abort, a `return`, `break` or `continue` in a `finally` no longer lets ordinary code after it run. Use `await k.abort()` if cleanup awaits.
+- **Code outside a handler can no longer wait on a promise created inside it if the handled code performs before that promise settles.** The program stops with "waiting on a promise that can never settle". Await the promise in the handled code and return its value.
+- **`k.toBytes()` refuses some continuations.** It throws while the continuation is waiting for a host call or holds an unsettled outside promise. This includes work that nobody awaits, which 0.2.0 could save. If the code did await it, the continuation saved by 0.2.0 never finished. Await that work before saving. If the host call is idempotent or durable, you can save the whole program with `program.suspend()` instead.
+- **The default maximum value depth is 256**, up from 32. To keep the old limit, set `limits.maxValueDepth` in TypeScript or `Limits::max_value_depth` in Rust to 32.
+
+### Performance
+
+Code without effects runs at about the same speed. Effects cost more in our benchmarks:
+
+- **TypeScript:** most programs that use effects ran 9–30% slower. A tight loop of effects ran 56% slower.
+- **Rust:** most programs that use effects were within 9%. Some async calls and aborts with cleanup ran 15–22% slower. `Fx.explorePromisesReport` took about 1.3 times as long with the default order, and up to three times as long with `order: "adversarial"`.
+
+### Fixes in both VMs
+
+- A host call still waiting for promises in its arguments when an effect pauses it now starts and finishes in each run. This applies with `translate: { promises: "await" }`.
+- Aborting after an `await` no longer ends the whole program early when a `finally` block throws or awaits. In Rust this could appear as "Uncaught a non-data value".
+
+### Fixes in TypeScript
+
+- Performing an outer handler's effect after an `await` under nested handlers no longer fails with "k.resume is not a function".
+- Aborting after an `await` no longer fails with "k.abort is not a function" when a `finally` block throws, awaits or returns.
+- An async call that nobody awaits can perform an effect after the handled body has returned.
+- Restoring a saved continuation inside an outer handler now gives each of that handler's runs its own objects. The runs used to share them if the inner handler had `isolate: false`.
+
+### Fixes in Rust
+
+- Performing an effect in an async generator after an `await` no longer fails with "Unhandled effect".
+- With isolation on, each run gets its own copy of objects created after an abort. Runs could share them if the abort's cleanup performed an outer handler's effect.
+- A function inside a `finally` block keeps its own variables. It could return a wrong result, or stop with "is not a function" or an internal interpreter error.
 
 ### PsychoScript integration
 
-- Merged [`02a954549d25e0fe9feaaa66fe1cdd1566300155`](https://github.com/anomalyco/psychoscript/commit/02a954549d25e0fe9feaaa66fe1cdd1566300155) after `0dec2e31`. This includes the Rust 0.10.3 core and the subsequent template-tag diagnostic. ForkScript package names and versions are unchanged. The new `blood/` tree is the unmodified upstream implementation.
-- Both engines now default to a maximum value depth of 256. Set the limit to 32 to retain the previous boundary. A stray backtick that turns a template into a non-callable tag now points to the following template and explains escaping.
+- Merged [`02a954549d25e0fe9feaaa66fe1cdd1566300155`](https://github.com/anomalyco/psychoscript/commit/02a954549d25e0fe9feaaa66fe1cdd1566300155) after `0dec2e31`. This includes the Rust 0.10.3 core and the subsequent template-tag diagnostic. ForkScript package names are unchanged. The new `blood/` tree is the unmodified upstream implementation.
+- A stray backtick that turns a template into a non-callable tag now points to the following template and explains escaping.
 - The TypeScript VM checks host built-in brands, including cross-realm views, and handles more erasable TypeScript syntax. Host effects use the same checks for returned promises and values.
 - Rust now maps positions in transformed JavaScript back to the original source. It enforces string and heap limits during built-in and effect operations, locates more limit failures, and fixes string marking during incremental collection. Compiler limits agree with the module decoder.
 - Rust preserves labels through class construction, iterators, accessors, sorting, Promise combinators, callbacks and `Array.fromAsync`. Restore checks cover live frames, captured continuations, scheduler queues and copy-on-write images. Invalid portable imports roll back.
-- **Persistence.** Both VM build IDs changed. Finish saved work on its original build and regenerate Rust modules as PSBC v5. Rust uses 30 and 31 for plain and deterministic snapshots, or 32 and 33 with labels. Pending shared rejection markers add 4 to each format. Rust guest continuations use payload format 5. TypeScript retains snapshot 5 and compiler 8. Both engines keep their authenticated v2 continuation envelopes.
+- **Persistence formats.** Both VM build IDs changed. Rust modules are now PSBC v5. Rust uses 30 and 31 for plain and deterministic snapshots, or 32 and 33 with labels. Pending shared rejection markers add 4 to each format. Rust guest continuations use payload format 5. TypeScript retains snapshot 5 and compiler 8. Both engines keep their authenticated v2 continuation envelopes.
 
 ## [0.2.0] - 2026-12-20
 
