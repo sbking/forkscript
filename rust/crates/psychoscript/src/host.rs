@@ -975,7 +975,7 @@ pub fn interrupt(vm: &mut Vm) {
 /// Settles a host call's promise with what it ended with.
 #[inline]
 pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
-    let driver = vm.heap[p as usize].proto().is_none();
+    let driver = vm.heap.worlds.is_some() && vm.heap[p as usize].proto().is_none();
     let previous = vm.heap.world;
     if driver {
         vm.heap.world = vm.obj_world(p);
@@ -1031,6 +1031,7 @@ pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
 
 /// A request in a handler has one durable driver, outside all captured worlds.
 /// Each shot subscribes its own promise, even before the guest first awaits it.
+#[inline]
 fn request(vm: &mut Vm) -> (Id, Id) {
     let target = vm.new_promise();
     if vm.active_handlers == 0 {
@@ -1984,11 +1985,7 @@ fn promise_like_method(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> 
         },
         _ => crate::vm::Reaction::Resolve(derived),
     };
-    if matches!(reaction, crate::vm::Reaction::Resolve(_)) {
-        vm.perform_then(p, reaction);
-    } else {
-        vm.perform_callback(p, reaction);
-    }
+    vm.perform_then(p, reaction);
     Ok(Value::Obj(derived))
 }
 

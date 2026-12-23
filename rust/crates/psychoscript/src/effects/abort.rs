@@ -397,7 +397,7 @@ pub(super) fn drive(vm: &mut Vm, fr: Slots, input: Input) -> Result<Step, Value>
                     let on_ful = Slot::pack(vm.native_fn("", 1, next, data));
                     let on_rej = Slot::pack(vm.native_fn("", 1, failed, data));
                     let derived = vm.new_promise();
-                    vm.perform_callback(
+                    vm.perform_then(
                         p,
                         Reaction::Then {
                             on_ful,

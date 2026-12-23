@@ -8352,7 +8352,7 @@ impl Vm {
                         let (saved, is_base) = self.save_top_frame(pc, true, reuse);
                         self.coroutines[c as usize].saved = Some(saved);
                         self.coroutines[c as usize].handler_env = env;
-                        self.await_value(v, c);
+                        self.await_value(v, c, env);
                         let result = match self.coroutines[c as usize].promise {
                             Some(p) => Value::Obj(p),
                             None => Value::Undef,

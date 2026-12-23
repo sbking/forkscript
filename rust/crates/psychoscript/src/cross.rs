@@ -1344,7 +1344,8 @@ fn park_for(
     let c = fr.index(vm, W_COROUTINE) as u32;
     fr.set_index(vm, W_INDEX, index);
     fr.set_index(vm, W_PHASE, PARKED);
-    vm.await_value(awaited, c);
+    let env = crate::effects::capture_handler_env(vm, vm.frames.len());
+    vm.await_value(awaited, c, env);
     let park = vm.native_fn("", 0, park, Value::Num(c as f64));
     fr.catching(vm, Slot::pack(park), Slot::UNDEF, [])
 }

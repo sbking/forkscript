@@ -866,7 +866,7 @@ fn promise_then(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     #[cfg(feature = "labels")]
     let p = vm.reacting_promise(p);
     let derived = vm.new_promise();
-    vm.perform_callback(
+    vm.perform_then(
         p,
         Reaction::Then {
             on_ful: Slot::pack(on_ful),
@@ -883,7 +883,7 @@ fn promise_catch(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     #[cfg(feature = "labels")]
     let p = vm.reacting_promise(p);
     let derived = vm.new_promise();
-    vm.perform_callback(
+    vm.perform_then(
         p,
         Reaction::Then {
             on_ful: Slot::UNDEF,
@@ -921,7 +921,7 @@ fn promise_finally(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let p = vm.reacting_promise(p);
     let derived = vm.new_promise();
     if vm.is_callable(&cleanup) {
-        vm.perform_callback(
+        vm.perform_then(
             p,
             Reaction::Finally {
                 cleanup: Slot::pack(cleanup),

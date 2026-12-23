@@ -259,6 +259,17 @@ impl Vm {
         thrown: Option<Box<crate::object::Thrown>>,
         ok: bool,
     ) {
+        // A plain reaction has neither a scheduler to route through nor
+        // a handler to restore. It goes straight to the program queue.
+        if !matches!(reaction, Reaction::Context(_)) {
+            self.jobs.push_back(Job::Reaction {
+                reaction,
+                value,
+                thrown,
+                ok,
+            });
+            return;
+        }
         // After routing, only the environment belongs in the job. A queue
         // must not keep a closed scheduler (or itself) alive via a reaction.
         let sched = reaction.scheduler();
@@ -355,19 +366,11 @@ impl Vm {
         self.settle(p, Err(e));
     }
 
+    #[inline]
     pub fn perform_then(&mut self, p: Id, reaction: Reaction) {
-        let env = if self.active_handlers == 0 {
-            None
-        } else {
-            match reaction {
-                Reaction::Await(c) => self.coroutines[c as usize].handler_env,
-                _ => crate::effects::capture_handler_env(self, self.frames.len()),
-            }
-        };
-        self.register_reaction(p, reaction, env)
-    }
-
-    pub(crate) fn perform_callback(&mut self, p: Id, reaction: Reaction) {
+        if self.active_handlers == 0 && self.delimited.is_none() {
+            return self.attach(p, reaction);
+        }
         let env = crate::effects::capture_handler_env(self, self.frames.len());
         self.register_reaction(p, reaction, env)
     }
@@ -380,6 +383,7 @@ impl Vm {
         self.attach(p, reaction.with_context(sched, env));
     }
 
+    #[inline]
     pub(crate) fn attach(&mut self, p: Id, reaction: Reaction) {
         let Kind::Promise(d) = &mut self.heap[p as usize].kind else {
             return;
@@ -446,7 +450,7 @@ impl Vm {
         p
     }
 
-    pub fn await_value(&mut self, v: Value, c: u32) {
+    pub fn await_value(&mut self, v: Value, c: u32, env: Option<Id>) {
         // A scalar cannot be a thenable. Keep its promise allocation (object
         // limits, collection and call site) and still queue the reaction in
         // registration order, without a second trip through the heap.
@@ -461,7 +465,7 @@ impl Vm {
         ) {
             let value = Slot::pack(v);
             let p = self.promise_with_state(PromiseState::Fulfilled(value));
-            if let Some(env) = self.coroutines[c as usize].handler_env {
+            if let Some(env) = env {
                 self.register_reaction(p, Reaction::Await(c), Some(env));
                 return;
             }
@@ -477,7 +481,7 @@ impl Vm {
             return;
         }
         let p = self.promise_resolve(v);
-        self.perform_then(p, Reaction::Await(c));
+        self.register_reaction(p, Reaction::Await(c), env);
     }
 
     pub fn create_resolvers(&mut self, p: Id) -> (Value, Value) {
@@ -570,9 +574,6 @@ impl Vm {
     }
 
     fn dispatch_job(&mut self, job: Job, inline: bool) -> Result<bool, Value> {
-        if let Some(env) = work::environment(&job) {
-            work::remove(self, env);
-        }
         match job {
             Job::Thenable {
                 promise,
@@ -580,6 +581,9 @@ impl Vm {
                 then,
                 env,
             } => {
+                if let Some(e) = env {
+                    work::remove(self, e);
+                }
                 let thenable = thenable.get();
                 let then = then.get();
                 let intrinsic = matches!(then, Value::Obj(t) if t == self.realm.promise_then);
@@ -654,6 +658,9 @@ impl Vm {
         inline: bool,
     ) -> Result<bool, Value> {
         let crate::vm::ReactionContext { reaction, env, .. } = reaction.split_context();
+        if let Some(e) = env {
+            work::remove(self, e);
+        }
         match reaction {
             Reaction::Context(_) => unreachable!("a reaction has only one registration"),
             Reaction::Then {
