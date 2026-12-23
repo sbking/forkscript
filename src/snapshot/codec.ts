@@ -363,7 +363,6 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
     ctor: HostCall,
     fields: [
       "status",
-      "captured",
       "data",
       "id",
       "key",
@@ -376,6 +375,7 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
       "resolving",
       "site",
       "tag",
+      "captured",
     ],
     skip: ["fn", "work", "holdsFunctions"],
     // A call holding host functions is never saved.

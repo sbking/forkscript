@@ -551,5 +551,40 @@
     "name": "76_pending_delimited_handler_outside",
     "code": "return Fx.handle(() => Fx.runDelimited(async () => {\n  const started = (async () => { await 0; return 2 })()\n  const n = Fx.perform('pick')\n  return n + await started\n}), { pick(_, k) { return [k.resume(1), k.resume(2)] } })",
     "expected": [3,4]
+  },
+  {
+    "name": "77_abort_waiters_before_siblings",
+    "code": "const log = []\nconst never = new Promise(() => {})\nconst helper = async () => {\n  try { await 0; Fx.perform('stop') }\n  catch (e) { log.push('catch') }\n  finally { log.push('helper') }\n}\nconst background = async name => {\n  try { await never; log.push('ran') } finally { log.push(name) }\n}\nconst result = await Fx.handle(async () => {\n  Fx.guard({ onAbort() { log.push('guard') } })\n  background('one')\n  background('two')\n  try {\n    await Promise.all([helper(), 1])\n    log.push('continued')\n  } finally { log.push('body') }\n}, { stop(_, k) { const done = k.abort(); log.push('clause'); return done === undefined } })\nreturn [result, log]",
+    "expected": [true,["helper","body","one","two","guard","clause"]]
+  },
+  {
+    "name": "78_abort_async_finally_chain_and_guard",
+    "code": "const log = []\nconst f = async () => {\n  try { await 0; Fx.perform('stop') }\n  finally { log.push('f'); await 0; log.push('f2') }\n}\nawait Fx.handle(async () => {\n  Fx.guard({ onAbort() { log.push('guard') } })\n  try {\n    await f().catch(() => log.push('catch')).finally(async () => {\n      log.push('callback'); await 0; log.push('callback2')\n    })\n    log.push('continued')\n  } finally { log.push('body'); await 0; log.push('body2') }\n}, { async stop(_, k) {\n  const done = k.abort()\n  log.push(done instanceof Promise)\n  await done\n  log.push('done')\n} }, { oneShot: true })\nreturn log",
+    "expected": ["f",true,"f2","callback","callback2","body","body2","guard","done"]
+  },
+  {
+    "name": "79_abort_return_and_inner_drop",
+    "code": "const log = []\nFx.handle(() => {\n  function f() { try { Fx.perform('stop') } finally { log.push('f'); return 3 } }\n  try { log.push(f()) } finally { log.push('caller') }\n}, { stop(_, k) { k.abort() } })\nFx.handle(() => {\n  Fx.handle(() => {\n    try { Fx.perform('stop') } finally { Fx.perform('release') }\n  }, { release() { log.push('inner') } })\n  log.push('continued')\n}, { stop(_, k) { k.abort() } })\nreturn log",
+    "expected": ["f","caller","inner"]
+  },
+  {
+    "name": "80_abort_async_generator_and_ready_job",
+    "code": "const log = []\nawait Fx.handle(async () => {\n  async function* g() {\n    try { await 0; Fx.perform('stop'); yield 1 }\n    finally { log.push('generator'); await 0; log.push('closed') }\n  }\n  g().next()\n  try { await 0; log.push('continued') } finally { log.push('body') }\n}, { stop(_, k) { return k.abort() } }, { isolate: false })\nreturn log",
+    "expected": ["generator","closed","body"]
+  },
+  {
+    "name": "81_abort_nested_waiters_after_resume",
+    "code": "const log = []\nconst value = await Fx.handle(async () => {\n  try {\n    return await Fx.handle(async () => {\n      try { await 0; return Fx.perform('pick') }\n      finally { log.push('inner'); await 0 }\n    }, {})\n  } finally { log.push('outer') }\n}, { async pick(_, k) {\n  const result = await k.resume(42)\n  await k.abort()\n  await k.abort()\n  return result\n} })\nreturn [value, log]",
+    "expected": [42,["inner","outer","inner","outer"]]
+  },
+  {
+    "name": "82_abort_background_and_ready_finally",
+    "code": "const log = []\nFx.handle(() => {\n  ;(async () => { try { await 0; log.push('ran') } finally { log.push('task') } })()\n  Promise.resolve(0).finally(() => log.push('callback'))\n  Fx.perform('stop')\n}, { stop(_, k) { k.abort(); log.push('after') } })\nawait 0\nreturn log",
+    "expected": ["task","callback","after"]
+  },
+  {
+    "name": "83_abort_failure_keeps_cleaning",
+    "code": "const log = []\nconst result = await Fx.handle(async () => {\n  Fx.guard({ onAbort() { log.push('guard') } })\n  try {\n    await (async () => {\n      try { await 0; Fx.perform('stop') }\n      finally { log.push('first'); throw 'one' }\n    })().finally(async () => { await 0; log.push('second'); throw 'two' })\n  } finally { log.push('last') }\n}, { async stop(_, k) {\n  try { await k.abort() } catch (e) { return e }\n} })\nreturn [result, log]",
+    "expected": ["one",["first","second","last","guard"]]
   }
 ]

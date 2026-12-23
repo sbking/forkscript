@@ -1,3 +1,4 @@
+import { AbortBarrierTarget, abortNext, abortSteps } from "./abort.js"
 import { Code, type CodeJson, hashCodeUnit, unitFromJson, unitToJson, validateCodeUnit } from "./code.js"
 import { openSealed, seal, SEAL_OVERHEAD } from "./runtime/seal.js"
 import { PendingWork, type Task } from "./continuation-work.js"
@@ -94,21 +95,6 @@ const LEXICAL_KEY_PREFIX = "\0eff-cap:"
  */
 export class ContinuationAbort {
   constructor(readonly reason: Value) {}
-}
-
-/** Target stored on a `Mode.ABORT_BARRIER` marker frame while `k.abort()` unwinds `finally` blocks. */
-export class AbortBarrierTarget {
-  /**
-   * The promise of an async frame whose `finally` suspended on `await` during the unwind. When the barrier receives it
-   * (the frame handed it down), the guards' `onAbort` hooks wait until it settles, and `k.abort()` returns a promise.
-   */
-  pendingAsync: PromiseObj | undefined = undefined
-  constructor(
-    readonly parentWorldId: number,
-    readonly savedDelimited: DelimitedSchedulerObj | undefined,
-    readonly guards: Array<ResourceGuardObj>,
-    readonly reason: Value,
-  ) {}
 }
 
 /**
@@ -747,13 +733,12 @@ export const cloneWorldGraph = (
         return copy as unknown as T
       }
       if (val instanceof AbortBarrierTarget) {
-        const copy = new AbortBarrierTarget(remapWorld(val.parentWorldId), val.savedDelimited, val.guards, val.reason)
+        const copy = new AbortBarrierTarget(
+          remapWorld(val.parentWorldId), remapWorld(val.worldId), val.steps, val.reason, val.asyncRoot,
+        )
         memo.set(val, copy)
         fill(() => Object.assign(copy, {
-          savedDelimited: cloneValue(val.savedDelimited),
-          guards: cloneValue(val.guards),
-          reason: cloneValue(val.reason),
-          pendingAsync: cloneValue(val.pendingAsync),
+          steps: cloneValue(val.steps), reason: cloneValue(val.reason), done: cloneValue(val.done),
         }))
         return copy as unknown as T
       }
@@ -1552,7 +1537,7 @@ const isHandlerActiveOnStack = (vm: Vm, world: number): boolean => {
 
 /** Restore handlers for a job. The callback settles its derived promise. Only an operation
  * clause answers the whole computation, exactly as for a woken await. */
-export const restoreHandlerEnv = (vm: Vm, env: HandlerEnv): void => {
+export const restoreHandlerEnv = (vm: Vm, env: HandlerEnv, cleanup = false): void => {
   const chain: Array<HandlerEnv> = []
   for (let cur: HandlerEnv | undefined = env; cur !== undefined; cur = cur.parent) chain.push(cur)
   const markerCode = internalCode("$vmHandleMarker")
@@ -1560,19 +1545,20 @@ export const restoreHandlerEnv = (vm: Vm, env: HandlerEnv): void => {
   for (let i = chain.length - 1; i >= 0; i--) {
     const item = chain[i]!
     if (isHandlerActiveOnStack(vm, item.worldId)) continue
+    const spec = item.spec
     const target = new HandlerTarget(
-      item.spec,
+      cleanup ? new HandlerSpec(spec.clauses, spec.wildcardClause, undefined, undefined, spec.shallow, spec.isolate, spec.oneShot) : spec,
       item.worldId,
       vm.activeWorld,
-      item.savedDelimited,
+      cleanup ? vm.scheduler.activeDelimited : item.savedDelimited,
       item.asyncSettling,
-      false,
-      true,
+      cleanup,
+      !cleanup,
     )
     const f = vm.pushInternal(markerCode, [undefined], undefined, Mode.HANDLE, target)
-    f.pc = markerReturnPc
+    f.pc = markerReturnPc - (cleanup ? 1 : 0)
     f.sp = markerCode.locals
-    f.regs[f.sp++] = undefined
+    if (!cleanup) f.regs[f.sp++] = undefined
     vm.setWorld(item.worldId)
   }
 }
@@ -1735,6 +1721,8 @@ export const handleEffectPush = (
       const reason = slots[1] as Value
       return execAbortContinuation(vm, callerFrame, k, reason, site)
     }
+    case "Fx.abortNext":
+      return abortNext(vm, callerFrame)
     case "Fx.guard": {
       const opts = slots[0] as Value
       const name =
@@ -2387,155 +2375,33 @@ const execAbortContinuation = (
 
   const parentWorld = vm.activeWorld
   const abortWorld = vm.allocateWorld(parentWorld)
-  const prevDelimited = vm.scheduler.activeDelimited
-  // Captured in an async job, the frames' promise chain runs on to the handler's answer, which the clause settles. The
-  // aborted branch gets an answer of its own that nobody reads, so a `finally` that awaits (or throws) later cannot
-  // settle the live one with the abort.
-  const abandoned = k.asyncChained && k.asyncSettling !== undefined ? capability(vm.ctx, site) : undefined
   const cloned = cloneWorldGraph(vm, k.frames, k.worldId, abortWorld, {
     extraParents: k.worldParents,
     isolate: k.spec.isolate,
-    extraRoots: [k.savedDelimited, k.guards, k.work],
-    substitutions: abandoned === undefined ? undefined : answerSubstitutions(k.asyncSettling!, abandoned),
+    extraRoots: [k.guards, k.work],
   })
-  const clonedSlice = cloned.frames
-  // As in a resumed shot: a generator the branch shares, captured mid-body, runs the branch's copy of the body while
-  // its `finally` blocks unwind, so a `finally` that calls `it.next()` finds it running rather than advancing a frame
-  // an earlier shot left suspended.
   for (const generator of cloned.running) {
     generator.state = "executing"
     generator.frame = undefined
   }
-
-  // The barrier holds the branch's own guards (the ones the unwound `finally` blocks see), so a guard a `finally`
-  // releases is seen as released here and its `onAbort` hook does not run.
-  const barrier = new AbortBarrierTarget(parentWorld, prevDelimited, cloned.extra[1] as Array<ResourceGuardObj>, reason)
-  const marker = vm.pushInternal(k.markerCode, [undefined], site ?? callerFrame.origin, Mode.ABORT_BARRIER, barrier)
-  marker.pc = findMarkerReturnPc(k.markerCode) - 1
-  marker.sp = k.markerCode.locals
+  const guards = cloned.extra[0] as ResourceGuardObj[]
+  const work = cloned.extra[1] as PendingWork | undefined
+  // Do not attach ordinary reactions to the abandoned branch. Cleanup can still await a
+  // call already in flight. New work it starts uses the scheduler running k.abort().
+  if (work) for (const [source, r] of work.waiting) {
+    if (r.kind === "settle" && r.host !== undefined) vm.scheduler.attach(source, r)
+  }
+  const steps = abortSteps(cloned.frames, work, abortWorld)
+  const barrier = new AbortBarrierTarget(
+    parentWorld, abortWorld, steps, reason, k.asyncChained || k.frames[0]?.mode === Mode.ASYNC,
+  )
   vm.setWorld(abortWorld)
-  vm.scheduler.activeDelimited = cloned.extra[0] as DelimitedSchedulerObj | undefined
-
-  // A root frame an `await` already woke has handed over its answer, but the barrier's marker waits for one: without it
-  // a `finally` that throws, returns or awaits would run the marker on with nothing on its stack.
-  const rootFrame = clonedSlice[0]
-  if (rootFrame !== undefined && rootFrame.answer === undefined) {
-    rootFrame.answer = rootFrame.target instanceof Resolving ? rootFrame.target.promise : null
-  }
-
-  for (const f of clonedSlice) {
-    if (f.counted) vm.depth++
-    vm.frames.push(f)
-  }
-  vm.countFrames(clonedSlice, 1)
-
-  vm.unwind(new ContinuationAbort(reason))
+  vm.pushInternal(
+    internalCode("$vmAbortWork"),
+    [new Arr(vm.ctx.builtins.Array, guards), reason],
+    site ?? callerFrame.origin, Mode.ABORT_BARRIER, barrier,
+  )
   return 1
-}
-
-/**
- * Releases the barrier's guards that have no `onAbort` hook, and reports whether a held guard has one: those are
- * released one at a time by `$vmRunAbortGuards`, each just before its hook runs.
- */
-const settleAbortGuards = (guards: ReadonlyArray<ResourceGuardObj>): boolean => {
-  let hooks = false
-  for (const g of guards) {
-    if (g.released) continue
-    if (g.onAbort === undefined) g.released = true
-    else hooks = true
-  }
-  return hooks
-}
-
-/**
- * Called from `Vm.execReturnSlow` when the frame above a `k.abort()` barrier returned `v` into it: a `finally` executed
- * an explicit `return`, or an async frame's `finally` suspended on `await` and handed down its promise. In the second
- * case the guards' `onAbort` hooks run once that promise settles, and `k.abort()` returns a promise for them.
- */
-export const handleAbortBarrierReturn = (vm: Vm, frame: Frame, v: Value): boolean => {
-  const barrier = frame.target as AbortBarrierTarget
-  vm.frames.pop()
-  vm.abortDepth--
-  vm.setWorld(barrier.parentWorldId)
-  vm.scheduler.activeDelimited = barrier.savedDelimited
-  vm.release(frame)
-
-  const pending = barrier.pendingAsync
-  if (pending !== undefined && v === pending) {
-    const done = capability(vm.ctx, frame.origin)
-    const guards = new Arr(vm.ctx.builtins.Array, [...barrier.guards])
-    vm.scheduler.then(pending, {
-      kind: "handler",
-      onFulfilled: new VmInternalFn(internalCode("$vmAbortGuardsSettled"), [guards, barrier.reason]) as never,
-      onRejected: new VmInternalFn(internalCode("$vmAbortGuardsRejected"), [guards, barrier.reason]) as never,
-      derived: done,
-    })
-    const caller = vm.frames[vm.frames.length - 1]
-    if (caller === undefined) return false
-    caller.regs[caller.sp++] = done.promise
-    caller.pc++
-    return true
-  }
-
-  if (settleAbortGuards(barrier.guards)) {
-    vm.pushInternal(
-      internalCode("$vmRunAbortGuards"),
-      [new Arr(vm.ctx.builtins.Array, [...barrier.guards]), barrier.reason],
-      frame.origin,
-      Mode.CALLER,
-    )
-    return true
-  }
-  const caller = vm.frames[vm.frames.length - 1]
-  if (caller !== undefined) {
-    caller.regs[caller.sp++] = undefined
-    caller.pc++
-    return true
-  }
-  return false
-}
-
-/** Called from `Vm.unwind` when a `ContinuationAbort` (or an error thrown by a `finally`) reaches `Mode.ABORT_BARRIER`. */
-export const handleAbortBarrierUnwind = (vm: Vm, frame: Frame, error: unknown): boolean => {
-  const barrier = frame.target as AbortBarrierTarget
-  vm.setWorld(barrier.parentWorldId)
-  vm.scheduler.activeDelimited = barrier.savedDelimited
-  vm.release(frame)
-
-  const hooks = settleAbortGuards(barrier.guards)
-
-  // If a `finally` block threw a real user error, STILL run remaining resource `onAbort` hooks, then rethrow the error!
-  if (!(error instanceof ContinuationAbort)) {
-    if (hooks) {
-      const errVal = error instanceof Throw ? error.value : error instanceof PendingThrow ? error.value : error
-      vm.pushInternal(
-        internalCode("$vmRunAbortGuardsAndRethrow"),
-        [new Arr(vm.ctx.builtins.Array, [...barrier.guards]), barrier.reason, errVal as Value],
-        frame.origin,
-        Mode.CALLER,
-      )
-      return true
-    }
-    return false
-  }
-
-  if (hooks) {
-    vm.pushInternal(
-      internalCode("$vmRunAbortGuards"),
-      [new Arr(vm.ctx.builtins.Array, [...barrier.guards]), barrier.reason],
-      frame.origin,
-      Mode.CALLER,
-    )
-    return true
-  }
-
-  const caller = vm.frames[vm.frames.length - 1]
-  if (caller !== undefined) {
-    caller.regs[caller.sp++] = undefined
-    caller.pc++
-    return true
-  }
-  return false
 }
 
 /** Called from `Vm.execReturnSlow` when a `Mode.HANDLE` marker frame finishes normally with value `v`. */
@@ -3135,7 +3001,7 @@ export const effectClassSpecs = (): ReadonlyArray<ClassSpec> => [
   {
     name: "AbortBarrierTarget",
     ctor: AbortBarrierTarget,
-    fields: ["pendingAsync", "parentWorldId", "savedDelimited", "guards", "reason"],
+    fields: ["parentWorldId", "worldId", "steps", "reason", "asyncRoot", "done"],
   },
   {
     name: "ResourceGuardObj",
@@ -3190,7 +3056,8 @@ export const registerEffectIntrinsics = (map: Map<string, unknown>, vm: Vm): voi
     guard.released = true
     return guard.onAbort
   })
-  add("$IsContinuationAbort", ([error]) => (error as unknown) instanceof ContinuationAbort)
+  add("$AbortMore", () => (vm.frames[vm.frames.length - 1]!.target as AbortBarrierTarget).steps.length !== 0)
+  add("$AbortNext", () => new Push("Fx.abortNext", []))
   // A namespace operation's perform: its arguments travel as one tuple (see `ContinuationObj.performedTuple`).
   const performTuple: VmIntrinsic = new VmIntrinsic("$PerformTuple", ([op, args]) =>
     performPush(vm, performTuple, [op, args], op, args, true, vm.currentSite()),

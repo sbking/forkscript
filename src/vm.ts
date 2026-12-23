@@ -110,14 +110,13 @@ import { registerAsyncIntrinsics, type SettlingTarget, VmScheduler } from "./asy
 import type { Code } from "./code.js"
 import {
   ContinuationAbort,
-  handleAbortBarrierReturn,
-  handleAbortBarrierUnwind,
   handleEffectPush,
   handleEffectReturn,
   handleEffectUnwind,
   registerEffectIntrinsics,
   type ResourceGuardObj,
 } from "./effects.js"
+import { finishAbort, finishAbortStep } from "./abort.js"
 import type { EffectHandler } from "./runtime/contract.js"
 import { inAllocationWorld, type ObjectBudget, setActiveWorld, setObjectBudget } from "./world.js"
 import { type CaptureOptions, captureVm, checkLiveObjects, type RestoreOptions, restoreVm } from "./snapshot.js"
@@ -212,8 +211,10 @@ export const Mode = {
   CONSTRUCT: 8,
   /** Delimited algebraic effect handler marker frame (`$vmHandleMarker`). */
   HANDLE: 9,
-  /** Barrier frame that stops `ContinuationAbort` after unwinding all `finally` blocks on `k.abort()`. */
+  /** Runs each interrupted activation's cleanup, then its resource hooks. */
   ABORT_BARRIER: 10,
+  /** A single abandoned activation, run only to unwind its cleanup handlers. */
+  ABORT_STEP: 11,
 } as const
 
 export type FrameMode = (typeof Mode)[keyof typeof Mode]
@@ -2755,8 +2756,9 @@ export class Vm {
     if (frame.mode === Mode.HANDLE) {
       return handleEffectReturn(this, frame, v)
     }
-    if (frame.mode === Mode.ABORT_BARRIER) {
-      return handleAbortBarrierReturn(this, frame, v)
+    if (frame.mode === Mode.ABORT_BARRIER || frame.mode === Mode.ABORT_STEP) {
+      frames.pop()
+      return frame.mode === Mode.ABORT_STEP ? finishAbortStep(this, frame) : finishAbort(this, frame)
     }
     frames.pop()
     this.release(frame)
@@ -3039,8 +3041,7 @@ export class Vm {
     if (rawError instanceof SnapshotError) throw rawError
     // An interruption skips every handler, but still completes each frame by its mode: a frame that settles a
     // promise rejects it, so whatever awaits that promise is interrupted in turn.
-    // A `ContinuationAbort` skips user `catch` handlers while executing every pending `finally` handler until it
-    // reaches `Mode.ABORT_BARRIER`.
+    // A continuation abort visits only the cleanup handlers in the current ABORT_STEP.
     const interrupted = rawError instanceof Interruption
     // A continuation abort is not an error of the program: it unwinds as it is, unlocated and untraced.
     const aborting = rawError instanceof ContinuationAbort
@@ -3085,9 +3086,8 @@ export class Vm {
         this.release(frame)
         continue
       }
-      if (mode === Mode.ABORT_BARRIER) {
-        this.abortDepth--
-        if (handleAbortBarrierUnwind(this, frame, error)) {
+      if (mode === Mode.ABORT_BARRIER || mode === Mode.ABORT_STEP) {
+        if (mode === Mode.ABORT_STEP ? finishAbortStep(this, frame, error) : finishAbort(this, frame, error)) {
           return this.frames.length > 0
         }
         continue
@@ -3099,14 +3099,6 @@ export class Vm {
         continue
       }
       if (mode === Mode.ASYNC || mode === Mode.SETTLE || mode === Mode.REJECT_ONLY) {
-        // `k.abort()` unwinds an async frame of the aborted continuation the way it unwinds a synchronous one: its
-        // promise belongs to the abandoned branch, so it is neither handed to the caller nor rejected (a rejection with
-        // the abort would surface as an uncaught failure); the frames below it unwind on to the barrier.
-        if (aborting && this.abortDepth > 0) {
-          frame.answer = undefined
-          this.release(frame)
-          continue
-        }
         const target = frame.target as SettlingTarget
         this.deliverAnswer(frame)
         this.release(frame)

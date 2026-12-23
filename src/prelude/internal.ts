@@ -190,23 +190,28 @@ function $vmRunAbortGuards(guards, reason) {
   if (failed) throw failure
 }
 
-// A finally block threw while k.abort() unwound: every onAbort hook still runs, then that error wins.
-function $vmRunAbortGuardsAndRethrow(guards, reason, error) {
+// Entered as ABORT_BARRIER. It returns synchronously until cleanup actually waits.
+// An error cannot skip the remaining finally blocks or the guard hooks.
+async function $vmAbortWork(guards, reason) {
+  let failed = false
+  let failure
+  while ($AbortMore()) {
+    try {
+      const result = $AbortNext()
+      if ($IsThenable(result)) await result
+    } catch (error) {
+      if (!failed) {
+        failed = true
+        failure = error
+      }
+    }
+  }
   try {
     $vmRunAbortGuards(guards, reason)
-  } catch (ignored) {}
-  throw error
-}
-
-// k.abort() of an async frame whose finally suspended on await: the onAbort hooks run once that frame settles. Its
-// own rejection with the abort is no failure; a finally that threw wins once every hook has run.
-function $vmAbortGuardsSettled(guards, reason) {
-  $vmRunAbortGuards(guards, reason)
-}
-
-function $vmAbortGuardsRejected(guards, reason, error) {
-  if ($IsContinuationAbort(error)) return $vmRunAbortGuards(guards, reason)
-  $vmRunAbortGuardsAndRethrow(guards, reason, error)
+  } catch (error) {
+    if (!failed) throw error
+  }
+  if (failed) throw failure
 }
 
 function $vmForkResume(hooks, info, k, val, shallow, asThrow) {

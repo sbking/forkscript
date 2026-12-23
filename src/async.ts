@@ -1,4 +1,5 @@
 import { inAllocationWorld } from "./world.js"
+import type { AbortBarrierTarget } from "./abort.js"
 import type { Diagnostic } from "./runtime/model.js"
 import { normalizeError, locate } from "./runtime/errors.js"
 import { checkLiveObjects } from "./snapshot.js"
@@ -34,6 +35,7 @@ import {
   ContinuationAbort,
   type DelimitedSchedulerObj,
   type HandlerEnv,
+  type HandlerTarget,
   restoreHandlerEnv,
 } from "./effects.js"
 import { type Frame, type FrameMode, Mode, type Vm } from "./vm.js"
@@ -197,7 +199,10 @@ export class VmScheduler {
     const owner = this.runningDelimited()
     if (owner !== undefined) attached.owner = owner
     const world = attached.world ?? (attached.kind === "settle" ? attached.target.promise.world : this.vm.activeWorld)
-    if (world !== 0) attached.world = world
+    if (world !== 0) {
+      attached.world = world
+      attached.order = this.nextID++
+    }
     this.attach(promise, attached)
   }
 
@@ -462,6 +467,11 @@ export class VmScheduler {
       const frames = reaction.frames
       this.parked.delete(frames[0]!)
       if (reaction.handlerEnv !== undefined) restoreHandlerEnv(vm, reaction.handlerEnv)
+      if (frames[0]?.mode === Mode.ABORT_BARRIER) {
+        let world = (frames[0].target as AbortBarrierTarget).worldId
+        for (const f of frames) if (f.mode === Mode.HANDLE) world = (f.target as HandlerTarget).worldId
+        vm.setWorld(world)
+      }
       for (const f of frames) {
         if (f.counted) vm.depth++
         vm.frames.push(f)

@@ -40,6 +40,8 @@ export class Combination {
 export type Reaction = ReactionBody & {
   /** Registration, independent of both the source promise's world and the job that settles it. */
   world?: number
+  /** Registration order for independent cleanup jobs. */
+  order?: number
   /** The cell that registered this reaction, independent of the cell settling the promise. */
   tag?: number
   /**

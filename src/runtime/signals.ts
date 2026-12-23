@@ -34,6 +34,7 @@ export type PushKind =
   | "Fx.resume"
   | "Fx.throw"
   | "Fx.abort"
+  | "Fx.abortNext"
   | "Fx.clone"
   | "Fx.guard"
   | "Fx.serialize"

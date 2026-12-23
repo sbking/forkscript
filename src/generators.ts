@@ -18,7 +18,8 @@ import { abrupt, type Completion, type GeneratorRequest, Interruption, normal, R
 import type { Reaction, Resolving } from "./scheduler.js"
 import { internalCode, VmIntrinsic } from "./prelude/internal.js"
 import { CodeFlags, Op } from "./opcodes.js"
-import { type AbortBarrierTarget, captureHandlerEnv } from "./effects.js"
+import { suspendAbort } from "./abort.js"
+import { captureHandlerEnv } from "./effects.js"
 import { CustomIter, type Frame, Mode, REDO, REDO_ENTERED, type Vm } from "./vm.js"
 
 /**
@@ -262,6 +263,13 @@ export const execGeneratorStart = (vm: Vm, frame: Frame, pc: number, sp: number)
 
 export const execYield = (vm: Vm, frame: Frame, pc: number, sp: number): boolean => {
   const v = frame.regs[--sp] as Value
+  if (frame.mode === Mode.ABORT_STEP) {
+    // A yield in a cleanup has no consumer. Drive it through to its end.
+    frame.pc = pc + 1
+    frame.sp = sp
+    pushRequest(frame, { kind: "next", value: undefined })
+    return false
+  }
   const gen = frame.target as GeneratorObj
   if (!gen.asynchronous) {
     gen.state = "suspendedYield"
@@ -317,6 +325,13 @@ export const execAwait = (vm: Vm, frame: Frame, a: number, pc: number, sp: numbe
   // Only `$vmHostWait` awaits under synchronous code (a host call waiting on its arguments): a getter an iterator op
   // runs (`Mode.REDO`) and a synchronous generator's body run inside their caller's job, so the await parks it all.
   while (bIdx > 0 && synchronous(vm.frames[bIdx]!)) bIdx--
+  // A finally that suspends takes the cleanup loop and its inner markers with it.
+  // Never hand the abandoned async call's old promise to its original caller.
+  if (vm.frames[bIdx]!.mode === Mode.ABORT_STEP) {
+    let driver = bIdx - 1
+    while (driver >= 0 && vm.frames[driver]!.mode === Mode.HANDLE) driver--
+    if (driver >= 0 && vm.frames[driver]!.mode === Mode.ABORT_BARRIER) bIdx = driver
+  }
   const cut = vm.frames.splice(bIdx)
   for (const f of cut) {
     if (f.counted) vm.depth--
@@ -328,20 +343,9 @@ export const execAwait = (vm: Vm, frame: Frame, a: number, pc: number, sp: numbe
       ? (root.target as Resolving)
       : root.mode === Mode.GENERATOR
         ? nextRequest(root.target as GeneratorObj, root.pending)?.resolving
-        : undefined
+        : root.mode === Mode.ABORT_BARRIER ? suspendAbort(vm, root) : undefined
   const result = resolving?.promise
   const handlerEnv = captureHandlerEnv(vm, vm.frames.length)
-  // An async frame of a continuation `k.abort()` is unwinding suspended in a `finally`: the barrier defers the guards'
-  // `onAbort` hooks until its promise settles (see `handleAbortBarrierReturn`).
-  if (vm.abortDepth > 0 && root.mode === Mode.ASYNC && result instanceof PromiseObj) {
-    for (let i = vm.frames.length - 1; i >= 0; i--) {
-      const f = vm.frames[i]!
-      if (f.mode === Mode.ABORT_BARRIER) {
-        ;(f.target as AbortBarrierTarget).pendingAsync = result
-        break
-      }
-    }
-  }
   vm.deliverAnswer(root)
   vm.scheduler.park(cut, promise, site, result, handlerEnv)
 }

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { Host, Runtime } from "../src/index.js"
+import { Host, Runtime, toBytes } from "../src/index.js"
 
 describe("host work pending at a guest perform", () => {
   for (const isolate of [true, false]) {
@@ -79,4 +79,49 @@ describe("host work pending at a guest perform", () => {
     expect(result).toMatchObject({ ok: true, value: [[1, true], [2, true]] })
     expect(calls).toBe(1)
   })
+
+  for (const abort of [false, true]) {
+    test(`save and restore a durable call during ${abort ? "cleanup" : "two active shots"}`, async () => {
+      const waiting = Promise.withResolvers<void>()
+      const calls: string[] = []
+      const make = (restored: boolean) => Runtime.make({
+        globals: () => ({
+          read: Host.durableFn<{ n: number }>({
+            start: async () => { calls.push("start"); return { n: 10 } },
+            cancel: () => { calls.push("cancel") },
+            wait: async ({ n }, { signal }) => {
+              calls.push("wait")
+              if (restored) return { n }
+              waiting.resolve()
+              return new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)))
+            },
+          }),
+        }),
+      })
+      const program = make(false).program(`
+        const log = []
+        const value = await Fx.handle(async () => {
+          const p = read()
+          Fx.guard({ onAbort() { log.push('guard') } })
+          try {
+            const v = Fx.perform('fork')
+            const data = await p
+            data.n += v
+            return data.n
+          } finally { log.push((await p).n) }
+        }, { async fork(_, k) {
+          if (${abort}) { await k.abort(); return 0 }
+          return await Promise.all([k.resume(1), k.resume(2)])
+        } })
+        return [value, log]`)
+      const running = program.run()
+      await waiting.promise
+      const saved = await program.suspend()
+      expect(await running).toBe(saved)
+      if (!("state" in saved)) throw new Error("expected a suspended run")
+      const resumed = await make(true).resume(toBytes(saved.state)).run()
+      expect(resumed).toMatchObject({ ok: true, value: abort ? [0, [10, "guard"]] : [[11, 12], [11, 12]] })
+      expect(calls).toEqual(["start", "wait", "wait"])
+    })
+  }
 })

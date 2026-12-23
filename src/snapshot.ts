@@ -152,7 +152,7 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       name: "VmScheduler",
       ctor: VmScheduler,
       anchor: "scheduler",
-      fields: ["intrinsicThen", "parked", "waiting", "queue", "head", "pending", "nextID", "unhandled", "unhandledTags", "activeDelimited"],
+      fields: ["intrinsicThen", "parked", "queue", "head", "pending", "nextID", "unhandled", "unhandledTags", "activeDelimited", "waiting"],
       skip: ["vm"],
     },
     {
