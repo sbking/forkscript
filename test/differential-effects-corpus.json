@@ -651,5 +651,10 @@
     "name": "96_pending_job_in_outside_box",
     "code": "const box = {}\nreturn await Fx.handle(async () => {\n  box.task = (async () => { await 0; return 3 })()\n  const n = Fx.perform('fork')\n  return [n, await box.task]\n}, { fork(_, k) { return Promise.all([k.resume(1), k.resume(2)]) } })",
     "expected": [[1,3],[2,3]]
+  },
+  {
+    "name": "97_pending_portable_shared_answer_boundary",
+    "code": "const answer = Fx.handle(async () => {\n  await 0\n  return Fx.perform('pick')\n}, { pick(_, k) {\n  return Continuation.fromBytes(k.toBytes()).resume(5)\n} }, { isolate: false })\nreturn await Promise.all([answer, 1])",
+    "expected": [5,1]
   }
 ]

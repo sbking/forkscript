@@ -1530,7 +1530,10 @@ export const cloneWorldGraph = (
           const aliases = spec.aliases ??= new Map()
           aliases.set(source, target as Resolving)
           aliases.set(source.promise, (target as Resolving).promise)
-        } else if (!isolate && source instanceof PromiseObj && source.state === "pending" && !bound.has(source)) {
+        } else if (!isolate && source instanceof PromiseObj && source.state === "pending" &&
+            !bound.has(source) && inControl(source.world)) {
+          // The memo also contains substitutions for the caller's answer. That
+          // outside promise and its observers must never enter the template.
           ;(spec.aliases ??= new Map()).set(source, target as PromiseObj)
         }
       }
