@@ -347,29 +347,47 @@ pub(super) fn resume(vm: &mut Vm, h: &HandlerData) -> Result<(), Value> {
     Ok(())
 }
 
-/// Functions handed to guest code may survive only in a shared closure or
-/// object. Find live resolver pairs at capture, without rooting every pair
-/// created since the handler started.
-pub(super) fn exposed(vm: &mut Vm, hid: Id) {
+/// A shared object can still hold the original handle after an enclosing
+/// resume copied the promise. Keep that binding with the computation that
+/// now owns the completion, even if it resumes elsewhere.
+pub(super) fn capture_bindings(vm: &mut Vm, hid: Id, fi: usize) {
     let h = handler_data(vm, hid);
-    if h.flags & H_EXPOSED == 0 {
-        return;
-    }
-    let reachable = crate::snapshot::reachable(vm);
     let mut additions = Vec::new();
-    for (id, live) in reachable.into_iter().enumerate() {
-        if live
-            && let Kind::Resolvers {
-                promise,
-                done: false,
-            } = vm.heap[id].kind
-            && vm
-                .heap
-                .worlds
-                .as_ref()
-                .is_some_and(|w| w.within(vm.obj_world(promise), h.world))
+    let owned = |p| {
+        vm.heap
+            .worlds
+            .as_ref()
+            .is_some_and(|w| w.within(vm.obj_world(p), h.world))
+    };
+    for f in vm.frames[..fi].iter().rev() {
+        if f.kind == FrameKind::Native(NativeOp::Effects, HANDLE)
+            && f.yield_pc != NO_YIELD
+            && let Kind::Handler(outer) = &vm.heap[f.yield_pc as usize].kind
+            && let Some(a) = outer.aliases
+            && let Kind::Map(m) = &vm.heap[a as usize].kind
         {
-            additions.extend([id as Id, promise]);
+            for (key, value) in m.iter() {
+                if let (Some(handle), Some(target)) = (key.as_obj(), value.as_obj())
+                    && owned(target)
+                {
+                    additions.push((handle, target));
+                }
+            }
+        }
+    }
+    // A resolver may be reachable only through a shared closure. Discover
+    // it here without rooting every pair created since the handler started.
+    if h.flags & H_EXPOSED != 0 {
+        for (id, live) in crate::snapshot::reachable(vm).into_iter().enumerate() {
+            if live
+                && let Kind::Resolvers {
+                    promise,
+                    done: false,
+                } = vm.heap[id].kind
+                && owned(promise)
+            {
+                additions.extend([(id as Id, id as Id), (promise, promise)]);
+            }
         }
     }
     if additions.is_empty() {
@@ -378,8 +396,11 @@ pub(super) fn exposed(vm: &mut Vm, hid: Id) {
     let aliases = h.aliases.unwrap_or_else(|| table(vm, h.world));
     if let Kind::Map(m) = &mut vm.heap[aliases as usize].kind {
         let before = m.live;
-        for id in additions {
-            m.set(MapKey::Obj(id), Value::Obj(id), Value::Obj(id));
+        for (handle, target) in additions {
+            let key = MapKey::Obj(handle);
+            if m.get(key).is_none() {
+                m.set(key, Value::Obj(handle), Value::Obj(target));
+            }
         }
         let added = m.live - before;
         vm.charge_heap(added as u64 * crate::heap::ENTRY_BYTES);

@@ -2878,7 +2878,7 @@ fn capture(
     is_tuple: bool,
 ) {
     let active = vm.heap.world;
-    work::exposed(vm, hid);
+    work::capture_bindings(vm, hid, fi);
     let h = handler_data(vm, hid);
     let spec = handler_spec(vm, h.spec);
     let guards = vm.collect_active_guards(h.world, active);

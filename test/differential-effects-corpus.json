@@ -851,5 +851,15 @@
     "name": "136_abort_cleanup_performs_after_a_wait_and_returns_the_outer_answer",
     "code": "const log = []\nconst answer = await Fx.handle(async () => {\n  Fx.handle(async () => {\n    try { Fx.perform('stop') }\n    finally { await 0; Fx.perform('report'); log.push('continued') }\n  }, { stop(_, k) { k.abort() } })\n  return 8\n}, { async report(_, k) { log.push('handled'); return [await k.resume(1)] } })\nreturn [answer, log]",
     "expected": [[8],["handled","continued"]]
+  },
+  {
+    "name": "137_pending_nested_save_keeps_inherited_resolver_bindings",
+    "code": "const save = k => Continuation.fromBytes(k.toBytes())\nreturn await Fx.handle(async () => {\n  return await Fx.handle(async () => {\n    const gate = Promise.withResolvers()\n    const p = gate.promise.then(() => Fx.perform('inner', 2))\n    Fx.perform('outer')\n    gate.resolve()\n    return await p\n  }, { async inner(v, k) { return await save(k).resume(v) } })\n}, {\n  async outer(_, k) {\n    const copy = save(k)\n    return [await copy.resume(1), await copy.resume(2)]\n  }\n}, { isolate: false })",
+    "expected": [2,2]
+  },
+  {
+    "name": "138_pending_nested_save_excludes_bindings_owned_by_the_outer_shot",
+    "code": "return await Fx.handle(async () => {\n  const outside = new Promise(() => {})\n  Fx.perform('enter')\n  return await Fx.handle(async () => {\n    Fx.perform('pause')\n    return await outside\n  }, {\n    pause(_, k) {\n      try { k.toBytes(); return false }\n      catch (e) { return e.message.includes('outside promise') }\n    }\n  }, { isolate: false })\n}, { enter(_, k) { return k.resume() } }, { isolate: false })",
+    "expected": true
   }
 ]
