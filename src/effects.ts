@@ -625,6 +625,8 @@ export const cloneWorldGraph = (
   // is installed. A pending-limit recount during cloning must include them.
   const sink = options.sink ?? liveSink(vm, options.substitutions)
   let pendingCopies = 0
+  // Whether the graph holds a settlement a shared handle might need routing to.
+  let settlements = false
   const donorParents = options.donorParents
   const importing = donorParents !== undefined
   const parents: WorldParents = importing ? donorParents : parentLookup(vm, options.extraParents)
@@ -695,6 +697,31 @@ export const cloneWorldGraph = (
       if (existing !== undefined) return existing as T
 
       if (val instanceof Frame) return cloneFrame(val) as unknown as T
+      if (val instanceof Obj) {
+        // Never clone intrinsics, shared cells, effect ops and namespaces, natives, or host namespaces.
+        if (
+          val.intrinsic !== 0 ||
+          val instanceof SharedCellObj ||
+          val instanceof EffectOpObj ||
+          val instanceof EffectNamespaceObj ||
+          val instanceof Native ||
+          val instanceof HostNamespace
+        ) {
+          return val
+        }
+        // A generator is the program's object, shared like any other, so every reference to it (a local, a property)
+        // is still the one generator in each shot. What is a shot's own about it are the requests pending when it was
+        // captured: a running body's frame and a pending `return`'s reaction carry copies of them (`clonePending`).
+        // The implicit for-await adapter owns a cursor. Each shot advances its own copy even
+        // when the underlying iterable and the mapper's other guest objects stay shared.
+        const control =
+          val instanceof PromiseObj || val instanceof Resolver ||
+          val instanceof DelimitedSchedulerObj || val instanceof AsyncFromSyncIterator
+        // A native loop's own working state is the shot's own too, like its frame (see `eachLoopState`).
+        const own = control || loopState.has(val)
+        if (!(own ? inControl(val.world) : inWorld(val.world))) return val
+        return cloneObj(val) as unknown as T
+      }
       // $vmCombine holds the record before there is even a first reaction.
       if (val instanceof Combination) return cloneCombination(val) as T
       if (val instanceof ClassInfo) {
@@ -857,6 +884,16 @@ export const cloneWorldGraph = (
         return copy as unknown as T
       }
       if (val instanceof HandlerSpec) {
+        if (val === options.capture && !val.aliases) {
+          // The clauses were made outside the handler, so every shot has the same ones. The template
+          // only needs a spec of its own to hold its bindings.
+          const copy = new HandlerSpec(
+            val.clauses, val.wildcardClause, val.returnClause, val.throwClause, val.shallow, val.isolate, val.oneShot,
+          )
+          if (val.exposedResolvers) copy.exposedResolvers = true
+          memo.set(val, copy)
+          return copy as unknown as T
+        }
         const clauses = new Map<string, Callable>()
         const copy = new HandlerSpec(clauses, undefined, undefined, undefined, val.shallow, val.isolate, val.oneShot)
         memo.set(val, copy)
@@ -877,6 +914,7 @@ export const cloneWorldGraph = (
       }
       if (val instanceof Resolving) {
         if (!inControl(val.promise.world)) return val
+        settlements = true
         const clonedPromise = cloneValue(val.promise)
         // Cloning the promise may have reached these resolving functions again (through one of its reactions).
         const again = memo.get(val)
@@ -909,31 +947,6 @@ export const cloneWorldGraph = (
         ;(copy as { arrays: unknown }).arrays = cloneValue(val.arrays)
         if (clonedSource instanceof MapObj || clonedSource instanceof SetObj) cursors.push([clonedSource, copy])
         return copy as unknown as T
-      }
-      if (val instanceof Obj) {
-        // Never clone intrinsics, shared cells, effect ops and namespaces, natives, or host namespaces.
-        if (
-          val.intrinsic !== 0 ||
-          val instanceof SharedCellObj ||
-          val instanceof EffectOpObj ||
-          val instanceof EffectNamespaceObj ||
-          val instanceof Native ||
-          val instanceof HostNamespace
-        ) {
-          return val
-        }
-        // A generator is the program's object, shared like any other, so every reference to it (a local, a property)
-        // is still the one generator in each shot. What is a shot's own about it are the requests pending when it was
-        // captured: a running body's frame and a pending `return`'s reaction carry copies of them (`clonePending`).
-        // The implicit for-await adapter owns a cursor. Each shot advances its own copy even
-        // when the underlying iterable and the mapper's other guest objects stay shared.
-        const control =
-          val instanceof PromiseObj || val instanceof Resolver ||
-          val instanceof DelimitedSchedulerObj || val instanceof AsyncFromSyncIterator
-        // A native loop's own working state is the shot's own too, like its frame (see `eachLoopState`).
-        const own = control || loopState.has(val)
-        if (!(own ? inControl(val.world) : inWorld(val.world))) return val
-        return cloneObj(val) as unknown as T
       }
       if (Array.isArray(val)) {
         const copy: Array<unknown> = new Array(val.length)
@@ -1097,7 +1110,10 @@ export const cloneWorldGraph = (
         })
         // PendingWork carries the registrations of this computation. Observers registered
         // outside it (possibly in another session cell) stay on the source promise.
-        if (copy.state === "pending") pendingCopies++
+        if (copy.state === "pending") {
+          pendingCopies++
+          settlements = true
+        }
         copyObjProps(obj, copy)
         return copy
       }
@@ -1590,7 +1606,7 @@ export const cloneWorldGraph = (
         }
       }
       drainQueued()
-      for (const [source, target] of memo) {
+      if (settlements) for (const [source, target] of memo) {
         // Isolated guest registers already hold the copies. A shared box can
         // still hold a handle for a settling job. Index only its capability,
         // never every unresolved promise in the isolated object graph.
@@ -2365,7 +2381,7 @@ const execResumeContinuation = (
   // All restored jobs must see the active spec, including shallow operation
   // lookup and any bindings for shared promise handles.
   const shallow = shallowOverride || k.spec.shallow
-  const reuse = k.spec.isolate && !shallow && !k.spec.aliases
+  const reuse = !shallow && !k.spec.aliases
   const chained = k.asyncChained && k.asyncSettling !== undefined
   const rootMode = k.frames[0]?.mode
   const asyncRoot = rootMode === Mode.ASYNC || rootMode === Mode.SETTLE
