@@ -23,7 +23,7 @@ For each `upstream/dev` sync, follow the [two-parent workflow](../AGENTS.md#upst
 
 ## Durability & Portability
 
-- **Pause/resume anywhere:** any run or `Session` can pause/save at any point, serialize via `to_bytes`/`from_bytes`, move to another machine/architecture, and resume cleanly in the same build (`build_id()`, `snapshot::FORMAT` = 8, `LABELED_FORMAT` = 16 for label-bearing state, deterministic formats 10 and 17, +4 for shared rejection markers, portable guest format 3, PSBC v4). Bump the format when its wire shape changes.
+- **Pause/resume anywhere:** any run or `Session` can pause/save at any point, serialize via `to_bytes`/`from_bytes`, move to another machine/architecture, and resume cleanly in the same build (`build_id()`, `snapshot::FORMAT` = 22, `LABELED_FORMAT` = 24 for label-bearing state, deterministic formats 23 and 25, +4 for shared rejection markers, portable guest format 4, PSBC v5). Bump the format when its wire shape changes.
 - **No GC state in snapshots:** resume starts a fresh GC cycle; never block pause waiting for GC to finish.
 - **Locale-provider independent:** `Runtime::locale` is host configuration — never hash it into `build_id()` or save it in snapshots.
 - **Limits & budgets carry across resume:** preserve `activeUs`/`activeMs`, `stretchUs`/`stretchTotalUs`, `totalUs`, and `waitedUs`, and record initialized lazy built-ins regardless of metering so save-without / resume-with matches.

@@ -45,7 +45,7 @@ For reproducible time and draws use `Runtime.make({ deterministic: { nowMs: 1234
 
 ## Pending work in a guest handler
 
-In the TypeScript VM, `Fx.perform` pauses the work started under the matching `Fx.handle`. That includes the call that performed, other calls waiting at an `await`, queued callbacks, and callbacks waiting for a promise to settle. Even a task that nobody awaits pauses. Work outside the handler can still run.
+In both VMs, `Fx.perform` pauses the work started under the matching `Fx.handle`. That includes the call that performed, other calls waiting at an `await`, queued callbacks, and callbacks waiting for a promise to settle. Even a task that nobody awaits pauses. Work outside the handler can still run.
 
 Each `k.resume(value)` runs a fresh copy of the paused work. Ready jobs keep their order within each copy. The caller gets the answer for that whole run of the body, including any `return` or `throw` clause. For example, both runs below finish the other member of `Promise.all` too.
 
@@ -166,6 +166,6 @@ Negative means ForkScript was slightly faster than upstream; both are within run
 
 This repository integrates [PsychoScript at `02a95454`](https://github.com/anomalyco/psychoscript/tree/02a954549d25e0fe9feaaa66fe1cdd1566300155) (Rust 0.10.3 plus subsequent fixes) while maintaining independent package versions and release cadence. The Rust crate remains `forkscript` (at `rust/crates/psychoscript` for local path consumers). Each sync records the fork tip as the first parent and the reviewed `upstream/dev` commit as the second. See [`AGENTS.md`](../AGENTS.md#upstream-sync) for the integration workflow.
 
-Both VMs require matching builds for saved runs and continuations. Complete existing work with the build that saved it. The TypeScript VM keeps snapshot format 5 and compiler version 8. Rust retains ordinary formats 8 and 10, with 16 and 17 for labeled state. A pending shared rejection marker adds 4. Recompile older Rust modules as PSBC v4. A host that generates JavaScript can supply a `PositionMap` through `Runtime::compile_with_positions` or `Runtime::compile_module_with_positions` to preserve source locations across module loading, suspension and replay.
+Both VMs require matching builds for saved runs and continuations. Complete existing work with the build that saved it. The TypeScript VM keeps snapshot format 5 and compiler version 8. Rust uses snapshot formats 22 and 23 for ordinary and deterministic runs, or 24 and 25 with labels. A pending shared rejection marker adds 4. Rust portable guest continuations use format 4. Recompile older Rust modules as PSBC v5. A host that generates JavaScript can supply a `PositionMap` through `Runtime::compile_with_positions` or `Runtime::compile_module_with_positions` to preserve source locations across module loading, suspension and replay.
 
 The Rust compiler accepts JavaScript only. The TypeScript VM handles erasable TypeScript directly. The upstream `blood/` sources are included unchanged and do not yet implement ForkScript’s effects.

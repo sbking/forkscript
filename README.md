@@ -120,7 +120,7 @@ Think of `try`/`catch`, except the handler also receives **`k`** — a first-cla
 | `Fx.collector` | `(args..., k)` | Branching down multiple answers (`k.resume(a)`, `k.resume(b)`) and collecting outcomes |
 | `Fx.handler` | `(args..., k)` + `return`/`throw` | Full control over `k`: pausing, `k.toBytes()`, `k.abort()`, custom result shapes |
 
-In the TypeScript VM, each resume also runs a copy of the handler’s pending async work. Use `await k.abort()` to finish cleanup in a discarded branch. See [pending work in a guest handler](docs/reference.md#pending-work-in-a-guest-handler).
+In both VMs, each resume also runs a copy of the handler’s pending async work. Use `await k.abort()` to finish cleanup in a discarded branch. See [pending work in a guest handler](docs/reference.md#pending-work-in-a-guest-handler).
 
 ### Swap capabilities like middleware (`Fx.intercept`)
 

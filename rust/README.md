@@ -6,7 +6,7 @@
 
 Upstream PsychoScript already pauses a running script and serializes its stack and heap. On top of that foundation, ForkScript adds algebraic effects with swappable handlers, multi-shot copy-on-write transactional worlds, deterministic `async`/`await` race exploration, and authenticated portable continuations.
 
-The Rust VM is checked against ForkScript's TypeScript VM on a shared differential suite of 58 programs (normal and round-trip modes), on top of the language conformance recordings and test262 suite inherited from PsychoScript.
+The Rust VM is checked against ForkScript's TypeScript VM on a shared differential suite (normal, save/restore and GC stress modes), on top of the language conformance recordings and test262 suite inherited from PsychoScript.
 
 ## Install
 
@@ -22,7 +22,7 @@ The default features are `compiler`, `locale` and `preserve-order`. For JavaScri
 forkscript = { version = "0.2.0", default-features = false, features = ["compiler", "preserve-order"] }
 ```
 
-Disabling all defaults gives a bytecode-only reader for `CompiledModule::from_bytes` and `LiveSession::start_boot_only`. Generate full or stripped PSBC v4 with the matching compiler build. Regenerate older modules. Hosts that transform source can supply a `PositionMap` via `Runtime::compile_with_positions` or `Runtime::compile_module_with_positions` to preserve written line and column numbers in diagnostics, stack traces and call sites. The Rust compiler accepts JavaScript. Hosts must erase TypeScript before passing it to this crate.
+Disabling all defaults gives a bytecode-only reader for `CompiledModule::from_bytes` and `LiveSession::start_boot_only`. Generate full or stripped PSBC v5 with the matching compiler build. Regenerate older modules. Hosts that transform source can supply a `PositionMap` via `Runtime::compile_with_positions` or `Runtime::compile_module_with_positions` to preserve written line and column numbers in diagnostics, stack traces and call sites. The Rust compiler accepts JavaScript. Hosts must erase TypeScript before passing it to this crate.
 
 For a path dependency use `rust/crates/psychoscript` in the ForkScript checkout. This matches the upstream source directory at PsychoScript `02a95454` (Rust 0.10.3 plus subsequent fixes). The Cargo package and library name remain `forkscript`.
 
@@ -68,7 +68,7 @@ let outcome = runtime.execute(r#"
 
 Inside guest JavaScript, the unified `Fx` API (`Fx.define`, `Fx.intercept`, `Fx.collector`, `Fx.handler`, `Fx.use`, `Fx.provide`, `Fx.stack`, `Fx.run`, `Fx.runWith`, `Fx.shared`, `Fx.guard`, `Fx.explorePromises`, `Fx.explorePromisesReport`) works identically to the TypeScript runtime — see the [root README](../README.md) for guided examples. Promise reports retain rejected schedules and their reasons for replay. Each schedule tracks rejected promises until its jobs finish. Only rejections that remain unhandled produce warnings.
 
-Use `Runtime::make().deterministic(0, 42)` to freeze guest time at the Unix epoch and start each run with seed 42 for `Math.random()`. Resume under the same settings to continue the stream. Snapshots with pending shared rejection markers use formats 12 and 14, or 20 and 21 with labels. Other deterministic snapshots use format 10 (17 with labels) and keep the guest cursor separate from the fallback randomness used for byte generation. `Limits::default().with_max_live_objects(4_000_000)` sets `max_objects` and names `maxLiveObjects` in the limit diagnostic. See [Promise schedules and replay](../docs/reference.md#promise-schedules-and-replay) for FIFO task arrivals, adversarial exploration, direct schedule replay, and branch-local random cursors.
+Use `Runtime::make().deterministic(0, 42)` to freeze guest time at the Unix epoch and start each run with seed 42 for `Math.random()`. Resume under the same settings to continue the stream. Snapshots with pending shared rejection markers use formats 26 and 27, or 28 and 29 with labels. Other deterministic snapshots use format 23 (25 with labels) and keep the guest cursor separate from the fallback randomness used for byte generation. `Limits::default().with_max_live_objects(4_000_000)` sets `max_objects` and names `maxLiveObjects` in the limit diagnostic. See [Promise schedules and replay](../docs/reference.md#promise-schedules-and-replay) for FIFO task arrivals, adversarial exploration, direct schedule replay, and branch-local random cursors.
 
 When `Limits::max_output_bytes` cuts a return value short, `Outcome.value_truncated` is set to `true` (matching TypeScript's `Result.valueTruncated`) and `Outcome.result` holds the truncated JSON prefix plus a size note instead of the full value.
 
@@ -113,7 +113,9 @@ In addition to matching the TypeScript reference's language semantics (including
 
 ## Persistence and compatibility
 
-Ordinary Rust snapshots use format **8**, snapshots containing value labels use **16**, and portable guest continuations use **3** inside the authenticated envelope. A labels build can read compatible plain snapshots. A plain reader refuses label-bearing state. Restore requires the same build and compatible program, globals and options. The TypeScript VM has a separate payload format. Drain or finish existing work on its original build before upgrading.
+When guest code performs an effect, the matching handler pauses its [pending work](../docs/reference.md#pending-work-in-a-guest-handler). Each resume gets a copy of the waiting tasks and queued callbacks. A host call already in flight runs once and supplies its result to each copy. Use `await k.abort()` to run cleanup, including the `finally` blocks of waiting callers. Dropping the continuation skips cleanup.
+
+Ordinary Rust snapshots use format **22**, snapshots containing value labels use **24**, and portable guest continuations use **4** inside the authenticated envelope. A labels build can read compatible plain snapshots. A plain reader refuses label-bearing state. Restore requires the same build and compatible program, globals and options. The TypeScript VM has a separate payload format. Drain or finish existing work on its original build before upgrading.
 
 Use `HostContinuation::try_to_bytes()` to handle export failure. A durable call changes owner only after a successful export or replacement. Sealing requires a secure source of entropy and cross-process use requires the same 32-byte key. Set up entropy explicitly on targets that lack it. Opening an existing envelope and executing a precompiled module do not require new randomness.
 

@@ -257,8 +257,8 @@ under an allowed branch is not labeled by it. A host that wants no implicit flow
 Labeled values, where labeled text's parts are, what made a derived value, the run's label sets, its built-ins'
 classes and the native frames running in label mode are part of its saved state: they survive `program.suspend()`,
 `Session::save`, `to_bytes`/`from_bytes` and resume, and the hooks (host configuration) are the resuming runtime's. A
-state saved with labels on (formats 16 and 17, or 20 and 21 with shared rejection markers) refuses to resume in a runtime without them. A state saved with labels off has
-the format of a build without the feature (8 and 10, or 12 and 14 with shared rejection markers), and the build id (`build_id`) is the same with and without it, so such
+state saved with labels on (formats 24 and 25, or 28 and 29 with shared rejection markers) refuses to resume in a runtime without them. A state saved with labels off has
+the format of a build without the feature (22 and 23, or 26 and 27 with shared rejection markers), and the build id (`build_id`) is the same with and without it, so such
 a state resumes in either build. Restoring checks what a state says about labels: a labeled value holds no labeled
 value and has labels, only a labeled reference names one, labeled text's parts (and a saved host value's) are in order,
 apart and inside it, carry its labels and no others, and are no more than a run makes, what made a derived value took
