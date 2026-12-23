@@ -1237,7 +1237,6 @@ impl Enc<'_> {
                 .collect::<Vec<_>>(),
             "templates": vm.template_objs_ref().iter().map(|t| opt_id(*t)).collect::<Vec<_>>(),
             "jobs": vm.jobs.iter().map(|j| self.job(j)).collect::<Vec<_>>(),
-            "inbox": vm.inbox.iter().map(|(p, s)| self.settlement(*p, s)).collect::<R<Vec<_>>>()?,
             "coroutines": vm.coroutines.iter().map(|co| self.coroutine(co)).collect::<R<Vec<_>>>()?,
             "logs": vm.logs,
             "console": vm.console.as_ref().map(|c| json!({
@@ -1254,6 +1253,15 @@ impl Enc<'_> {
         });
         if let Some(cursor) = vm.host.providers.as_ref().and_then(|p| p.math_state) {
             state["mathState"] = cursor.to_string().into();
+        }
+        // A missing inbox means no host deliveries are queued.
+        if !vm.inbox.is_empty() {
+            state["inbox"] = J::Array(
+                vm.inbox
+                    .iter()
+                    .map(|(p, s)| self.settlement(*p, s))
+                    .collect::<R<_>>()?,
+            );
         }
         // Absent fields already denote the root world and an idle scheduler.
         // Ordinary programs need none of the effect tables.
@@ -6261,10 +6269,11 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     }
 
     restore_host(vm, &dec, field(st, "host")?, base)?;
-    let inbox = field_list(st, "inbox")?;
-    for i in inbox {
-        let entry = restore_settlement(vm, &dec, i)?;
-        vm.inbox.push_back(entry);
+    if st.get("inbox").is_some() {
+        for i in field_list(st, "inbox")? {
+            let entry = restore_settlement(vm, &dec, i)?;
+            vm.inbox.push_back(entry);
+        }
     }
     // A state saved with labels off, resumed with them: its built-ins' classes by where they are under their own
     // names, once the realm is back. A native the program made (a promise's resolve function) has none.
@@ -10383,7 +10392,7 @@ mod tests {
         );
         started.result.unwrap();
         let snapshot = session.save().unwrap();
-        for key in ["world", "worlds", "delimited", "trailImgs"] {
+        for key in ["world", "worlds", "delimited", "trailImgs", "inbox"] {
             assert!(snapshot.0["state"].get(key).is_none(), "unused {key}");
         }
         let mut restored = rt
