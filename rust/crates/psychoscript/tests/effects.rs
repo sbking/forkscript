@@ -4541,3 +4541,19 @@ fn case_pending_resume_inside_awaited_cleanup() {
         json!([[8], ["handled", "continued"]]),
     );
 }
+
+#[test]
+fn case_pending_repeated_outer_capture_from_a_promise_callback() {
+    case(
+        "each outer clause wraps the answer including subsequent inner resumes",
+        r#"
+        return await Fx.handle(async () => {
+          return await Fx.handle(async () => {
+            const x = await Promise.resolve().then(() => Fx.perform('a'))
+            return Fx.perform('b', x)
+          }, { async a(_, k) { return [await k.resume(1), await k.resume(2)] } })
+        }, { async b(v, k) { return [await k.resume(v + 10)] } }, { isolate: false })
+        "#,
+        json!([[[11, 12]]]),
+    );
+}
