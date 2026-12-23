@@ -14,8 +14,8 @@
 //! objects and cells stay shared. A copied async frame gets a coroutine record of its own, for the promise its
 //! continuation's record has; a copied one-shot continuation shares the original's consumption token.
 //!
-//! What can't be copied (a crossing to the host in progress, a promise an `await` parks a coroutine on) makes the
-//! resume a TypeError before anything the program can see changed.
+//! An argument wait can be copied before a host call starts. Forking a crossing of the program result to the
+//! host fails with a TypeError before the copy becomes visible to the program.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;

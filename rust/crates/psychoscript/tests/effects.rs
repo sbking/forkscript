@@ -1025,19 +1025,7 @@ fn copies_of_a_one_shot_continuation_stay_used_across_a_suspend() {
 /// disarm anyone else's: a live continuation's trail still keeps the object written after its capture.
 #[test]
 fn case_a_failed_fork_leaves_other_trails_armed() {
-    let rt = Runtime::make()
-        .translate(forkscript::Translate {
-            promises: forkscript::TranslatePromises::Await,
-            ..Default::default()
-        })
-        .globals(|_| {
-            [(
-                "touch",
-                HostValue::from(HostFunction::new_async(|_, _| async {
-                    Ok(HostValue::Undefined)
-                })),
-            )]
-        });
+    let rt = Runtime::make();
     support::check(
         &rt,
         "failed fork",
@@ -1051,26 +1039,33 @@ fn case_a_failed_fork_leaves_other_trails_armed() {
             const v = Fx.perform(Op, 0)
             return box.n * 10 + v
           }, { [Op](v, k) { return k } })
-          // Each fork copies a nested continuation (with a trail) and then fails on a host crossing waiting on a
-          // pending promise, which no fork can copy.
-          const fail = () => Fx.handle(() => {
-            const nested = Fx.handle(() => {
-              const q = new Promise(() => {})
-              touch(q)
-              return Fx.perform(Op, q)
-            }, { [Op](v, k) { return k } })
+          let result, finish
+          Fx.handle(async () => {
+            // Visit the promise before the continuation, so relocation's LIFO work
+            // list fills the continuation before following the promise's reactions.
+            const pending = new Promise(resolve => { finish = resolve })
+            result = pending
+            const nested = Fx.handle(() => Fx.perform(Op, 0), {
+              [Op](v, k) { return k },
+            })
+            // Let the program return this promise. The host is then waiting for
+            // the program result, a crossing no fork can copy.
+            await 0
+            await 0
             Fx.perform(Fork, 0)
-            return nested
+            return [pending, nested]
           }, {
             [Fork](v, k) {
-              try { k.resume(0); return "forked" } catch (e) { return e.name }
+              const failures = []
+              for (let i = 0; i < 8; i++) {
+                try { k.resume(0); failures.push("forked") } catch (e) { failures.push(e.name) }
+              }
+              for (let j = 0; j < 300000; j++) [j, { j }]
+              leak.n = 5
+              finish({ failures: failures.join(), shots: [kept.resume(1), kept.resume(2)], now: leak.n })
             },
           })
-          const failures = []
-          for (let i = 0; i < 8; i++) failures.push(fail())
-          for (let j = 0; j < 300000; j++) [j, { j }]
-          leak.n = 5
-          return { failures: failures.join(), shots: [kept.resume(1), kept.resume(2)], now: leak.n }
+          return result
         "#,
         Ok(json!({
             "failures": "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError",
@@ -1086,50 +1081,45 @@ fn case_a_failed_fork_leaves_other_trails_armed() {
 /// one a live continuation took over since.
 #[test]
 fn case_a_failed_fork_frees_only_its_own_coroutine_records() {
-    let rt = Runtime::make()
-        .translate(forkscript::Translate {
-            promises: forkscript::TranslatePromises::Await,
-            ..Default::default()
-        })
-        .globals(|_| {
-            [(
-                "touch",
-                HostValue::from(HostFunction::new_async(|_, _| async {
-                    Ok(HostValue::Undefined)
-                })),
-            )]
-        });
+    let rt = Runtime::make();
     support::check(
         &rt,
         "failed fork records",
         r#"
           const Op = Fx.op("Op")
           const Fork = Fx.op("Fork")
-          const fail = () => Fx.handle(() => {
-            const nested = Fx.handle(async () => {
-              const q = new Promise(() => {})
-              touch(q)
-              return Fx.perform(Op, q)
-            }, { [Op](v, k) { return k } })
+          let result, finish
+          Fx.handle(async () => {
+            // Visit the promise before the continuation, so relocation's LIFO work
+            // list fills the continuation before following the promise's reactions.
+            const pending = new Promise(resolve => { finish = resolve })
+            result = pending
+            const nested = Fx.handle(async () => Fx.perform(Op, 0), {
+              [Op](v, k) { return k },
+            })
+            // Let the program return this promise. The host is then waiting for
+            // the program result, a crossing no fork can copy.
+            await 0
+            await 0
             Fx.perform(Fork, 0)
-            return nested
+            return [pending, nested]
           }, {
-            [Fork](v, k) {
-              try { k.resume(0); return "forked" } catch (e) { return e.name }
+            async [Fork](v, k) {
+              const failures = []
+              const kept = []
+              for (let i = 0; i < 8; i++) {
+                try { k.resume(0); failures.push("forked") } catch (e) { failures.push(e.name) }
+                kept.push(Fx.handle(async () => (await Fx.perform(Op, i)) * 2, {
+                  [Op](v, k) { return k },
+                }, { oneShot: true }))
+              }
+              for (let j = 0; j < 300000; j++) [j, { j }]
+              const results = []
+              for (let i = 0; i < kept.length; i++) results.push(await kept[i].resume(i))
+              finish({ failures: failures.join(), results })
             },
           })
-          const kept = []
-          const failures = []
-          for (let i = 0; i < 8; i++) {
-            failures.push(fail())
-            kept.push(Fx.handle(async () => (await Fx.perform(Op, i)) * 2, {
-              [Op](v, k) { return k },
-            }, { oneShot: true }))
-          }
-          for (let j = 0; j < 300000; j++) [j, { j }]
-          const results = []
-          for (let i = 0; i < kept.length; i++) results.push(await kept[i].resume(i))
-          return { failures: failures.join(), results }
+          return result
         "#,
         Ok(json!({
             "failures": "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError",
