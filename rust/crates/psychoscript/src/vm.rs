@@ -4776,6 +4776,10 @@ impl Vm {
         if self.heap.barrier & crate::collector::TRAILING != 0 {
             self.trail_coroutine(c);
         }
+        // The bottom frame has no enclosing handler or abort barrier.
+        if fi == 0 {
+            return None;
+        }
         let inner_p = self.coroutines[c as usize].promise;
         if let Some(p) = inner_p
             && let Some(bi) = self.frames[..fi].iter().rposition(|f| {

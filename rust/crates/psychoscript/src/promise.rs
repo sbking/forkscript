@@ -481,7 +481,11 @@ impl Vm {
             return;
         }
         let p = self.promise_resolve(v);
-        self.register_reaction(p, Reaction::Await(c), env);
+        if env.is_none() && self.delimited.is_none() {
+            self.attach(p, Reaction::Await(c));
+        } else {
+            self.register_reaction(p, Reaction::Await(c), env);
+        }
     }
 
     pub fn create_resolvers(&mut self, p: Id) -> (Value, Value) {
