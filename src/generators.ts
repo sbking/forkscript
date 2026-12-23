@@ -195,7 +195,7 @@ export const nextRequest = (generator: GeneratorObj, pending: Array<GeneratorEnt
 
 // AsyncGeneratorCompleteStep: answer the request in progress (see `nextRequest`), taking it off the generator's queue
 // if it is still the oldest there. Shots that share the generator each answer their own copy, settling their own
-// promise; the first takes the request off the queue, and the others find it gone.
+// promise. Only the shot that removes the head can service the next live request.
 const completeStep = (
   vm: Vm,
   generator: GeneratorObj,
@@ -204,25 +204,28 @@ const completeStep = (
   done: boolean,
 ) => {
   const entry = pending !== undefined && pending.length > 0 ? pending.shift()! : generator.queue[0]!
-  if (generator.queue[0]?.id === entry.id) generator.queue.shift()
+  const head = generator.queue[0]
+  const ownsQueue = head === undefined || head.id === entry.id
+  if (head && ownsQueue) generator.queue.shift()
   if (completion.ok) entry.resolving.resolve(result(vm, completion.value as Value, done))
   else entry.resolving.reject(completion.error)
+  return ownsQueue
 }
 
 // AsyncGeneratorDrainQueue: once the body has ended, answer the remaining requests in order.
-const drainQueue = (vm: Vm, generator: GeneratorObj, pending: Array<GeneratorEntry> | undefined) => {
-  generator.state = "draining"
-  while (true) {
+const drainQueue = (vm: Vm, generator: GeneratorObj, pending: Array<GeneratorEntry> | undefined, ownsQueue: boolean) => {
+  if (ownsQueue) generator.state = "draining"
+  while (ownsQueue || pending?.length) {
     const next = nextRequest(generator, pending)
     if (next === undefined) {
       generator.state = "completed"
       return
     }
     if (next.request.kind === "return") {
-      generator.state = "awaiting-return"
+      if (ownsQueue) generator.state = "awaiting-return"
       return awaitReturn(vm, generator, pending)
     }
-    completeStep(
+    ownsQueue = completeStep(
       vm,
       generator,
       pending,
@@ -254,8 +257,8 @@ export const finishAwaitReturn = (
   pending: Array<GeneratorEntry>,
   completion: Completion,
 ) => {
-  completeStep(vm, generator, pending, completion, true)
-  drainQueue(vm, generator, pending)
+  const ownsQueue = completeStep(vm, generator, pending, completion, true)
+  drainQueue(vm, generator, pending, ownsQueue)
 }
 
 export const execGeneratorStart = (vm: Vm, frame: Frame, pc: number, sp: number): void => {
@@ -292,7 +295,15 @@ export const execYield = (vm: Vm, frame: Frame, pc: number, sp: number): boolean
     answerCaller(vm, v, false)
     return true
   }
-  completeStep(vm, gen, frame.pending, normal(v), false)
+  const ownsQueue = completeStep(vm, gen, frame.pending, normal(v), false)
+  if (!ownsQueue && !frame.pending?.length) {
+    // A sibling is already running the generator for a later request.
+    // This copy has answered its own callers and must leave that run alone.
+    vm.frames.pop()
+    vm.deliverAnswer(frame)
+    vm.release(frame)
+    return true
+  }
   const next = nextRequest(gen, frame.pending)
   if (next !== undefined) {
     frame.sp = sp
@@ -433,8 +444,8 @@ export const completeGeneratorReturn = (vm: Vm, frame: Frame, v: Value): void =>
   const pending = frame.pending
   vm.deliverAnswer(frame)
   vm.release(frame)
-  completeStep(vm, gen, pending, normal(v), true)
-  drainQueue(vm, gen, pending)
+  const ownsQueue = completeStep(vm, gen, pending, normal(v), true)
+  drainQueue(vm, gen, pending, ownsQueue)
 }
 
 export const unwindGenerator = (vm: Vm, frame: Frame, error: unknown): boolean => {
@@ -448,8 +459,8 @@ export const unwindGenerator = (vm: Vm, frame: Frame, error: unknown): boolean =
   const pending = frame.pending
   vm.deliverAnswer(frame)
   vm.release(frame)
-  completeStep(vm, gen, pending, abrupt(error), true)
-  drainQueue(vm, gen, pending)
+  const ownsQueue = completeStep(vm, gen, pending, abrupt(error), true)
+  drainQueue(vm, gen, pending, ownsQueue)
   return true
 }
 

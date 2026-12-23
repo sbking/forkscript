@@ -605,7 +605,7 @@ export const cloneWorldGraph = (
    * parked at an `await`. A shot that runs the clone takes them over: whatever an earlier shot left them as, they are
    * running that body again.
    */
-  readonly running: ReadonlyArray<GeneratorObj>
+  readonly running: ReadonlyMap<GeneratorObj, Frame>
 } => {
   const isolate = options.isolate ?? true
   const extraRoots = options.extraRoots
@@ -625,7 +625,7 @@ export const cloneWorldGraph = (
   // Map/Set positions to register once the whole graph is cloned (their tables may still be filling in).
   const cursors: Array<readonly [MapObj | SetObj, Position]> = []
   // Generators the shots share whose body the clone holds running (see `running` in the result).
-  const runningShared = new Set<GeneratorObj>()
+  const runningShared = new Map<GeneratorObj, Frame>()
   // The working state of the native loops the cloned frames are paused in (see `eachLoopState`).
   const loopState = new Set<Obj>()
 
@@ -1411,7 +1411,10 @@ export const cloneWorldGraph = (
       inFlight: boolean,
     ): Array<GeneratorEntry> | undefined => {
       const own = pending === undefined ? [] : [...pending]
-      if (inFlight && cloneValue(generator) === generator) {
+      // A sibling may already have advanced to a new request. Only the
+      // run servicing the queue head can take the requests behind it.
+      if (inFlight && options.capture && cloneValue(generator) === generator &&
+          (!own.length || own[0]!.id === generator.queue[0]?.id)) {
         const mine = new Set(own.map((entry) => entry.id))
         for (const entry of generator.queue) if (!mine.has(entry.id)) own.push(entry)
       }
@@ -1518,7 +1521,7 @@ export const cloneWorldGraph = (
       if (generator instanceof GeneratorObj) {
         const running = generator.frame !== frame
         if (generator.asynchronous) copy.pending = clonePending(generator, frame.pending, running)
-        if (running && copy.target === generator) runningShared.add(generator)
+        if (running && copy.target === generator) runningShared.set(generator, copy)
       }
       return copy
     }
@@ -1581,7 +1584,7 @@ export const cloneWorldGraph = (
     }
     if (pendingCopies) sink.pendingPromises(pendingCopies)
     for (const [source, cursor] of cursors) sink.track(source instanceof MapObj ? source.map : source.set, cursor)
-    return { frames: clonedFrames, extra: clonedExtra, worldMap, remap: remapWorld, running: [...runningShared] }
+    return { frames: clonedFrames, extra: clonedExtra, worldMap, remap: remapWorld, running: runningShared }
   } finally {
     setActiveWorld(prevWorld)
   }
@@ -2366,7 +2369,12 @@ const execResumeContinuation = (
   const clonedGuards = cloned.extra[1] as Array<ResourceGuardObj>
   // A generator this shot shares, captured mid-body, runs this shot's copy of the body now: an earlier shot may have
   // left it suspended (at a later `yield`, with that shot's frame) or completed.
-  for (const generator of cloned.running) {
+  for (const [generator, frame] of cloned.running) {
+    // If an earlier shot emptied the queue, this shot's requests are back
+    // in progress. New calls must queue behind them, not become the head.
+    if (!generator.queue.length && frame.pending) {
+      for (const entry of frame.pending) generator.queue.push(entry)
+    }
     generator.state = "executing"
     generator.frame = undefined
   }
@@ -2462,10 +2470,6 @@ const execAbortContinuation = (
     isolate: k.spec.isolate,
     extraRoots: [k.guards, k.work, k.spec.aliases && k.spec],
   })
-  for (const generator of cloned.running) {
-    generator.state = "executing"
-    generator.frame = undefined
-  }
   const guards = cloned.extra[0] as ResourceGuardObj[]
   const work = cloned.extra[1] as PendingWork | undefined
   // Do not attach ordinary reactions to the abandoned branch. Cleanup can still await a
@@ -2474,6 +2478,18 @@ const execAbortContinuation = (
     if (r.kind === "settle" && r.host !== undefined) vm.scheduler.attach(source, r)
   }
   const steps = abortSteps(cloned.frames, work, abortWorld)
+  for (const [generator, frame] of cloned.running) {
+    // The abort still runs this frame's finally. It must not close the
+    // generator on a request an already resumed shot is servicing. Steps
+    // have followed the frame's promise by now, so detach just the target.
+    const head = generator.queue[0]
+    if (head && (k.shotState.count > 0 || frame.pending?.[0]?.id !== head.id)) {
+      frame.target = undefined
+    } else {
+      generator.state = "executing"
+      generator.frame = undefined
+    }
+  }
   const barrier = new AbortBarrierTarget(
     parentWorld, abortWorld, steps, reason, k.asyncChained || k.frames[0]?.mode === Mode.ASYNC,
   )

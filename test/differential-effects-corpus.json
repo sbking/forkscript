@@ -721,5 +721,15 @@
     "name": "110_pending_shared_generator_at_yield",
     "code": "return await Fx.handle(async () => {\n  const it = (async function* () { yield 1; yield 2 })()\n  await it.next()\n  Fx.perform('pick')\n  const r = await it.next()\n  return r.done ? 'finished' : r.value\n}, { async pick(_, k) { return [await k.resume(1), await k.resume(2)] } }, { isolate: false })",
     "expected": [2,"finished"]
+  },
+  {
+    "name": "111_pending_shared_generator_later_request",
+    "code": "return await Fx.handle(async () => {\n  async function* generate() {\n    yield Fx.perform('pick', 1)\n    yield Fx.perform('pick', 2)\n    yield 'last'\n  }\n  let text = ''\n  for await (const value of generate()) text += value\n  return text\n}, {\n  pick(n, k) { return Promise.all([k.resume(n), k.resume(n * 10)]) }\n}, { isolate: false })",
+    "expected": [["12","120"],"10last"]
+  },
+  {
+    "name": "112_abort_shared_generator_after_resume",
+    "code": "const run = async wait => {\n  let it\n  const log = []\n  const out = await Fx.handle(async () => {\n    it = (async function* () {\n      try { yield Fx.perform('pick'); await 0; yield 2 }\n      finally { log.push('done') }\n    })()\n    return (await it.next()).value\n  }, { async pick(_, k) {\n    const a = k.resume(1)\n    if (wait) await a\n    const b = it.next()\n    await k.abort()\n    return [await a, (await b).value]\n  } }, { isolate: false })\n  return [out, log]\n}\nreturn [await run(false), await run(true)]",
+    "expected": [[[1,2],["done"]],[[1,2],["done"]]]
   }
 ]
