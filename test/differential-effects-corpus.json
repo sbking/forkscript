@@ -586,5 +586,45 @@
     "name": "83_abort_failure_keeps_cleaning",
     "code": "const log = []\nconst result = await Fx.handle(async () => {\n  Fx.guard({ onAbort() { log.push('guard') } })\n  try {\n    await (async () => {\n      try { await 0; Fx.perform('stop') }\n      finally { log.push('first'); throw 'one' }\n    })().finally(async () => { await 0; log.push('second'); throw 'two' })\n  } finally { log.push('last') }\n}, { async stop(_, k) {\n  try { await k.abort() } catch (e) { return e }\n} })\nreturn [result, log]",
     "expected": ["one",["first","second","last","guard"]]
+  },
+  {
+    "name": "84_pending_shared_promise_handles",
+    "code": "return await Fx.handle(async () => {\n  const task = (async () => { await 0; return 10 })()\n  const box = { task }\n  const { promise, resolve } = Promise.withResolvers()\n  const p = promise.then(n => n + 1)\n  const n = Fx.perform('pick')\n  Promise.resolve(n).then(v => resolve(v))\n  return [await box.task, task === box.task, await p]\n}, { pick(_, k) {\n  return Promise.all([k.resume(1), k.clone().resume(2), Continuation.fromBytes(k.toBytes()).resume(3)])\n} }, { isolate: false })",
+    "expected": [[10,true,2],[10,true,3],[10,true,4]]
+  },
+  {
+    "name": "85_pending_shared_nested_capture",
+    "code": "return await Fx.handle(async () => await Fx.handle(async () => {\n  const p = (async () => { await 0; return 2 })()\n  const read = () => p\n  const x = Fx.perform('inner')\n  const y = Fx.perform('outer')\n  return [x, y, await read()]\n}, { inner(_, k) { return k.resume(5) } }, { isolate: false }), {\n  outer(_, k) { return k.resume(4) }\n})",
+    "expected": [5,4,2]
+  },
+  {
+    "name": "86_pending_outside_settles_during_clause",
+    "code": "const gate = Promise.withResolvers()\nreturn await Fx.handle(async () => {\n  const p = gate.promise.then(n => n + 1)\n  const n = Fx.perform('fork')\n  return [await p, n]\n}, { async fork(_, k) {\n  let refused = false\n  try { k.toBytes() } catch { refused = true }\n  gate.resolve(2)\n  const other = Continuation.fromBytes(k.toBytes())\n  return [refused, await k.resume(1), await other.resume(2)]\n} })",
+    "expected": [true,[3,1],[3,2]]
+  },
+  {
+    "name": "87_pending_late_transformed_answer",
+    "code": "const run = async fail => {\n  const done = Promise.withResolvers()\n  const answer = Fx.handle(() => {\n    Promise.resolve().then(() => Fx.perform('late'))\n    if (fail) throw 4\n    return 5\n  }, {\n    async late(_, k) { done.resolve(await k.resume(1)) },\n    return(v) { return v + 1 },\n    throw(v) { return v * 10 }\n  })\n  return [answer, await done.promise]\n}\nreturn [await run(false), await run(true)]",
+    "expected": [[6,6],[40,40]]
+  },
+  {
+    "name": "88_abort_inner_resume_awaits",
+    "code": "const log = []\nawait Fx.handle(async () => await Fx.handle(async () => {\n  try { await 0; Fx.perform('stop') }\n  finally {\n    await 0\n    log.push(Fx.perform('release'))\n    await 0\n    log.push('closed')\n  }\n}, { release(_, k) { return k.resume('released') } }), { stop(_, k) { return k.abort() } })\nlog.push('done')\nreturn log",
+    "expected": ["released","closed","done"]
+  },
+  {
+    "name": "89_abort_catch_and_loop_exits",
+    "code": "const log = []\nconst handler = { stop(_, k) { k.abort() } }\nFx.handle(() => {\n  while (true) {\n    try { Fx.perform('stop') } finally {\n      for (let i = 0; i < 3; i++) { if (i) break; log.push(i) }\n      break\n    }\n  }\n  log.push('after')\n}, handler)\ntry {\n  Fx.handle(() => {\n    try {\n      try { Fx.perform('stop') } finally {\n        try { throw 1 } catch (e) { log.push(e) }\n        throw 2\n      }\n    } catch { log.push('caught') } finally { log.push('outer') }\n  }, handler)\n} catch (e) { log.push(e) }\nreturn log",
+    "expected": [0,1,"outer",2]
+  },
+  {
+    "name": "90_pending_throw_into_a_shot",
+    "code": "return await Fx.handle(async () => {\n  try {\n    return await Promise.all([(async () => { await 0; return Fx.perform('pick') })(), 2])\n  } catch (e) { return e }\n}, { async pick(_, k) { return [await k.throw('no'), await k.resume(3)] } })",
+    "expected": ["no",[3,2]]
+  },
+  {
+    "name": "91_abort_registration_order",
+    "code": "const log = []\nconst never = new Promise(() => {})\nawait Fx.handle(async () => {\n  ;(async () => { try { await 0; await never } finally { log.push('first') } })()\n  ;(async () => { try { await never } finally { log.push('second') } })()\n  await 0\n  Fx.perform('stop')\n}, { stop(_, k) { return k.abort() } })\nreturn log",
+    "expected": ["second","first"]
   }
 ]

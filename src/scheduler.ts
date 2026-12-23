@@ -180,6 +180,11 @@ export class Resolving {
     readonly site: AstNode | undefined,
   ) {}
 
+  /** A guest-held resolver may point into shared state from before a perform. */
+  current(): Resolving {
+    return this.scheduler.guestResolver(this)
+  }
+
   resolve(resolution: Value): void {
     if (this.done) return
     this.done = true
@@ -191,10 +196,10 @@ export class Resolving {
     this.done = true
     this.scheduler.reject(this.promise, locate(reason, this.site))
   }
-
 }
 
 type Settles = {
+  guestResolver(handle: Resolving): Resolving
   resolveWith(promise: PromiseObj, resolution: Value, site?: AstNode): void
   reject(promise: PromiseObj, reason: unknown): void
 }

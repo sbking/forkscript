@@ -168,11 +168,11 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
 
 // TS delegates collection to the host. Use the snapshot graph's precise frame and queue
 // roots to count live guest objects independently of host GC timing or process memory.
-export const checkLiveObjects = (vm: Vm, budget?: ObjectBudget): void => {
+export const checkLiveObjects = (vm: Vm, budget?: ObjectBudget, extra: readonly unknown[] = []): void => {
   let pending = 0
   vm.compact()
   let live = 0
-  walkGraph([vm, vm.ctx, vm.sessionCells, ...vm.ctx.intrinsics.changed()], {
+  walkGraph([vm, vm.ctx, vm.sessionCells, ...vm.ctx.intrinsics.changed(), ...extra], {
     specs: vmSpecs(),
     hosts: vm.ctx.hosts,
     enter(item) {

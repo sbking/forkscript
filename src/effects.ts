@@ -89,12 +89,11 @@ export const SCHEDULE_OP_NAME = "Fx.Schedule"
 /** Prefix for unforgeable lexical capability keys (paired with a 128-bit random UUID; plain strings can NEVER match it). */
 const LEXICAL_KEY_PREFIX = "\0eff-cap:"
 
-/**
- * Uncatchable unwind sentinel raised by `k.abort(reason?)`: skips user `catch` blocks while executing
- * every pending `finally` block along the aborted continuation's stack until it hits `Mode.ABORT_BARRIER`.
- */
+/** The unwind sentinel is also the state of a suspended cleanup activation. */
 export class ContinuationAbort {
-  constructor(readonly reason: Value) {}
+  start = 0
+  done?: Resolving
+  constructor(readonly reason: Value, readonly pc = -1, readonly generator?: GeneratorObj) {}
 }
 
 /**
@@ -346,6 +345,9 @@ const jobSite = (job: Job): AstNode | undefined => {
 
 /** Parsed specification of a guest algebraic effect handler. */
 export class HandlerSpec {
+  // Under isolate:false a guest can reach the same promise through a shared cell, a
+  // property or a register. Keep that handle stable and fork only its settlement.
+  declare aliases?: Map<PromiseObj | Resolving, PromiseObj | Resolving>
   constructor(
     readonly clauses: Map<string, Callable>,
     readonly wildcardClause: Callable | undefined,
@@ -502,10 +504,10 @@ export type CloneSink = {
   track(table: OrderedTable, cursor: Position): void
 }
 
-const liveSink = (vm: Vm): CloneSink => ({
+const liveSink = (vm: Vm, extra?: readonly unknown[]): CloneSink => ({
   allocateWorld: (parent) => vm.allocateWorld(parent),
   nextPromiseId: () => vm.scheduler.nextID++,
-  pendingPromises: (count) => vm.scheduler.chargePending(count),
+  pendingPromises: (count) => vm.scheduler.chargePending(count, extra),
   track: (table, cursor) => {
     table.track(cursor)
   },
@@ -563,6 +565,8 @@ export type CloneOptions = {
    * shot replaces the handler's answer target with the shot's own, so the cloned promise chain settles that one.
    */
   readonly substitutions?: ReadonlyArray<readonly [unknown, unknown]> | undefined
+  /** First capture of live jobs, where shared guest handles acquire private settlements. */
+  readonly capture?: HandlerSpec
   /** Where fresh ids come from; the live VM by default. */
   readonly sink?: CloneSink | undefined
   /**
@@ -603,7 +607,9 @@ export const cloneWorldGraph = (
 } => {
   const isolate = options.isolate ?? true
   const extraRoots = options.extraRoots
-  const sink = options.sink ?? liveSink(vm)
+  // The answer substitutions are live on the host stack until the new marker
+  // is installed. A pending-limit recount during cloning must include them.
+  const sink = options.sink ?? liveSink(vm, options.substitutions)
   let pendingCopies = 0
   const donorParents = options.donorParents
   const importing = donorParents !== undefined
@@ -727,9 +733,11 @@ export const cloneWorldGraph = (
         return copy as unknown as T
       }
       if (val instanceof ContinuationAbort) {
-        const copy = new ContinuationAbort(val.reason)
+        const copy = new ContinuationAbort(val.reason, val.pc)
         memo.set(val, copy)
-        fill(() => Object.assign(copy, { reason: cloneValue(val.reason) }))
+        fill(() => Object.assign(copy, {
+          reason: cloneValue(val.reason), start: val.start, done: cloneValue(val.done), generator: cloneValue(val.generator),
+        }))
         return copy as unknown as T
       }
       if (val instanceof AbortBarrierTarget) {
@@ -739,6 +747,7 @@ export const cloneWorldGraph = (
         memo.set(val, copy)
         fill(() => Object.assign(copy, {
           steps: cloneValue(val.steps), reason: cloneValue(val.reason), done: cloneValue(val.done),
+          spec: cloneValue(val.spec),
         }))
         return copy as unknown as T
       }
@@ -827,6 +836,12 @@ export const cloneWorldGraph = (
         memo.set(val, copy)
         fill(() => {
           for (const [k, c] of val.clauses) clauses.set(k, cloneValue(c))
+          if (val.aliases) {
+            copy.aliases = new Map()
+            for (const [key, target] of val.aliases) {
+              copy.aliases.set(isolate ? cloneValue(key) : key, cloneValue(target))
+            }
+          }
           ;(copy as { wildcardClause: Callable | undefined }).wildcardClause = cloneValue(val.wildcardClause)
           ;(copy as { returnClause: Callable | undefined }).returnClause = cloneValue(val.returnClause)
           ;(copy as { throwClause: Callable | undefined }).throwClause = cloneValue(val.throwClause)
@@ -1471,9 +1486,14 @@ export const cloneWorldGraph = (
       copy.pc = frame.pc
       copy.sp = frame.sp
       for (const state of eachLoopState(frame)) loopState.add(state)
-      for (let i = 0; i < frame.sp; i++) regs[i] = cloneValue(frame.regs[i])
-      copy.thisValue = cloneValue(frame.thisValue)
-      copy.args = frame.args === undefined ? undefined : frame.args.map((a) => cloneValue(a))
+      const shared = !isolate && !(frame.code.flags & CodeFlags.INTERNAL)
+      const register = <T>(value: T): T => {
+        const copy = cloneValue(value)
+        return shared && (value instanceof PromiseObj || value instanceof Resolver) ? value : copy
+      }
+      for (let i = 0; i < frame.sp; i++) regs[i] = register(frame.regs[i])
+      copy.thisValue = register(frame.thisValue)
+      copy.args = frame.args === undefined ? undefined : frame.args.map(register)
       copy.mode = frame.mode
       copy.target = cloneValue(frame.target)
       copy.answer = cloneValue(frame.answer)
@@ -1496,6 +1516,18 @@ export const cloneWorldGraph = (
     const clonedFrames = frames.map((f) => cloneValue(f))
     const clonedExtra = extraRoots === undefined ? [] : extraRoots.map((x) => cloneValue(x))
     drainQueued()
+    if (!isolate && options.capture) {
+      const spec = memo.get(options.capture) as HandlerSpec
+      // A later perform remaps the same handles, without retaining a chain of
+      // intermediate settlements from every previous shot.
+      const bound = new Set(options.capture.aliases?.values())
+      for (const [source, target] of memo) {
+        if (!(source instanceof PromiseObj || source instanceof Resolving) || bound.has(source)) continue
+        const promise = source instanceof PromiseObj ? source : source.promise
+        if (promise.state !== "pending" || !inControl(promise.world)) continue
+        ;(spec.aliases ??= new Map()).set(source, target as PromiseObj | Resolving)
+      }
+    }
     if (pendingCopies) sink.pendingPromises(pendingCopies)
     for (const [source, cursor] of cursors) sink.track(source instanceof MapObj ? source.map : source.set, cursor)
     return { frames: clonedFrames, extra: clonedExtra, worldMap, remap: remapWorld, running: [...runningShared] }
@@ -1547,7 +1579,10 @@ export const restoreHandlerEnv = (vm: Vm, env: HandlerEnv, cleanup = false): voi
     if (isHandlerActiveOnStack(vm, item.worldId)) continue
     const spec = item.spec
     const target = new HandlerTarget(
-      cleanup ? new HandlerSpec(spec.clauses, spec.wildcardClause, undefined, undefined, spec.shallow, spec.isolate, spec.oneShot) : spec,
+      cleanup ? Object.assign(
+        new HandlerSpec(spec.clauses, spec.wildcardClause, undefined, undefined, spec.shallow, spec.isolate, spec.oneShot),
+        { aliases: spec.aliases },
+      ) : spec,
       item.worldId,
       vm.activeWorld,
       cleanup ? vm.scheduler.activeDelimited : item.savedDelimited,
@@ -2109,6 +2144,7 @@ const execPerform = (
   const answer = live && inAllocationWorld(templateWorld, () => capability(vm.ctx, site))
   const snap = cloneWorldGraph(vm, rawSlice, target.worldId, templateWorld, {
     isolate: target.spec.isolate,
+    capture: target.spec,
     extraRoots: [capturedDelimited, activeGuards, live?.promise.result, work, target.spec],
     substitutions: live && answer ? answerSubstitutions(live, answer) : undefined,
   })
@@ -2245,32 +2281,27 @@ const execResumeContinuation = (
   const branchWorld = vm.allocateWorld(parentWorld)
   const prevDelimited = vm.scheduler.activeDelimited
 
-  // Shallow handler (or resumeShallow): keep return/throw clauses, strip op clauses so ops bubble outward.
-  const activeSpec =
-    shallowOverride || k.spec.shallow
-      ? new HandlerSpec(
-          new Map(),
-          undefined,
-          k.spec.returnClause,
-          k.spec.throwClause,
-          true,
-          k.spec.isolate,
-          k.spec.oneShot,
-        )
-      : k.spec
-
+  // All restored jobs must see the active spec, including shallow operation
+  // lookup and any bindings for shared promise handles.
+  const shallow = shallowOverride || k.spec.shallow
+  const reuse = k.spec.isolate && !shallow && !k.spec.aliases
   const chained = k.asyncChained && k.asyncSettling !== undefined
   const rootMode = k.frames[0]?.mode
   const asyncRoot = rootMode === Mode.ASYNC || rootMode === Mode.SETTLE
   const shotOuter = k.asyncSettling || asyncRoot ? capability(vm.ctx, site) : undefined
   const substitutions = k.asyncSettling ? answerSubstitutions(k.asyncSettling, shotOuter!) : []
-  substitutions.push([k.spec, activeSpec])
+  if (reuse) substitutions.push([k.spec, k.spec])
   const cloned = cloneWorldGraph(vm, k.frames, k.worldId, branchWorld, {
     extraParents: k.worldParents,
     isolate: k.spec.isolate,
-    extraRoots: [k.savedDelimited, k.guards, k.work, k.asyncSettling?.promise.result],
+    extraRoots: [k.savedDelimited, k.guards, k.work, k.asyncSettling?.promise.result, k.spec],
     substitutions,
   })
+  const activeSpec = cloned.extra[4] as HandlerSpec
+  if (shallow) {
+    activeSpec.clauses.clear()
+    Object.assign(activeSpec, { wildcardClause: undefined, shallow: true })
+  }
   if (k.asyncSettling && k.asyncSettling.promise.state !== "pending") {
     // A detached job performed after the handler answered. Its own result is irrelevant.
     shotOuter!.done = true
@@ -2378,7 +2409,7 @@ const execAbortContinuation = (
   const cloned = cloneWorldGraph(vm, k.frames, k.worldId, abortWorld, {
     extraParents: k.worldParents,
     isolate: k.spec.isolate,
-    extraRoots: [k.guards, k.work],
+    extraRoots: [k.guards, k.work, k.spec.aliases && k.spec],
   })
   for (const generator of cloned.running) {
     generator.state = "executing"
@@ -2395,6 +2426,7 @@ const execAbortContinuation = (
   const barrier = new AbortBarrierTarget(
     parentWorld, abortWorld, steps, reason, k.asyncChained || k.frames[0]?.mode === Mode.ASYNC,
   )
+  barrier.spec = cloned.extra[2] as HandlerSpec | undefined
   vm.setWorld(abortWorld)
   vm.pushInternal(
     internalCode("$vmAbortWork"),
@@ -2407,8 +2439,11 @@ const execAbortContinuation = (
 /** Called from `Vm.execReturnSlow` when a `Mode.HANDLE` marker frame finishes normally with value `v`. */
 export const handleEffectReturn = (vm: Vm, frame: Frame, v: Value): boolean => {
   const target = frame.target as HandlerTarget
+  const transformed = frame.mode === Mode.HANDLE_RESULT
+  const site = frame.origin
+  if (v instanceof PromiseObj && target.spec.aliases) v = vm.scheduler.bound(v)
   vm.frames.pop()
-  vm.handlerDepth--
+  if (!transformed) vm.handlerDepth--
   if (target.fromAsyncWake) vm.deliverAnswer(frame)
   vm.release(frame)
   vm.setWorld(target.parentWorldId)
@@ -2429,12 +2464,26 @@ export const handleEffectReturn = (vm: Vm, frame: Frame, v: Value): boolean => {
   // resumed shot (an outer handler captured it) has something to hand on: the shot's answer.
   if (target.fromAsyncWake) return vm.frames.length > 0
 
-  // Async `bodyFn` (or resumed async shot) returned its inner `PromiseObj`: wire settlement -> outer promise!
-  if (target.asyncSettling && v instanceof PromiseObj && (!target.syncBody || !target.spec.returnClause)) {
+  // A synchronous clause runs in the parent scope. Remember its result, never the
+  // untransformed body value, so a later background perform sees the same answer.
+  if (!transformed && target.spec.returnClause && (target.syncBody || !(v instanceof PromiseObj))) {
+    vm.pushInternal(internalCode("$vmHandleCall1"), [target.spec.returnClause, v], site,
+      target.asyncSettling ? Mode.HANDLE_RESULT : Mode.CALLER, target.asyncSettling && target)
+    return true
+  }
+
+  if (target.asyncSettling && v instanceof PromiseObj) {
     const outer = target.asyncSettling
     const spec = target.spec
     const inner = v
-    if (!target.syncBody && (spec.returnClause !== undefined || spec.throwClause !== undefined)) {
+    if (target.syncBody && inner.state !== "pending") {
+      // The synchronous result is already final, so preserve its identity.
+      outer.done = true
+      vm.scheduler.markHandled(outer.promise)
+      vm.scheduler.settle(outer.promise, inner.state === "fulfilled"
+        ? { ok: true, value: inner.result }
+        : { ok: false, error: inner.result })
+    } else if (!target.syncBody && (spec.returnClause !== undefined || spec.throwClause !== undefined)) {
       vm.scheduler.then(inner, {
         world: target.worldId,
         kind: "handler",
@@ -2447,7 +2496,7 @@ export const handleEffectReturn = (vm: Vm, frame: Frame, v: Value): boolean => {
     }
     const caller = vm.frames[vm.frames.length - 1]
     if (caller !== undefined) {
-      caller.regs[caller.sp++] = outer.promise
+      caller.regs[caller.sp++] = target.syncBody && inner.state !== "pending" ? inner : outer.promise
       caller.pc++
       return true
     }
@@ -2457,12 +2506,6 @@ export const handleEffectReturn = (vm: Vm, frame: Frame, v: Value): boolean => {
   if (target.asyncSettling) {
     target.asyncSettling.done = true
     vm.scheduler.settle(target.asyncSettling.promise, { ok: true, value: v })
-  }
-
-  // Synchronous normal completion: run `returnClause(v)` if present, else pass `v` directly to caller.
-  if (target.spec.returnClause !== undefined) {
-    vm.pushInternal(internalCode("$vmHandleCall1"), [target.spec.returnClause, v], frame.origin, Mode.CALLER)
-    return true
   }
 
   const caller = vm.frames[vm.frames.length - 1]
@@ -2477,6 +2520,8 @@ export const handleEffectReturn = (vm: Vm, frame: Frame, v: Value): boolean => {
 /** Called from `Vm.unwind` when an uncaught error reaches a `Mode.HANDLE` marker frame. */
 export const handleEffectUnwind = (vm: Vm, frame: Frame, error: unknown, interrupted: boolean): boolean => {
   const target = frame.target as HandlerTarget
+  const transformed = frame.mode === Mode.HANDLE_RESULT
+  const site = frame.origin
   vm.setWorld(target.parentWorldId)
   vm.scheduler.activeDelimited = target.savedDelimited
   vm.release(frame)
@@ -2488,7 +2533,7 @@ export const handleEffectUnwind = (vm: Vm, frame: Frame, error: unknown, interru
     return false
   }
 
-  if (target.spec.throwClause !== undefined) {
+  if (!transformed && target.spec.throwClause !== undefined) {
     const errVal = error instanceof Throw ? error.value : error instanceof PendingThrow ? error.value : error
     if (target.fromAsyncWake && target.asyncSettling !== undefined) {
       vm.scheduler.enterSettlingCall(
@@ -2499,15 +2544,16 @@ export const handleEffectUnwind = (vm: Vm, frame: Frame, error: unknown, interru
         Mode.SETTLE,
         target.asyncSettling,
         undefined,
-        frame.origin,
+        site,
       )
       return true
     }
     vm.pushInternal(
       internalCode("$vmHandleCall1"),
       [target.spec.throwClause, errVal as Value],
-      frame.origin,
-      Mode.CALLER,
+      site,
+      target.asyncSettling ? Mode.HANDLE_RESULT : Mode.CALLER,
+      target.asyncSettling && target,
     )
     return true
   }
@@ -2517,6 +2563,12 @@ export const handleEffectUnwind = (vm: Vm, frame: Frame, error: unknown, interru
     return vm.frames.length > 0
   }
 
+  // The caller observes the synchronous throw itself. The answer is only a
+  // record for any remaining jobs, so it must not generate a second warning.
+  if (target.asyncSettling) {
+    vm.scheduler.markHandled(target.asyncSettling.promise)
+    target.asyncSettling.reject(error)
+  }
   return false
 }
 
@@ -2972,7 +3024,7 @@ export const effectClassSpecs = (): ReadonlyArray<ClassSpec> => [
   {
     name: "HandlerSpec",
     ctor: HandlerSpec,
-    fields: ["clauses", "wildcardClause", "returnClause", "throwClause", "shallow", "isolate", "oneShot"],
+    fields: ["clauses", "wildcardClause", "returnClause", "throwClause", "shallow", "isolate", "oneShot", "aliases"],
   },
   {
     name: "HandlerTarget",
@@ -2996,12 +3048,12 @@ export const effectClassSpecs = (): ReadonlyArray<ClassSpec> => [
   {
     name: "ContinuationAbort",
     ctor: ContinuationAbort,
-    fields: ["reason"],
+    fields: ["reason", "pc", "start", "done", "generator"],
   },
   {
     name: "AbortBarrierTarget",
     ctor: AbortBarrierTarget,
-    fields: ["parentWorldId", "worldId", "steps", "reason", "asyncRoot", "done"],
+    fields: ["parentWorldId", "worldId", "steps", "reason", "asyncRoot", "done", "spec"],
   },
   {
     name: "ResourceGuardObj",

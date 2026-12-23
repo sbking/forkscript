@@ -125,9 +125,9 @@ export class VmScheduler {
   // previously live template or report can become unreachable after any return.
   pending = 0
 
-  chargePending(count: number): void {
+  chargePending(count: number, extra?: readonly unknown[]): void {
     if (this.pending + count > MAX_PENDING_PROMISES) {
-      checkLiveObjects(this.vm)
+      checkLiveObjects(this.vm, undefined, extra)
       if (this.pending + count > MAX_PENDING_PROMISES) {
         throw rangeError(
           `Too many pending promises (limit ${MAX_PENDING_PROMISES}); await promises before creating more.`,
@@ -188,8 +188,51 @@ export class VmScheduler {
     scope.unhandled.clear()
   }
 
+  /** Resolve a handle read through shared guest state to this shot's control record. */
+  bound<T extends PromiseObj | Resolving>(handle: T): T {
+    const vm = this.vm
+    if (vm.handlerDepth === 0 && vm.abortDepth === 0) return handle
+    for (let i = vm.frames.length - 1; i >= 0; i--) {
+      const f = vm.frames[i]!
+      if (f.mode !== Mode.HANDLE && f.mode !== Mode.ABORT_BARRIER) continue
+      const value = (f.target as HandlerTarget | AbortBarrierTarget).spec?.aliases?.get(handle)
+      if (value) return value as T
+    }
+    return handle
+  }
+
+  guestResolver(handle: Resolving): Resolving {
+    const current = this.bound(handle)
+    // Before capture these entries only root a pending capability. Once it has
+    // been invoked, the live promise or its adoption job carries its own state.
+    if (current === handle && !handle.done && this.vm.handlerDepth !== 0) {
+      for (const f of this.vm.frames) {
+        if (f.mode !== Mode.HANDLE) continue
+        const aliases = (f.target as HandlerTarget).spec.aliases
+        aliases?.delete(handle)
+        aliases?.delete(handle.promise)
+      }
+    }
+    return current
+  }
+
+  /** An executor can stash both functions in a shared object before any observer exists. */
+  expose(made: Resolving): void {
+    if (this.vm.handlerDepth === 0) return
+    for (const f of this.vm.frames) {
+      if (f.mode !== Mode.HANDLE) continue
+      const spec = (f.target as HandlerTarget).spec
+      if (spec.isolate) continue
+      const aliases = spec.aliases ??= new Map()
+      aliases.set(made, made)
+      aliases.set(made.promise, made.promise)
+    }
+  }
+
   then(promise: PromiseObj, reaction: Reaction): void {
     if (reaction.tag === undefined && this.vm.activeTag !== undefined) reaction.tag = this.vm.activeTag
+    if (this.vm.worldCounter === 0 && !this.activeDelimited) return this.attach(promise, reaction)
+    if (this.vm.activeWorld !== 0) promise = this.bound(promise)
     let attached = reaction
     if ((reaction.kind === "handler" || reaction.kind === "finally") && reaction.handlerEnv === undefined) {
       const env = captureHandlerEnv(this.vm, this.vm.frames.length)
@@ -240,18 +283,21 @@ export class VmScheduler {
     // Its detached jobs must never run against a later cell's bindings or the base run id.
     if (reaction.tag !== undefined && !this.vm.hosts.cellRunIds.has(reaction.tag)) return
     if (reaction.kind === "settle" && reaction.host !== undefined) {
-      // Publish the already adopted outcome directly. Re-resolving a thenable or
-      // invoking the host again would run user code a second time.
-      const target = reaction.target.promise
-      const data = settled.ok ? settled.value : settled.error
-      const value = reaction.host && data !== null && typeof data === "object"
-        ? cloneWorldGraph(this.vm, [], source.world, target.world, { extraRoots: [data] }).extra[0]
-        : data
-      reaction.target.done = true
-      this.settle(target, settled.ok ? normal(value) : abrupt(value))
-      return
+      return this.deliverHost(source, reaction, settled)
     }
     this.enqueueOwned(reaction.owner, withTag({ kind: "reaction", reaction, settled }, reaction.tag))
+  }
+
+  private deliverHost(source: PromiseObj, reaction: Extract<Reaction, { kind: "settle" }>, settled: Completion): void {
+    // Publish the already adopted outcome directly. Re-resolving a thenable or
+    // invoking the host again would run user code a second time.
+    const target = reaction.target.promise
+    const data = settled.ok ? settled.value : settled.error
+    const value = reaction.host && data !== null && typeof data === "object"
+      ? cloneWorldGraph(this.vm, [], source.world, target.world, { extraRoots: [data] }).extra[0]
+      : data
+    reaction.target.done = true
+    this.settle(target, settled.ok ? normal(value) : abrupt(value))
   }
 
   detach(promise: PromiseObj, reaction: Reaction): void {
@@ -272,6 +318,7 @@ export class VmScheduler {
   }
 
   resolveWith(promise: PromiseObj, resolution: Value, site?: AstNode): void {
+    if (this.vm.activeWorld !== 0 && resolution instanceof PromiseObj) resolution = this.bound(resolution)
     if (resolution === promise) {
       const cycle = typeError("Chaining cycle detected: a promise cannot resolve with itself.", site)
       this.settle(promise, abrupt(cycle))
@@ -422,6 +469,10 @@ export class VmScheduler {
     return orderedWarnings([...this.unhandled])
   }
 
+  private reactInWorld(reaction: Parameters<typeof react>[1], settled: Completion) {
+    return inAllocationWorld(reaction.world!, () => react(this.vm.ctx, reaction, settled))
+  }
+
   beginJob(job: Job): void {
     const vm = this.vm
     vm.setActiveTag(job.tag)
@@ -514,7 +565,7 @@ export class VmScheduler {
     // Combinators allocate their result array and member records in the registering branch.
     const call = reaction.world === undefined
       ? react(vm.ctx, reaction, job.settled)
-      : inAllocationWorld(reaction.world, () => react(vm.ctx, reaction, job.settled))
+      : this.reactInWorld(reaction, job.settled)
     if (call === undefined) return
     if (call.kind === "handler") {
       if (reaction.kind === "handler" && reaction.handlerEnv !== undefined) {

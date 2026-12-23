@@ -116,7 +116,7 @@ import {
   registerEffectIntrinsics,
   type ResourceGuardObj,
 } from "./effects.js"
-import { finishAbort, finishAbortStep } from "./abort.js"
+import { checkCleanupJump, finishAbort, finishAbortStep } from "./abort.js"
 import type { EffectHandler } from "./runtime/contract.js"
 import { inAllocationWorld, type ObjectBudget, setActiveWorld, setObjectBudget } from "./world.js"
 import { type CaptureOptions, captureVm, checkLiveObjects, type RestoreOptions, restoreVm } from "./snapshot.js"
@@ -215,6 +215,8 @@ export const Mode = {
   ABORT_BARRIER: 10,
   /** A single abandoned activation, run only to unwind its cleanup handlers. */
   ABORT_STEP: 11,
+  /** Remember the transformed answer for jobs started by a synchronous handler. */
+  HANDLE_RESULT: 12,
 } as const
 
 export type FrameMode = (typeof Mode)[keyof typeof Mode]
@@ -1516,6 +1518,7 @@ export class Vm {
             break
           }
           case 59: // Op.JUMP
+            if (frame.mode === Mode.ABORT_STEP) break
             pc = w >>> 16
             continue
           case 60: // Op.LOOP
@@ -2753,7 +2756,7 @@ export class Vm {
       this.release(frame)
       return true
     }
-    if (frame.mode === Mode.HANDLE) {
+    if (frame.mode === Mode.HANDLE || frame.mode === Mode.HANDLE_RESULT) {
       return handleEffectReturn(this, frame, v)
     }
     if (frame.mode === Mode.ABORT_BARRIER || frame.mode === Mode.ABORT_STEP) {
@@ -3065,6 +3068,13 @@ export class Vm {
         if (faultPc >= start && faultPc < end) {
           const target = handlers[i + 2]!
           if (aborting && !fcode.isCleanupHandler(i >>> 2)) continue
+          if (frame.mode === Mode.ABORT_STEP) {
+            // A cleanup can catch its own errors. A catch enclosing the suspended
+            // operation must never restart that abandoned activation.
+            const signal = frame.target as ContinuationAbort
+            if (start <= signal.pc && signal.pc < end && !fcode.isCleanupHandler(i >>> 2)) continue
+            if (aborting) signal.start = target
+          }
           const depth = handlers[i + 3]!
           const sp = fcode.locals + depth
           frame.regs[sp] = aborting
@@ -3105,8 +3115,8 @@ export class Vm {
         target.reject(error)
         return this.frames.length > 0
       }
-      if (mode === Mode.HANDLE) {
-        this.handlerDepth--
+      if (mode === Mode.HANDLE || mode === Mode.HANDLE_RESULT) {
+        if (mode === Mode.HANDLE) this.handlerDepth--
         if (handleEffectUnwind(this, frame, error, interrupted || aborting)) {
           return this.frames.length > 0
         }
@@ -4209,6 +4219,7 @@ export class Vm {
         frame.sp = this.execConcat(regs, bx, sp)
         return pc + 1
       case Op.JUMP:
+        if (frame.mode === Mode.ABORT_STEP) checkCleanupJump(frame, pc, bx)
         return bx
       case Op.LOOP:
         frame.pc = bx

@@ -41,10 +41,20 @@ export class PendingWork {
       scope.tasks.length = write
     }
     if (scheduler.waiting) {
+      const detached = new Set<PromiseObj>()
       for (const [reaction, source] of scheduler.waiting) {
         if (!owns(reaction.world!)) continue
         ;(work ??= new PendingWork()).waiting.push([source, reaction])
-        scheduler.detach(source, reaction)
+        scheduler.waiting.delete(reaction)
+        detached.add(source)
+      }
+      // Partition once per source. A single gate can have thousands of waiters.
+      for (const source of detached) {
+        let write = 0
+        for (const reaction of source.reactions) {
+          if (reaction.world === undefined || !owns(reaction.world)) source.reactions[write++] = reaction
+        }
+        source.reactions.length = write
       }
     }
     // A call that has crossed the host boundary cannot be replayed. Leave its one

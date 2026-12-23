@@ -10,10 +10,13 @@ import type { Combination, Reaction, Resolving } from "../scheduler.js"
 import { finishAwaitReturn } from "../generators.js"
 
 // A `resolve`/`reject` handed to an executor or thenable: calling it settles the capability.
-const resolvingFunctions = <R>(ctx: Interpreter<R>, resolving: Resolving) => ({
-  resolve: new Resolver(ctx.builtins.Function, "", resolving, "resolve"),
-  reject: new Resolver(ctx.builtins.Function, "", resolving, "reject"),
-})
+const resolvingFunctions = <R>(ctx: Interpreter<R>, resolving: Resolving) => {
+  if (resolving.promise.world !== 0) ctx.vm.scheduler.expose(resolving)
+  return {
+    resolve: new Resolver(ctx.builtins.Function, "", resolving, "resolve"),
+    reject: new Resolver(ctx.builtins.Function, "", resolving, "reject"),
+  }
+}
 
 /**
  * NewPromiseCapability(%Promise%): a pending promise with what settles it once. A built-in's own failure that rejects

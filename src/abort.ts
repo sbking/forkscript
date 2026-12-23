@@ -1,5 +1,5 @@
 import type { PendingWork } from "./continuation-work.js"
-import { ContinuationAbort, HandlerEnv, HandlerTarget, restoreHandlerEnv } from "./effects.js"
+import { ContinuationAbort, HandlerEnv, type HandlerSpec, HandlerTarget, restoreHandlerEnv } from "./effects.js"
 import { internalCode } from "./prelude/internal.js"
 import { type Callable, GeneratorObj, PromiseObj, type Value } from "./runtime/objects.js"
 import { capability } from "./runtime/promises.js"
@@ -12,6 +12,7 @@ import { Frame, Mode, type Vm } from "./vm.js"
 type Step = [Frame | Callable, HandlerEnv | undefined]
 
 export class AbortBarrierTarget {
+  spec: HandlerSpec | undefined
   done?: Resolving
   constructor(
     readonly parentWorldId: number,
@@ -135,24 +136,56 @@ export const abortNext = (vm: Vm, driver: Frame): number => {
     vm.pushInternal(internalCode("$vmHandleMarker"), [step], driver.origin, Mode.CALLER)
     return 1
   }
-  if (step.mode !== Mode.GENERATOR) step.target = undefined
+  const signal = new ContinuationAbort(
+    barrier.reason, step.pc, step.target instanceof GeneratorObj ? step.target : undefined,
+  )
+  step.target = signal
   step.mode = Mode.ABORT_STEP
   step.answer = undefined
   step.pending = undefined
   if (step.counted) vm.depth++
   vm.frames.push(step)
-  vm.unwind(new ContinuationAbort(barrier.reason))
+  vm.unwind(signal)
   return 1
 }
 
+/** A break or continue leaving the cleanup must keep unwinding. Only jumps
+ * within it (including a loop in the finally itself) can continue normally. */
+export const checkCleanupJump = (frame: Frame, pc: number, destination: number): void => {
+  const signal = frame.target as ContinuationAbort
+  const { finallies, finallyOffsets } = frame.code
+  for (const offset of finallyOffsets) {
+    const end = finallies[offset + 4]!
+    if (pc >= end || frame.regs[finallies[offset + 1]!] !== signal) continue
+    if (destination < signal.start || destination >= end) throw signal
+  }
+}
+
+// A cleanup performed to an inner handler. Resuming that effect can run this
+// step on its own stack, even after the original abort driver has returned.
+export const suspendAbortStep = (vm: Vm, frame: Frame): Resolving => {
+  const signal = frame.target as ContinuationAbort
+  if (signal.done) return signal.done
+  const done = signal.done = capability(vm.ctx, frame.origin)
+  frame.answer = done.promise
+  return done
+}
+
 export const finishAbortStep = (vm: Vm, frame: Frame, error?: unknown): boolean => {
-  if (frame.target instanceof GeneratorObj) {
-    frame.target.frame = undefined
-    frame.target.state = "completed"
-    frame.target.queue.length = 0
+  const { generator, done } = frame.target as ContinuationAbort
+  if (generator) {
+    generator.frame = undefined
+    generator.state = "completed"
+    generator.queue.length = 0
   }
   vm.release(frame)
-  if (error !== undefined && !(error instanceof ContinuationAbort)) return false
+  const failed = error !== undefined && !(error instanceof ContinuationAbort)
+  if (done) {
+    if (failed) done.reject(error)
+    else done.resolve(undefined)
+    return true
+  }
+  if (failed) return false
   const caller = vm.frames[vm.frames.length - 1]!
   caller.regs[caller.sp++] = undefined
   caller.pc++

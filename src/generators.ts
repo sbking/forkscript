@@ -18,7 +18,7 @@ import { abrupt, type Completion, type GeneratorRequest, Interruption, normal, R
 import type { Reaction, Resolving } from "./scheduler.js"
 import { internalCode, VmIntrinsic } from "./prelude/internal.js"
 import { CodeFlags, Op } from "./opcodes.js"
-import { suspendAbort } from "./abort.js"
+import { suspendAbort, suspendAbortStep } from "./abort.js"
 import { captureHandlerEnv } from "./effects.js"
 import { CustomIter, type Frame, Mode, REDO, REDO_ENTERED, type Vm } from "./vm.js"
 
@@ -318,7 +318,7 @@ export const execAwait = (vm: Vm, frame: Frame, a: number, pc: number, sp: numbe
   const v = frame.regs[--sp] as Value
   frame.pc = pc
   frame.sp = sp
-  const promise = vm.scheduler.promiseResolve(v)
+  const promise = vm.scheduler.promiseResolve(vm.activeWorld !== 0 && v instanceof PromiseObj ? vm.scheduler.bound(v) : v)
   const site = a === 1 ? undefined : frame.code.siteAt(pc)
   frame.pc = pc + 1
   let bIdx = vm.frames.length - 1
@@ -343,7 +343,9 @@ export const execAwait = (vm: Vm, frame: Frame, a: number, pc: number, sp: numbe
       ? (root.target as Resolving)
       : root.mode === Mode.GENERATOR
         ? nextRequest(root.target as GeneratorObj, root.pending)?.resolving
-        : root.mode === Mode.ABORT_BARRIER ? suspendAbort(vm, root) : undefined
+        : root.mode === Mode.ABORT_BARRIER ? suspendAbort(vm, root)
+        : root.mode === Mode.ABORT_STEP ? suspendAbortStep(vm, root)
+        : undefined
   const result = resolving?.promise
   const handlerEnv = captureHandlerEnv(vm, vm.frames.length)
   vm.deliverAnswer(root)

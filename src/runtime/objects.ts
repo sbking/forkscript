@@ -585,8 +585,9 @@ export class Resolver extends Builtin {
   }
 
   invoke(_: Value, args: Array<Value>): NativeResult {
-    if (this.kind === "resolve") this.resolving.resolve(args[0])
-    else this.resolving.reject(new Throw(args[0]))
+    const current = this.resolving.current()
+    if (this.kind === "resolve") current.resolve(args[0])
+    else current.reject(new Throw(args[0]))
     return undefined
   }
 }
