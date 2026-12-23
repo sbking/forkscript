@@ -72,8 +72,11 @@ export class PendingWork {
     }
     // Ids follow the program's order of calls. A later run finds these results ready,
     // and must not see them in the order this bookkeeping happens to hold them.
-    const calls = [...vm.hosts.running.values(), ...vm.hosts.inbox.map((entry) => entry.call), ...vm.hosts.queued]
-    for (const call of calls.sort((a, b) => a.id - b.id)) retain(call)
+    const { running, inbox, queued } = vm.hosts
+    if (running.size || inbox.length || queued.length) {
+      const calls = [...running.values(), ...inbox.map((entry) => entry.call), ...queued]
+      for (const call of calls.sort((a, b) => a.id - b.id)) retain(call)
+    }
     if (work) {
       const park = (reaction: Reaction) => {
         if (reaction.kind !== "await") return

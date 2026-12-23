@@ -192,11 +192,15 @@ export class VmScheduler {
   bound<T extends PromiseObj | Resolving>(handle: T): T {
     const vm = this.vm
     if (vm.handlerDepth === 0 && vm.abortDepth === 0) return handle
+    // An outer capture can lead to its copy of a handle which an inner one had
+    // already rebound. Follow every scope's step to the settlement in use now.
     for (let i = vm.frames.length - 1; i >= 0; i--) {
       const f = vm.frames[i]!
       if (f.mode !== Mode.HANDLE && f.mode !== Mode.ABORT_BARRIER) continue
       const value = (f.target as HandlerTarget | AbortBarrierTarget).spec?.aliases?.get(handle)
-      if (value) return value as T
+      if (!value || value === handle) continue
+      handle = value as T
+      i = vm.frames.length
     }
     return handle
   }

@@ -269,6 +269,24 @@ for (const inner of [true, false]) for (const outer of [true, false]) {
   })
 }
 
+test("a shared resolver settles the current shot through every enclosing handler", async () => {
+  const result = await Runtime.make().execute(`
+    const run = (a, b, c) => Fx.handle(async () => await Fx.handle(async () => await Fx.handle(async () => {
+      Fx.perform('a')
+      let open
+      const opened = new Promise(resolve => { open = resolve }).then(() => Fx.perform('b', 6))
+      await (async () => Fx.perform('c'))()
+      open(1)
+      return await opened
+    }, { async c(_, k) { return [await k.resume(), await k.resume()] } }, { isolate: c }),
+      { async b(v, k) { return await k.resume(v) } }, { isolate: b }),
+      { async a(_, k) { return await k.resume() } }, { isolate: a })
+    const all = []
+    for (const a of [true, false]) for (const b of [true, false]) for (const c of [true, false]) all.push(await run(a, b, c))
+    return all`)
+  expect(result).toMatchObject({ ok: true, value: Array.from({ length: 8 }, () => [6, 6]) })
+})
+
 test("an effect performed after a wait in an abort's cleanup can be answered", async () => {
   const result = await Runtime.make().execute(`
     const run = async stop => {
