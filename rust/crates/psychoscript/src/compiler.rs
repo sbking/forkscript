@@ -3735,11 +3735,17 @@ impl<'a, 's> Compiler<'a, 's> {
             self.pos = a.span.start;
             if let Some(k) = self.i32_const(&a.right) {
                 self.emit(Op::AddLocalI(l, k));
-            } else {
+                return Ok(());
+            }
+            // AddLocal reads the slot after the right side. Fall through to the
+            // ordinary load-before-RHS sequence if the expression can change it.
+            if let Some(symbol) = self.ident_symbol(id)
+                && !self.expr_writes_symbol(&a.right, symbol)
+            {
                 self.expr(&a.right)?;
                 self.emit(Op::AddLocal(l));
+                return Ok(());
             }
-            return Ok(());
         }
         if let Expression::AssignmentExpression(a) = e
             && a.operator == AssignmentOperator::Subtraction
@@ -3856,6 +3862,11 @@ impl<'a, 's> Compiler<'a, 's> {
         let ret_done = self.emit(Op::DelegateResult(0, REQ_RETURN));
         self.emit(Op::Jump(ys));
         self.patch(plain);
+        if is_async {
+            // Without a return method, AsyncGeneratorYield delegates the return
+            // by awaiting its value again in place of the iterator result.
+            self.emit(Op::Await);
+        }
         self.patch(ret_done);
         self.emit_return()?;
         for d in dones {

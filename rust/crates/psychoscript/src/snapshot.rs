@@ -299,7 +299,7 @@ fn shape(vm: &mut Vm, base: usize, natives: &Natives, names: &[&str]) -> u64 {
     // Bump this semantic ABI when compiler or interpreter behavior changes without
     // changing the positional tables. Precompiled modules need the same value on
     // both sides of the compiler feature boundary.
-    h.text("forkscript/compiler-v4/effects-worlds-v1");
+    h.text("forkscript/compiler-v5/effects-worlds-v1");
     h.n(STD_SLOT_COUNT as u64);
     for (i, id) in std_slots(vm).into_iter().enumerate() {
         h.n(u64::from(id));

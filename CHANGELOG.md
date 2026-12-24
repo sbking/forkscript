@@ -38,6 +38,8 @@ Code without effects runs at about the same speed. Effects cost more in our benc
 
 ### Fixes in Rust
 
+- `+=` now reads the local variable before evaluating the right side, even when that expression changes the variable.
+- Returning from an async `yield*` now waits one more turn when the iterator has no `return` method.
 - Performing an effect in an async generator after an `await` no longer fails with "Unhandled effect".
 - With isolation on, each run gets its own copy of objects created after an abort. Runs could share them if the abort's cleanup performed an outer handler's effect.
 - A function inside a `finally` block keeps its own variables. It could return a wrong result, or stop with "is not a function" or an internal interpreter error.

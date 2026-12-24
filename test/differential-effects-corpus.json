@@ -911,5 +911,15 @@
     "name": "148_pending_shared_resolver_reaches_a_second_shot_held_by_an_isolating_handler",
     "code": "return await Fx.handle(async () => {\n  const early = (async () => { await 0; return Fx.perform('a', 1) })()\n  return await Fx.handle(async () => await Fx.handle(async () => {\n    await 0\n    let open\n    const opened = new Promise(resolve => { open = resolve }).then(() => Fx.perform('a', 7))\n    Fx.perform('c')\n    open(1)\n    return await opened\n  }, { async c(_, k) { Fx.perform('b'); return [await k.resume(), await k.resume()] } }),\n    { async b(_, k) { return await k.resume() } })\n}, { async a(v, k) { return await k.resume(v) } }, { isolate: false })",
     "expected": [7,7]
+  },
+  {
+    "name": "149_local_addition_reads_the_left_side_first",
+    "code": "function run() {\n  let n = 1\n  n += (n = 0)\n  let i = 4\n  i += i++\n  let s = 'a'\n  s += (s = 'b')\n  let d = 2\n  d += ([d] = [7])[0]\n  return [n, i, s, d]\n}\nreturn run()",
+    "expected": [1,8,"ab",9]
+  },
+  {
+    "name": "150_async_delegation_awaits_return_with_no_return_method",
+    "code": "async function* stream() {\n  yield* {\n    [Symbol.asyncIterator]() { return this },\n    next() { return Promise.resolve({ value: 1, done: false }) }\n  }\n}\nlet tick = 0\nconst clock = (async () => { for (let i = 0; i < 6; i++) { await 0; tick++ } })()\nfor await (const v of stream()) break\nconst elapsed = tick\nawait clock\nconst it = stream()\nawait it.next()\nlet charged = false\nPromise.resolve().then(() => {}).then(() => {}).then(() => { charged = true })\nconst result = await it.return(7)\nreturn [elapsed, charged, result.value, result.done]",
+    "expected": [5,true,7,true]
   }
 ]
