@@ -151,6 +151,8 @@ fn malformed_and_incompatible_guests_never_change_the_recipient() {
     let mut program = recipient();
     let vm = program.session_vm().unwrap();
     let good = donor(true, false);
+    let previous = edited(&good, |j| j["version"] = json!(5));
+    refused(vm, &previous, "Invalid continuation");
     for key in ["version", "build", "program", "loaded", "root", "code"] {
         let bad = edited(&good, |j| j[key] = json!(u64::MAX));
         refused(vm, &bad, "Invalid continuation");
@@ -223,7 +225,7 @@ fn refusal_during_lazy_setup_keeps_reused_slots_and_armed_trails() {
     let payload =
         crate::seal::open_sealed(KEY, crate::seal::GUEST_CONTINUATION_DOMAIN, &bytes).unwrap();
     let doc: J = serde_json::from_slice(&payload).unwrap();
-    assert_eq!(doc["version"], 5);
+    assert_eq!(doc["version"], 6);
     let mut program = recipient();
     let vm = program.session_vm().unwrap();
     vm.gc_collect_full();
