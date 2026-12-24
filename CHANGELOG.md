@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.3.0] - 2026-12-23
 
 Effects now work with async code in both VMs. When code performs an effect, everything started inside that `Fx.handle` pauses, and each resume runs its own copy. Performing inside `Promise.all` no longer stops the program. In TypeScript, performing again after an `await` now works too.
 

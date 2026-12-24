@@ -147,6 +147,8 @@ Negative means ForkScript was slightly faster than upstream; both are within run
 
 ### Effects, isolated worlds, and serialization
 
+These rows were measured on 0.2.0. In 0.3.0, most programs that use effects run 9–30% slower on the TypeScript VM and within 9% on the Rust VM. See the [changelog](../CHANGELOG.md#performance) for the exceptions.
+
 | Benchmark | Rust VM (`--release`) | TypeScript VM (Bun) |
 |---|---:|---:|
 | One-shot `perform` / `resume` (`{ oneShot: true }`) | **2.23M ops/s** (`448 ns/op`) | **740K ops/s** (`1.4 µs/op`) |

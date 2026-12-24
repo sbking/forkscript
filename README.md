@@ -88,20 +88,20 @@ const result = await runtime.run(({ Fx }, bug) => {
 
 ```sh
 # TypeScript / JavaScript (Node >= 24, Bun >= 1.4, or modern browsers; 1 dep: acorn)
-npm install forkscript@0.2.0
-bun add forkscript@0.2.0
+npm install forkscript@0.3.0
+bun add forkscript@0.3.0
 
 # Optional: Effect TS host bridge (forkscript/effect)
-npm install forkscript@0.2.0 effect
+npm install forkscript@0.3.0 effect
 
 # Optional: typechecked .fork guest files (TypeScript 7.1)
-npm install --save-dev @forkscript/content-mapper@0.2.0
+npm install --save-dev @forkscript/content-mapper@0.3.0
 ```
 
 ```toml
 # Pure Rust embeddable VM (no Node, Bun, or external JS engine; supports wasm32)
 [dependencies]
-forkscript = "0.2.0"
+forkscript = "0.3.0"
 ```
 
 Both engines run JavaScript; the TypeScript engine also parses erasable TypeScript directly (including in browsers) while preserving source text for stack traces and `Function.prototype.toString`.
@@ -283,7 +283,7 @@ See all 10 live apps (including **ForkDeck**, **ForkProb**, **ForkGame**, **Fork
 
 ## Performance snapshot
 
-Measured on Apple Silicon macOS (Rust `--release`, TypeScript on Bun) against upstream PsychoScript:
+Measured on Apple Silicon macOS (Rust `--release`, TypeScript on Bun) against upstream PsychoScript. The effect rows were measured on 0.2.0. In 0.3.0, most programs that use effects run 9–30% slower on the TypeScript VM and within 9% on the Rust VM. See the [changelog](CHANGELOG.md#performance) for the exceptions.
 
 | Workload | Rust VM (`--release`) | TypeScript VM (Bun) |
 |---|---:|---:|

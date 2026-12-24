@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "@forkscript/content-mapper",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "TypeScript 7.1 content mapper and runtime loaders for ForkScript .fork guest programs",
   "keywords": [
     "forkscript",
