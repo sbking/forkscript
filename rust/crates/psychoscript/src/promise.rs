@@ -153,7 +153,15 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
             if let Kind::Promise(p) = &mut vm.heap[cleaned as usize].kind {
                 p.site = site;
             }
-            vm.perform_then(q, Reaction::Resolve(cleaned));
+            // The cleanup's value is discarded. Only its failure passes on.
+            vm.perform_then(
+                q,
+                Reaction::Restore {
+                    derived: cleaned,
+                    value: Slot::UNDEF,
+                    ok: true,
+                },
+            );
             vm.perform_then(
                 cleaned,
                 Reaction::Restore {
@@ -694,7 +702,7 @@ impl Vm {
                         )
                     });
                 } else if ok {
-                    self.fulfill(derived, arg);
+                    self.resolve_reaction(derived, arg, env);
                 } else {
                     self.reject(derived, arg);
                 }
@@ -758,11 +766,14 @@ impl Vm {
                 Ok(false)
             }
             Reaction::Resolve(target) => {
-                self.settle(target, outcome);
+                match outcome {
+                    Ok(v) => self.resolve_reaction(target, v, env),
+                    Err(e) => self.reject(target, e),
+                }
                 Ok(false)
             }
             Reaction::Comb { comb, index } => {
-                self.combinator_step(comb, index as usize, outcome);
+                self.combinator_step(comb, index as usize, outcome, env);
                 Ok(false)
             }
             Reaction::Finally { cleanup, derived } => {
@@ -787,14 +798,8 @@ impl Vm {
             }
             Reaction::Restore { derived, value, ok } => {
                 match outcome {
-                    Ok(_) => {
-                        let original = if ok {
-                            Ok(value.get())
-                        } else {
-                            Err(value.get())
-                        };
-                        self.settle(derived, original);
-                    }
+                    Ok(_) if ok => self.resolve_reaction(derived, value.get(), env),
+                    Ok(_) => self.reject(derived, value.get()),
                     Err(e) => self.reject(derived, e),
                 }
                 Ok(false)
@@ -885,84 +890,80 @@ impl Vm {
         }
     }
 
-    fn combinator_step(&mut self, comb: Id, index: usize, outcome: Result<Value, Value>) {
-        let status = self.names.status;
-        let value_key = self.names.value;
-        let reason = self.names.reason;
-        // A reason `allSettled` or `any` keeps for the program is the program's own.
-        if let (Err(e), Kind::Combinator(c)) = (&outcome, &self.heap[comb as usize].kind)
-            && c.kind != CombKind::All
-        {
-            let e = *e;
-            self.receive_host_failure(&e);
+    /// Passing on a fulfillment performs resolution again. An object may have
+    /// gained a then method, whose job belongs to the registering handler.
+    fn resolve_reaction(&mut self, promise: Id, v: Value, env: Option<Id>) {
+        if !v.may_hold_obj() {
+            return self.fulfill(promise, v);
         }
-        let record = match (&self.heap[comb as usize].kind, &outcome) {
-            (Kind::Combinator(c), _) if c.kind == CombKind::AllSettled => {
-                let o = self.new_object();
-                match &outcome {
-                    Ok(v) => {
-                        let t = self.static_str("fulfilled");
-                        self.define(o, status, t);
-                        self.define(o, value_key, *v);
-                    }
-                    Err(e) => {
-                        let t = self.static_str("rejected");
-                        self.define(o, status, t);
-                        self.define(o, reason, *e);
-                    }
-                }
-                self.heap.mark_contained_id(o);
-                Some(Value::Obj(o))
-            }
-            _ => {
-                match outcome {
-                    Ok(v) | Err(v) => self.heap.mark_contained(v),
-                }
-                None
-            }
-        };
+        let wake = env.and_then(|e| crate::effects::restore_handler_env_on_wake(self, e, false));
+        self.resolve_promise(promise, v);
+        if let Some(rb) = wake {
+            crate::effects::rollback_handler_env_wake(self, rb);
+        }
+    }
+
+    fn combinator_step(&mut self, comb: Id, index: usize, outcome: Res, env: Option<Id>) {
         let Kind::Combinator(c) = &mut self.heap[comb as usize].kind else {
             return;
         };
-        // A forged state can name an index or an outstanding count its result list cannot hold, or deliver the
-        // same reaction twice; an out-of-range step settles nothing rather than panicking.
-        if c.values.get_mut(index).is_none() {
+        // A forged state can duplicate a job or supply an out-of-range index.
+        // Losers still take their scheduled turn but cannot resolve again.
+        if c.decided || !c.valid_reaction(index) {
             return;
         }
-        let Some(remaining) = c.remaining.checked_sub(1) else {
-            return;
-        };
         let promise = c.promise;
-        let finished = match (c.kind, outcome) {
-            (CombKind::All, Ok(v)) => {
-                c.values[index] = v;
-                c.remaining = remaining;
-                remaining == 0
+        let kind = c.kind;
+        match (kind, outcome) {
+            (CombKind::Race | CombKind::Any, Ok(v)) => {
+                c.decided = true;
+                return self.resolve_reaction(promise, v, env);
             }
-            (CombKind::All, Err(e)) => {
-                self.reject(promise, e);
-                return;
+            (CombKind::Race | CombKind::All, Err(e)) => {
+                c.decided = true;
+                return self.reject(promise, e);
             }
-            (CombKind::AllSettled, _) => {
-                c.values[index] = record.unwrap_or_default();
-                c.remaining = remaining;
-                remaining == 0
-            }
-            (CombKind::Any, Ok(v)) => {
-                self.resolve_promise(promise, v);
-                return;
-            }
-            (CombKind::Any, Err(e)) => {
-                c.values[index] = e;
-                c.remaining = remaining;
-                remaining == 0
+            _ => {}
+        }
+        // A reason allSettled or any keeps for the program is the program's own.
+        if let Err(e) = outcome {
+            self.receive_host_failure(&e);
+        }
+        let value = if kind == CombKind::AllSettled {
+            let o = self.new_object();
+            let (status, key, v) = match outcome {
+                Ok(v) => ("fulfilled", self.names.value, v),
+                Err(e) => ("rejected", self.names.reason, e),
+            };
+            let status = self.static_str(status);
+            self.define(o, self.names.status, status);
+            self.define(o, key, v);
+            Value::Obj(o)
+        } else {
+            match outcome {
+                Ok(v) | Err(v) => v,
             }
         };
-        if !finished {
+        self.heap.mark_contained(value);
+        let Kind::Combinator(c) = &mut self.heap[comb as usize].kind else {
             return;
+        };
+        c.values[index] = value;
+        c.remaining -= 1;
+        if c.remaining == 0 {
+            c.decided = true;
+            let values = std::mem::take(&mut c.values);
+            self.complete_combination(promise, kind, values, env);
         }
-        let kind = c.kind;
-        let values = std::mem::take(&mut c.values);
+    }
+
+    pub(crate) fn complete_combination(
+        &mut self,
+        promise: Id,
+        kind: CombKind,
+        values: Vec<Value>,
+        env: Option<Id>,
+    ) {
         let arr = self.new_array_marked(values);
         if kind == CombKind::Any {
             let proto = self.realm.aggregate_error_proto;
@@ -973,7 +974,7 @@ impl Vm {
             }
             self.reject(promise, e);
         } else {
-            self.resolve_promise(promise, arr);
+            self.resolve_reaction(promise, arr, env);
         }
     }
 }

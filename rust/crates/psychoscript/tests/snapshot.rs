@@ -236,7 +236,7 @@ fn published_rejection_markers_survive_suspend_and_late_handling() {
             suspend_soon(&s, &gate, None)
         });
         let state = suspended(outcome).state;
-        assert_eq!(state.0["format"], json!(34));
+        assert_eq!(state.0["format"], json!(42));
         let result = done(fresh().resume(&state).unwrap().run_resumable().unwrap());
         assert_eq!(result.result.unwrap(), json!([2, true]));
         assert_eq!(result.warnings.len(), usize::from(handlers != 3));
@@ -1271,6 +1271,67 @@ fn gated_read(result: Json) -> (Runtime, Gate) {
         ]
     });
     (rt, gate)
+}
+
+#[test]
+fn promise_combinations_resume_during_iteration_and_during_adoption() {
+    let runtime = |gate: Gate| {
+        Runtime::make().globals(move |_| {
+            let mark = gate.clone();
+            [
+                (
+                    "mark",
+                    HostFunction::new(move |_, _| {
+                        mark.mark();
+                        HostValue::Undefined
+                    }),
+                ),
+                ("held", held(Some(&gate))),
+            ]
+        })
+    };
+    for (code, expected) in [
+        (
+            r#"
+                function* rows() {
+                    yield Promise.resolve(1)
+                    mark()
+                    while (held()) {}
+                    yield 2
+                }
+                return await Promise.all(rows())
+            "#,
+            json!([1, 2]),
+        ),
+        (
+            r#"
+                const handle = {}
+                const cached = Promise.resolve(handle)
+                handle.then = ok => Promise.resolve().then(() => ok("adopted"))
+                const later = Promise.resolve().then(() => "second")
+                const race = Promise.race([cached, later])
+                const any = Promise.any([cached, later])
+                await 0
+                mark()
+                while (held()) {}
+                return [await race, await any]
+            "#,
+            json!(["adopted", "adopted"]),
+        ),
+    ] {
+        let gate = Gate::default();
+        let rt = runtime(gate.clone());
+        let (outcome, _) = background(rt.program(code, &ProgramOptions::new()), |s| {
+            gate.entered(1);
+            suspend_soon(&s, &gate, None)
+        });
+        let bytes = forkscript::to_bytes(&suspended(outcome).state);
+        let resumed = runtime(Gate::default()).resume_bytes(&bytes).unwrap();
+        assert_eq!(
+            done(resumed.run_resumable().unwrap()).json().unwrap(),
+            expected
+        );
+    }
 }
 
 #[test]

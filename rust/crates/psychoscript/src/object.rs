@@ -2596,7 +2596,24 @@ pub struct Combinator {
     pub kind: CombKind,
     pub promise: Id,
     pub values: Vec<Value>,
+    /// Unsettled inputs, plus one while the iterator is still open.
     pub remaining: usize,
+    /// A winner can be adopting a thenable while the result is still pending.
+    pub decided: bool,
+}
+
+impl Combinator {
+    /// A race stores only a count. Other combinations reserve a result slot
+    /// for each member, plus one outstanding step until iteration ends.
+    pub fn valid_reaction(&self, index: usize) -> bool {
+        if self.kind == CombKind::Race {
+            self.values.is_empty() && index < self.remaining
+        } else {
+            index < self.values.len()
+                && self.remaining > 0
+                && self.remaining <= self.values.len() + 1
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2604,6 +2621,7 @@ pub enum CombKind {
     All,
     AllSettled,
     Any,
+    Race,
 }
 
 pub const NON_EXTENSIBLE: u8 = 1;

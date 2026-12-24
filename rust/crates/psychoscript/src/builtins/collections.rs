@@ -57,8 +57,8 @@ pub fn setup(vm: &mut Vm) {
 
     let pp = vm.realm.promise_proto;
     let promise = vm.ctor("Promise", 1, promise_ctor, pp, Value::Undef);
-    // Each combinator keeps, as its data, the internal function that collects an input it iterates in a frame.
-    let collect = vm.native_fn("", 1, collect_items, Value::Undef);
+    // The inner native runs the iterator so the outer frame can catch an abrupt close.
+    let collect = vm.native_fn("", 3, collect_items, Value::Undef);
     let combinators: [(&'static str, crate::vm::NativeFn); 4] = [
         ("all", promise_combinator::<ALL>),
         ("allSettled", promise_combinator::<ALL_SETTLED>),
@@ -513,15 +513,15 @@ fn promise_reject(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     Ok(Value::Obj(p))
 }
 
-// Which combinator a frame runs, as its slot holds it.
+// The Promise statics share their implementation and diagnostics.
 const ALL: u8 = 0;
 const ALL_SETTLED: u8 = 1;
 const ANY: u8 = 2;
 const RACE: u8 = 3;
 const COMBINATOR_NAMES: [&str; 4] = ["all", "allSettled", "any", "race"];
 
-/// `Promise.all`, `allSettled`, `any` and `race`: an input that fails to iterate gives a rejected promise, not a
-/// throw. An array is walked here; any other input is iterated in a frame (`combine_step`).
+/// Register each member before advancing the iterator. Only a protected dense
+/// array has a known length and no guest code between elements.
 fn promise_combinator<const K: u8>(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
     #[cfg(feature = "labels")]
     let (items, iter_set) = {
@@ -559,76 +559,150 @@ fn promise_combinator<const K: u8>(vm: &mut Vm, _this: Value, args: &[Value], ca
         // `then`, `catch` and `finally` on a labeled promise relabel what it settles to.
         vm.label_seen(iter_set);
     }
-    if matches!(items, Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Array(_))) {
-        return match fuel::for_of(vm, &items) {
-            Ok(list) => {
-                // Potential thenables keep the input's labels; native promises and primitives stay as they are so
-                // items settle in the same microtask order as unlabeled `Promise.`.
+    let kind = match K {
+        ALL => CombKind::All,
+        ALL_SETTLED => CombKind::AllSettled,
+        ANY => CombKind::Any,
+        _ => CombKind::Race,
+    };
+    let result = vm.new_promise();
+    if let Value::Obj(id) = items
+        && let Kind::Array(values) = &vm.heap[id as usize].kind
+        && vm.heap[id as usize].flags & SPARSE == 0
+        && vm.array_walked(id)
+    {
+        let n = values.len();
+        if n == 0 {
+            finish_empty(vm, result, kind);
+        } else {
+            let comb = combination(vm, result, kind, Some(n));
+            // Keep the iterator allocation and back-edge fuel of the prelude walk.
+            let it = vm.get_iterator(&items)?;
+            let next = vm.record_next_of(&items, &it)?;
+            let mut index = 0;
+            while let Some(item) = vm.iter_step_with(&it, next)? {
                 #[cfg(feature = "labels")]
-                let list = relabel_potential_thenables(vm, list, iter_set);
-                let p = combine(vm, K, list);
-                vm.bytecode_builtin();
-                #[cfg(feature = "labels")]
-                let p = vm.relabel(p, iter_set);
-                Ok(p)
+                let item = label_thenable(vm, item, iter_set);
+                subscribe(vm, comb, index, item);
+                index += 1;
+                fuel::step(vm);
             }
-            Err(e) if vm.fatal.is_some() => Err(e),
-            Err(e) => Ok(rejected(vm, e)),
-        };
+        }
+        vm.bytecode_builtin();
+        let p = Value::Obj(result);
+        #[cfg(feature = "labels")]
+        let p = vm.relabel(p, iter_set);
+        return Ok(p);
     }
     let collect = vm.native_data(callee);
     let op = crate::native::NativeOp::Collections;
-    // The kind is plain data; `iter_set` is carried by the label wrapper around `COMBINE`.
-    let code = Value::Num(K as f64);
-    let slots = [collect, items, code];
+    let comb = combination(vm, result, kind, None);
+    let slots = [collect, items, Value::Obj(comb)];
     vm.enter_native_sub(op, super::sets::COMBINE, callee, Value::Undef, &slots)
 }
 
-/// The step of a combinator's frame: collects its input with the internal `collect_items`, catching what that throws,
-/// then combines the items, or answers with a rejected promise.
-pub(crate) fn combine_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
-    match input {
-        Input::Start => {
-            let (collect, items) = (fr.slot(vm, 0), fr.slot(vm, 1));
-            Ok(fr.catching_list(vm, collect, Slot::UNDEF, &[items], Step::CallUncounted))
-        }
-        Input::Returned(r) => {
-            let list: Vec<Value> = match r.obj().map(|id| &mut vm.heap[id as usize].kind) {
-                Some(Kind::Array(items)) => {
-                    std::mem::take(items).into_iter().map(Slot::get).collect()
-                }
-                _ => Vec::new(),
-            };
-            #[cfg(feature = "labels")]
-            let list = relabel_potential_thenables(vm, list, vm.label_mode_labels());
-            let kind = fr.index(vm, 2) as u8;
-            vm.bytecode_builtin();
-            Ok(Step::Done(combine(vm, kind, list)))
-        }
-        Input::Threw(e) if vm.fatal.is_some() => Err(e),
-        Input::Threw(e) => Ok(Step::Done(rejected(vm, e))),
-        Input::Finished(_) => Ok(Step::Done(Value::Undef)),
+/// The iterator and its caller share one control object. The existing world
+/// trail copies it even when the program shares ordinary objects across shots.
+fn combination(vm: &mut Vm, promise: Id, kind: CombKind, length: Option<usize>) -> Id {
+    let n = length.unwrap_or(0);
+    let proto = vm.realm.object_proto;
+    vm.alloc(Obj::new(
+        Some(proto),
+        Kind::Combinator(Box::new(Combinator {
+            kind,
+            promise,
+            values: if kind == CombKind::Race {
+                Vec::new()
+            } else {
+                vec![Value::Undef; n]
+            },
+            remaining: length.unwrap_or(1),
+            decided: false,
+        })),
+    ))
+}
+
+#[inline]
+fn subscribe(vm: &mut Vm, comb: Id, index: u32, item: Value) {
+    let p = vm.promise_resolve(item);
+    vm.perform_then(p, Reaction::Comb { comb, index });
+}
+
+fn finish_empty(vm: &mut Vm, promise: Id, kind: CombKind) {
+    if kind == CombKind::Race {
+        let e = vm.type_error(
+            "Promise.race([]) would never settle; provide at least one promise or value.",
+        );
+        locate_call(vm, &e);
+        vm.reject(promise, e);
+    } else {
+        vm.complete_combination(promise, kind, Vec::new(), None);
     }
 }
 
-/// Items a labeled combinator resolves: a non-promise object may be a thenable, so it takes the input's labels;
-/// native promises and primitives stay unwrapped to keep their microtask order.
-#[cfg(feature = "labels")]
-fn relabel_potential_thenables(vm: &mut Vm, items: Vec<Value>, set: u32) -> Vec<Value> {
-    if set == 0 {
-        return items;
+/// Iteration failures reject the original result. Already subscribed inputs
+/// still get their jobs, including those that call a thenable's method.
+pub(crate) fn combine_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
+    let comb = fr.slot(vm, 2);
+    if matches!(input, Input::Start) {
+        let (collect, items) = (fr.slot(vm, 0), fr.slot(vm, 1));
+        #[cfg(feature = "labels")]
+        let labels = Slot::index(vm.label_mode_labels() as usize);
+        #[cfg(not(feature = "labels"))]
+        let labels = Slot::UNDEF;
+        return Ok(fr.catching_list(
+            vm,
+            collect,
+            Slot::UNDEF,
+            &[items, comb, labels],
+            Step::CallUncounted,
+        ));
     }
-    items
-        .into_iter()
-        .map(|item| {
-            let raw = vm.see_through(item);
-            if matches!(raw, Value::Obj(_)) && vm.as_promise(&raw).is_none() {
-                vm.relabel(item, set)
-            } else {
-                item
+    let Some(id) = comb.obj() else {
+        return Err(vm.type_error("Invalid promise combination."));
+    };
+    let Kind::Combinator(c) = &mut vm.heap[id as usize].kind else {
+        return Err(vm.type_error("Invalid promise combination."));
+    };
+    let promise = c.promise;
+    match input {
+        Input::Returned(_) => {
+            // Release the iteration's own count only after the final next().
+            c.remaining = c.remaining.saturating_sub(1);
+            if !c.decided && c.remaining == 0 {
+                c.decided = true;
+                let kind = c.kind;
+                let values = std::mem::take(&mut c.values);
+                if values.is_empty() {
+                    finish_empty(vm, promise, kind);
+                } else {
+                    vm.complete_combination(promise, kind, values, None);
+                }
             }
-        })
-        .collect()
+            vm.bytecode_builtin();
+        }
+        Input::Threw(e) if vm.fatal.is_some() => return Err(e),
+        Input::Threw(e) if !c.decided => {
+            c.decided = true;
+            locate_call(vm, &e);
+            vm.reject(promise, e);
+        }
+        _ => {}
+    }
+    Ok(Step::Done(Value::Obj(promise)))
+}
+
+/// A potential thenable takes the iterable's labels. Native promises and
+/// primitives stay unwrapped to keep the same job order as an unlabeled call.
+#[cfg(feature = "labels")]
+fn label_thenable(vm: &mut Vm, item: Value, set: u32) -> Value {
+    if set != 0 {
+        let raw = vm.see_through(item);
+        if matches!(raw, Value::Obj(_)) && vm.as_promise(&raw).is_none() {
+            return vm.relabel(item, set);
+        }
+    }
+    item
 }
 
 /// The step of `Array.fromAsync` over the prelude function it builds: calls the function with its (unlabeled)
@@ -665,29 +739,52 @@ pub(crate) fn from_async_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<St
     }
 }
 
-/// The internal function a combinator's frame calls to collect its input into an array, in a frame of its own.
+/// The caller catches failures of opening, stepping and closing the iterator.
 fn collect_items(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
-    let list = vm.new_array(Vec::new());
     let op = crate::native::NativeOp::Collections;
     let sub = super::sets::COLLECT;
-    enter_for_of_sub(vm, op, sub, callee, Value::Undef, arg(args, 0), &[list])
+    // Keep the iterable's labels as a labeled value in the suspended frame.
+    #[cfg(feature = "labels")]
+    let labels = vm.relabel(Value::Undef, arg(args, 2).as_num() as u32);
+    #[cfg(not(feature = "labels"))]
+    let labels = Value::Undef;
+    enter_for_of_sub(
+        vm,
+        op,
+        sub,
+        callee,
+        Value::Undef,
+        arg(args, 0),
+        &[arg(args, 1), labels],
+    )
 }
 
-/// Collects each value into the array in the frame's first own slot.
 pub(crate) struct Collect;
 
 impl ForOf for Collect {
     fn item(vm: &mut Vm, fr: Frame, x: Value) -> Result<Flow, Value> {
-        if let Some(list) = fr.slot(vm, FOR_OF_SLOTS).obj()
-            && let Kind::Array(items) = &mut vm.heap[list as usize].kind
-        {
-            items.push(Slot::pack(x));
-        }
+        let Some(comb) = fr.slot(vm, FOR_OF_SLOTS).obj() else {
+            return Err(vm.type_error("Invalid promise combination."));
+        };
+        let Kind::Combinator(c) = &mut vm.heap[comb as usize].kind else {
+            return Err(vm.type_error("Invalid promise combination."));
+        };
+        let index = if c.kind == CombKind::Race {
+            // A race needs no per-item result storage.
+            c.remaining.saturating_sub(1)
+        } else {
+            c.values.push(Value::Undef);
+            c.values.len() - 1
+        };
+        c.remaining = c.remaining.saturating_add(1);
+        #[cfg(feature = "labels")]
+        let x = label_thenable(vm, x, vm.set_of(&fr.get(vm, FOR_OF_SLOTS + 1)));
+        subscribe(vm, comb, index as u32, x);
         Ok(Flow::Next)
     }
 
-    fn finish(vm: &mut Vm, fr: Frame) -> Res {
-        Ok(fr.get(vm, FOR_OF_SLOTS))
+    fn finish(_vm: &mut Vm, _fr: Frame) -> Res {
+        Ok(Value::Undef)
     }
 }
 
@@ -718,68 +815,6 @@ fn locate_call(vm: &mut Vm, e: &Value) {
         f.offset = Some(offset);
         f.source = caller.func.source();
     }
-}
-
-/// The promise a combinator returns for its input's items.
-fn combine(vm: &mut Vm, which: u8, items: Vec<Value>) -> Value {
-    let result = vm.new_promise();
-    let kind = match which {
-        ALL => CombKind::All,
-        ALL_SETTLED => CombKind::AllSettled,
-        ANY => CombKind::Any,
-        _ => {
-            if items.is_empty() {
-                let e = vm.type_error(
-                    "Promise.race([]) would never settle; provide at least one promise or value.",
-                );
-                locate_call(vm, &e);
-                vm.reject(result, e);
-            }
-            for item in items {
-                let p = vm.promise_resolve(item);
-                vm.perform_then(p, Reaction::Resolve(result));
-            }
-            return Value::Obj(result);
-        }
-    };
-    let n = items.len();
-    if n == 0 {
-        if kind == CombKind::Any {
-            let proto = vm.realm.aggregate_error_proto;
-            let e = vm.make_error(proto, "All promises were rejected");
-            let empty = vm.new_array(Vec::new());
-            if let Value::Obj(eid) = e {
-                let ek = vm.names.errors;
-                vm.define_hidden(eid, ek, empty);
-            }
-            vm.reject(result, e);
-        } else {
-            let empty = vm.new_array(Vec::new());
-            vm.resolve_promise(result, empty);
-        }
-        return Value::Obj(result);
-    }
-    let proto = vm.realm.object_proto;
-    let comb = vm.alloc(Obj::new(
-        Some(proto),
-        Kind::Combinator(Box::new(Combinator {
-            kind,
-            promise: result,
-            values: vec![Value::Undef; n],
-            remaining: n,
-        })),
-    ));
-    for (i, item) in items.into_iter().enumerate() {
-        let p = vm.promise_resolve(item);
-        vm.perform_then(
-            p,
-            Reaction::Comb {
-                comb,
-                index: i as u32,
-            },
-        );
-    }
-    Value::Obj(result)
 }
 
 fn promise_with_resolvers(vm: &mut Vm, _this: Value, _args: &[Value], _: Id) -> Res {

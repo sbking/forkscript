@@ -40,6 +40,8 @@ Code without effects runs at about the same speed. Effects cost more in our benc
 
 - `+=` now reads the local variable before evaluating the right side, even when that expression changes the variable.
 - Returning from an async `yield*` now waits one more turn when the iterator has no `return` method.
+- `Promise.all`, `allSettled`, `any` and `race` start each item as the iterator yields it, even if the iterator later throws.
+- `Promise.race`, `Promise.any` and chains without a fulfillment callback now adopt a value that gained a `then` method after fulfillment. A later result can no longer overtake the winner.
 - Performing an effect in an async generator after an `await` no longer fails with "Unhandled effect".
 - With isolation on, each run gets its own copy of objects created after an abort. Runs could share them if the abort's cleanup performed an outer handler's effect.
 - A function inside a `finally` block keeps its own variables. It could return a wrong result, or stop with "is not a function" or an internal interpreter error.
@@ -51,7 +53,7 @@ Code without effects runs at about the same speed. Effects cost more in our benc
 - The TypeScript VM checks host built-in brands, including cross-realm views, and handles more erasable TypeScript syntax. Host effects use the same checks for returned promises and values.
 - Rust now maps positions in transformed JavaScript back to the original source. It enforces string and heap limits during built-in and effect operations, locates more limit failures, and fixes string marking during incremental collection. Compiler limits agree with the module decoder.
 - Rust preserves labels through class construction, iterators, accessors, sorting, Promise combinators, callbacks and `Array.fromAsync`. Restore checks cover live frames, captured continuations, scheduler queues and copy-on-write images. Invalid portable imports roll back.
-- **Persistence formats.** Both VM build IDs changed. Rust modules are now PSBC v5. Rust uses 30 and 31 for plain and deterministic snapshots, or 32 and 33 with labels. Pending shared rejection markers add 4 to each format. Rust guest continuations use payload format 5. TypeScript retains snapshot 5 and compiler 8. Both engines keep their authenticated v2 continuation envelopes.
+- **Persistence formats.** Both VM build IDs changed. Rust modules are now PSBC v5. Rust uses 38 and 39 for plain and deterministic snapshots, or 40 and 41 with labels. Pending shared rejection markers add 4 to each format. Rust guest continuations use payload format 6. TypeScript retains snapshot 5 and compiler 8. Both engines keep their authenticated v2 continuation envelopes.
 
 ## [0.2.0] - 2026-12-20
 

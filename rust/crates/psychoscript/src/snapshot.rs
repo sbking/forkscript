@@ -33,14 +33,14 @@ use crate::vm::{
 };
 use crate::{DiagnosticKind, Json, Limits};
 
-/// Abort steps now retain the executing generator and their completion while parked.
+/// A partially enumerated promise combination keeps its result and first decision.
 /// Each layout reserves its +4 variant for shared rejection markers.
-pub const FORMAT: u64 = 30;
-const DETERMINISTIC_FORMAT: u64 = 31;
+pub const FORMAT: u64 = 38;
+const DETERMINISTIC_FORMAT: u64 = 39;
 #[cfg(feature = "labels")]
-pub const LABELED_FORMAT: u64 = 32;
+pub const LABELED_FORMAT: u64 = 40;
 #[cfg(feature = "labels")]
-const LABELED_DETERMINISTIC_FORMAT: u64 = 33;
+const LABELED_DETERMINISTIC_FORMAT: u64 = 41;
 
 fn snapshot_format(state: &J) -> Option<u64> {
     let base = match (
@@ -1611,8 +1611,16 @@ impl Enc<'_> {
                     CombKind::All => 0,
                     CombKind::AllSettled => 1,
                     CombKind::Any => 2,
+                    CombKind::Race => 3,
                 };
-                json!(["cb", kind, c.promise, self.vals(&c.values), c.remaining])
+                json!([
+                    "cb",
+                    kind,
+                    c.promise,
+                    self.vals(&c.values),
+                    c.remaining,
+                    c.decided
+                ])
             }
             Kind::RegExp(r) => json!(["re", r.source(), r.flags(), num(r.last_index)]),
             Kind::Date(t) => json!(["d", num(*t)]),
@@ -3880,11 +3888,14 @@ impl Dec<'_> {
                 kind: match uint(f(1)?)? {
                     0 => CombKind::All,
                     1 => CombKind::AllSettled,
-                    _ => CombKind::Any,
+                    2 => CombKind::Any,
+                    3 => CombKind::Race,
+                    _ => return Err(invalid("unknown promise combinator.")),
                 },
                 promise: self.id(f(2)?)?,
                 values: self.vals(f(3)?)?,
                 remaining: usize_(f(4)?)?,
+                decided: boolean(f(5)?)?,
             })),
             "re" => {
                 let source = string(f(1)?)?;
@@ -5258,10 +5269,7 @@ fn validate_comb_reactions<'a>(
                     .and_then(|t| t.objs.get(&comb))
                     .map(|o| &o.kind)
                     .or_else(|| heap_kind(vm, comb)),
-                Some(Kind::Combinator(c))
-                    if (index as usize) < c.values.len()
-                        && c.remaining > 0
-                        && c.remaining <= c.values.len()
+                Some(Kind::Combinator(c)) if c.valid_reaction(index as usize)
             );
             if !valid {
                 return Err(invalid("a promise combinator index is out of range."));
@@ -7216,9 +7224,9 @@ const MAX_CONTINUATION_COROS: usize = 50_000;
 const MAX_CONTINUATION_WORLDS: usize = 50_000;
 const STD_SLOT_COUNT: usize = 34;
 
-/// Version 5 keeps suspended cleanup steps with their driver.
+/// Version 6 stores in-progress promise combinations and their first decision.
 /// The outer FRKSEAL1 guest and host domains remain v2.
-pub(crate) const CONTINUATION_VERSION: u64 = 5;
+pub(crate) const CONTINUATION_VERSION: u64 = 6;
 
 /// Error returned by [`serialize_continuation`]: distinguishes `TypeError` from `RangeError`.
 pub(crate) enum ContSerErr {
@@ -8034,13 +8042,15 @@ impl<'v> ContEnc<'v> {
                     CombKind::All => 0,
                     CombKind::AllSettled => 1,
                     CombKind::Any => 2,
+                    CombKind::Race => 3,
                 };
                 json!([
                     "cb",
                     kind,
                     self.id_ref(c.promise)?,
                     self.vals_ref(&c.values)?,
-                    c.remaining
+                    c.remaining,
+                    c.decided
                 ])
             }
             Kind::RegExp(r) => json!(["re", r.source(), r.flags(), num(r.last_index)]),
@@ -9350,11 +9360,14 @@ impl ContDec<'_> {
                 kind: match uint(f(1)?)? {
                     0 => CombKind::All,
                     1 => CombKind::AllSettled,
-                    _ => CombKind::Any,
+                    2 => CombKind::Any,
+                    3 => CombKind::Race,
+                    _ => return Err(invalid("unknown promise combinator.")),
                 },
                 promise: self.id(f(2)?)?,
                 values: self.vals(f(3)?)?,
                 remaining: usize_(f(4)?)?,
+                decided: boolean(f(5)?)?,
             })),
             "re" => {
                 let source = string(f(1)?)?;

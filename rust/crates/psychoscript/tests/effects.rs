@@ -4304,6 +4304,33 @@ fn case_rejected_schedules() {
 }
 
 #[test]
+fn case_adopting_a_forwarded_value_keeps_the_registering_handler() {
+    for forward in [
+        "Promise.any([p, 0])",
+        "Promise.race([p, 0])",
+        "p.then()",
+        "p.catch(() => 0)",
+        "p.finally()",
+        "p.finally(() => {})",
+        "new Promise(resolve => resolve(p))",
+    ] {
+        case(
+            forward,
+            &r#"
+                return await Fx.handle(async () => {
+                    const a = {}
+                    const p = Promise.resolve(a)
+                    a.then = ok => ok(Fx.perform('read'))
+                    return await FORWARD
+                }, { async read(_, k) { return [await k.resume(1), await k.resume(2)] } })
+            "#
+            .replace("FORWARD", forward),
+            json!([1, 2]),
+        );
+    }
+}
+
+#[test]
 fn case_combinator_forks_during_iteration() {
     let first = json!({"status": "fulfilled", "value": 1});
     let three = json!({"status": "fulfilled", "value": 3});

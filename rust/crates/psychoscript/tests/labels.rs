@@ -1304,7 +1304,7 @@ fn a_state_without_labels_keeps_the_format_of_a_build_without_them() {
     let forkscript::RunOutcome::Suspended(s) = outcome else {
         panic!("expected a suspended run");
     };
-    assert_eq!(s.state.0["format"], json!(30));
+    assert_eq!(s.state.0["format"], json!(38));
     assert!(s.state.0["state"].get("labels").is_none());
     // So a runtime without labels resumes it.
     tick.open();
@@ -2824,7 +2824,7 @@ fn a_state_s_labeled_text_is_checked_where_its_parts_are() {
     let state = suspended(
         r#"const url = `a-${secret("s")}-b`; const n = await tick(); sink(url); return n"#,
     );
-    assert_eq!(state.0["format"], json!(32));
+    assert_eq!(state.0["format"], json!(40));
     let tick = Tick::default();
     let (sunk, seen): (Sunk, Seen) = Default::default();
     let rt = suspending_runtime(&tick, &sunk, &seen);
@@ -3261,7 +3261,7 @@ fn a_state_s_derived_value_has_labels() {
     let (session, top) = rt.session(code, &forkscript::ProgramOptions::new());
     assert!(top.result.is_ok(), "{:?}", top.result);
     let state = session.save().unwrap();
-    assert_eq!(state.0["format"], json!(32));
+    assert_eq!(state.0["format"], json!(40));
     let is_from =
         |j: &serde_json::Value| j.get(0).and_then(serde_json::Value::as_str) == Some("lf");
     let mut forged = state.clone();
@@ -7933,6 +7933,46 @@ fn labeled_non_callable_callbacks_fail_cleanly_without_a_decision() {
     assert_eq!(sunk[3], (json!(1), vec![]));
     assert_eq!(sunk[4], (json!("AFTER"), vec![]));
     assert!(seen.is_empty(), "{seen:?}");
+}
+
+#[test]
+fn promise_combinators_keep_labels_across_a_fork_and_an_iterator_failure() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        function* rows() {
+            yield { id: 1, then(ok) { sink(this.id); ok(1) } }
+            const n = Fx.perform('pick')
+            if (n === 2) throw Error('stop')
+            yield { id: n, then(ok) { sink(this.id); ok(n) } }
+        }
+        await Fx.handle(async () => {
+            try { sink(await Promise.all(lab(rows()))) }
+            catch (e) { sink(e.message) }
+        }, { async pick(_, k) { await k.resume(2); await k.resume(3) } })
+        return 1
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let lab = vec!["from:lab".to_owned()];
+    assert_eq!(
+        sunk,
+        [
+            (json!(1), lab.clone()),
+            (json!("stop"), lab.clone()),
+            (json!(1), lab.clone()),
+            (json!(3), lab.clone()),
+            (json!([1, 3]), lab.clone()),
+        ]
+    );
+    // The first subscription predates the fork. Both shots run its job,
+    // but only the second shot registers another thenable.
+    assert_eq!(
+        seen.iter()
+            .filter(|(k, _)| *k == DecisionKind::Callee)
+            .count(),
+        2
+    );
 }
 
 #[test]

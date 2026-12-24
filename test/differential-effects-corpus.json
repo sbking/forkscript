@@ -921,5 +921,35 @@
     "name": "150_async_delegation_awaits_return_with_no_return_method",
     "code": "async function* stream() {\n  yield* {\n    [Symbol.asyncIterator]() { return this },\n    next() { return Promise.resolve({ value: 1, done: false }) }\n  }\n}\nlet tick = 0\nconst clock = (async () => { for (let i = 0; i < 6; i++) { await 0; tick++ } })()\nfor await (const v of stream()) break\nconst elapsed = tick\nawait clock\nconst it = stream()\nawait it.next()\nlet charged = false\nPromise.resolve().then(() => {}).then(() => {}).then(() => { charged = true })\nconst result = await it.return(7)\nreturn [elapsed, charged, result.value, result.done]",
     "expected": [5,true,7,true]
+  },
+  {
+    "name": "151_promise_combinators_keep_earlier_work_when_iteration_throws",
+    "code": "const log = []\nfor (const method of ['all', 'allSettled', 'any', 'race']) {\n  function* batch() {\n    yield { then(ok) { log.push(method); ok(1) } }\n    throw Error('invalid')\n  }\n  try { await Promise[method](batch()) } catch (e) { log.push(e.message) }\n}\nreturn log",
+    "expected": ["all","invalid","allSettled","invalid","any","invalid","race","invalid"]
+  },
+  {
+    "name": "152_promise_combinators_subscribe_before_the_next_item",
+    "code": "const results = []\nfor (const method of ['all', 'allSettled', 'any', 'race']) {\n  let ready = false\n  function* work() {\n    yield Promise.resolve('cached')\n    Promise.resolve().then(() => {}).then(() => { ready = true })\n  }\n  await Promise[method](work())\n  results.push(ready)\n}\nconst items = []\nitems[Symbol.iterator] = function* () {\n  yield { then(ok) { results.push('started'); ok(1) } }\n  throw Error('stopped')\n}\ntry { await Promise.all(items) } catch (e) { results.push(e.message) }\nreturn results",
+    "expected": [false,false,false,false,"started","stopped"]
+  },
+  {
+    "name": "153_promise_forwarding_adopts_a_new_then_method",
+    "code": "const v = {}\nconst cached = Promise.resolve(v)\nv.then = ok => ok('late')\nreturn [\n  await cached.then(),\n  await cached.catch(() => 'error'),\n  await cached.finally(),\n  await cached.finally(() => 1),\n  await Promise.race([cached]),\n  await new Promise(resolve => resolve(cached))\n]",
+    "expected": ["late","late","late","late","late","late"]
+  },
+  {
+    "name": "154_promise_winner_is_decided_before_adoption_finishes",
+    "code": "const results = []\nfor (const method of ['any', 'race']) {\n  const v = {}\n  const cached = Promise.resolve(v)\n  v.then = ok => Promise.resolve().then(() => ok('late'))\n  results.push(await Promise[method]([cached, Promise.resolve('now')]))\n  v.then = (_, reject) => Promise.resolve().then(() => reject('failed'))\n  results.push(await Promise[method]([cached, Promise.resolve('now')]).catch(e => e))\n  results.push(await Promise[method]([cached, Promise.reject('other')]).catch(e => e))\n}\nreturn results",
+    "expected": ["late","failed","failed","late","failed","failed"]
+  },
+  {
+    "name": "155_pending_promise_combinator_branches_during_iteration",
+    "code": "const run = isolate => Fx.handle(async () => {\n  let n = 0\n  const it = {\n    [Symbol.iterator]() { return this },\n    next() {\n      if (++n === 1) return { value: Promise.resolve('first') }\n      if (n !== 2) return { done: true }\n      const value = Fx.perform('second')\n      n = 2\n      return { value }\n    }\n  }\n  return await Promise.all(it)\n}, {\n  async second(_, k) {\n    const copy = Continuation.fromBytes(k.toBytes())\n    return [await k.resume(1), await k.clone().resume(2), await copy.resume(3)]\n  }\n}, { isolate })\nreturn [await run(true), await run(false)]",
+    "expected": [[["first",1],["first",2],["first",3]],[["first",1],["first",2],["first",3]]]
+  },
+  {
+    "name": "156_abort_during_promise_iteration_skips_registered_callbacks",
+    "code": "const log = []\nconst run = abort => Fx.handle(async () => {\n  function* work() {\n    try {\n      yield { then(ok) { log.push('then'); ok(1) } }\n      Fx.perform('stop')\n      log.push('next')\n    } finally { log.push('iterator') }\n  }\n  try { await Promise.all(work()) } finally { log.push('caller') }\n}, { async stop(_, k) { if (abort) await k.abort() } })\nawait run(false)\nlog.push('abort')\nawait run(true)\nreturn log",
+    "expected": ["abort","iterator","caller"]
   }
 ]

@@ -1132,7 +1132,7 @@ pub(crate) const WEAK_FILL: u16 = 2;
 pub(crate) const GEN_RESUME: u16 = 3;
 /// `Promise.all`, `allSettled`, `any` and `race` over an input they iterate in a frame.
 pub(crate) const COMBINE: u16 = 4;
-/// The loop that collects a combinator's input.
+/// The loop that registers each input with the combinator.
 pub(crate) const COLLECT: u16 = 5;
 /// `Array.fromAsync` calling its prelude and relabeling what it settles. Kept in every build so a snapshot with
 /// one is refused when labels are off.
